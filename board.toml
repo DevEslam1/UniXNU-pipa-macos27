@@ -234,8 +234,6 @@ remove = [
   "payload.adt.ipad_identity",
   "adt.buttons",
   "kernel.embedded_components.VirtioMmioBlock",
-  "kernel.embedded_components.AppleKeyStoreState",
-  "kernel.embedded_components.ShengHidInput",
 ]
 
 [os_overrides."macos-27.3-26C5035r".components]
@@ -249,6 +247,7 @@ include = [
   "RamBlock",
   "GopFramebuffer",
   "AppleKeyStoreState",
+  "ShengHidInput",
   "QcomGeniSpi",
   "AdrenoPM4",
   "AdrenoFirmware",
@@ -270,6 +269,11 @@ patch_series = [
   "os:patches/xnu/series",
   "device:patches/xnu/series",
 ]
+# NOTE: build-gop-legacy-display.py embeds both ShengHidInput and AppleKeyStoreState (mapped in
+# [kernel.embedded_components]) and currently carries iPadOS 17.7.11 (arm64-apple-ios17.0 /
+# 0xfffffff0...) class bindings. Linking the display stack against macOS 27.3 (26C5035r /
+# xnu-12377 / arm64e) additionally requires generating 26C5035r class fixtures from the macOS 27.3
+# kernelcache (analogous to UniXNU-sheng's build-gop-legacy-display-27.py).
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
@@ -283,7 +287,6 @@ archives = [
   "build-adreno650.py",
   "build-adreno740-accelerator.py --component Adreno650",
   "component:SoftwareAES",
-  "component:AppleKeyStoreState",
   "build-gop-legacy-display.py",
 ]
 
