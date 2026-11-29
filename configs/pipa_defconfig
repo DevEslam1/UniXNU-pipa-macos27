@@ -63,4 +63,6 @@ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 # and package/A650Gmu.c); no personality, the board's GPU probe (package/GpuProbe.cpp) drives it.
 CONFIG_XNU_NATIVE_ADRENO=y
 CONFIG_XNU_NATIVE_ADRENO_ARCHIVE="{tree}/build/adreno650/libAdreno650.a"
+CONFIG_XNU_PIPA_WIFI=y
+CONFIG_XNU_PIPA_ATH11K_ARCHIVE="{tree}/build/pipa-ath11k-wifi/libPipaAth11kWifi.a"
 CONFIG_XNU_ARMVIRT_PLATFORM=n

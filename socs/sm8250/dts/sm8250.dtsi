@@ -102,5 +102,11 @@
 			interrupt-parent = <&intc>;
 			interrupts = <0 265 4>;
 		};
+
+		// QCA6390 Wi-Fi node exported as /arm-io/wlan for macOS/iPadOS wifid matching.
+		wlan {
+			compatible = "qcom,qca6390-wlan";
+			unixnu,adt-name = "wlan";
+		};
 	};
 };

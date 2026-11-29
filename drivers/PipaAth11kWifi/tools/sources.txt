@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PipaAth11kWifi source manifest:
+#   - pipa:*    = local QCA6390 hw2.0 shims in drivers/PipaAth11kWifi/
+#   - ath12k:*  = shared UniXNU/Ath12kWifi cfg80211/mac80211/control/QRTR/crypto/runtime sources
+#   - ath11k:*  = Linux drivers/net/wireless/ath/ath11k/ sources (from Ath12kWifi's pinned Linux tree)
+#   - mhi:* / qmi:* / mac80211:* / cfg80211:* / crypto:* / generated:* = shared Ath12kWifi generated trees
+
+# --- Shared UniXNU/Ath12kWifi control, cfg80211, mac80211, QRTR, crypto & Linux shim runtime ---
+ath12k:src/nw_crypto_mac80211.c
+ath12k:src/nw_control_wire.c
+ath12k:src/nw_control.c
+ath12k:src/nw_cfg80211_os.c
+ath12k:src/nw_cfg80211_native.c
+ath12k:src/nw_cfg80211_control.c
+ath12k:src/nw_cfg80211_encoding.c
+ath12k:src/nw_crc32.c
+ath12k:src/nw_debug.c
+ath12k:src/nw_device.c
+ath12k:src/nw_drop_reasons.c
+ath12k:src/nw_events.c
+ath12k:src/nw_mainline.c
+ath12k:src/nw_fils.c
+ath12k:src/nw_net.c
+ath12k:src/nw_netdev.c
+ath12k:src/nw_qrtr.c
+ath12k:src/nw_qrtr_mhi.c
+ath12k:src/nw_rfkill.c
+ath12k:shim/src/lx_rt.c
+ath12k:shim/src/mhi_hook.c
+ath12k:deps/linux/lib/rbtree.c
+ath12k:deps/linux/lib/crypto/arc4.c
+generated:cfg80211-native-protocol.c
+generated:cfg80211-native-events.c
+
+# --- PipaAth11kWifi QCA6390 hw2.0 MHI, PCI & lifecycle entry points ---
+pipa:src/nw_qca6390_mhi.c
+pipa:src/nw_qca6390_pci.c
+pipa:src/nw_qca6390_wifi.c
+
+# --- Portable crypto from pinned wpa_supplicant ---
+crypto:aes-internal.c
+crypto:aes-internal-enc.c
+crypto:aes-ccm.c
+crypto:aes-gcm.c
+crypto:aes-omac1.c
+crypto:aes-ctr.c
+crypto:aes-siv.c
+
+# --- Shared Linux mac80211 & cfg80211 stacks ---
+mac80211:main.c
+mac80211:driver-ops.c
+mac80211:sta_info.c
+mac80211:scan.c
+mac80211:offchannel.c
+mac80211:ht.c
+mac80211:agg-tx.c
+mac80211:agg-rx.c
+mac80211:vht.c
+mac80211:he.c
+mac80211:iface.c
+mac80211:link.c
+mac80211:rate.c
+mac80211:cfg.c
+mac80211:rx.c
+mac80211:tx.c
+mac80211:key.c
+mac80211:util.c
+mac80211:parse.c
+mac80211:wme.c
+mac80211:chan.c
+mac80211:mlme.c
+mac80211:status.c
+mac80211:michael.c
+mac80211:tkip.c
+mac80211:wep.c
+mac80211:wpa.c
+mac80211:spectmgmt.c
+mac80211:airtime.c
+cfg80211:core.c
+cfg80211:scan.c
+cfg80211:chan.c
+cfg80211:util.c
+cfg80211:mlme.c
+cfg80211:sme.c
+cfg80211:reg.c
+cfg80211:radiotap.c
+
+# --- Linux MHI & QMI core ---
+mhi:init.c
+mhi:main.c
+mhi:pm.c
+mhi:boot.c
+qmi:qmi_interface.c
+qmi:qmi_encdec.c
+
+# --- Linux ath11k core + QCA6390 PCI transport ---
+ath11k:core.c
+ath11k:hal.c
+ath11k:hal_tx.c
+ath11k:hal_rx.c
+ath11k:wmi.c
+ath11k:mac.c
+ath11k:reg.c
+ath11k:htc.c
+ath11k:qmi.c
+ath11k:dp.c
+ath11k:dp_tx.c
+ath11k:dp_rx.c
+ath11k:ce.c
+ath11k:peer.c
+ath11k:dbring.c
+ath11k:hw.c
+ath11k:pcic.c
+ath11k:mhi.c
+ath11k:pci.c

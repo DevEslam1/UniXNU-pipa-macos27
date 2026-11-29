@@ -552,6 +552,7 @@ extern void native_touch_probe(void);
 extern void native_buttons_probe(void);
 extern void native_gestures_probe(void);
 extern void native_battery_probe(void);
+extern void native_wifi_probe(void);
 extern void native_gpu_probe(void);
 // The zero-copy plan's P0 map (MdssProbe.cpp): the apps SMMU's display streams, PE_Video, the published frame buffer
 // addresses and the compositor's surface count. It reads no display controller register (an SError from that block panicked
@@ -572,6 +573,7 @@ void native_legacy_display_late_probe(void) {
     native_buttons_probe();
     native_gestures_probe();
     native_battery_probe();
+    native_wifi_probe();
     native_gpu_probe();
     native_mdss_probe();
     native_flip_probe();

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# UniXNU component manifest for PipaAth11kWifi (QCA6390 / ath11k_pci adapter over UniXNU/Ath12kWifi).
+
+[component]
+id = "PipaAth11kWifi"
+kind = "driver"
+function = "ath11k QCA6390 PCIe Wi-Fi transport with MHI and QRTR over Ath12kWifi mac80211/cfg80211"
+scope = "controller"
+path = "drivers/PipaAth11kWifi"
+base_component = "Ath12kWifi"
+hardware = ["QCA6390 hw2.0 (PCI 17cb:1101)", "SM8250 PCIe0 (qcom,pcie-sm8250)"]
+os_abi = ["nw_abi platform interface", "org.unixnu.wifi.control"]
+board_dependencies = [
+  "package/PipaWifiPcie.cpp (power, SM8250 PCIe0, QMP PHY, BAR0, MSI, 64 MiB DMA, apps_smmu bypass)",
+  "QCA6390 hw2.0 firmware (amss.bin, m3.bin, board-2.bin via scripts/extract-wifi-firmware.py)",
+]
+dependencies = ["Ath12kWifi", "SoftwareAES"]
+source_files = [
+  "include/pipa_ath11k_abi.h",
+  "src/nw_qca6390_mhi.c",
+  "src/nw_qca6390_pci.c",
+  "src/nw_qca6390_wifi.c",
+  "tools/sources.txt",
+  "tools/build-pipa-ath11k.py",
+]
+runtime_identifiers = ["nw_board", "lx_platform", "nw_wifi_start", "org.unixnu.wifi.control"]
+build_stage = "embedded"
+build = ["drivers/PipaAth11kWifi/tools/build-pipa-ath11k.py"]
+outputs = ["build/pipa-ath11k-wifi/libPipaAth11kWifi.a"]
+
+[qca6390]
+pci_vendor = "0x17cb"
+pci_device = "0x1101"
+hw_rev = "ATH11K_HW_QCA6390_HW20"
+firmware_dir = "ath11k/QCA6390/hw2.0"
+firmware_files = ["amss.bin", "m3.bin", "board-2.bin"]
+board_magic = "QCA-ATH11K-BOARD"
+rddm_dump_size = "0x420000"
+mhi_sbl_size = "0x80000"
+mhi_seg_len = "0x80000"
+mhi_channels = [20, 21]
+mhi_event_rings = [0, 1]
