@@ -57,6 +57,7 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 | `scripts/prepare-arm64e-rootfs.py` | One-command Tier 1 rootfs / IPSW / `dyld_shared_cache` staging pipeline (`scripts/test-prepare-arm64e-rootfs.py`, 3 tests) |
 | `scripts/setup-multiboot.py` | Safe `--dry-run`-default GPT multi-OS dual-boot planner (`docs/MULTIBOOT.md`, `scripts/test-multiboot.py`, 7 tests) |
 | `.github/workflows/ci.yml` | GitHub Actions CI (`host-verify` + conditional `uefi-build`) |
+| `.github/workflows/macos-build.yml` | GitHub Actions Apple Silicon (`macos-26`) workflow building `iPadOS 17.7.11`, `iPadOS 27.0.1`, and `macOS 27.3` with Tier 1 SW-PAC and `boot.img` packing via private release `uefi-pipa-v1` |
 | `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity`, `--ipad27-identity`, `--macos-identity`) |
 | `scripts/check-pipa.py` | Preflight verifier for `uefi-pipa`, `board.toml` (all 4 OS profiles), timebase/userdata checks, `NativeBattery`, 18 integrated drivers, 3-tier SW-PAC, multi-boot & CI |
 | `scripts/package.sh` | Standard UniXNU Format 2 packaging entrypoint (`--os 17`, `--os 26`, `--os 27`, or `--os macos-27`) |
@@ -139,6 +140,21 @@ cd ../unixnu-deps/UniXNU
 ./unixnu defconfig pipa_ipados26_defconfig -D ../../unixnu-pipa-macos27 --os 26
 ./unixnu defconfig pipa_ipados27_defconfig -D ../../unixnu-pipa-macos27 --os 27
 ./unixnu defconfig pipa_macos_defconfig -D ../../unixnu-pipa-macos27 --os macos-27
+```
+
+### GitHub Actions Apple Silicon macOS Build (`macos-build.yml`)
+
+Private `DevEslam1/UniXNU-pipa-macos27` includes [`.github/workflows/macos-build.yml`](.github/workflows/macos-build.yml) to build `iPadOS 17.7.11`, `iPadOS 27.0.1`, and `macOS 27.3` on GitHub's `macos-26` (Apple Silicon) runner using verified `SILICIUM_UEFI.fd` and `pipa.dtb` stored on private GitHub Release `uefi-pipa-v1` (keeping git history 100% blob-free):
+
+```sh
+# Build all 3 OS profiles in parallel (iPadOS 17.7.11, iPadOS 27.0.1, macOS 27.3)
+gh workflow run macos-build.yml -R DevEslam1/UniXNU-pipa-macos27 -f os_profile=all
+
+# Or target a single profile with optional overrides:
+gh workflow run macos-build.yml -R DevEslam1/UniXNU-pipa-macos27 \
+  -f os_profile=ipados-27.0.1 \
+  -f enable_swpac_tier1=true \
+  -f uefi_release_tag=uefi-pipa-v1
 ```
 
 ### Full Build (on a host with LLVM 22 + Xcode 26.6 / Linux toolchain)

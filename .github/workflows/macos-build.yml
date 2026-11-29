@@ -1,0 +1,460 @@
+name: macOS UniXNU pipa Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_profile:
+        description: "Target OS profile(s) to build on Apple Silicon macOS runner"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - ipados-17.7.11
+          - ipados-27.0.1
+          - macos-27.3
+      uefi_release_tag:
+        description: "Private GitHub Release tag providing SILICIUM_UEFI.fd and pipa.dtb"
+        required: false
+        default: "uefi-pipa-v1"
+        type: string
+      enable_swpac_tier1:
+        description: "Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter on arm64e builds"
+        required: false
+        default: true
+        type: boolean
+      xcode:
+        description: "Xcode version on macos-26 (e.g. 26.6, or 'auto' to pick 26.6 / newest installed)"
+        required: false
+        default: "auto"
+        type: string
+      build_userdata:
+        description: "Also run full ./unixnu build userdata (requires ~20 GiB disk; otherwise dry-run)"
+        required: false
+        default: false
+        type: boolean
+      ipsw_url:
+        description: "Optional IPSW URL override (empty uses UniXNU OS profile default)"
+        required: false
+        default: ""
+        type: string
+      extra_boot_args:
+        description: "Optional space-separated extra --kernel-arg entries (e.g. 'pipa-camera=1 pipa-venus=1')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}-${{ inputs.os_profile }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare-matrix:
+    name: Resolve OS Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target OS matrix
+        id: set-matrix
+        env:
+          OS_PROFILE: ${{ inputs.os_profile }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          ALL = [
+              {
+                  "id": "ipados-17.7.11",
+                  "os_flag": "",
+                  "profile": "ipados-17.7.11-21H461",
+                  "defconfig": "pipa_defconfig",
+                  "arm64e": False,
+              },
+              {
+                  "id": "ipados-27.0.1",
+                  "os_flag": "27",
+                  "profile": "ipados-27.0.1-24A446",
+                  "defconfig": "pipa_ipados27_defconfig",
+                  "arm64e": True,
+              },
+              {
+                  "id": "macos-27.3",
+                  "os_flag": "macos-27",
+                  "profile": "macos-27.3-26C5035r",
+                  "defconfig": "pipa_macos_defconfig",
+                  "arm64e": True,
+              },
+          ]
+
+          sel = os.environ["OS_PROFILE"]
+          chosen = ALL if sel == "all" else [row for row in ALL if row["id"] == sel]
+          if not chosen:
+              raise SystemExit(f"Unknown os_profile: {sel}")
+          payload = json.dumps({"include": chosen}, separators=(",", ":"))
+          print("Matrix:", payload)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={payload}\n")
+          PY
+
+  build:
+    name: Build ${{ matrix.id }} (${{ matrix.defconfig }})
+    needs: prepare-matrix
+    runs-on: macos-26
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    env:
+      TARGET_ID: ${{ matrix.id }}
+      OS_FLAG: ${{ matrix.os_flag }}
+      OS_PROFILE: ${{ matrix.profile }}
+      DEFCONFIG: ${{ matrix.defconfig }}
+      IS_ARM64E: ${{ matrix.arm64e }}
+      ENABLE_SWPAC_TIER1: ${{ inputs.enable_swpac_tier1 }}
+      UEFI_RELEASE_TAG: ${{ inputs.uefi_release_tag }}
+      BUILD_USERDATA: ${{ inputs.build_userdata }}
+      EXTRA_BOOT_ARGS: ${{ inputs.extra_boot_args }}
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and install Homebrew build tools
+        id: toolchain
+        env:
+          REQUESTED_XCODE: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED_XCODE" != "auto" ] && [ -n "$REQUESTED_XCODE" ]; then
+            DEV_DIR="/Applications/Xcode_${REQUESTED_XCODE}.app/Contents/Developer"
+            if [ ! -d "$DEV_DIR" ]; then
+              echo "::error::Requested Xcode not found at $DEV_DIR. Installed: $(ls -d /Applications/Xcode*.app 2>/dev/null | tr '\n' ' ')"
+              exit 1
+            fi
+          else
+            if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+              DEV_DIR="/Applications/Xcode_26.6.app/Contents/Developer"
+            else
+              CAND="$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+              if [ -z "$CAND" ] || [ ! -d "$CAND/Contents/Developer" ]; then
+                echo "::error::No Xcode installation found under /Applications"
+                exit 1
+              fi
+              DEV_DIR="$CAND/Contents/Developer"
+            fi
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV_DIR"
+
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null 2>&1; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if ! command -v lzfse >/dev/null 2>&1; then
+            brew install lzfse || true
+          fi
+
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version || true
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Clone upstream UniXNU, Ath12kWifi, and uefi-pipa (shallow)
+        run: |
+          set -euo pipefail
+          mkdir -p unixnu-deps
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
+          git -C unixnu-deps/UniXNU submodule update --init --depth 1 kits/XnuPrelink
+          git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
+          git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
+
+      - name: Download verified SILICIUM_UEFI.fd and pipa.dtb from private release
+        id: uefi_assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UEFI_DIR="$PWD/unixnu-deps/uefi-pipa"
+          ASSET_DIR="$RUNNER_TEMP/uefi-assets"
+          mkdir -p "$ASSET_DIR" "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV" "$UEFI_DIR/Resources/DTBs"
+          gh release download "$UEFI_RELEASE_TAG" \
+            -R "${{ github.repository }}" \
+            -p "SILICIUM_UEFI.fd" \
+            -p "pipa.dtb" \
+            -D "$ASSET_DIR" \
+            --clobber
+          cp "$ASSET_DIR/SILICIUM_UEFI.fd" "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          cp "$ASSET_DIR/pipa.dtb" "$UEFI_DIR/Resources/DTBs/pipa.dtb"
+          shasum -a 256 "$ASSET_DIR/SILICIUM_UEFI.fd" "$ASSET_DIR/pipa.dtb"
+          ls -la "$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" "$UEFI_DIR/Resources/DTBs/pipa.dtb"
+          echo "fd_path=$UEFI_DIR/Build/pipaPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" >> "$GITHUB_OUTPUT"
+          echo "dtb_path=$UEFI_DIR/Resources/DTBs/pipa.dtb" >> "$GITHUB_OUTPUT"
+
+      - name: Configure UniXNU defconfig, fetch sources, IPSW, and assemble tree
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          mkdir -p "$OUT_DIR"
+
+          ipsw_url=$(jq -r '.inputs.ipsw_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$ipsw_url" ]; then
+            echo "::add-mask::$ipsw_url"
+            export UNIXNU_IPSW="$ipsw_url"
+          fi
+
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+
+          cd "$UNIXNU_DIR"
+          ./unixnu defconfig "$DEFCONFIG" -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu status --json -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" | tee "$RUNNER_TEMP/status-${TARGET_ID}.json"
+          ./unixnu fetch -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu ipsw info -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu ipsw fetch -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+          ./unixnu tree -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}"
+
+          WORK_DIR="$(python3 -c "import json; d=json.load(open('$RUNNER_TEMP/status-${TARGET_ID}.json')); print(d.get('work') or d.get('output') or '')")"
+          if [ -z "$WORK_DIR" ]; then
+            WORK_DIR="$OUT_DIR/pipa/$OS_PROFILE/${DEFCONFIG%_defconfig}"
+          fi
+          echo "work_dir=$WORK_DIR" >> "$GITHUB_OUTPUT"
+          echo "WORK_DIR=$WORK_DIR"
+
+      - name: Pre-check XNU 12377 SW-PAC patch series context (arm64e diagnostics)
+        if: matrix.arm64e == true
+        continue-on-error: true
+        id: patch_check
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          mkdir -p "$RUNNER_TEMP/diag-${TARGET_ID}"
+          python3 - <<'PY' | tee "$RUNNER_TEMP/diag-${TARGET_ID}/swpac-patch-check.log"
+          import os, subprocess, sys
+          from pathlib import Path
+
+          unixnu = Path(os.environ["GITHUB_WORKSPACE"]) / "unixnu-deps/UniXNU"
+          device = Path(os.environ["GITHUB_WORKSPACE"]) / "device"
+          out = Path(os.environ["GITHUB_WORKSPACE"]) / "out"
+          sys.path.insert(0, str(unixnu / "scripts"))
+          from unixnu import cli, feeds, patches
+
+          argv = ["status", "-D", str(device), "--out", str(out), "--os", os.environ["OS_FLAG"]]
+          ctx = cli.Context(cli.parser().parse_args(argv))
+          mods = feeds.resolve(ctx)
+          plist = patches.plan(ctx, mods)
+          xnu_mod = mods.get(("refer", "xnu"))
+          print(f"Resolved {len(plist)} patches for {ctx.board['board']['os_profile']}")
+          print("XNU source:", xnu_mod.path if xnu_mod else None)
+          for p in plist:
+              if p.parent.name == "xnu-12377":
+                  print("SW-PAC patch:", p)
+                  r = subprocess.run(["git", "apply", "--stat", str(p)], capture_output=True, text=True)
+                  print(r.stdout.strip() or r.stderr.strip())
+          PY
+
+      - name: Build XNU kernel
+        id: kernel
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build kernel -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/kernel-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter (arm64e builds)
+        id: swpac_tier1
+        if: matrix.arm64e == true && inputs.enable_swpac_tier1 == true && steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir }}"
+          KERNEL_MACHO="$WORK_DIR/kernel/kernel.macho"
+          if [ -f "$KERNEL_MACHO" ]; then
+            OUT_MACHO="$WORK_DIR/kernel/kernel.swpac.macho"
+            python3 device/scripts/rewrite-arm64e-pac.py \
+              --in "$KERNEL_MACHO" \
+              --out "$OUT_MACHO" \
+              --verify --stats --json | tee "$RUNNER_TEMP/swpac-tier1-${TARGET_ID}.json"
+            mv "$OUT_MACHO" "$KERNEL_MACHO"
+            echo "Tier 1 rewritten $KERNEL_MACHO cleanly."
+          else
+            echo "kernel.macho not found at $KERNEL_MACHO; skipping Tier 1 rewrite."
+          fi
+
+      - name: Build payload (FAT ESP with kernel, ADT, and boot args)
+        id: payload
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '0123456789abcdef' }}
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          EXTRA_ARGS=()
+          if [ -n "$EXTRA_BOOT_ARGS" ]; then
+            for kv in $EXTRA_BOOT_ARGS; do
+              EXTRA_ARGS+=(--kernel-arg "$kv")
+            done
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build payload -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" "${EXTRA_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/payload-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Build userdata (dry-run by default; full when build_userdata=true)
+        id: userdata
+        if: steps.kernel.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          UD_ARGS=(--dry-run)
+          if [ "$BUILD_USERDATA" = "true" ]; then
+            UD_ARGS=()
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu build userdata -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" "${UD_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/userdata-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Pack flashable Android boot.img (with uefi-pipa SILICIUM_UEFI.fd + pipa.dtb)
+        id: bootimg
+        if: steps.uefi_assets.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
+          DEVICE_DIR="$PWD/device"
+          UEFI_DIR="$PWD/unixnu-deps/uefi-pipa"
+          OUT_DIR="$PWD/out"
+          OS_ARGS=()
+          if [ -n "$OS_FLAG" ]; then
+            OS_ARGS=(--os "$OS_FLAG")
+          fi
+          RAMDISK_ARGS=()
+          if [ "${{ steps.payload.outcome }}" != "success" ]; then
+            RAMDISK_ARGS=(--ramdisk none)
+          fi
+          cd "$UNIXNU_DIR"
+          ./unixnu bootimg -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
+            --uefi "$UEFI_DIR" \
+            --dtb "$UEFI_DIR/Resources/DTBs/pipa.dtb" \
+            "${RAMDISK_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/bootimg-${TARGET_ID}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Stage build logs and outputs for artifact upload
+        id: stage
+        if: always()
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/artifacts-${TARGET_ID}"
+          mkdir -p "$STAGE/logs"
+          WORK_DIR="${{ steps.prepare.outputs.work_dir || '' }}"
+
+          cp "$RUNNER_TEMP"/*"${TARGET_ID}".log "$STAGE/logs/" 2>/dev/null || true
+          cp "$RUNNER_TEMP"/*"${TARGET_ID}".json "$STAGE/logs/" 2>/dev/null || true
+          if [ -d "$RUNNER_TEMP/diag-${TARGET_ID}" ]; then
+            cp -r "$RUNNER_TEMP/diag-${TARGET_ID}"/* "$STAGE/logs/" 2>/dev/null || true
+          fi
+          if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR/logs" ]; then
+            cp "$WORK_DIR"/logs/*.log "$STAGE/logs/" 2>/dev/null || true
+          fi
+          if [ -n "$WORK_DIR" ]; then
+            for meta in boot/boot.json payload/payload.json userdata/userdata-root.json; do
+              if [ -f "$WORK_DIR/$meta" ]; then
+                cp "$WORK_DIR/$meta" "$STAGE/logs/$(basename "$meta")"
+              fi
+            done
+            if [ -f "$WORK_DIR/boot/boot.img" ]; then
+              cp "$WORK_DIR/boot/boot.img" "$STAGE/boot-${TARGET_ID}.img"
+              shasum -a 256 "$STAGE/boot-${TARGET_ID}.img" | tee "$STAGE/boot-${TARGET_ID}.sha256"
+            fi
+          fi
+          ls -la "$STAGE" "$STAGE/logs"
+
+      - name: Upload build logs and boot.img artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-${{ matrix.id }}-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifacts-${{ matrix.id }}
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish step summary and propagate step failures
+        if: always()
+        run: |
+          {
+            echo "## UniXNU pipa macOS build: \`${TARGET_ID}\` (\`${DEFCONFIG}\`)"
+            echo
+            echo "| Step | Outcome |"
+            echo "| --- | --- |"
+            echo "| prepare | ${{ steps.prepare.outcome }} |"
+            echo "| uefi_assets (\`${UEFI_RELEASE_TAG}\`) | ${{ steps.uefi_assets.outcome }} |"
+            echo "| kernel | ${{ steps.kernel.outcome }} |"
+            echo "| swpac_tier1 | ${{ steps.swpac_tier1.outcome }} |"
+            echo "| payload | ${{ steps.payload.outcome }} |"
+            echo "| userdata | ${{ steps.userdata.outcome }} |"
+            echo "| bootimg | ${{ steps.bootimg.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ steps.kernel.outcome }}" != "success" ] || [ "${{ steps.bootimg.outcome }}" != "success" ]; then
+            echo "::error::Build for ${TARGET_ID} did not complete cleanly (kernel=${{ steps.kernel.outcome }}, payload=${{ steps.payload.outcome }}, bootimg=${{ steps.bootimg.outcome }}). Check uploaded logs artifact."
+            exit 1
+          fi
