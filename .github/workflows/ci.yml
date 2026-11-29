@@ -41,6 +41,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            qemu-user \
             device-tree-compiler \
             python3 \
             git
@@ -112,10 +115,10 @@ jobs:
           git -C ../unixnu-deps/UniXNU submodule update --init --depth 1 kits/XnuPrelink kits/AdrenoFirmware
           git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git ../unixnu-deps/Ath12kWifi
 
-      - name: Run A650GmuTests, PipaAth11k ABI check, and check-pipa.py (--board-only)
+      - name: Run A650GmuTests (aarch64/qemu), PipaAth11k ABI check, and check-pipa.py (--board-only)
         run: |
           set -euo pipefail
-          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+          aarch64-linux-gnu-gcc -static -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror \
             -Ipackage -I../unixnu-deps/UniXNU/kits/AdrenoFirmware \
             package/A650GmuTests.c package/A650Gmu.c \
             ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoFirmware.c \
@@ -123,7 +126,7 @@ jobs:
             ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoHfiStartup.c \
             ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoHfiVotes.c \
             -o /tmp/pipa-c11-tests/A650GmuTests
-          /tmp/pipa-c11-tests/A650GmuTests
+          qemu-aarch64 /tmp/pipa-c11-tests/A650GmuTests
           python3 scripts/build-pipa-ath11k.py --check
           python3 scripts/check-pipa.py --board-only
 
