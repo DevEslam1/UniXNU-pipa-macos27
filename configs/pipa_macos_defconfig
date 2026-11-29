@@ -1,0 +1,53 @@
+# Kernel configuration of Xiaomi Pad 6 (pipa, SM8250-AC) for macOS 27.3 (26C5035r, xnu-12377.121.6).
+# Selected via: ./unixnu defconfig pipa_macos_defconfig -D ../unixnu-pipa-macos27 --os macos-27
+#
+# Merged after arch:configs/common.config, soc:configs/sm8250.config, and os:configs/macos.config.
+# Hardware caveat: macOS 27.3 uses the arm64e profile (FEAT_PAuth/PAC), which SM8250 (ARMv8.2-A)
+# does not implement in silicon; see README.md for build vs hardware status.
+
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_AES=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_SHENG_PMGR=y
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+
+# SM8250 UFS 3.1 root storage (drivers/PipaUfs) + userdata hash tables for macOS OS/SystemOS/App windows.
+CONFIG_XNU_NATIVE_UFS=y
+CONFIG_XNU_NATIVE_UFS_ARCHIVE="{tree}/build/pipa-ufs/libPipaUfs.a"
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+
+# Packed APFS Data seed RAM block device and owner root/cryptex chain.
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_VERIFIED_ROOT_PROBE=y
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+# SystemOS cryptex APFS volume UUID from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml.
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="6678E466-2F88-4C56-9408-DC7361BAA0BA"
+# Replaced with the local Data seed volume UUID produced by scripts/make-macos-data-seed.py.
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+
+# Ramoops boot progress, watchdog/process probes, and link stubs.
+CONFIG_XNU_BOOT_PROGRESS=y
+CONFIG_XNU_BOOT_PROGRESS_STANDALONE=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/link-stubs/libLinkStubs.a"
+
+# Display, HID input, touch, buttons, NativeBattery, and Adreno 650 GPU.
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_ADRENO=y
+CONFIG_XNU_NATIVE_ADRENO_ARCHIVE="{tree}/build/adreno650/libAdreno650.a"
+CONFIG_XNU_ARMVIRT_PLATFORM=n

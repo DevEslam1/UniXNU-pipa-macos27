@@ -1,14 +1,16 @@
-# Build outputs and caches (re-derivable; nothing important lives here)
+# Build outputs and caches (re-derivable; never commit)
 /build/
 /Build/
 /Conf/
 /out/
 /.cache/
+.cache/
 /refer/
 /.local*/
 /Mu_Basecore/
+/unixnu-out/
 
-# Local development files
+# Local development files and secrets
 *.log
 *.terminal
 *.swp
@@ -20,26 +22,45 @@
 __pycache__/
 *.pyc
 *.dSYM/
+.env
+local.toml
+unixnu.local.toml
+account.json
+platform-seed
 
-# Inputs, images and products that never belong in Git
+# Compiled host test executables
+a.out
+package/*Tests
+!*Tests.c
+
+# Proprietary firmware blobs, OS images, and build products that never belong in Git
 *.ipsw
 *.dmg
 *.im4p
 *.img
 *.dbr
+*.fd
 *.macho
 *.o
 *.a
+*.so
 *.dylib
 *.efi
 *.dtb
+*.dtbo
 *.bc
 *.spv
 *.metallib
 *.bin
 *.mbn
 *.fw
+*.elf
+*.mdt
+*.tlv
+*.b[0-9][0-9]
+*.tgz
+*.tar.gz
+*.zip
 *.pem
 *.key
-.env
-local.toml
+*.p12

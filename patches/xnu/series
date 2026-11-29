@@ -1,0 +1,4 @@
+# Device XNU patches applied after arch, soc, and os patch series.
+# On iPadOS 17.7.11 (xnu-10063), package/xnu-patches/native-smp-type-clusters.patch
+# enables E/P scheduler clusters (4x Cortex-A55 + 4x Cortex-A77) under the Edge scheduler.
+# On macOS 27.3 (xnu-12377), armcpu-edge=1 + os:patches/xnu/series handle two-cluster scheduling.

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 6 (pipa, SM8250-AC) UniXNU Format 2 hardware device tree.
+// Memory range matches board.toml [payload] dram_size = "0x980000000" (0x80000000..0xa00000000,
+// spanning the tablet's DRAM banks observed in Android /memory).
+
+/dts-v1/;
+/include/ "sm8250.dtsi"
+
+/ {
+	model = "Xiaomi Pad 6";
+	compatible = "xiaomi,pipa", "qcom,sm8250";
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x9 0x80000000>;
+	};
+};

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Qualcomm SM8250 (kona) hardware description for UniXNU Format 2 ADT generation.
+// Sources: Linux mainline arch/arm64/boot/dts/qcom/sm8250.dtsi (ref_linux/sm8250.dtsi).
+//
+// Architectural timer: 19.2 MHz hardware CNTFRQ_EL0 (timer@17c20000 clock-frequency = <19200000>).
+// Note: macOS 27 userspace expects a 24 MHz timebase; UniXNU's macos-27.3-26C5035r profile scales
+// this real 19.2 MHz hardware counter by 5/4 when kernel_args carries timebase-hz=24000000
+// (profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-droidvm-k27-parity.patch).
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <19200000>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x000>;
+			unixnu,cluster-type = "E";
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x100>;
+			unixnu,cluster-type = "E";
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x200>;
+			unixnu,cluster-type = "E";
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a55";
+			reg = <0x300>;
+			unixnu,cluster-type = "E";
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77";
+			reg = <0x400>;
+			unixnu,cluster-type = "P";
+		};
+
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77";
+			reg = <0x500>;
+			unixnu,cluster-type = "P";
+		};
+
+		cpu6: cpu@600 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77";
+			reg = <0x600>;
+			unixnu,cluster-type = "P";
+		};
+
+		cpu7: cpu@700 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a77";
+			reg = <0x700>;
+			unixnu,cluster-type = "P";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	soc@0 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		// sm8250.dtsi line 6126: GICv3 distributor 0x17a00000/0x10000, redistributor 0x17a60000/0x100000 (8 x 128 KiB).
+		intc: interrupt-controller@17a00000 {
+			compatible = "arm,gic-v3";
+			unixnu,adt-name = "intc";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x0 0x17a00000 0x0 0x10000>,
+			      <0x0 0x17a60000 0x0 0x100000>;
+			redistributor-stride = <0x0 0x20000>;
+		};
+
+		// sm8250.dtsi line 2510: UFS 3.1 host controller (SPI 265, level high; SMMU streams 0x0e0/0x4e0).
+		ufs_mem_hc: ufshc@1d84000 {
+			compatible = "qcom,sm8250-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+			unixnu,adt-name = "ufshc";
+			reg = <0x0 0x01d84000 0x0 0x3000>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 265 4>;
+		};
+	};
+};

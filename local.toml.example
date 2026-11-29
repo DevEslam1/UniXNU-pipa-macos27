@@ -1,0 +1,5 @@
+# Copy to local.toml (ignored by Git) to point local overrides for your host.
+# Command-line flags (--local, --local-drivers, ...) take precedence.
+[local]
+drivers = "../unixnu-deps/UniXNU/drivers"
+kits = "../unixnu-deps/UniXNU/kits"

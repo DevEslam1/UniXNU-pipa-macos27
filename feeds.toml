@@ -1,0 +1,8 @@
+# External and local sources for Xiaomi Pad 6 (pipa, SM8250).
+# Local SM8250 SoC profile lives in socs/sm8250/ until an upstream shared
+# UniXNU-sm8250-common repository is published.
+
+[[source]]
+name = "sm8250"
+kind = "soc"
+local = "socs/sm8250"
