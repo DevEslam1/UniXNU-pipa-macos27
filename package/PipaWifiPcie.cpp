@@ -18,10 +18,10 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 extern "C" {

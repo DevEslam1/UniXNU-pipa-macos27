@@ -14,9 +14,9 @@
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 extern "C" {

@@ -77,7 +77,7 @@ def compile_one(src: Path, dst: Path, extra_flags: list[str]) -> None:
     res = subprocess.run(cmd, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (out / f'{src.stem}.compile.log').write_text(res.stdout)
     if res.returncode:
-        raise SystemExit(f'{src}:\n' + res.stdout[-3500:])
+        raise SystemExit(f'{src}:\n' + res.stdout[:4000])
     check_object(dst.read_bytes(), src.stem)
 
 
@@ -117,6 +117,37 @@ if ARCH == 'arm64e':
         'OSDefineAbstractStructors(IOBlockStorageDevice, IOService)\n'
         'OSDefineOperatorMethods(IOBlockStorageDevice)\n',
     ))
+
+    # Adapt PipaUfs/NativeUfs.cpp (xnu-10063 VM API) to xnu-12377 without mutating the submodule.
+    ufs_text = source.read_text()
+    old_kmem = (
+        '  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,\n'
+        '                  static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {'
+    )
+    new_kmem = (
+        '  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes) != KERN_SUCCESS) {'
+    )
+    if old_kmem in ufs_text:
+        ufs_text = ufs_text.replace(old_kmem, new_kmem, 1)
+    if '#include <vm/vm_map.h>' in ufs_text:
+        ufs_text = ufs_text.replace(
+            '#include <vm/vm_map.h>',
+            '#include <vm/vm_map.h>\n'
+            'extern "C" kern_return_t vm_map_protect(vm_map_t, vm_map_offset_t, vm_map_offset_t, boolean_t, vm_prot_t);',
+            1,
+        )
+    old_prot = (
+        '  if (vm_map_protect (kernel_map, verifiedStorage, verifiedStorage + verifiedStorageBytes,\n'
+        '                      VM_PROT_READ, TRUE) != KERN_SUCCESS) {'
+    )
+    new_prot = (
+        '  if (vm_map_protect (kernel_map, verifiedStorage, verifiedStorage + verifiedStorageBytes,\n'
+        '                      TRUE, VM_PROT_READ) != KERN_SUCCESS) {'
+    )
+    if old_prot in ufs_text:
+        ufs_text = ufs_text.replace(old_prot, new_prot, 1)
+    ufs_compat_cpp = out / 'NativeUfs.cpp'
+    ufs_compat_cpp.write_text(ufs_text)
 
     glue_cpp = out / 'PipaSourceStorageGlue.cpp'
     glue_cpp.write_text(
@@ -160,7 +191,7 @@ if ARCH == 'arm64e':
 
     for src, extra, late_stage in (
         (base_cpp, [*osx_flags, '-Wno-error'], True),
-        (source, [*ufs_flags, *osx_flags], True),
+        (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(source.parent), '-Wno-sign-conversion'], True),
         (ram_cpp, [*osx_flags, '-I', str(ram_cpp.parent)], True),
         (glue_cpp, [], False),
     ):
