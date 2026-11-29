@@ -204,6 +204,7 @@ def check_native_battery(device_root, errors, notes):
         ('PipaVenus', 'VenusBoard.h', 'VenusTests.c', 'pipa_venus_probe();'),
         ('PipaDisplay', 'DisplayBoard.h', 'DisplayTests.c', 'pipa_display_probe();'),
         ('PipaDisplayPort', 'DisplayPortBoard.h', 'DisplayPortTests.c', 'pipa_dp_probe();'),
+        ('PipaSwPacPatcher', 'SwPacPatcherBoard.h', 'SwPacPatcherTests.c', 'pipa_swpac_patcher_init();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
