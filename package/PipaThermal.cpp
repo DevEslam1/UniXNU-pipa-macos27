@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8250 TSENS v2 thermal sensor monitor and safe EPSS dynamic CPUFreq governor for Xiaomi Pad 6 (pipa).
+// Boot arguments:
+//   pipa-thermal=<0|1|2>   0 = disabled;
+//                          1 = read-only TSENS0 (16 sensors) + TSENS1 (9 sensors) + EPSS/LMh monitor (default);
+//                          2 = active thermal-capped EPSS frequency scaling across all 3 CPU domains
+//                              (Silver 0x18591000, Gold 0x18592000, Prime 0x18593000) so the tablet cannot
+//                              overheat stuck at top clocks after BootRamoops.c's `pipa-cpufreq=1`.
+//
+// Hardware constants and pure policy live in ThermalBoard.h (host-tested by ThermalTests.c).
+// Publishes an IOService (`PipaThermal`) in IORegistry with live temperatures, active tier, and EPSS MHz.
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <kern/thread.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+#include "PipaThermal.h"
+extern "C" {
+#include "ThermalBoard.h"
+}
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+void IOSleep(unsigned milliseconds);
+int snprintf(char *, unsigned long, const char *, ...);
+int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+void pipa_thermal_static_init(void) __asm__("__GLOBAL__sub_I_PipaThermal.cpp");
+
+char native_thermal_row[160];
+volatile int32_t native_thermal_stats[16];
+volatile int native_thermal_error;
+}
+
+class PipaThermalService : public IOService {
+    OSDeclareDefaultStructors(PipaThermalService)
+public:
+    bool start(IOService *provider) override { return IOService::start(provider); }
+    void publishTelemetry(const struct thm_snapshot &snap, const struct thm_governor_state &gov, unsigned mode);
+private:
+    void setU32(const char *key, int64_t value);
+};
+
+OSDefineMetaClassAndStructors(PipaThermalService, IOService)
+
+void PipaThermalService::setU32(const char *key, int64_t value) {
+    OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(value), 32);
+    if (!n) return;
+    setProperty(key, n);
+    n->release();
+}
+
+void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
+                                          const struct thm_governor_state &gov,
+                                          unsigned mode) {
+    setU32("ThermalMode", static_cast<int64_t>(mode));
+    setU32("ThermalTier", static_cast<int64_t>(gov.tier));
+    setU32("ValidSensors", snap.valid_count);
+    setU32("CpuMaxMilliC", snap.max_cpu_mc);
+    setU32("SilverMaxMilliC", snap.max_silver_mc);
+    setU32("GoldMaxMilliC", snap.max_gold_mc);
+    setU32("PrimeMaxMilliC", snap.max_prime_mc);
+    setU32("GpuMaxMilliC", snap.max_gpu_mc);
+    setU32("SocMaxMilliC", snap.max_soc_mc);
+    setU32("SilverTargetMHz", static_cast<int64_t>(gov.target_khz[0] / 1000u));
+    setU32("GoldTargetMHz", static_cast<int64_t>(gov.target_khz[1] / 1000u));
+    setU32("PrimeTargetMHz", static_cast<int64_t>(gov.target_khz[2] / 1000u));
+    setU32("SilverActualMHz", static_cast<int64_t>(gov.actual_khz[0] / 1000u));
+    setU32("GoldActualMHz", static_cast<int64_t>(gov.actual_khz[1] / 1000u));
+    setU32("PrimeActualMHz", static_cast<int64_t>(gov.actual_khz[2] / 1000u));
+}
+
+namespace {
+
+volatile uint32_t *gTsens0Tm = nullptr;
+volatile uint32_t *gTsens0Srot = nullptr;
+volatile uint32_t *gTsens1Tm = nullptr;
+volatile uint32_t *gTsens1Srot = nullptr;
+volatile uint32_t *gEpss[THM_EPSS_DOMAINS] = {nullptr, nullptr, nullptr};
+
+struct thm_epss_lut gLuts[THM_EPSS_DOMAINS];
+struct thm_governor_state gGov;
+unsigned gMode = 1u;
+PipaThermalService *gService = nullptr;
+
+static inline void dsbBarrier() {
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint32_t mmioRd32(void *ctx, uint32_t off) {
+    volatile uint32_t *base = static_cast<volatile uint32_t *>(ctx);
+    return base[off / 4u];
+}
+
+int loadThermalClass() {
+    static int state = 0;
+    if (state) return state > 0 ? 0 : state;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { state = -1; return state; }
+    pipa_thermal_static_init();
+    state = OSMetaClass::postModLoad(handle) ? -2 : 1;
+    return state > 0 ? 0 : state;
+}
+
+void attachThermalService() {
+    if (gService || loadThermalClass() != 0) return;
+    PipaThermalService *svc = OSTypeAlloc(PipaThermalService);
+    IOService *platform = IOService::getPlatform();
+    if (!svc || !platform) {
+        OSSafeReleaseNULL(svc);
+        return;
+    }
+    if (!svc->init() || !svc->attach(platform) || !svc->start(platform)) {
+        svc->release();
+        return;
+    }
+    svc->setName("PipaThermal");
+    svc->registerService();
+    gService = svc;
+}
+
+bool mapHardware() {
+    gTsens0Tm = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_TSENS0_TM_BASE, THM_TSENS_MAP_SIZE)));
+    gTsens0Srot = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_TSENS0_SROT_BASE, THM_TSENS_MAP_SIZE)));
+    gTsens1Tm = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_TSENS1_TM_BASE, THM_TSENS_MAP_SIZE)));
+    gTsens1Srot = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_TSENS1_SROT_BASE, THM_TSENS_MAP_SIZE)));
+
+    static const uint64_t kEpssPhys[THM_EPSS_DOMAINS] = {
+        THM_EPSS_DOM0_BASE, THM_EPSS_DOM1_BASE, THM_EPSS_DOM2_BASE
+    };
+    for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+        gEpss[d] = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(kEpssPhys[d], THM_EPSS_DOMAIN_SIZE)));
+    }
+    return gTsens0Tm != nullptr && gTsens1Tm != nullptr && gEpss[0] != nullptr && gEpss[1] != nullptr && gEpss[2] != nullptr;
+}
+
+void readEpssLuts() {
+    for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+        if (!gEpss[d]) continue;
+        uint32_t rawFreq[THM_EPSS_LUT_MAX_ROWS];
+        uint32_t rawVolt[THM_EPSS_LUT_MAX_ROWS];
+        for (unsigned i = 0; i < THM_EPSS_LUT_MAX_ROWS; ++i) {
+            rawFreq[i] = gEpss[d][(THM_EPSS_REG_FREQ_LUT + i * THM_EPSS_LUT_ROW_SIZE) / 4u];
+            rawVolt[i] = gEpss[d][(THM_EPSS_REG_VOLT_LUT + i * THM_EPSS_LUT_ROW_SIZE) / 4u];
+        }
+        thm_epss_parse_lut(rawFreq, rawVolt, THM_EPSS_LUT_MAX_ROWS, &gLuts[d]);
+        IOLog("PipaThermal: EPSS d%u enable=%u rows=%u range=%u..%u MHz\n",
+              d, gEpss[d][THM_EPSS_REG_ENABLE / 4u] & 1u, gLuts[d].count,
+              gLuts[d].min_khz / 1000u, gLuts[d].max_khz / 1000u);
+    }
+}
+
+void sampleSensors(struct thm_snapshot *snap) {
+    memset(snap, 0, sizeof(*snap));
+    uint32_t s0En = gTsens0Srot ? ((gTsens0Srot[THM_SROT_CTRL_OFF / 4u] >> THM_SROT_CTRL_SENSOR_EN_SHIFT) & THM_SROT_CTRL_SENSOR_EN_MASK) : 0xFFFFu;
+    uint32_t s1En = gTsens1Srot ? ((gTsens1Srot[THM_SROT_CTRL_OFF / 4u] >> THM_SROT_CTRL_SENSOR_EN_SHIFT) & THM_SROT_CTRL_SENSOR_EN_MASK) : 0x01FFu;
+    if (s0En == 0u) s0En = 0xFFFFu;
+    if (s1En == 0u) s1En = 0x01FFu;
+
+    for (unsigned i = 0; i < THM_TSENS0_SENSORS; ++i) {
+        if (!(s0En & (1u << i))) continue;
+        int mc = 0;
+        if (thm_tsens_read_sensor_mc(mmioRd32, const_cast<uint32_t *>(gTsens0Tm), i, &mc, nullptr) == 0) {
+            snap->tsens0_mc[i] = mc;
+            snap->tsens0_valid_mask |= (1u << i);
+        }
+    }
+    for (unsigned i = 0; i < THM_TSENS1_SENSORS; ++i) {
+        if (!(s1En & (1u << i))) continue;
+        int mc = 0;
+        if (thm_tsens_read_sensor_mc(mmioRd32, const_cast<uint32_t *>(gTsens1Tm), i, &mc, nullptr) == 0) {
+            snap->tsens1_mc[i] = mc;
+            snap->tsens1_valid_mask |= (1u << i);
+        }
+    }
+    thm_summarize_snapshot(snap);
+}
+
+void applyEpssTargets(const struct thm_governor_state &gov) {
+    if (gMode < 2u) return;
+    for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+        if (!gEpss[d] || gLuts[d].count == 0u) continue;
+        unsigned row = gov.target_row[d];
+        if (row >= gLuts[d].count) row = gLuts[d].count - 1u;
+        uint32_t cur = gEpss[d][THM_EPSS_REG_PERF_STATE / 4u];
+        if (cur != row) {
+            gEpss[d][THM_EPSS_REG_PERF_STATE / 4u] = row;
+            dsbBarrier();
+        }
+    }
+}
+
+void thermalThread(void *, wait_result_t) {
+    if (gTsens0Srot && gTsens1Srot) {
+        unsigned maj0 = 0, min0 = 0, stp0 = 0, maj1 = 0, min1 = 0, stp1 = 0;
+        thm_tsens_decode_ver(gTsens0Srot[THM_SROT_HW_VER_OFF / 4u], &maj0, &min0, &stp0);
+        thm_tsens_decode_ver(gTsens1Srot[THM_SROT_HW_VER_OFF / 4u], &maj1, &min1, &stp1);
+        IOLog("PipaThermal: TSENS0 v%u.%u.%u (ctrl=0x%08x), TSENS1 v%u.%u.%u (ctrl=0x%08x)\n",
+              maj0, min0, stp0, gTsens0Srot[THM_SROT_CTRL_OFF / 4u],
+              maj1, min1, stp1, gTsens1Srot[THM_SROT_CTRL_OFF / 4u]);
+    }
+    readEpssLuts();
+    attachThermalService();
+
+    enum thm_tier lastLoggedTier = THM_TIER_NOMINAL;
+    for (;;) {
+        struct thm_snapshot snap;
+        sampleSensors(&snap);
+
+        uint32_t domState[THM_EPSS_DOMAINS] = {0, 0, 0};
+        for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+            if (gEpss[d]) domState[d] = gEpss[d][THM_EPSS_REG_DOMAIN_STATE / 4u];
+        }
+
+        thm_governor_step(&gGov, &snap, gLuts, domState);
+        applyEpssTargets(gGov);
+
+        native_thermal_stats[0] = static_cast<int32_t>(gGov.tier);
+        native_thermal_stats[1] = snap.max_cpu_mc;
+        native_thermal_stats[2] = snap.max_gpu_mc;
+        native_thermal_stats[3] = snap.max_soc_mc;
+        native_thermal_stats[4] = snap.valid_count;
+        native_thermal_stats[5] = static_cast<int32_t>(gGov.target_khz[0] / 1000u);
+        native_thermal_stats[6] = static_cast<int32_t>(gGov.target_khz[1] / 1000u);
+        native_thermal_stats[7] = static_cast<int32_t>(gGov.target_khz[2] / 1000u);
+        native_thermal_stats[8] = static_cast<int32_t>(gGov.actual_khz[0] / 1000u);
+        native_thermal_stats[9] = static_cast<int32_t>(gGov.actual_khz[1] / 1000u);
+        native_thermal_stats[10] = static_cast<int32_t>(gGov.actual_khz[2] / 1000u);
+        native_thermal_stats[11] = (gGov.lmh_throttled[0] ? 1 : 0) |
+                                   (gGov.lmh_throttled[1] ? 2 : 0) |
+                                   (gGov.lmh_throttled[2] ? 4 : 0);
+
+        snprintf(native_thermal_row, sizeof(native_thermal_row),
+                 "m%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x",
+                 gMode, static_cast<unsigned>(gGov.tier),
+                 snap.max_cpu_mc / 1000, (snap.max_cpu_mc >= 0 ? snap.max_cpu_mc : -snap.max_cpu_mc) % 1000 / 100,
+                 snap.max_gpu_mc / 1000, (snap.max_gpu_mc >= 0 ? snap.max_gpu_mc : -snap.max_gpu_mc) % 1000 / 100,
+                 snap.max_soc_mc / 1000, (snap.max_soc_mc >= 0 ? snap.max_soc_mc : -snap.max_soc_mc) % 1000 / 100,
+                 snap.hottest_sensor_id, snap.valid_count,
+                 gGov.target_khz[0] / 1000u, gGov.target_khz[1] / 1000u, gGov.target_khz[2] / 1000u,
+                 gGov.actual_khz[0] / 1000u, gGov.actual_khz[1] / 1000u, gGov.actual_khz[2] / 1000u,
+                 static_cast<unsigned>(native_thermal_stats[11]));
+
+        if (gGov.tier != lastLoggedTier) {
+            IOLog("PipaThermal: tier %u -> %u (%s)\n",
+                  static_cast<unsigned>(lastLoggedTier), static_cast<unsigned>(gGov.tier), native_thermal_row);
+            lastLoggedTier = gGov.tier;
+        }
+        if (gService) gService->publishTelemetry(snap, gGov, gMode);
+
+        // Poll at 250 ms when Warm or above (matches sm8250.dtsi polling-delay-passive = <250>), 1000 ms when Nominal.
+        IOSleep(gGov.tier >= THM_TIER_WARM ? THM_DTS_POLL_PASSIVE_MS : 1000u);
+    }
+}
+
+}  // namespace
+
+extern "C" void pipa_thermal_probe(void) {
+    static int started = 0;
+    if (started) return;
+
+    unsigned mode = 1u;  // default: safe read-only TSENS + EPSS monitor
+    if (PE_parse_boot_argn("pipa-thermal", &mode, sizeof(mode))) gMode = mode;
+    if (gMode == 0u || gMode > 2u) return;
+    started = 1;
+
+    IOLog("PipaThermal: probe mode %u\n", gMode);
+    if (!mapHardware()) {
+        native_thermal_error = -1;
+        IOLog("PipaThermal: TSENS/EPSS MMIO map failed\n");
+        return;
+    }
+    thread_t thread = nullptr;
+    if (kernel_thread_start(thermalThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        native_thermal_error = -2;
+        IOLog("PipaThermal: failed to start monitor thread\n");
+    }
+}

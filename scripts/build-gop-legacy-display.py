@@ -331,6 +331,22 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
      battery_obj,battery_late])
 require(code(battery_obj.read_bytes(),macho(battery_obj.read_bytes()))==code(battery_late.read_bytes(),macho(battery_late.read_bytes())),
         'Owned battery instructions unchanged by late init staging')
+# USB Host (PipaUsbHost.cpp, pipa-usb=<0..5>) and Thermal/EPSS governor (PipaThermal.cpp, pipa-thermal=<0..2>):
+# both register IOKit classes lazily through __GLOBAL__sub_I_* like NativeBattery.cpp.
+usb_source=ROOT/'kits/pipa/PipaUsbHost.cpp';usb_obj=OUT/'PipaUsbHost.o';usb_late=OUT/'PipaUsbHost.late.o'
+run([str(usb_source) if str(arg)==str(source) else str(usb_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaUsbHost.cpp',
+     usb_obj,usb_late])
+require(code(usb_obj.read_bytes(),macho(usb_obj.read_bytes()))==code(usb_late.read_bytes(),macho(usb_late.read_bytes())),
+        'Owned USB host instructions unchanged by late init staging')
+thermal_source=ROOT/'kits/pipa/PipaThermal.cpp';thermal_obj=OUT/'PipaThermal.o';thermal_late=OUT/'PipaThermal.late.o'
+run([str(thermal_source) if str(arg)==str(source) else str(thermal_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaThermal.cpp',
+     thermal_obj,thermal_late])
+require(code(thermal_obj.read_bytes(),macho(thermal_obj.read_bytes()))==code(thermal_late.read_bytes(),macho(thermal_late.read_bytes())),
+        'Owned thermal instructions unchanged by late init staging')
 gmu_firmware=Path(os.environ.get('PIPA_GMU_FIRMWARE') or ROOT/'.cache/firmware/gpu/a650_gmu.bin')
 require(gmu_firmware.is_file(),f'Missing the GMU firmware {gmu_firmware} (the vendor partition\'s /firmware/a650_gmu.bin)')
 gmu_blob=gmu_firmware.read_bytes()
@@ -405,7 +421,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
-     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,*touch_objs])
+     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,usb_late,thermal_late,*touch_objs])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
          keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',probe_source,
@@ -414,6 +430,8 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          ROOT/'drivers/PipaNovatekTouch/NvtProtocol.h',firmware,ROOT/'kits/pipa/Buttons.c',ROOT/'kits/pipa/ButtonsCore.h',
          ROOT/'kits/pipa/Gestures.c',ROOT/'kits/pipa/GesturesCore.h',
          battery_source,ROOT/'kits/pipa/NativeBatteryBoard.h',
+         usb_source,ROOT/'kits/pipa/PipaUsbHost.h',ROOT/'kits/pipa/UsbHostBoard.h',
+         thermal_source,ROOT/'kits/pipa/PipaThermal.h',ROOT/'kits/pipa/ThermalBoard.h',
          wifi_source,ROOT/'kits/pipa/PipaWifiPcie.h',ROOT/'kits/pipa/WifiPcieBoard.h',
          backlight_source,ROOT/'kits/pipa/PipaBacklight.h',ROOT/'kits/pipa/BacklightBoard.h',
          bt_source,ROOT/'kits/pipa/PipaBluetooth.h',ROOT/'kits/pipa/BluetoothBoard.h',

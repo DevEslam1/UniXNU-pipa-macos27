@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for UsbHostBoard.h (SM8250 / Xiaomi Pad 6 pipa primary USB3 DWC3 / xHCI host bring-up).
+// Compile & run: cc -std=c11 -Wall -Wextra -Werror UsbHostTests.c && ./a.out
+#include "UsbHostBoard.h"
+#include "SmmuBypass.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+// ============================================================================
+// Simulated SM8250 USB3 MMIO + PM8150B SPMI Harness
+// ============================================================================
+
+struct mock_usb_hw {
+    uint32_t gcc[0x90000 / 4];
+    uint32_t qscratch[0x400 / 4];
+    uint32_t dwc3_globals[0x1000 / 4];
+    uint32_t xhci[0x8000 / 4];
+    uint32_t hsphy[0x400 / 4];
+    uint32_t qmpphy[0x3000 / 4];
+
+    uint8_t spmi_dcdc[256];
+    uint8_t spmi_usbin[256];
+    uint8_t spmi_typec[256];
+
+    int simulate_qmp_timeout;
+    int hs_bcr_pulses;
+    int usb30_bcr_pulses;
+    int qmp_init_writes;
+    int dwc3_soft_resets;
+    int total_writes;
+};
+
+static uint32_t *win_ptr(struct mock_usb_hw *hw, unsigned win, uint32_t off) {
+    if (off & 3u) return NULL;
+    switch (win) {
+        case USBH_WIN_GCC:          return off < sizeof(hw->gcc) ? &hw->gcc[off / 4u] : NULL;
+        case USBH_WIN_QSCRATCH:     return off < sizeof(hw->qscratch) ? &hw->qscratch[off / 4u] : NULL;
+        case USBH_WIN_DWC3_GLOBALS: return off < sizeof(hw->dwc3_globals) ? &hw->dwc3_globals[off / 4u] : NULL;
+        case USBH_WIN_XHCI:         return off < sizeof(hw->xhci) ? &hw->xhci[off / 4u] : NULL;
+        case USBH_WIN_HSPHY:        return off < sizeof(hw->hsphy) ? &hw->hsphy[off / 4u] : NULL;
+        case USBH_WIN_QMPPHY:       return off < sizeof(hw->qmpphy) ? &hw->qmpphy[off / 4u] : NULL;
+        default: return NULL;
+    }
+}
+
+static int mock_read32(void *cookie, unsigned win, uint32_t off, uint32_t *out) {
+    struct mock_usb_hw *hw = (struct mock_usb_hw *)cookie;
+    uint32_t *p = win_ptr(hw, win, off);
+    if (!p) return -1;
+    *out = *p;
+    return 0;
+}
+
+static int mock_write32(void *cookie, unsigned win, uint32_t off, uint32_t val) {
+    struct mock_usb_hw *hw = (struct mock_usb_hw *)cookie;
+    uint32_t *p = win_ptr(hw, win, off);
+    if (!p) return -1;
+    hw->total_writes++;
+
+    if (win == USBH_WIN_GCC) {
+        if (off == USBH_GCC_USB30_PRIM_GDSCR) {
+            if (!(val & USBH_GDSC_SW_COLLAPSE)) val |= USBH_GDSC_PWR_ON;
+            else val &= ~USBH_GDSC_PWR_ON;
+        } else if (off == USBH_GCC_MASTER_CMD_RCGR || off == USBH_GCC_MOCK_UTMI_CMD_RCGR || off == USBH_GCC_PHY_AUX_CMD_RCGR) {
+            // Hardware clears UPDATE immediately on valid RCG transition.
+            val &= ~USBH_RCG_CMD_UPDATE;
+        } else if (off == USBH_GCC_USB30_PRIM_MASTER_CBCR || off == USBH_GCC_USB30_PRIM_SLEEP_CBCR ||
+                   off == USBH_GCC_USB30_PRIM_UTMI_CBCR || off == USBH_GCC_USB3_PRIM_AUX_CBCR ||
+                   off == USBH_GCC_USB3_PRIM_COM_AUX_CBCR || off == USBH_GCC_USB3_PRIM_PIPE_CBCR ||
+                   off == USBH_GCC_CFG_NOC_USB3_AXI_CBCR || off == USBH_GCC_AGGRE_USB3_AXI_CBCR ||
+                   off == USBH_GCC_USB3_SEC_CLKREF_EN) {
+            if (val & USBH_CBCR_ENABLE) val &= ~USBH_CBCR_CLK_OFF;
+            else val |= USBH_CBCR_CLK_OFF;
+        } else if (off == USBH_GCC_QUSB2PHY_PRIM_BCR && (val & USBH_BCR_BLK_ARES)) {
+            hw->hs_bcr_pulses++;
+        } else if (off == USBH_GCC_USB30_PRIM_BCR && (val & USBH_BCR_BLK_ARES)) {
+            hw->usb30_bcr_pulses++;
+        }
+    } else if (win == USBH_WIN_QMPPHY) {
+        if (off >= 0x1000u && off < 0x2000u && off != USBH_QMP_PCS_SW_RESET &&
+            off != USBH_QMP_PCS_POWER_DOWN_CTRL && off != USBH_QMP_PCS_START_CTRL) {
+            hw->qmp_init_writes++;
+        }
+        if (off == USBH_QMP_PCS_START_CTRL && (val & (USBH_QMP_PCS_SERDES_START | USBH_QMP_PCS_PCS_START))) {
+            if (!hw->simulate_qmp_timeout) {
+                hw->qmpphy[USBH_QMP_PCS_STATUS1 / 4u] &= ~USBH_QMP_PCS_PHYSTATUS_BUSY;
+            }
+        }
+    } else if (win == USBH_WIN_DWC3_GLOBALS) {
+        if (off == USBH_DWC3_GCTL) {
+            if (val & USBH_DWC3_GCTL_CORESOFTRESET) hw->dwc3_soft_resets++;
+            unsigned prtcap = (val & USBH_DWC3_GCTL_PRTCAP_MASK) >> USBH_DWC3_GCTL_PRTCAP_SHIFT;
+            if (prtcap == USBH_DWC3_GCTL_PRTCAP_HOST) {
+                hw->dwc3_globals[USBH_DWC3_GSTS / 4u] =
+                    (hw->dwc3_globals[USBH_DWC3_GSTS / 4u] & ~USBH_DWC3_GSTS_CURMOD_MASK) | USBH_DWC3_GSTS_CURMOD_HOST;
+            }
+        }
+    }
+
+    *p = val;
+    return 0;
+}
+
+static int mock_spmi_read8(void *cookie, uint16_t ppid, uint8_t reg, uint8_t *out) {
+    struct mock_usb_hw *hw = (struct mock_usb_hw *)cookie;
+    if (ppid == USBH_SPMI_PPID_SMB_DCDC) { *out = hw->spmi_dcdc[reg]; return 0; }
+    if (ppid == USBH_SPMI_PPID_SMB_USBIN) { *out = hw->spmi_usbin[reg]; return 0; }
+    if (ppid == USBH_SPMI_PPID_SMB_TYPEC) { *out = hw->spmi_typec[reg]; return 0; }
+    return -1;
+}
+
+static int mock_spmi_write8(void *cookie, uint16_t ppid, uint8_t reg, uint8_t val) {
+    struct mock_usb_hw *hw = (struct mock_usb_hw *)cookie;
+    if (ppid == USBH_SPMI_PPID_SMB_DCDC) { hw->spmi_dcdc[reg] = val; return 0; }
+    if (ppid == USBH_SPMI_PPID_SMB_TYPEC) { hw->spmi_typec[reg] = val; return 0; }
+    return -1;
+}
+
+static void init_mock_hw(struct mock_usb_hw *hw) {
+    memset(hw, 0, sizeof(*hw));
+    // Initial cold state: GDSC collapsed, branch clocks halted (CLK_OFF = bit 31), QMP PHYSTATUS busy.
+    hw->gcc[USBH_GCC_USB30_PRIM_GDSCR / 4u] = USBH_GDSC_SW_COLLAPSE;
+    hw->gcc[USBH_GCC_USB30_PRIM_MASTER_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB30_PRIM_SLEEP_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB30_PRIM_UTMI_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB3_PRIM_AUX_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB3_PRIM_COM_AUX_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB3_PRIM_PIPE_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_CFG_NOC_USB3_AXI_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_AGGRE_USB3_AXI_CBCR / 4u] = USBH_CBCR_CLK_OFF;
+    hw->gcc[USBH_GCC_USB3_SEC_CLKREF_EN / 4u] = USBH_CBCR_CLK_OFF;
+
+    hw->qmpphy[USBH_QMP_PCS_STATUS1 / 4u] = USBH_QMP_PCS_PHYSTATUS_BUSY;
+
+    // SM8250 DWC3.1 controller ID (0x3331370a) and realistic xHCI 1.10 caps (CAPLENGTH=0x20, 2 ports: HS + SS).
+    hw->dwc3_globals[USBH_DWC3_GSNPSID / 4u] = 0x3331370au;
+    hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] = USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM;
+    hw->dwc3_globals[USBH_DWC3_GUSB3PIPECTL0 / 4u] = USBH_DWC3_GUSB3PIPECTL_SUSPHY;
+    hw->dwc3_globals[USBH_DWC3_GCTL / 4u] = (USBH_DWC3_GCTL_PRTCAP_DEVICE << USBH_DWC3_GCTL_PRTCAP_SHIFT);
+
+    hw->xhci[USBH_XHCI_CAPLENGTH_HCIVERSION / 4u] = (0x0110u << 16) | 0x20u;
+    hw->xhci[USBH_XHCI_HCSPARAMS1 / 4u] = (2u << 24) | (1u << 8) | 32u;  // 2 ports, 1 interrupter, 32 slots
+    hw->xhci[USBH_XHCI_HCCPARAMS1 / 4u] = 0x0220f065u;                    // AC64=1, CSZ=1 (64B contexts)
+    hw->xhci[(0x20u + USBH_XHCI_OP_USBSTS) / 4u] = USBH_XHCI_USBSTS_HCH;
+
+    // Simulate a USB-C peripheral (keyboard/Ethernet dongle) attached on CC2 (reverse orientation):
+    hw->spmi_typec[USBH_SMB_TYPEC_MISC_STATUS] =
+        USBH_TYPEC_MISC_CC_ATTACHED | USBH_TYPEC_MISC_CC_ORIENTATION |
+        USBH_TYPEC_MISC_DEBOUNCE_DONE | USBH_TYPEC_MISC_SNK_SRC_MODE;
+    hw->spmi_typec[USBH_SMB_TYPEC_SRC_STATUS] = USBH_TYPEC_SRC_RD_OPEN;
+}
+
+// ============================================================================
+// SMMU Stream 0x0000 Bypass Test (verifying SmmuBypass.h compatibility)
+// ============================================================================
+
+struct mock_smmu {
+    uint32_t regs[0xd0000 / 4];
+};
+
+static uint32_t mock_smmu_rd(void *ctx, unsigned off) {
+    return ((struct mock_smmu *)ctx)->regs[off / 4u];
+}
+
+static void mock_smmu_wr(void *ctx, unsigned off, uint32_t val) {
+    ((struct mock_smmu *)ctx)->regs[off / 4u] = val;
+}
+
+static void test_smmu_stream0(void) {
+    struct mock_smmu *s = (struct mock_smmu *)calloc(1, sizeof(*s));
+    CHECK(s != NULL);
+    // Geometry matching pipa's observed apps SMMU (128 global pages, 74 context banks, 48-bit IAS/OAS/UB):
+    s->regs[0x20 / 4u] = (1u << 30) | 128u;        // IDR0: S1TS=1, NUMSMRG=128
+    s->regs[0x24 / 4u] = (6u << 28) | 74u;         // IDR1: NUMPAGENDXB=6 (128 pages), NUMCB=74
+    s->regs[0x28 / 4u] = (1u << 12) | 0x555u;      // IDR2: PTFSv8_4K=1, 48-bit addresses
+    // Pre-populate slot 0 with UFS stream 0xe0 so USB stream 0x0000 picks slot 1:
+    s->regs[0x800 / 4u] = 0x80000000u | 0xe0u;
+    s->regs[0xc00 / 4u] = 73u;
+    // Set bank 73 as already configured for bypass (SCTLR=0, CBAR=0x10000, CBA2R=1):
+    s->regs[0x1000 / 4u + 73u] = 0x10000u;
+    s->regs[0x1800 / 4u + 73u] = 1u;
+
+    struct smmu_io io = { s, mock_smmu_rd, mock_smmu_wr };
+    struct smmu_plan plan = smmu_plan_bypass(&io, USBH_SMMU_SID, 0x80000000ULL, 0x980000000ULL);
+    CHECK(plan.error == NULL);
+    CHECK(plan.slot == 1u);
+    CHECK(plan.bank == 73u);
+    CHECK(plan.bank_ready == 1);
+    CHECK(plan.reuse == 0);
+    CHECK(smmu_configure_bypass(&io, &plan, USBH_SMMU_SID) == NULL);
+    CHECK(s->regs[0x800 / 4u + 1u] == (0x80000000u | USBH_SMMU_SID));
+    CHECK(s->regs[0xc00 / 4u + 1u] == 73u);
+    free(s);
+}
+
+int main(void) {
+    // 1. Verify SM8250 / pipa hardware addresses, IRQs, clocks, and table size against DTS/Linux sources:
+    CHECK(USBH_GCC_BASE == 0x00100000ULL);
+    CHECK(USBH_HSPHY_BASE == 0x088e3000ULL);
+    CHECK(USBH_QMPPHY_BASE == 0x088e8000ULL);
+    CHECK(USBH_DWC3_BASE == 0x0a600000ULL);
+    CHECK(USBH_QSCRATCH_BASE == 0x0a6f8800ULL);
+    CHECK(USBH_IRQ_DWC3_SPI == 133u);
+    CHECK(USBH_IRQ_DWC3_INTID == 165u);
+    CHECK(USBH_SMMU_SID == 0x0000u);
+    CHECK(USBH_GPIO_VBUS_DISABLE == 74u);
+    CHECK(USBH_GPIO_VBUS_DISABLE_CTL == 0x0054a000u);
+    CHECK(USBH_PIPA_QMP_INIT_COUNT == 153u);
+
+    // 2. Verify RCG2 clock math (200 MHz master from 600 MHz GPLL0/3; 19.2 MHz mock_utmi/aux from TCXO/1):
+    CHECK(usbh_rcg_cfg_val(USBH_RCG_SRC_GPLL0_MAIN, 5u) == 0x105u);
+    CHECK(usbh_rcg_rate_hz(0x105u) == 200000000ULL);
+    CHECK(usbh_rcg_cfg_val(USBH_RCG_SRC_BI_TCXO, 1u) == 0x001u);
+    CHECK(usbh_rcg_rate_hz(0x001u) == 19200000ULL);
+    CHECK(usbh_rcg_rate_hz(usbh_rcg_cfg_val(USBH_RCG_SRC_GPLL0_EVEN, 8u)) == 66666666ULL);
+
+    // 3. Verify DWC3 ID validation, GCTL host mode mask, QMP orientation mux, and xHCI caps decoding:
+    CHECK(usbh_dwc3_id_valid(0x5533310au));
+    CHECK(usbh_dwc3_id_valid(0x3331370au));
+    CHECK(usbh_dwc3_id_valid(0x3332100au));
+    CHECK(!usbh_dwc3_id_valid(0x00000000u));
+    CHECK(!usbh_dwc3_id_valid(0xffffffffu));
+
+    uint32_t gctl = usbh_dwc3_gctl_set_host(USBH_DWC3_GCTL_PRTCAP_DEVICE << USBH_DWC3_GCTL_PRTCAP_SHIFT);
+    CHECK(((gctl & USBH_DWC3_GCTL_PRTCAP_MASK) >> USBH_DWC3_GCTL_PRTCAP_SHIFT) == USBH_DWC3_GCTL_PRTCAP_HOST);
+    CHECK((gctl & USBH_DWC3_GCTL_DSBLCLKGTNG) != 0u);
+
+    CHECK(usbh_qmp_typec_ctrl_val(USBH_ORIENT_NORMAL) == USBH_QMP_TYPEC_PORTSELECT_MUX);
+    CHECK(usbh_qmp_typec_ctrl_val(USBH_ORIENT_REVERSE) == (USBH_QMP_TYPEC_PORTSELECT_MUX | USBH_QMP_TYPEC_PORTSELECT_VAL));
+
+    struct usbh_xhci_caps caps = usbh_decode_xhci_caps((0x0110u << 16) | 0x20u, (2u << 24) | (1u << 8) | 32u, 0x0220f065u);
+    CHECK(caps.cap_length == 0x20u);
+    CHECK(caps.hci_version == 0x0110u);
+    CHECK(caps.max_ports == 2u);
+    CHECK(caps.max_intrs == 1u);
+    CHECK(caps.max_slots == 32u);
+    CHECK(caps.ac64 == 1);
+    CHECK(caps.context_64b == 1);
+
+    // 4. Verify PM8150B Type-C role & orientation decoding:
+    struct usbh_typec_state tc_host = usbh_decode_typec(
+        USBH_TYPEC_MISC_CC_ATTACHED | USBH_TYPEC_MISC_CC_ORIENTATION | USBH_TYPEC_MISC_SNK_SRC_MODE,
+        USBH_TYPEC_SRC_RD_OPEN, 0u, USBH_SMB_DCDC_OTG_EN, 0u);
+    CHECK(tc_host.attached == 1);
+    CHECK(tc_host.orientation == USBH_ORIENT_REVERSE);
+    CHECK(tc_host.role == USBH_ROLE_HOST);
+    CHECK(tc_host.vbus_out_enabled == 1);
+    CHECK(tc_host.vbus_in == 0);
+
+    struct usbh_typec_state tc_dev = usbh_decode_typec(
+        USBH_TYPEC_MISC_CC_ATTACHED | USBH_TYPEC_MISC_VBUS_DETECT,
+        0u, 0x08u, 0u, USBH_SMB_USBIN_PLUGIN);
+    CHECK(tc_dev.attached == 1);
+    CHECK(tc_dev.orientation == USBH_ORIENT_NORMAL);
+    CHECK(tc_dev.role == USBH_ROLE_DEVICE);
+    CHECK(tc_dev.vbus_in == 1);
+
+    struct usbh_typec_state tc_none = usbh_decode_typec(0u, 0u, 0u, 0u, 0u);
+    CHECK(tc_none.attached == 0 && tc_none.role == USBH_ROLE_NONE);
+
+    // 5. Stage 1 read-only snapshot MUST perform zero writes:
+    struct mock_usb_hw *hw = (struct mock_usb_hw *)calloc(1, sizeof(*hw));
+    CHECK(hw != NULL);
+    init_mock_hw(hw);
+    struct usbh_io io = { hw, mock_read32, mock_write32, mock_spmi_read8, mock_spmi_write8, NULL };
+    struct usbh_bringup_result res;
+    CHECK(usbh_run_stages(&io, 1u, 1, 1, &res) == 0);
+    CHECK(res.stage_done == 1u);
+    CHECK(hw->total_writes == 0);
+    CHECK(res.snap.typec.role == USBH_ROLE_HOST);
+    CHECK(res.snap.typec.orientation == USBH_ORIENT_REVERSE);
+
+    // 6. Full Stages 1..4 bring-up with SuperSpeed QMP PHY + 5V OTG VBUS:
+    CHECK(usbh_run_stages(&io, 4u, 1, 1, &res) == 0);
+    CHECK(res.stage_done == 4u);
+    CHECK(res.error == 0);
+    CHECK(res.superspeed_ready == 1);
+    CHECK(res.utmi_fallback == 0);
+    CHECK(hw->usb30_bcr_pulses == 1);
+    CHECK(hw->hs_bcr_pulses == 1);
+    CHECK(hw->dwc3_soft_resets == 1);
+    CHECK(hw->qmp_init_writes == (int)USBH_PIPA_QMP_INIT_COUNT);
+    // Check pipa HS PHY tuning overrides written:
+    CHECK(hw->hsphy[USBH_HS_OVERRIDE_X0 / 4u] == USBH_PIPA_HS_OVRD_X0_HOST);
+    CHECK(hw->hsphy[USBH_HS_OVERRIDE_X1 / 4u] == USBH_PIPA_HS_OVRD_X1);
+    CHECK(hw->hsphy[USBH_HS_OVERRIDE_X2 / 4u] == USBH_PIPA_HS_OVRD_X2);
+    // Check QMP reverse orientation applied from PM8150B CC2 status:
+    CHECK(hw->qmpphy[USBH_QMP_DP_COM_TYPEC_CTRL / 4u] == (USBH_QMP_TYPEC_PORTSELECT_MUX | USBH_QMP_TYPEC_PORTSELECT_VAL));
+    // Check DWC3 host mode + quirks + 5V OTG VBUS enabled:
+    CHECK((res.gsts_after & USBH_DWC3_GSTS_CURMOD_MASK) == USBH_DWC3_GSTS_CURMOD_HOST);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & (USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM)) == 0u);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUSB3PIPECTL0 / 4u] & USBH_DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == USBH_SMB_DCDC_OTG_EN);
+    CHECK(res.xhci_caps.max_ports == 2u);
+
+    // 7. Verify QMP PHYSTATUS timeout triggers clean UTMI HS-only fallback without aborting host bring-up:
+    init_mock_hw(hw);
+    hw->simulate_qmp_timeout = 1;
+    CHECK(usbh_run_stages(&io, 4u, 1, 0, &res) == 0);
+    CHECK(res.stage_done == 4u);
+    CHECK(res.superspeed_ready == 0);
+    CHECK(res.utmi_fallback == 1);
+    CHECK((hw->qscratch[USBH_QSCRATCH_GENERAL_CFG / 4u] &
+           (USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW)) ==
+          (USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW));
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == 0u);
+
+    // 8. Verify SMMU stream 0x0000 bypass planning:
+    test_smmu_stream0();
+
+    free(hw);
+    puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");
+    return 0;
+}

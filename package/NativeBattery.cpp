@@ -16,6 +16,7 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -238,7 +239,7 @@ static int sample_now(battery_sample *s) {
     s->external = (usbin & BAT_SMB_USBIN_PLUGIN) != 0;
     s->present = (batif & BAT_SMB_BATT_MISSING) == 0;
     s->charging = battery_charging(s->stage) && s->external;
-    s->full = s->stage == BAT_SMB_STAGE_TERMINATE;
+    s->full = (s->stage == BAT_SMB_STAGE_TERMINATE) || (s->external && s->percent >= 100u && !s->charging);
     s->temp_valid = false;
     s->temp_sram = false;
     s->temp_step = 0;
@@ -253,7 +254,9 @@ class NativeBattery : public IOPMPowerSource {
     const OSSymbol *fFullyCharged = nullptr;
     const OSSymbol *fDesignCapacity = nullptr;
     const OSSymbol *fTemperature = nullptr;
+    const OSSymbol *fTransportKey = nullptr;
     const OSSymbol *fTransport = nullptr;
+    const OSSymbol *fTypeKey = nullptr;
     const OSSymbol *fType = nullptr;
     bool fPublished = false;
     bool fHasExternal = false;
@@ -296,11 +299,11 @@ void NativeBattery::update(const battery_sample &s) {
         if (estimate < 0x7FFF) minutes = (unsigned)estimate;
     }
     setTimeRemaining((int)minutes);
-    setNumber(fFullyCharged, s.full ? 1 : 0);
+    setPSProperty(fFullyCharged, s.full ? kOSBooleanTrue : kOSBooleanFalse);
     setNumber(fDesignCapacity, BAT_DESIGN_MAH);
     if (s.temp_valid) setNumber(fTemperature, s.temp_centi_c > 0 ? s.temp_centi_c : 0);
-    setPSProperty(fTransport, const_cast<OSSymbol *>(fTransport));
-    setPSProperty(fType, const_cast<OSSymbol *>(fType));
+    setPSProperty(fTransportKey, const_cast<OSSymbol *>(fTransport));
+    setPSProperty(fTypeKey, const_cast<OSSymbol *>(fType));
     updateStatus();
     if (!fPublished) {
         fPublished = true;
@@ -324,16 +327,20 @@ bool NativeBattery::start(IOService *provider) {
     fFullyCharged = OSSymbol::withCString("FullyCharged");
     fDesignCapacity = OSSymbol::withCString("DesignCapacity");
     fTemperature = OSSymbol::withCString("Temperature");
+    fTransportKey = OSSymbol::withCString("TransportType");
     fTransport = OSSymbol::withCString("Internal");
+    fTypeKey = OSSymbol::withCString("Type");
     fType = OSSymbol::withCString("InternalBattery");
-    return fFullyCharged && fDesignCapacity && fTemperature && fTransport && fType;
+    return fFullyCharged && fDesignCapacity && fTemperature && fTransportKey && fTransport && fTypeKey && fType;
 }
 
 void NativeBattery::stop(IOService *provider) {
     OSSafeReleaseNULL(fFullyCharged);
     OSSafeReleaseNULL(fDesignCapacity);
     OSSafeReleaseNULL(fTemperature);
+    OSSafeReleaseNULL(fTransportKey);
     OSSafeReleaseNULL(fTransport);
+    OSSafeReleaseNULL(fTypeKey);
     OSSafeReleaseNULL(fType);
     IOPMPowerSource::stop(provider);
 }
@@ -457,7 +464,8 @@ static void battery_thread(void *argument, int result) {
                     publish_failure_logged = true;
                     IOLog("NativeBattery: publish failed, retrying every %u s\n", BAT_POLL_MS / 1000);
                 }
-            } else if (gBattery) {
+            }
+            if (gBattery) {
                 gBattery->update(sample);
                 if (!native_battery_match) {
                     unsigned found = verify_match(gBattery);

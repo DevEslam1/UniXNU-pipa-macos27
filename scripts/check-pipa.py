@@ -182,8 +182,31 @@ def check_native_battery(device_root, errors, notes):
         errors.append('build-gop-legacy-display.py does not compile NativeBattery.cpp')
     if 'IOPMPowerSource' not in driver_cpp.read_text() or 'pipa-battery' not in driver_cpp.read_text():
         errors.append('NativeBattery.cpp missing IOPMPowerSource or pipa-battery boot arg')
+    if '"TransportType"' not in driver_cpp.read_text() or '"Type"' not in driver_cpp.read_text():
+        errors.append('NativeBattery.cpp missing TransportType/Type IOPMPowerSource keys')
 
-    notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, and probe/log/build hooks verified')
+    # Verify all integrated pipa peripheral drivers are present and wired into LegacyDisplayProbe + build script.
+    disp_text = display_cpp.read_text()
+    bld_text = builder_py.read_text()
+    integrated = [
+        ('PipaUsbHost', 'UsbHostBoard.h', 'UsbHostTests.c', 'pipa_usb_host_probe();'),
+        ('PipaThermal', 'ThermalBoard.h', 'ThermalTests.c', 'pipa_thermal_probe();'),
+        ('PipaWifiPcie', 'WifiPcieBoard.h', 'WifiPcieTests.c', 'native_wifi_probe();'),
+        ('PipaBacklight', 'BacklightBoard.h', 'BacklightTests.c', 'pipa_backlight_probe();'),
+        ('PipaBluetooth', 'BluetoothBoard.h', 'BluetoothTests.c', 'pipa_bt_probe();'),
+        ('PipaAudio', 'AudioBoard.h', 'AudioTests.c', 'pipa_audio_probe();'),
+    ]
+    for drv, brd, tst, hook in integrated:
+        for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
+            if not (pkg / fname).is_file():
+                errors.append(f'integrated driver missing package/{fname}')
+        if hook not in disp_text:
+            errors.append(f'LegacyDisplayProbe.cpp missing {hook}')
+        if f'{drv}.cpp' not in bld_text:
+            errors.append(f'build-gop-legacy-display.py missing {drv}.cpp')
+
+    notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, TransportType/Type keys, and probe/log/build hooks verified')
+    notes.append('Drivers: PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio wired cleanly')
 
 
 def check_board_and_macos27(device_root, errors, notes):

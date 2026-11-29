@@ -594,6 +594,44 @@ static void battery_status(void) {
   logged = changes;
   touch_row("battery: ", native_battery_row, sizeof native_battery_row);
 }
+// USB Host (PipaUsbHost.cpp, pipa-usb=<0..5>) and Thermal/EPSS governor (PipaThermal.cpp, pipa-thermal=<0..2>).
+extern char native_usb_row[160] __attribute__((weak_import));
+extern volatile uint32_t native_usb_stage_done __attribute__((weak_import));
+extern volatile int native_usb_error __attribute__((weak_import));
+static void usb_status(void) {
+  static char last[160];
+  if (!&native_usb_row || !native_usb_row[0]) return;
+  int diff = 0;
+  for (unsigned i = 0; i < sizeof last; ++i) {
+    if (last[i] != native_usb_row[i]) {diff = 1; break;}
+    if (!last[i]) break;
+  }
+  if (!diff) return;
+  for (unsigned i = 0; i < sizeof last; ++i) {
+    last[i] = native_usb_row[i];
+    if (!last[i]) break;
+  }
+  last[sizeof last - 1] = 0;
+  touch_row("usb: ", last, sizeof last);
+}
+extern char native_thermal_row[160] __attribute__((weak_import));
+extern volatile int native_thermal_error __attribute__((weak_import));
+static void thermal_status(void) {
+  static char last[160];
+  if (!&native_thermal_row || !native_thermal_row[0]) return;
+  int diff = 0;
+  for (unsigned i = 0; i < sizeof last; ++i) {
+    if (last[i] != native_thermal_row[i]) {diff = 1; break;}
+    if (!last[i]) break;
+  }
+  if (!diff) return;
+  for (unsigned i = 0; i < sizeof last; ++i) {
+    last[i] = native_thermal_row[i];
+    if (!last[i]) break;
+  }
+  last[sizeof last - 1] = 0;
+  touch_row("thermal: ", last, sizeof last);
+}
 // The scripted touches (Gestures.c, pipa-gesture=<seconds>): one row per step in a ring of eight, each printed once, and the
 // error at which the script gave up. A step's row carries the HID reports it caused (the event reached the event driver) and the
 // presented frames (the UI reacted).
@@ -1242,6 +1280,8 @@ static void writer(void *argument, int result) {
     if (pass % 5 == 0) touch_strokes();
     buttons_status();
     battery_status();
+    usb_status();
+    thermal_status();
     gesture_status();
     gpu_status(pass % 100 == 0);
     mdss_status(pass % 100 == 0);

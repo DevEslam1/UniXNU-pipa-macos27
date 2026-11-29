@@ -11,8 +11,14 @@ Dual-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`, 
 >   - Format 2 SoC/board profile resolution (`./unixnu status --json`, `./unixnu defconfig` for both `ipados-17.7.11-21H461` and `macos-27.3-26C5035r`)
 >   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97 vendor inputs, splash region in `Display Reserved`)
 >   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for both `--ipad-identity` and `--macos-identity`
->   - `NativeBattery` (PM8150B gen4 fuel gauge + SMB5 charger) formulas, SPMI PPIDs, and build/probe/log hooks
->   - New driver modules (`PipaUsbHost`, `PipaThermal`, `PipaWifiPcie`/`PipaAth11kWifi`, `PipaBacklight`, `PipaBluetooth`, `PipaAudio`) — once integrated, host-verified only until booted on hardware
+>   - `NativeBattery` (PM8150B gen4 fuel gauge + SMB5 charger) formulas, SPMI PPIDs, `TransportType`/`Type`/`FullyCharged` fixes, and build/probe/log hooks (`package/NativeBatteryReview.md`)
+>   - All 6 new SM8250 peripheral drivers integrated and host-verified (10/10 C11 host unit tests compiled & executed natively with `-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings, exit 0; hardware-untested on tablet):
+>     - `PipaUsbHost` (SM8250 DWC3/xHCI + QUSB2/QMP PHYs + PM8150B Type-C/OTG)
+>     - `PipaThermal` (SM8250 TSENS v2 25 sensors + EPSS 5-tier hysteresis governor)
+>     - `PipaWifiPcie` + `drivers/PipaAth11kWifi` (SM8250 PCIe0 + QCA6390 `ath11k_pci` over `Ath12kWifi` `nw_abi.h`)
+>     - `PipaBacklight` (Kinetic KTZ8866 on QUP1 SE3 `i2c11`)
+>     - `PipaBluetooth` (QCA6390 HS-UART / HCI H4 on QUP0 SE6 `uart6`)
+>     - `PipaAudio` (Quad AW88261 smart amps on `i2c1`/`i2c3` + Tertiary TDM + LPASS/ADSP/WCD9380 + CoreAudio bridge)
 > - **CRITICAL ARCHITECTURAL CAVEAT FOR macOS 27 ON SM8250:**
 >   SM8250 Kryo 585 (Cortex-A55 + Cortex-A77) implements **ARMv8.2-A** and **does NOT have hardware FEAT_PAuth (Pointer Authentication / PAC)** (`ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} == 0`). Upstream UniXNU's `macos-27.3-26C5035r` profile targets `arch = "arm64e"` (`native-pac-keys.patch`). While HINT-space PAC instructions (`PACIASP`/`AUTIASP`) are architecturally NOPs on ARMv8.2-A, non-HINT PAC instructions and PAC key MSRs (`APIAKey*`, `BLRAA`, etc.) will trap on bare SM8250 silicon without a PAC-capable CPU or software PAC emulation layer. Additionally, `scripts/build-gop-legacy-display.py` currently binds iPadOS 17.7.11 (`arm64-apple-ios17.0` / `0xfffffff0...`) display/HID/PMGR symbols; full macOS 27.3 (`26C5035r`, `xnu-12377` / `arm64e`) display linking requires generating `26C5035r` class fixtures from a macOS 27.3 kernelcache reference (analogous to `UniXNU-sheng`'s `build-gop-legacy-display-27.py`). This repository prepares the complete macOS 27.3 boot configuration, timebase reconciliation, ADT, and SM8250 drivers cleanly without masking those constraints.
 
@@ -113,9 +119,26 @@ cd ../unixnu-deps/UniXNU
 ./unixnu bootimg -D ../../unixnu-pipa-macos27 --uefi ../uefi-pipa --dtb ../uefi-pipa/Resources/DTBs/pipa.dtb --os macos-27
 ```
 
+### Integrated Peripheral Drivers (`package/` & `drivers/`)
+
+| Subsystem | Files | Boot Arg | Host / Build Status | Hardware Status |
+| --- | --- | --- | --- | --- |
+| USB Host (DWC3/xHCI) | `PipaUsbHost.{h,cpp}`, `UsbHostBoard.h`, `UsbHostTests.c` | `pipa-usb=<0..5>` | `UsbHostTests.c` PASS | Untested on hardware |
+| Thermal & EPSS CPUFreq | `PipaThermal.{h,cpp}`, `ThermalBoard.h`, `ThermalTests.c` | `pipa-thermal=<0..2>` | `ThermalTests.c` PASS | Untested on hardware |
+| Battery (PM8150B FG/SMB5) | `NativeBattery.cpp`, `NativeBatteryBoard.h`, `NativeBatteryTests.c`, `NativeBatteryReview.md` | `pipa-battery=<0..2>` | `NativeBatteryTests.c` PASS | Untested on hardware |
+| Wi-Fi (QCA6390 + PCIe0) | `PipaWifiPcie.{h,cpp}`, `WifiPcieBoard.h`, `WifiPcieTests.c`, `drivers/PipaAth11kWifi/` | `pipa-wifi=<1..5>` | `WifiPcieTests.c`, `PipaAth11kTests.c`, `build-pipa-ath11k.py --check`, `extract-wifi-firmware.py --verify` PASS | Untested on hardware |
+| Display Backlight (KTZ8866) | `PipaBacklight.{h,cpp}`, `BacklightBoard.h`, `BacklightTests.c` | `pipa-backlight=<0..4>` | `BacklightTests.c` PASS | Untested on hardware |
+| Bluetooth (QCA6390 H4) | `PipaBluetooth.{h,cpp}`, `BluetoothBoard.h`, `BluetoothTests.c` | `pipa-bt=<0..4>` | `BluetoothTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
+| Internal Audio (Quad AW88261) | `PipaAudio.{h,cpp}`, `AudioBoard.h`, `AudioTests.c` | `pipa-audio=<0..5>` | `AudioTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
+
 ### Proprietary Firmware Handling
 
-**No proprietary firmware blobs, IPSWs, DMGs, or secrets are ever committed to this repository.** All firmware binaries (`a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.elf`, `novatek_nt36532_m82_fw_tm.bin`, QCA6390 Wi-Fi/BT firmware, ADSP/amp firmware) are extracted locally into `.cache/firmware/` (gitignored).
+**No proprietary firmware blobs, IPSWs, DMGs, or secrets are ever committed to this repository.** All firmware binaries (`a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.elf`, `novatek_nt36532_m82_fw_tm.bin`, QCA6390 Wi-Fi/BT firmware, AW88261 ACF, ADSP ELF) are extracted locally into `.cache/firmware/` (gitignored):
+
+```sh
+python3 scripts/extract-wifi-firmware.py --verify
+python3 scripts/extract-bt-audio-firmware.py --check
+```
 
 ---
 

@@ -1,0 +1,906 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 6 (pipa, SM8250 "kona") primary USB3 Host (DWC3 / xHCI) board facts, register maps, PHY sequences,
+// PM8150B Type-C / VBUS OTG helpers, and staged bring-up logic; host-tested by UsbHostTests.c. Nothing here maps
+// hardware directly; PipaUsbHost.cpp owns the XNU/IOKit MMIO, SPMI, SMMU, and IOUSBHostFamily/AppleUSBXHCI bridge.
+//
+// Sources (every constant below cites its verified upstream/board source):
+//   sm8250.dtsi    : /run/media/eslam/linux/woa/ref_linux/sm8250.dtsi (mainline Linux SM8250 DTSI)
+//   pipa-mainline  : /run/media/eslam/linux/woa/ref_linux/sm8250-xiaomi-pipa-pipamainline.dts
+//   pipa.dts       : uefi-pipa/Resources/DTBs/pipa.dts (tablet's stock SM8250 DTB dump)
+//   gcc-sm8250.c   : /run/media/eslam/linux/woa/ref_linux/gcc-sm8250.c (mainline Linux GCC SM8250 clock/GDSC/BCR driver)
+//   pinctrl-sm8250 : Linux drivers/pinctrl/qcom/pinctrl-sm8250.c
+//   dwc3-qcom.c    : Linux drivers/usb/dwc3/dwc3-qcom.c & drivers/usb/dwc3/core.h
+//   snps-femto-v2  : Linux drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c (qcom,sm8250-usb-hs-phy)
+//   qmp-combo      : Linux drivers/phy/qualcomm/phy-qcom-qmp-combo.c, phy-qcom-qmp-dp-com-v3.h,
+//                    phy-qcom-qmp-pcs-v4.h, phy-qcom-qmp-pcs-usb-v4.h, phy-qcom-qmp-pcs-misc-v4.h
+//   pm8150b-typec  : Linux arch/arm64/boot/dts/qcom/pm8150b.dtsi, drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c,
+//                    and LineageOS android_kernel_xiaomi_sm8250 drivers/power/supply/qcom/smb5-reg.h
+#ifndef PIPA_USB_HOST_BOARD_H
+#define PIPA_USB_HOST_BOARD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// ============================================================================
+// 1. Physical MMIO Windows, Interrupts, and SMMU Stream ID
+// ============================================================================
+
+// sm8250.dtsi: gcc: clock-controller@100000 reg = <0x0 0x00100000 0x0 0x1f0000>
+#define USBH_GCC_BASE                   0x00100000ULL
+#define USBH_GCC_SIZE                   0x001f0000ULL
+
+// sm8250.dtsi: usb_1_hsphy: phy@88e3000 reg = <0 0x088e3000 0 0x400>
+// pipa.dts:    hsphy@88e3000 reg = <0x88e3000 0x110 0x88e2000 0x04> (hsusb_phy_base, eud_enable_reg)
+#define USBH_HSPHY_BASE                 0x088e3000ULL
+#define USBH_HSPHY_SIZE                 0x00000400ULL
+#define USBH_EUD_ENABLE_REG_PHYS        0x088e2000ULL
+
+// sm8250.dtsi: usb_1_qmpphy: phy@88e8000 reg = <0 0x088e8000 0 0x3000>
+// pipa.dts:    ssphy@88e8000 reg = <0x88e8000 0x3000>
+#define USBH_QMPPHY_BASE                0x088e8000ULL
+#define USBH_QMPPHY_SIZE                0x00003000ULL
+
+// sm8250.dtsi: usb_1_dwc3: usb@a600000 reg = <0 0x0a600000 0 0xcd00>
+// pipa.dts:    dwc3@a600000 reg = <0xa600000 0xd93c>
+// xHCI host register region spans 0x0000..0x7fff (DWC3_XHCI_REGS_END); DWC3 global regs begin at +0xc100.
+#define USBH_DWC3_BASE                  0x0a600000ULL
+#define USBH_DWC3_SIZE                  0x0000cd00ULL
+#define USBH_XHCI_WINDOW_BASE           0x0a600000ULL
+#define USBH_XHCI_WINDOW_SIZE           0x00008000ULL
+#define USBH_DWC3_GLOBALS_BASE          0x0a60c000ULL
+#define USBH_DWC3_GLOBALS_SIZE          0x00001000ULL
+
+// sm8250.dtsi: usb_1: usb@a6f8800 reg = <0 0x0a6f8800 0 0x400> (dwc3-qcom.c SDM845_QSCRATCH_BASE_OFFSET 0xf8800)
+#define USBH_QSCRATCH_BASE              0x0a6f8800ULL
+#define USBH_QSCRATCH_SIZE              0x00000400ULL
+
+// sm8250.dtsi: usb_1_dwc3 iommus = <&apps_smmu 0x0 0x0>; pipa.dts: ssusb@a600000 iommus = <0x47 0x00 0x00>
+// apps_smmu@15000000 size 0x100000 (shared with TouchBoard.h TB_APPS_SMMU_BASE).
+#define USBH_APPS_SMMU_BASE             0x15000000ULL
+#define USBH_APPS_SMMU_SIZE             0x00100000ULL
+#define USBH_SMMU_SID                   0x0000u
+
+// sm8250.dtsi: usb_1_dwc3 interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH> (pipa.dts: <0x00 0x85 0x04>)
+// GICv3 INTID = 32 + SPI = 165. QSCRATCH pwr_event = SPI 130 (INTID 162), hs_phy_irq = SPI 131 (INTID 163).
+#define USBH_IRQ_DWC3_SPI               133u
+#define USBH_IRQ_DWC3_INTID             (32u + USBH_IRQ_DWC3_SPI)
+#define USBH_IRQ_PWR_EVENT_SPI          130u
+#define USBH_IRQ_PWR_EVENT_INTID        (32u + USBH_IRQ_PWR_EVENT_SPI)
+#define USBH_IRQ_HS_PHY_SPI             131u
+#define USBH_IRQ_HS_PHY_INTID           (32u + USBH_IRQ_HS_PHY_SPI)
+
+// pipa.dts: qcom,qpnp-smb5 vbus-disable-gpio = <0x65 0x4a 0x00> (TLMM GPIO 74, active high).
+// pinctrl-sm8250.c: PINGROUP(74, SOUTH, ...); TLMM base 0x0f000000, SOUTH tile +0x500000, stride 0x1000.
+#define USBH_TLMM_BASE                  0x0f000000ULL
+#define USBH_TLMM_SOUTH_TILE            0x00500000u
+#define USBH_TLMM_GPIO_STRIDE           0x00001000u
+#define USBH_GPIO_VBUS_DISABLE          74u
+#define USBH_GPIO_VBUS_DISABLE_CTL      (USBH_TLMM_SOUTH_TILE + USBH_GPIO_VBUS_DISABLE * USBH_TLMM_GPIO_STRIDE)
+#define USBH_GPIO_VBUS_DISABLE_IO       (USBH_GPIO_VBUS_DISABLE_CTL + 4u)
+
+// ============================================================================
+// 2. GCC USB30 Primary Clocks, RCGs, GDSC, and Resets (gcc-sm8250.c)
+// ============================================================================
+
+// Resets (gcc_sm8250_resets[]):
+#define USBH_GCC_USB30_PRIM_BCR         0x0f000u  // GCC_USB30_PRIM_BCR
+#define USBH_GCC_QUSB2PHY_PRIM_BCR      0x12000u  // GCC_QUSB2PHY_PRIM_BCR
+#define USBH_GCC_USB3_PHY_PRIM_BCR      0x50000u  // GCC_USB3_PHY_PRIM_BCR ("common")
+#define USBH_GCC_USB3PHY_PHY_PRIM_BCR   0x50004u  // GCC_USB3PHY_PHY_PRIM_BCR
+#define USBH_GCC_USB3_DP_PHY_PRIM_BCR   0x50008u  // GCC_USB3_DP_PHY_PRIM_BCR ("phy")
+#define USBH_BCR_BLK_ARES               (1u << 0)
+
+// Power domain (usb30_prim_gdsc, PWRSTS_RET_ON):
+#define USBH_GCC_USB30_PRIM_GDSCR       0x0f004u  // USB30_PRIM_GDSC
+#define USBH_GDSC_SW_COLLAPSE           (1u << 0)
+#define USBH_GDSC_PWR_ON                (1u << 31)
+
+// Branch clocks (clk_branch, enable_mask = BIT(0), CLK_OFF = BIT(31)):
+#define USBH_GCC_USB30_PRIM_MASTER_CBCR 0x0f010u  // gcc_usb30_prim_master_clk (BRANCH_HALT_VOTED)
+#define USBH_GCC_USB30_PRIM_SLEEP_CBCR  0x0f018u  // gcc_usb30_prim_sleep_clk (BRANCH_HALT)
+#define USBH_GCC_USB30_PRIM_UTMI_CBCR   0x0f01cu  // gcc_usb30_prim_mock_utmi_clk (BRANCH_HALT)
+#define USBH_GCC_USB3_PRIM_AUX_CBCR     0x0f054u  // gcc_usb3_prim_phy_aux_clk (BRANCH_HALT)
+#define USBH_GCC_USB3_PRIM_COM_AUX_CBCR 0x0f058u  // gcc_usb3_prim_phy_com_aux_clk (BRANCH_HALT)
+#define USBH_GCC_USB3_PRIM_PIPE_CBCR    0x0f05cu  // gcc_usb3_prim_phy_pipe_clk (BRANCH_HALT_DELAY)
+#define USBH_GCC_CFG_NOC_USB3_AXI_CBCR  0x0f07cu  // gcc_cfg_noc_usb3_prim_axi_clk (BRANCH_HALT_VOTED)
+#define USBH_GCC_AGGRE_USB3_AXI_CBCR    0x0f080u  // gcc_aggre_usb3_prim_axi_clk (BRANCH_HALT_VOTED)
+#define USBH_GCC_USB3_SEC_CLKREF_EN     0x8c010u  // gcc_usb3_sec_clkref_en (sm8250.dtsi usb_1 "xo" clk)
+
+#define USBH_CBCR_ENABLE                (1u << 0)
+#define USBH_CBCR_CLK_OFF               (1u << 31)
+
+// RCG2 root clock generators (gcc-sm8250.c):
+//   gcc_usb30_prim_master_clk_src    cmd_rcgr = 0x0f020 (200 MHz: P_GPLL0_OUT_MAIN src=1, div=3 -> hid=5)
+//   gcc_usb30_prim_mock_utmi_clk_src cmd_rcgr = 0x0f038 (19.2 MHz: P_BI_TCXO src=0, div=1 -> hid=1), postdiv 0x0f050
+//   gcc_usb3_prim_phy_aux_clk_src    cmd_rcgr = 0x0f064 (19.2 MHz: P_BI_TCXO src=0, div=1 -> hid=1)
+#define USBH_GCC_MASTER_CMD_RCGR        0x0f020u
+#define USBH_GCC_MOCK_UTMI_CMD_RCGR     0x0f038u
+#define USBH_GCC_MOCK_UTMI_POSTDIV      0x0f050u
+#define USBH_GCC_PHY_AUX_CMD_RCGR       0x0f064u
+
+#define USBH_RCG_CMD_OFF                0x00u
+#define USBH_RCG_CFG_OFF                0x04u
+#define USBH_RCG_M_OFF                  0x08u
+#define USBH_RCG_N_OFF                  0x0cu
+#define USBH_RCG_D_OFF                  0x10u
+#define USBH_RCG_CMD_UPDATE             (1u << 0)
+#define USBH_RCG_CMD_ROOT_OFF           (1u << 31)
+#define USBH_RCG_SRC_BI_TCXO            0u        // gcc_parent_map_0 & gcc_parent_map_2: 19.2 MHz
+#define USBH_RCG_SRC_GPLL0_MAIN         1u        // gcc_parent_map_0: 600 MHz
+#define USBH_RCG_SRC_GPLL0_EVEN         6u        // gcc_parent_map_0: 300 MHz
+
+// ============================================================================
+// 3. QSCRATCH Wrapper Registers (dwc3-qcom.c, base 0x0a6f8800)
+// ============================================================================
+
+#define USBH_QSCRATCH_GENERAL_CFG       0x08u
+#define USBH_QSCRATCH_PIPE_UTMI_CLK_SEL (1u << 0)
+#define USBH_QSCRATCH_PIPE3_PHYSTATUS_SW (1u << 3)
+#define USBH_QSCRATCH_PIPE_UTMI_CLK_DIS (1u << 8)
+
+#define USBH_QSCRATCH_HS_PHY_CTRL       0x10u
+#define USBH_QSCRATCH_UTMI_OTG_VBUS_VLD (1u << 20)
+#define USBH_QSCRATCH_SW_SESSVLD_SEL    (1u << 28)
+
+#define USBH_QSCRATCH_SS_PHY_CTRL       0x30u
+#define USBH_QSCRATCH_LANE0_PWR_PRESENT (1u << 24)
+
+#define USBH_QSCRATCH_PWR_EVNT_IRQ_STAT 0x58u
+
+// ============================================================================
+// 4. Synopsys DWC3 Global & xHCI Registers (dwc3/core.h, base 0x0a600000)
+// ============================================================================
+
+// DWC3 Global registers (offsets relative to USBH_DWC3_GLOBALS_BASE = 0x0a60c000):
+#define USBH_DWC3_GCTL                  0x110u    // 0xc110
+#define USBH_DWC3_GSTS                  0x118u    // 0xc118
+#define USBH_DWC3_GUCTL1                0x11cu    // 0xc11c
+#define USBH_DWC3_GSNPSID               0x120u    // 0xc120
+#define USBH_DWC3_GUCTL                 0x12cu    // 0xc12c
+#define USBH_DWC3_GHWPARAMS0            0x140u    // 0xc140
+#define USBH_DWC3_GHWPARAMS1            0x144u    // 0xc144
+#define USBH_DWC3_GHWPARAMS2            0x148u    // 0xc148
+#define USBH_DWC3_GHWPARAMS3            0x14cu    // 0xc14c
+#define USBH_DWC3_GUSB2PHYCFG0          0x200u    // 0xc200
+#define USBH_DWC3_GUSB3PIPECTL0         0x2c0u    // 0xc2c0
+#define USBH_DWC3_GFLADJ                0x630u    // 0xc630
+
+#define USBH_DWC3_GCTL_DSBLCLKGTNG      (1u << 0)
+#define USBH_DWC3_GCTL_CORESOFTRESET    (1u << 11)
+#define USBH_DWC3_GCTL_PRTCAP_SHIFT     12u
+#define USBH_DWC3_GCTL_PRTCAP_MASK      (3u << 12)
+#define USBH_DWC3_GCTL_PRTCAP_HOST      1u
+#define USBH_DWC3_GCTL_PRTCAP_DEVICE    2u
+#define USBH_DWC3_GCTL_PRTCAP_OTG       3u
+#define USBH_DWC3_GCTL_U2RSTECN         (1u << 16)
+
+#define USBH_DWC3_GSTS_CURMOD_MASK      0x3u
+#define USBH_DWC3_GSTS_CURMOD_DEVICE    0u
+#define USBH_DWC3_GSTS_CURMOD_HOST      1u
+
+#define USBH_DWC3_GUCTL1_PARK_DIS_HS    (1u << 16)
+#define USBH_DWC3_GUCTL1_PARK_DIS_SS    (1u << 17)
+
+#define USBH_DWC3_GUSB2PHYCFG_SUSPHY    (1u << 6)
+#define USBH_DWC3_GUSB2PHYCFG_ENBLSLPM  (1u << 8)
+#define USBH_DWC3_GUSB2PHYCFG_PHYSOFTRST (1u << 31)
+
+#define USBH_DWC3_GUSB3PIPECTL_SUSPHY   (1u << 17)
+#define USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
+
+// Valid Synopsys DWC3 / DWC3.1 / DWC3.2 ID upper 16 bits (dwc3/core.h & QcomDwc3.cpp):
+#define USBH_DWC3_ID_MASK               0xffff0000u
+#define USBH_DWC3_ID_DWC3               0x55330000u  // "U3"
+#define USBH_DWC3_ID_DWC31              0x33310000u  // "31"
+#define USBH_DWC3_ID_DWC32              0x33320000u  // "32"
+
+// xHCI Capability & Operational register offsets (xHCI 1.1 Spec, base 0x0a600000):
+#define USBH_XHCI_CAPLENGTH_HCIVERSION  0x00u
+#define USBH_XHCI_HCSPARAMS1            0x04u
+#define USBH_XHCI_HCSPARAMS2            0x08u
+#define USBH_XHCI_HCSPARAMS3            0x0cu
+#define USBH_XHCI_HCCPARAMS1            0x10u
+#define USBH_XHCI_DBOFF                 0x14u
+#define USBH_XHCI_RTSOFF                0x18u
+#define USBH_XHCI_OP_USBCMD             0x00u
+#define USBH_XHCI_OP_USBSTS             0x04u
+#define USBH_XHCI_OP_PAGESIZE           0x08u
+#define USBH_XHCI_OP_PORTSC_BASE        0x400u
+#define USBH_XHCI_OP_PORTSC_STRIDE      0x10u
+#define USBH_XHCI_USBCMD_RS             (1u << 0)
+#define USBH_XHCI_USBCMD_HCRST          (1u << 1)
+#define USBH_XHCI_USBSTS_HCH            (1u << 0)
+#define USBH_XHCI_USBSTS_CNR            (1u << 11)
+#define USBH_XHCI_PORTSC_CCS            (1u << 0)
+#define USBH_XHCI_PORTSC_PED            (1u << 1)
+#define USBH_XHCI_PORTSC_PP             (1u << 9)
+#define USBH_XHCI_PORTSC_SPEED_SHIFT    10u
+#define USBH_XHCI_PORTSC_SPEED_MASK     0xfu
+
+// ============================================================================
+// 5. QUSB2 SNPS Femto v2 HS PHY Registers (phy-qcom-snps-femto-v2.c, 0x088e3000)
+// ============================================================================
+
+#define USBH_HS_UTMI_CTRL0              0x3cu
+#define USBH_HS_UTMI_CTRL0_SLEEPM       (1u << 0)
+#define USBH_HS_UTMI_CTRL1              0x40u
+#define USBH_HS_UTMI_CTRL5              0x50u
+#define USBH_HS_UTMI_CTRL5_POR          (1u << 1)
+#define USBH_HS_CTRL_COMMON0            0x54u
+#define USBH_HS_CTRL_COMMON0_SIDDQ      (1u << 2)
+#define USBH_HS_CTRL_COMMON0_RETENABLEN (1u << 3)
+#define USBH_HS_CTRL_COMMON0_FSEL_MASK  (0x7u << 4)
+#define USBH_HS_CTRL_COMMON1            0x58u
+#define USBH_HS_CTRL_COMMON1_VBUSVLDEXTSEL0 (1u << 4)
+#define USBH_HS_CTRL_COMMON1_PLLBTUNE   (1u << 5)
+#define USBH_HS_CTRL_COMMON2            0x5cu
+#define USBH_HS_CTRL_COMMON2_VREGBYPASS (1u << 0)
+#define USBH_HS_CTRL1                   0x60u
+#define USBH_HS_CTRL1_VBUSVLDEXT0       (1u << 0)
+#define USBH_HS_CTRL2                   0x64u
+#define USBH_HS_CTRL2_AUTO_RESUME       (1u << 0)
+#define USBH_HS_CTRL2_SUSPEND_N         (1u << 2)
+#define USBH_HS_CTRL2_SUSPEND_N_SEL     (1u << 3)
+#define USBH_HS_OVERRIDE_X0             0x6cu
+#define USBH_HS_OVERRIDE_X1             0x70u
+#define USBH_HS_OVERRIDE_X2             0x74u
+#define USBH_HS_OVERRIDE_X3             0x78u
+#define USBH_HS_CFG0                    0x94u
+#define USBH_HS_CFG0_CMN_CTRL_OVRD_EN   (1u << 1)
+#define USBH_HS_REFCLK_CTRL             0xa0u
+#define USBH_HS_REFCLK_SEL_MASK         0x3u
+#define USBH_HS_REFCLK_SEL_DEFAULT      0x2u
+
+// pipa.dts hsphy@88e3000 qcom,param-override-seq = <0x67 0x6c 0xc8 0x70 0x73 0x74>
+// (and global host-mode override qcom,global-param-override-seq = <0xfb 0x6c 0xc8 0x70 0x73 0x74>).
+#define USBH_PIPA_HS_OVRD_X0_HOST       0xfbu
+#define USBH_PIPA_HS_OVRD_X0_DEV        0x67u
+#define USBH_PIPA_HS_OVRD_X1            0xc8u
+#define USBH_PIPA_HS_OVRD_X2            0x73u
+
+// ============================================================================
+// 6. QMP USB3/DP Combo PHY Registers (phy-qcom-qmp-combo.c, 0x088e8000)
+// ============================================================================
+
+// qmp_combo_offsets_v3 (sm8250_usb3dpphy_cfg):
+#define USBH_QMP_COM_OFF                0x0000u
+#define USBH_QMP_USB3_SERDES_OFF        0x1000u
+#define USBH_QMP_TXA_OFF                0x1200u
+#define USBH_QMP_RXA_OFF                0x1400u
+#define USBH_QMP_TXB_OFF                0x1600u
+#define USBH_QMP_RXB_OFF                0x1800u
+#define USBH_QMP_USB3_PCS_MISC_OFF      0x1a00u
+#define USBH_QMP_USB3_PCS_OFF           0x1c00u
+#define USBH_QMP_USB3_PCS_USB_OFF       0x1f00u
+
+// phy-qcom-qmp-dp-com-v3.h (offsets relative to USBH_QMP_COM_OFF = 0x0000):
+#define USBH_QMP_DP_COM_PHY_MODE_CTRL   0x0000u
+#define USBH_QMP_DP_COM_SW_RESET        0x0004u
+#define USBH_QMP_DP_COM_POWER_DOWN_CTRL 0x0008u
+#define USBH_QMP_DP_COM_SWI_CTRL        0x000cu
+#define USBH_QMP_DP_COM_TYPEC_CTRL      0x0010u
+#define USBH_QMP_DP_COM_RESET_OVRD_CTRL 0x001cu
+
+#define USBH_QMP_MODE_USB3              (1u << 0)
+#define USBH_QMP_MODE_DP                (1u << 1)
+#define USBH_QMP_COM_SW_PWRDN           (1u << 0)
+#define USBH_QMP_SW_DPPHY_RESET         (1u << 0)
+#define USBH_QMP_SW_DPPHY_RESET_MUX     (1u << 1)
+#define USBH_QMP_SW_USB3PHY_RESET       (1u << 2)
+#define USBH_QMP_SW_USB3PHY_RESET_MUX   (1u << 3)
+#define USBH_QMP_TYPEC_PORTSELECT_VAL   (1u << 0)  // 0 = normal (CC1), 1 = reverse (CC2)
+#define USBH_QMP_TYPEC_PORTSELECT_MUX   (1u << 1)
+
+// phy-qcom-qmp-pcs-v4.h (offsets relative to USBH_QMP_USB3_PCS_OFF = 0x1c00):
+#define USBH_QMP_PCS_SW_RESET           (USBH_QMP_USB3_PCS_OFF + 0x000u)  // 0x1c00
+#define USBH_QMP_PCS_STATUS1            (USBH_QMP_USB3_PCS_OFF + 0x014u)  // 0x1c14
+#define USBH_QMP_PCS_POWER_DOWN_CTRL    (USBH_QMP_USB3_PCS_OFF + 0x040u)  // 0x1c40
+#define USBH_QMP_PCS_START_CTRL         (USBH_QMP_USB3_PCS_OFF + 0x044u)  // 0x1c44
+#define USBH_QMP_PCS_CLAMP_ENABLE       (USBH_QMP_USB3_PCS_OFF + 0x08cu)  // 0x1c8c
+
+#define USBH_QMP_PCS_SW_RESET_BIT       (1u << 0)
+#define USBH_QMP_PCS_PWRDN_BIT          (1u << 0)
+#define USBH_QMP_PCS_SERDES_START       (1u << 0)
+#define USBH_QMP_PCS_PCS_START          (1u << 1)
+#define USBH_QMP_PCS_PHYSTATUS_BUSY     (1u << 6)  // 0 = PHY ready (phy-qcom-qmp.h PHYSTATUS BIT(6))
+
+// ============================================================================
+// 7. PM8150B Type-C & VBUS OTG SPMI Registers (USID 2, pm8150b.dtsi & smb5-reg.h)
+// ============================================================================
+
+// SPMI PPID = (USID << 8) | (periph_addr >> 8), USID = 2 for PM8150B:
+#define USBH_SPMI_PPID_SMB_DCDC         0x211u  // qcom,dcdc@1100 / pm8150b_vbus
+#define USBH_SPMI_PPID_SMB_USBIN        0x213u  // qcom,usb@1300
+#define USBH_SPMI_PPID_SMB_TYPEC        0x215u  // qcom,typec@1500 / pm8150b_typec
+
+// DCDC OTG 5V VBUS boost (smb5-reg.h, PPID 0x211):
+#define USBH_SMB_DCDC_CMD_OTG           0x40u
+#define USBH_SMB_DCDC_OTG_EN            (1u << 0)
+#define USBH_SMB_DCDC_OTG_ICL_CFG       0x52u
+#define USBH_SMB_DCDC_OTG_CFG           0x53u
+#define USBH_SMB_DCDC_OTG_EN_SRC_CFG    (1u << 1)  // 0 = SW CMD_OTG, 1 = HW Type-C
+
+// USBIN status (smb5-reg.h, PPID 0x213):
+#define USBH_SMB_USBIN_RT_STS           0x10u
+#define USBH_SMB_USBIN_PLUGIN           (1u << 4)
+
+// Type-C status & mode control (qcom_pmic_typec_port.c & smb5-reg.h, PPID 0x215):
+#define USBH_SMB_TYPEC_SNK_STATUS       0x06u
+#define USBH_SMB_TYPEC_SRC_STATUS       0x08u
+#define USBH_SMB_TYPEC_SM_STATE         0x09u
+#define USBH_SMB_TYPEC_SM_STATUS        0x0au
+#define USBH_SMB_TYPEC_MISC_STATUS      0x0bu
+#define USBH_SMB_TYPEC_MODE_CFG         0x44u
+#define USBH_SMB_TYPEC_VCONN_CTRL       0x46u
+
+#define USBH_TYPEC_MISC_CC_ATTACHED     (1u << 0)
+#define USBH_TYPEC_MISC_CC_ORIENTATION  (1u << 1)  // 0 = CC1 (normal), 1 = CC2 (reverse)
+#define USBH_TYPEC_MISC_DEBOUNCE_DONE   (1u << 3)
+#define USBH_TYPEC_MISC_VBUS_ERROR      (1u << 4)
+#define USBH_TYPEC_MISC_VBUS_DETECT     (1u << 5)
+#define USBH_TYPEC_MISC_SNK_SRC_MODE    (1u << 6)  // 0 = Sink (device), 1 = Source (host)
+
+#define USBH_TYPEC_SRC_RD_OPEN          (1u << 3)  // Sink (UFP peripheral) detected on CC
+#define USBH_TYPEC_SRC_RD_RA_VCONN      (1u << 2)  // Sink + powered cable (VCONN) detected
+#define USBH_TYPEC_SRC_DEBUG_ACCESS     (1u << 4)
+
+#define USBH_TYPEC_MODE_DISABLE_CMD     (1u << 0)
+#define USBH_TYPEC_MODE_EN_SNK_ONLY     (1u << 1)
+#define USBH_TYPEC_MODE_EN_SRC_ONLY     (1u << 2)
+#define USBH_TYPEC_MODE_EN_TRY_SRC      (1u << 3)
+#define USBH_TYPEC_MODE_EN_TRY_SNK      (1u << 4)
+
+// ============================================================================
+// 8. Complete SM8250 / pipa QMP USB3 Init Table (pipa.dts ssphy@88e8000, 153 entries)
+// ============================================================================
+
+struct usbh_reg_val {
+    uint16_t offset;
+    uint8_t value;
+};
+
+// Extracted verbatim from uefi-pipa/Resources/DTBs/pipa.dts ssphy@88e8000 qcom,qmp-phy-init-seq
+// and cross-verified against Linux phy-qcom-qmp-combo.c sm8250_usb3dpphy_cfg (SerDes + TxA/RxA + TxB/RxB + PCS + PCS_USB).
+static const struct usbh_reg_val kUsbhPipaQmpUsb3InitSeq[] = {
+    {0x1010u, 0x01u}, {0x101cu, 0x31u}, {0x1020u, 0x01u}, {0x1024u, 0xdeu}, {0x1028u, 0x07u}, {0x1030u, 0xdeu},
+    {0x1034u, 0x07u}, {0x1050u, 0x0au}, {0x1060u, 0x20u}, {0x1074u, 0x06u}, {0x1078u, 0x06u}, {0x107cu, 0x16u},
+    {0x1080u, 0x16u}, {0x1084u, 0x36u}, {0x1088u, 0x36u}, {0x1094u, 0x1au}, {0x10a4u, 0x04u}, {0x10acu, 0x14u},
+    {0x10b0u, 0x34u}, {0x10b4u, 0x34u}, {0x10b8u, 0x82u}, {0x10bcu, 0x82u}, {0x10c4u, 0x82u}, {0x10ccu, 0xabu},
+    {0x10d0u, 0xeau}, {0x10d4u, 0x02u}, {0x10d8u, 0xabu}, {0x10dcu, 0xeau}, {0x10e0u, 0x02u}, {0x110cu, 0x02u},
+    {0x1110u, 0x24u}, {0x1118u, 0x24u}, {0x111cu, 0x02u}, {0x1158u, 0x01u}, {0x116cu, 0x08u}, {0x11acu, 0xcau},
+    {0x11b0u, 0x1eu}, {0x11b4u, 0xcau}, {0x11b8u, 0x1eu}, {0x11bcu, 0x11u}, {0x1234u, 0x60u}, {0x1238u, 0x60u},
+    {0x123cu, 0x11u}, {0x1240u, 0x02u}, {0x1284u, 0xd5u}, {0x1288u, 0x00u}, {0x129cu, 0x12u}, {0x1304u, 0x40u},
+    {0x1408u, 0x09u}, {0x1414u, 0x05u}, {0x1430u, 0x2fu}, {0x1434u, 0x7fu}, {0x143cu, 0xffu}, {0x1440u, 0x0fu},
+    {0x1444u, 0x99u}, {0x144cu, 0x08u}, {0x1450u, 0x08u}, {0x1454u, 0x00u}, {0x1458u, 0x04u}, {0x14d4u, 0x54u},
+    {0x14d8u, 0x0cu}, {0x14ecu, 0x0fu}, {0x14f0u, 0x4au}, {0x14f4u, 0x0au}, {0x14f8u, 0xc0u}, {0x14fcu, 0x00u},
+    {0x1510u, 0x77u}, {0x151cu, 0x04u}, {0x1524u, 0x0eu}, {0x1570u, 0xffu}, {0x1574u, 0x7fu}, {0x1578u, 0x7fu},
+    {0x157cu, 0x7fu}, {0x1580u, 0x97u}, {0x1584u, 0xdcu}, {0x1588u, 0xdcu}, {0x158cu, 0x5cu}, {0x1590u, 0x7bu},
+    {0x1594u, 0xb4u}, {0x15b4u, 0x04u}, {0x15b8u, 0x38u}, {0x1460u, 0xa0u}, {0x15bcu, 0x0cu}, {0x14dcu, 0x1fu},
+    {0x15c4u, 0x10u}, {0x1634u, 0x60u}, {0x1638u, 0x60u}, {0x163cu, 0x11u}, {0x1640u, 0x02u}, {0x1684u, 0xd5u},
+    {0x1688u, 0x00u}, {0x169cu, 0x12u}, {0x1704u, 0x54u}, {0x1808u, 0x09u}, {0x1814u, 0x05u}, {0x1830u, 0x2fu},
+    {0x1834u, 0x7fu}, {0x183cu, 0xffu}, {0x1840u, 0x0fu}, {0x1844u, 0x99u}, {0x184cu, 0x08u}, {0x1850u, 0x08u},
+    {0x1854u, 0x00u}, {0x1858u, 0x04u}, {0x18d4u, 0x54u}, {0x18d8u, 0x0cu}, {0x18ecu, 0x0fu}, {0x18f0u, 0x4au},
+    {0x18f4u, 0x0au}, {0x18f8u, 0xc0u}, {0x18fcu, 0x00u}, {0x1910u, 0x77u}, {0x191cu, 0x04u}, {0x1924u, 0x0eu},
+    {0x1970u, 0x7fu}, {0x1974u, 0xffu}, {0x1978u, 0x3fu}, {0x197cu, 0x7fu}, {0x1980u, 0xa6u}, {0x1984u, 0xdcu},
+    {0x1988u, 0xdcu}, {0x198cu, 0x5cu}, {0x1990u, 0x7bu}, {0x1994u, 0xb4u}, {0x19b4u, 0x04u}, {0x19b8u, 0x38u},
+    {0x1860u, 0xa0u}, {0x19bcu, 0x0cu}, {0x18dcu, 0x1fu}, {0x19c4u, 0x10u}, {0x1cc4u, 0xd0u}, {0x1cc8u, 0x07u},
+    {0x1cccu, 0x20u}, {0x1cd8u, 0x13u}, {0x1cdcu, 0x21u}, {0x1d88u, 0xa9u}, {0x1db0u, 0x0au}, {0x1dc0u, 0x88u},
+    {0x1dc4u, 0x13u}, {0x1dd0u, 0x0cu}, {0x1ddcu, 0x4bu}, {0x1decu, 0x10u}, {0x1f18u, 0xf8u}, {0x1f38u, 0x07u},
+    {0x1214u, 0x00u}, {0x1614u, 0x00u}, {0x1308u, 0x2eu}, {0x1708u, 0x2du}, {0x120cu, 0x01u}, {0x160cu, 0x01u},
+    {0x1d38u, 0x1fu}, {0x1d6cu, 0x11u}, {0x1d60u, 0x1fu},
+};
+#define USBH_PIPA_QMP_INIT_COUNT        (sizeof(kUsbhPipaQmpUsb3InitSeq) / sizeof(kUsbhPipaQmpUsb3InitSeq[0]))
+
+// ============================================================================
+// 9. Pure Decoding, RCG, Type-C, xHCI, and Staged Bring-Up Logic (Host-Testable)
+// ============================================================================
+
+enum usbh_window {
+    USBH_WIN_GCC = 0,
+    USBH_WIN_QSCRATCH = 1,
+    USBH_WIN_DWC3_GLOBALS = 2,
+    USBH_WIN_XHCI = 3,
+    USBH_WIN_HSPHY = 4,
+    USBH_WIN_QMPPHY = 5,
+    USBH_WIN_COUNT = 6,
+};
+
+enum usbh_typec_role {
+    USBH_ROLE_NONE = 0,
+    USBH_ROLE_HOST = 1,    // DFP / Source (USB-C peripheral attached: keyboard, mouse, Ethernet, DAC)
+    USBH_ROLE_DEVICE = 2,  // UFP / Sink (USB host / charger attached)
+};
+
+enum usbh_orientation {
+    USBH_ORIENT_NORMAL = 0,   // CC1
+    USBH_ORIENT_REVERSE = 1,  // CC2
+};
+
+struct usbh_typec_state {
+    uint8_t misc_sts;
+    uint8_t src_sts;
+    uint8_t snk_sts;
+    uint8_t otg_cmd;
+    uint8_t usbin_sts;
+    int attached;
+    enum usbh_orientation orientation;
+    enum usbh_typec_role role;
+    int vbus_in;
+    int vbus_out_enabled;
+    int vbus_error;
+};
+
+struct usbh_xhci_caps {
+    uint8_t cap_length;
+    uint16_t hci_version;
+    uint8_t max_slots;
+    uint16_t max_intrs;
+    uint8_t max_ports;
+    uint32_t hccparams1;
+    int ac64;
+    int context_64b;
+};
+
+struct usbh_io {
+    void *cookie;
+    int (*read32)(void *cookie, unsigned window, uint32_t offset, uint32_t *out);
+    int (*write32)(void *cookie, unsigned window, uint32_t offset, uint32_t value);
+    int (*spmi_read8)(void *cookie, uint16_t ppid, uint8_t reg, uint8_t *out);
+    int (*spmi_write8)(void *cookie, uint16_t ppid, uint8_t reg, uint8_t value);
+    void (*delay_us)(void *cookie, unsigned us);  // may be NULL in host tests
+};
+
+struct usbh_snapshot {
+    uint32_t gdscr;
+    uint32_t cbcr_master;
+    uint32_t cbcr_sleep;
+    uint32_t cbcr_utmi;
+    uint32_t cbcr_aux;
+    uint32_t cbcr_com_aux;
+    uint32_t cbcr_pipe;
+    uint32_t cbcr_cfg_noc;
+    uint32_t cbcr_aggre;
+    uint32_t cbcr_clkref;
+    uint32_t master_rcg_cfg;
+    uint32_t utmi_rcg_cfg;
+    uint32_t qscratch_general;
+    uint32_t qscratch_hs_ctrl;
+    uint32_t qscratch_ss_ctrl;
+    struct usbh_typec_state typec;
+};
+
+struct usbh_bringup_result {
+    unsigned stage_req;
+    unsigned stage_done;
+    int error;
+    int superspeed_ready;
+    int utmi_fallback;
+    uint32_t dwc3_id;
+    uint32_t ghwparams0;
+    uint32_t ghwparams1;
+    uint32_t ghwparams3;
+    uint32_t gctl_after;
+    uint32_t gsts_after;
+    uint32_t xhci_usbcmd;
+    uint32_t xhci_usbsts;
+    struct usbh_xhci_caps xhci_caps;
+    struct usbh_snapshot snap;
+};
+
+// Pure helpers:
+static inline int usbh_cbcr_running(uint32_t cbcr) {
+    return (cbcr & USBH_CBCR_CLK_OFF) == 0u;
+}
+
+static inline int usbh_gdsc_powered(uint32_t gdscr) {
+    return (gdscr & USBH_GDSC_PWR_ON) != 0u;
+}
+
+// Compute RCG2 CFG register value: hid_div (bits 4:0) = 2*div - 1, src_sel (bits 10:8).
+// Example: 200 MHz from 600 MHz GPLL0_MAIN (src=1, div=3) -> hid=5 -> 0x105.
+// Example: 19.2 MHz from 19.2 MHz BI_TCXO (src=0, div=1) -> hid=1 -> 0x001.
+static inline uint32_t usbh_rcg_cfg_val(unsigned src_sel, unsigned hid_div) {
+    return ((src_sel & 7u) << 8) | (hid_div & 0x1fu);
+}
+
+static inline uint64_t usbh_rcg_rate_hz(uint32_t cfg) {
+    unsigned src = (cfg >> 8) & 7u;
+    unsigned hid = cfg & 0x1fu;
+    uint64_t parent = 0;
+    if (src == USBH_RCG_SRC_BI_TCXO) parent = 19200000ULL;
+    else if (src == USBH_RCG_SRC_GPLL0_MAIN) parent = 600000000ULL;
+    else if (src == USBH_RCG_SRC_GPLL0_EVEN) parent = 300000000ULL;
+    else return 0;
+    if (hid <= 1u) return parent;
+    return (parent * 2ULL) / (uint64_t)(hid + 1u);
+}
+
+static inline int usbh_dwc3_id_valid(uint32_t id) {
+    uint32_t family = id & USBH_DWC3_ID_MASK;
+    return family == USBH_DWC3_ID_DWC3 || family == USBH_DWC3_ID_DWC31 || family == USBH_DWC3_ID_DWC32;
+}
+
+static inline uint32_t usbh_dwc3_gctl_set_host(uint32_t gctl) {
+    gctl &= ~USBH_DWC3_GCTL_PRTCAP_MASK;
+    gctl |= (USBH_DWC3_GCTL_PRTCAP_HOST << USBH_DWC3_GCTL_PRTCAP_SHIFT);
+    gctl |= USBH_DWC3_GCTL_DSBLCLKGTNG;
+    return gctl;
+}
+
+static inline struct usbh_xhci_caps usbh_decode_xhci_caps(uint32_t cap_ver, uint32_t hcsparams1, uint32_t hccparams1) {
+    struct usbh_xhci_caps c;
+    c.cap_length = (uint8_t)(cap_ver & 0xffu);
+    c.hci_version = (uint16_t)((cap_ver >> 16) & 0xffffu);
+    c.max_slots = (uint8_t)(hcsparams1 & 0xffu);
+    c.max_intrs = (uint16_t)((hcsparams1 >> 8) & 0x7ffu);
+    c.max_ports = (uint8_t)((hcsparams1 >> 24) & 0xffu);
+    c.hccparams1 = hccparams1;
+    c.ac64 = (int)(hccparams1 & 1u);
+    c.context_64b = (int)((hccparams1 >> 2) & 1u);
+    return c;
+}
+
+static inline struct usbh_typec_state usbh_decode_typec(uint8_t misc_sts, uint8_t src_sts, uint8_t snk_sts,
+                                                        uint8_t otg_cmd, uint8_t usbin_sts) {
+    struct usbh_typec_state st;
+    st.misc_sts = misc_sts;
+    st.src_sts = src_sts;
+    st.snk_sts = snk_sts;
+    st.otg_cmd = otg_cmd;
+    st.usbin_sts = usbin_sts;
+    st.attached = (misc_sts & USBH_TYPEC_MISC_CC_ATTACHED) != 0u;
+    st.orientation = (misc_sts & USBH_TYPEC_MISC_CC_ORIENTATION) ? USBH_ORIENT_REVERSE : USBH_ORIENT_NORMAL;
+    st.vbus_in = (usbin_sts & USBH_SMB_USBIN_PLUGIN) != 0u;
+    st.vbus_out_enabled = (otg_cmd & USBH_SMB_DCDC_OTG_EN) != 0u;
+    st.vbus_error = (misc_sts & USBH_TYPEC_MISC_VBUS_ERROR) != 0u;
+
+    if (!st.attached) {
+        st.role = USBH_ROLE_NONE;
+    } else if ((misc_sts & USBH_TYPEC_MISC_SNK_SRC_MODE) ||
+               (src_sts & (USBH_TYPEC_SRC_RD_OPEN | USBH_TYPEC_SRC_RD_RA_VCONN))) {
+        // PM8150B is acting as Source (DFP) -> Sink (UFP peripheral) is attached -> USB Host mode.
+        st.role = USBH_ROLE_HOST;
+    } else if (snk_sts != 0u || st.vbus_in) {
+        // PM8150B is acting as Sink (UFP) -> USB Host / charger attached -> USB Device mode.
+        st.role = USBH_ROLE_DEVICE;
+    } else {
+        st.role = USBH_ROLE_NONE;
+    }
+    return st;
+}
+
+// Compute QMP DP_COM_TYPEC_CTRL value for the given CC orientation (phy-qcom-qmp-combo.c qmp_combo_com_init).
+static inline uint32_t usbh_qmp_typec_ctrl_val(enum usbh_orientation orient) {
+    return USBH_QMP_TYPEC_PORTSELECT_MUX | (orient == USBH_ORIENT_REVERSE ? USBH_QMP_TYPEC_PORTSELECT_VAL : 0u);
+}
+
+// Internal I/O helpers for staged bring-up:
+static inline void usbh_delay(const struct usbh_io *io, unsigned us) {
+    if (io && io->delay_us) io->delay_us(io->cookie, us);
+}
+
+static inline int usbh_rd(const struct usbh_io *io, unsigned win, uint32_t off, uint32_t *out) {
+    return io->read32(io->cookie, win, off, out);
+}
+
+static inline int usbh_wr(const struct usbh_io *io, unsigned win, uint32_t off, uint32_t val) {
+    return io->write32(io->cookie, win, off, val);
+}
+
+static inline int usbh_rmw(const struct usbh_io *io, unsigned win, uint32_t off, uint32_t mask, uint32_t val) {
+    uint32_t cur = 0;
+    if (usbh_rd(io, win, off, &cur)) return -1;
+    cur = (cur & ~mask) | (val & mask);
+    if (usbh_wr(io, win, off, cur)) return -1;
+    (void)usbh_rd(io, win, off, &cur);
+    return 0;
+}
+
+static inline int usbh_enable_cbcr(const struct usbh_io *io, uint32_t off, int check_halt) {
+    uint32_t v = 0;
+    if (usbh_rd(io, USBH_WIN_GCC, off, &v)) return -1;
+    if (!(v & USBH_CBCR_ENABLE)) {
+        if (usbh_wr(io, USBH_WIN_GCC, off, v | USBH_CBCR_ENABLE)) return -1;
+    }
+    if (!check_halt) {
+        usbh_delay(io, 10);
+        return 0;
+    }
+    for (unsigned i = 0; i < 200u; ++i) {
+        if (usbh_rd(io, USBH_WIN_GCC, off, &v)) return -1;
+        if (usbh_cbcr_running(v)) return 0;
+        usbh_delay(io, 5);
+    }
+    return -2;
+}
+
+static inline int usbh_configure_rcg(const struct usbh_io *io, uint32_t cmd_rcgr, unsigned src_sel, unsigned hid_div) {
+    if (usbh_wr(io, USBH_WIN_GCC, cmd_rcgr + USBH_RCG_CFG_OFF, usbh_rcg_cfg_val(src_sel, hid_div))) return -1;
+    uint32_t cmd = 0;
+    if (usbh_rd(io, USBH_WIN_GCC, cmd_rcgr + USBH_RCG_CMD_OFF, &cmd)) return -1;
+    if (usbh_wr(io, USBH_WIN_GCC, cmd_rcgr + USBH_RCG_CMD_OFF, cmd | USBH_RCG_CMD_UPDATE)) return -1;
+    for (unsigned i = 0; i < 200u; ++i) {
+        if (usbh_rd(io, USBH_WIN_GCC, cmd_rcgr + USBH_RCG_CMD_OFF, &cmd)) return -1;
+        if (!(cmd & USBH_RCG_CMD_UPDATE)) return 0;
+        usbh_delay(io, 5);
+    }
+    return -2;
+}
+
+static inline int usbh_pulse_bcr(const struct usbh_io *io, uint32_t bcr_off, unsigned hold_us) {
+    if (usbh_wr(io, USBH_WIN_GCC, bcr_off, USBH_BCR_BLK_ARES)) return -1;
+    usbh_delay(io, hold_us);
+    if (usbh_wr(io, USBH_WIN_GCC, bcr_off, 0u)) return -1;
+    usbh_delay(io, 10);
+    return 0;
+}
+
+// Stage 1: Read-only snapshot of GCC clocks/GDSC, QSCRATCH, and PM8150B Type-C/OTG status.
+static inline int usbh_stage1_snapshot(const struct usbh_io *io, struct usbh_snapshot *s) {
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_GDSCR, &s->gdscr)) return -101;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_MASTER_CBCR, &s->cbcr_master)) return -102;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_SLEEP_CBCR, &s->cbcr_sleep)) return -103;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_UTMI_CBCR, &s->cbcr_utmi)) return -104;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_AUX_CBCR, &s->cbcr_aux)) return -105;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_COM_AUX_CBCR, &s->cbcr_com_aux)) return -106;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_PIPE_CBCR, &s->cbcr_pipe)) return -107;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_CFG_NOC_USB3_AXI_CBCR, &s->cbcr_cfg_noc)) return -108;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_AGGRE_USB3_AXI_CBCR, &s->cbcr_aggre)) return -109;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB3_SEC_CLKREF_EN, &s->cbcr_clkref)) return -110;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_MASTER_CMD_RCGR + USBH_RCG_CFG_OFF, &s->master_rcg_cfg)) return -111;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_MOCK_UTMI_CMD_RCGR + USBH_RCG_CFG_OFF, &s->utmi_rcg_cfg)) return -112;
+
+    if (usbh_gdsc_powered(s->gdscr) && usbh_cbcr_running(s->cbcr_cfg_noc) && usbh_cbcr_running(s->cbcr_master)) {
+        (void)usbh_rd(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_GENERAL_CFG, &s->qscratch_general);
+        (void)usbh_rd(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_HS_PHY_CTRL, &s->qscratch_hs_ctrl);
+        (void)usbh_rd(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_SS_PHY_CTRL, &s->qscratch_ss_ctrl);
+    }
+
+    if (io->spmi_read8) {
+        uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0;
+        if (!io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MISC_STATUS, &misc)) {
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SRC_STATUS, &src);
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SNK_STATUS, &snk);
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &otg);
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_USBIN, USBH_SMB_USBIN_RT_STS, &usbin);
+            s->typec = usbh_decode_typec(misc, src, snk, otg, usbin);
+        }
+    }
+    return 0;
+}
+
+// Stage 2: Enable USB30_PRIM_GDSC, configure SM8250 USB3 RCGs, enable branch clocks, and deassert core reset.
+static inline int usbh_stage2_clocks_power(const struct usbh_io *io) {
+    uint32_t gdscr = 0;
+    if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_GDSCR, &gdscr)) return -201;
+    if (!usbh_gdsc_powered(gdscr)) {
+        if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_GDSCR, gdscr & ~USBH_GDSC_SW_COLLAPSE)) return -202;
+        int ready = 0;
+        for (unsigned i = 0; i < 400u; ++i) {
+            if (usbh_rd(io, USBH_WIN_GCC, USBH_GCC_USB30_PRIM_GDSCR, &gdscr)) return -203;
+            if (usbh_gdsc_powered(gdscr)) { ready = 1; break; }
+            usbh_delay(io, 5);
+        }
+        if (!ready) return -204;
+    }
+
+    // sm8250.dtsi assigned-clock-rates: mock_utmi = 19.2 MHz, master = 200 MHz; phy_aux = 19.2 MHz.
+    if (usbh_configure_rcg(io, USBH_GCC_MASTER_CMD_RCGR, USBH_RCG_SRC_GPLL0_MAIN, 5u)) return -205;
+    if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_MOCK_UTMI_POSTDIV, 0u)) return -206;
+    if (usbh_configure_rcg(io, USBH_GCC_MOCK_UTMI_CMD_RCGR, USBH_RCG_SRC_BI_TCXO, 1u)) return -207;
+    if (usbh_configure_rcg(io, USBH_GCC_PHY_AUX_CMD_RCGR, USBH_RCG_SRC_BI_TCXO, 1u)) return -208;
+
+    if (usbh_enable_cbcr(io, USBH_GCC_USB3_SEC_CLKREF_EN, 1)) return -209;
+    if (usbh_enable_cbcr(io, USBH_GCC_CFG_NOC_USB3_AXI_CBCR, 1)) return -210;
+    if (usbh_enable_cbcr(io, USBH_GCC_AGGRE_USB3_AXI_CBCR, 1)) return -211;
+    if (usbh_enable_cbcr(io, USBH_GCC_USB30_PRIM_MASTER_CBCR, 1)) return -212;
+    if (usbh_enable_cbcr(io, USBH_GCC_USB30_PRIM_SLEEP_CBCR, 1)) return -213;
+    if (usbh_enable_cbcr(io, USBH_GCC_USB30_PRIM_UTMI_CBCR, 1)) return -214;
+    if (usbh_enable_cbcr(io, USBH_GCC_USB3_PRIM_AUX_CBCR, 1)) return -215;
+    if (usbh_enable_cbcr(io, USBH_GCC_USB3_PRIM_COM_AUX_CBCR, 1)) return -216;
+    // PIPE clock is BRANCH_HALT_DELAY until QMP PHY outputs pipe clock.
+    if (usbh_enable_cbcr(io, USBH_GCC_USB3_PRIM_PIPE_CBCR, 0)) return -217;
+
+    // Pulse controller BCR cleanly to reset DWC3/QSCRATCH state before PHY bring-up.
+    if (usbh_pulse_bcr(io, USBH_GCC_USB30_PRIM_BCR, 100u)) return -218;
+    return 0;
+}
+
+// Stage 3a: Initialize SM8250 QUSB2 SNPS Femto v2 HS PHY (exact sequence of phy-qcom-snps-femto-v2.c).
+static inline int usbh_init_hsphy(const struct usbh_io *io, int host_tuning) {
+    if (usbh_pulse_bcr(io, USBH_GCC_QUSB2PHY_PRIM_BCR, 120u)) return -301;
+
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CFG0, USBH_HS_CFG0_CMN_CTRL_OVRD_EN, USBH_HS_CFG0_CMN_CTRL_OVRD_EN)) return -302;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL5, USBH_HS_UTMI_CTRL5_POR, USBH_HS_UTMI_CTRL5_POR)) return -303;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON0, USBH_HS_CTRL_COMMON0_FSEL_MASK, 0u)) return -304;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON1, USBH_HS_CTRL_COMMON1_PLLBTUNE, USBH_HS_CTRL_COMMON1_PLLBTUNE)) return -305;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_REFCLK_CTRL, USBH_HS_REFCLK_SEL_MASK, USBH_HS_REFCLK_SEL_DEFAULT)) return -306;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON1, USBH_HS_CTRL_COMMON1_VBUSVLDEXTSEL0, USBH_HS_CTRL_COMMON1_VBUSVLDEXTSEL0)) return -307;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL1, USBH_HS_CTRL1_VBUSVLDEXT0, USBH_HS_CTRL1_VBUSVLDEXT0)) return -308;
+
+    // Apply Xiaomi Pad 6 (pipa.dts) HS PHY tuning overrides:
+    uint32_t ovrd_x0 = host_tuning ? USBH_PIPA_HS_OVRD_X0_HOST : USBH_PIPA_HS_OVRD_X0_DEV;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X0, ovrd_x0)) return -309;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X1, USBH_PIPA_HS_OVRD_X1)) return -310;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X2, USBH_PIPA_HS_OVRD_X2)) return -311;
+
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON2, USBH_HS_CTRL_COMMON2_VREGBYPASS, USBH_HS_CTRL_COMMON2_VREGBYPASS)) return -312;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL2, USBH_HS_CTRL2_SUSPEND_N_SEL | USBH_HS_CTRL2_SUSPEND_N,
+                 USBH_HS_CTRL2_SUSPEND_N_SEL | USBH_HS_CTRL2_SUSPEND_N)) return -313;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL0, USBH_HS_UTMI_CTRL0_SLEEPM, USBH_HS_UTMI_CTRL0_SLEEPM)) return -314;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON0, USBH_HS_CTRL_COMMON0_SIDDQ, 0u)) return -315;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL5, USBH_HS_UTMI_CTRL5_POR, 0u)) return -316;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL2, USBH_HS_CTRL2_SUSPEND_N_SEL, 0u)) return -317;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CFG0, USBH_HS_CFG0_CMN_CTRL_OVRD_EN, 0u)) return -318;
+    usbh_delay(io, 1000u);
+    return 0;
+}
+
+// Stage 3b: Initialize SM8250 QMP USB3/DP Combo PHY in USB3-only mode (phy-qcom-qmp-combo.c + pipa.dts table).
+// Returns 0 if SuperSpeed PHY locked (PHYSTATUS == 0), or negative error (caller falls back to UTMI-only HS mode).
+static inline int usbh_init_qmp_usb3(const struct usbh_io *io, enum usbh_orientation orient) {
+    // Assert both common + phy resets, then release (sm8250.dtsi usb_1_qmpphy resets).
+    if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_USB3_PHY_PRIM_BCR, USBH_BCR_BLK_ARES)) return -330;
+    if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_USB3_DP_PHY_PRIM_BCR, USBH_BCR_BLK_ARES)) return -331;
+    usbh_delay(io, 100u);
+    if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_USB3_DP_PHY_PRIM_BCR, 0u)) return -332;
+    if (usbh_wr(io, USBH_WIN_GCC, USBH_GCC_USB3_PHY_PRIM_BCR, 0u)) return -333;
+    usbh_delay(io, 50u);
+
+    // qmp_combo_com_init(): power up COM block, assert reset overrides, set CC orientation, enable USB3 mode, deassert USB3 reset.
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_POWER_DOWN_CTRL, USBH_QMP_COM_SW_PWRDN, USBH_QMP_COM_SW_PWRDN)) return -334;
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_RESET_OVRD_CTRL,
+                 USBH_QMP_SW_DPPHY_RESET | USBH_QMP_SW_DPPHY_RESET_MUX |
+                 USBH_QMP_SW_USB3PHY_RESET | USBH_QMP_SW_USB3PHY_RESET_MUX,
+                 USBH_QMP_SW_DPPHY_RESET | USBH_QMP_SW_DPPHY_RESET_MUX |
+                 USBH_QMP_SW_USB3PHY_RESET | USBH_QMP_SW_USB3PHY_RESET_MUX)) return -335;
+    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_TYPEC_CTRL, usbh_qmp_typec_ctrl_val(orient))) return -336;
+    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_PHY_MODE_CTRL, USBH_QMP_MODE_USB3)) return -337;
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_RESET_OVRD_CTRL,
+                 USBH_QMP_SW_USB3PHY_RESET | USBH_QMP_SW_USB3PHY_RESET_MUX, 0u)) return -338;
+    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_SW_RESET, 0u)) return -339;
+    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_PCS_POWER_DOWN_CTRL, USBH_QMP_PCS_PWRDN_BIT)) return -340;
+
+    // Program all 153 verified SerDes / Tx / Rx / PCS / PCS_USB registers from pipa.dts.
+    for (size_t i = 0; i < USBH_PIPA_QMP_INIT_COUNT; ++i) {
+        if (usbh_wr(io, USBH_WIN_QMPPHY, kUsbhPipaQmpUsb3InitSeq[i].offset, kUsbhPipaQmpUsb3InitSeq[i].value))
+            return -341;
+    }
+
+    usbh_delay(io, 20u);
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_PCS_SW_RESET, USBH_QMP_PCS_SW_RESET_BIT, 0u)) return -342;
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_PCS_START_CTRL,
+                 USBH_QMP_PCS_SERDES_START | USBH_QMP_PCS_PCS_START,
+                 USBH_QMP_PCS_SERDES_START | USBH_QMP_PCS_PCS_START)) return -343;
+
+    for (unsigned i = 0; i < 50u; ++i) {
+        uint32_t st = 0;
+        if (usbh_rd(io, USBH_WIN_QMPPHY, USBH_QMP_PCS_STATUS1, &st)) return -344;
+        if (!(st & USBH_QMP_PCS_PHYSTATUS_BUSY)) return 0;
+        usbh_delay(io, 200u);
+    }
+    return -345;  // PHYSTATUS timeout -> caller selects UTMI clock fallback
+}
+
+// QSCRATCH UTMI clock fallback (dwc3-qcom.c dwc3_qcom_select_utmi_clk): lets HS/FS/LS USB 2.0 work even without QMP PIPE clock.
+static inline int usbh_select_utmi_fallback(const struct usbh_io *io) {
+    if (usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_GENERAL_CFG,
+                 USBH_QSCRATCH_PIPE_UTMI_CLK_DIS, USBH_QSCRATCH_PIPE_UTMI_CLK_DIS)) return -350;
+    usbh_delay(io, 100u);
+    if (usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_GENERAL_CFG,
+                 USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW,
+                 USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW)) return -351;
+    usbh_delay(io, 100u);
+    if (usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_GENERAL_CFG,
+                 USBH_QSCRATCH_PIPE_UTMI_CLK_DIS, 0u)) return -352;
+    return 0;
+}
+
+// Stage 4: Configure DWC3 core into Host (xHCI) mode, apply SM8250 quirks, optionally enable PM8150B 5V OTG VBUS,
+// and verify xHCI capability/operational registers.
+static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enable_otg_vbus,
+                                             struct usbh_bringup_result *res) {
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSNPSID, &res->dwc3_id)) return -401;
+    if (!usbh_dwc3_id_valid(res->dwc3_id)) return -402;
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS0, &res->ghwparams0);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS1, &res->ghwparams1);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS3, &res->ghwparams3);
+
+    // Clear QSCRATCH device-mode VBUS override so DWC3 does not think a USB host is supplying VBUS in host mode.
+    (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_SS_PHY_CTRL, USBH_QSCRATCH_LANE0_PWR_PRESENT, 0u);
+    (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_HS_PHY_CTRL,
+                   USBH_QSCRATCH_UTMI_OTG_VBUS_VLD | USBH_QSCRATCH_SW_SESSVLD_SEL, 0u);
+
+    // Core + PHY soft reset sequence (dwc3 core.c dwc3_core_soft_reset):
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, USBH_DWC3_GCTL_CORESOFTRESET, USBH_DWC3_GCTL_CORESOFTRESET)) return -403;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0, USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST, USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST)) return -404;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0, USBH_DWC3_GUSB2PHYCFG_PHYSOFTRST, USBH_DWC3_GUSB2PHYCFG_PHYSOFTRST)) return -405;
+    usbh_delay(io, 1000u);
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0, USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST, 0u)) return -406;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0, USBH_DWC3_GUSB2PHYCFG_PHYSOFTRST, 0u)) return -407;
+    usbh_delay(io, 1000u);
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, USBH_DWC3_GCTL_CORESOFTRESET, 0u)) return -408;
+
+    // Set PRTCAPDIR = HOST (1) + disable clock gating (pipa.dts snps,disable-clk-gating).
+    uint32_t gctl = 0;
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &gctl)) return -409;
+    gctl = usbh_dwc3_gctl_set_host(gctl);
+    if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, gctl)) return -410;
+
+    // SM8250 quirks from sm8250.dtsi (dis_u2_susphy, dis_enblslpm, dis_u1/u2_entry) + host park mode disable:
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0,
+                 USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM, 0u)) return -411;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
+                 USBH_DWC3_GUSB3PIPECTL_SUSPHY, 0u)) return -412;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL1,
+                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS,
+                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS)) return -413;
+
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &res->gctl_after);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSTS, &res->gsts_after);
+
+    // Optional PM8150B 5V OTG VBUS boost via SMB5 DCDC CMD_OTG (0x211:0x40 bit 0) for powering bus-powered USB peripherals.
+    if (enable_otg_vbus && io->spmi_write8) {
+        (void)io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, USBH_SMB_DCDC_OTG_EN);
+    }
+
+    // Verify xHCI capability & operational header registers at 0x0a600000:
+    uint32_t cap_ver = 0, hcsparams1 = 0, hccparams1 = 0;
+    if (usbh_rd(io, USBH_WIN_XHCI, USBH_XHCI_CAPLENGTH_HCIVERSION, &cap_ver)) return -414;
+    if (usbh_rd(io, USBH_WIN_XHCI, USBH_XHCI_HCSPARAMS1, &hcsparams1)) return -415;
+    if (usbh_rd(io, USBH_WIN_XHCI, USBH_XHCI_HCCPARAMS1, &hccparams1)) return -416;
+    res->xhci_caps = usbh_decode_xhci_caps(cap_ver, hcsparams1, hccparams1);
+    if (res->xhci_caps.cap_length < 0x20u || res->xhci_caps.max_ports == 0u || res->xhci_caps.hci_version < 0x0100u)
+        return -417;
+
+    uint32_t op_base = res->xhci_caps.cap_length;
+    if (usbh_rd(io, USBH_WIN_XHCI, op_base + USBH_XHCI_OP_USBCMD, &res->xhci_usbcmd)) return -418;
+    if (usbh_rd(io, USBH_WIN_XHCI, op_base + USBH_XHCI_OP_USBSTS, &res->xhci_usbsts)) return -419;
+    return 0;
+}
+
+// Run staged SM8250 USB Host bring-up up to `stage_req` (1..4 in pure board logic; stage 5 publishes IOKit xHCI nub).
+// `enable_ss`: 1 to attempt QMP USB3 SuperSpeed init (falls back to UTMI HS on failure), 0 for HS-only UTMI mode.
+static inline int usbh_run_stages(const struct usbh_io *io, unsigned stage_req, int enable_ss,
+                                  int enable_otg_vbus, struct usbh_bringup_result *res) {
+    __builtin_memset(res, 0, sizeof *res);
+    res->stage_req = stage_req;
+    if (stage_req == 0u) return 0;
+
+    int rc = usbh_stage1_snapshot(io, &res->snap);
+    if (rc) { res->error = rc; return rc; }
+    res->stage_done = 1u;
+    if (stage_req < 2u) return 0;
+
+    rc = usbh_stage2_clocks_power(io);
+    if (rc) { res->error = rc; return rc; }
+    res->stage_done = 2u;
+    if (stage_req < 3u) return 0;
+
+    rc = usbh_init_hsphy(io, 1);
+    if (rc) { res->error = rc; return rc; }
+
+    if (enable_ss) {
+        int qmp_rc = usbh_init_qmp_usb3(io, res->snap.typec.orientation);
+        if (qmp_rc == 0) {
+            res->superspeed_ready = 1;
+        } else {
+            rc = usbh_select_utmi_fallback(io);
+            if (rc) { res->error = rc; return rc; }
+            res->utmi_fallback = 1;
+        }
+    } else {
+        rc = usbh_select_utmi_fallback(io);
+        if (rc) { res->error = rc; return rc; }
+        res->utmi_fallback = 1;
+    }
+    res->stage_done = 3u;
+    if (stage_req < 4u) return 0;
+
+    rc = usbh_stage4_dwc3_host_init(io, enable_otg_vbus, res);
+    if (rc) { res->error = rc; return rc; }
+    res->stage_done = 4u;
+    return 0;
+}
+
+#endif  // PIPA_USB_HOST_BOARD_H

@@ -552,6 +552,8 @@ extern void native_touch_probe(void);
 extern void native_buttons_probe(void);
 extern void native_gestures_probe(void);
 extern void native_battery_probe(void);
+extern void pipa_thermal_probe(void);
+extern void pipa_usb_host_probe(void);
 extern void native_wifi_probe(void);
 extern void pipa_backlight_probe(void);
 extern void pipa_bt_probe(void);
@@ -576,6 +578,8 @@ void native_legacy_display_late_probe(void) {
     native_buttons_probe();
     native_gestures_probe();
     native_battery_probe();
+    pipa_thermal_probe();
+    pipa_usb_host_probe();
     native_wifi_probe();
     pipa_backlight_probe();
     pipa_bt_probe();
