@@ -28,7 +28,7 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int snprintf(char *, unsigned long, const char *, ...);
 
 char native_swpac_patcher_row[160];
-volatile uint32_t native_swpac_patcher_stats[16];
+volatile uint32_t native_swpac_patcher_stats[18];
 }
 
 namespace {
@@ -123,14 +123,16 @@ inline void mirrorStatsToTelemetry() {
     native_swpac_patcher_stats[12] = gStats.patched_nop;
     native_swpac_patcher_stats[13] = gStats.patched_ldraa;
     native_swpac_patcher_stats[14] = gPatcherEnabled;
+    native_swpac_patcher_stats[15] = gStats.patched_ldapr;
+    native_swpac_patcher_stats[16] = gStats.patched_pstate;
 }
 
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "swpac-rw: en=%u tot=%u (el0=%u el1=%u) ret=%u br=%u blr=%u nop=%u ldr=%u ref(m=%u op=%u rng=%u cas=%u flt=%u)",
+             "en=%u tot=%u (el0=%u el1=%u) ret=%u br=%u blr=%u nop=%u ldr=%u ldapr=%u ps=%u ref(m=%u op=%u rng=%u cas=%u flt=%u)",
              gPatcherEnabled, gStats.patched_total, gStats.patched_el0, gStats.patched_el1,
              gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
-             gStats.patched_nop, gStats.patched_ldraa,
+             gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr, gStats.patched_pstate,
              gStats.refused_mode, gStats.refused_opcode, gStats.refused_range,
              gStats.refused_cas, gStats.refused_fault);
 }
@@ -196,6 +198,8 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     if (delta.patched_blr)     __atomic_fetch_add(&gStats.patched_blr,     delta.patched_blr,     __ATOMIC_RELAXED);
     if (delta.patched_nop)     __atomic_fetch_add(&gStats.patched_nop,     delta.patched_nop,     __ATOMIC_RELAXED);
     if (delta.patched_ldraa)   __atomic_fetch_add(&gStats.patched_ldraa,   delta.patched_ldraa,   __ATOMIC_RELAXED);
+    if (delta.patched_ldapr)   __atomic_fetch_add(&gStats.patched_ldapr,   delta.patched_ldapr,   __ATOMIC_RELAXED);
+    if (delta.patched_pstate)  __atomic_fetch_add(&gStats.patched_pstate,  delta.patched_pstate,  __ATOMIC_RELAXED);
 
     mirrorStatsToTelemetry();
     if (rc == SWPAC_PATCH_OK && (gStats.patched_total <= 16u || (gStats.patched_total & 0xffu) == 0u)) {

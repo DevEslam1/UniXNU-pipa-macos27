@@ -25,6 +25,18 @@ extern "C" {
 #define SWPAC_INSN_LDR_UOFF64_BASE      0xf9400000u  // LDR Xt, [Xn, #uimm12*8]
 #define SWPAC_INSN_LDUR_SIMM9_64_BASE   0xf8400000u  // LDUR Xt, [Xn, #simm9]
 #define SWPAC_INSN_LDR_PRE64_BASE       0xf8400c00u  // LDR Xt, [Xn, #simm9]!
+#define SWPAC_INSN_LDAR_BASE            0x08dffc00u  // LDARB/H/32/64 (| (size<<30) | (Rn<<5) | Rt)
+
+// ARMv8.3 FEAT_LRCPC: LDAPRB (0x38BFC000), LDAPRH (0x78BFC000), LDAPR32 (0xB8BFC000), LDAPR64 (0xF8BFC000)
+// Exact ARM DDI 0487 encoding: size[31:30] 111000 101 11111 1100 00 Rn[9:5] Rt[4:0]
+#define SWPAC_MASK_LDAPR_ALL            0x3ffffc00u
+#define SWPAC_VAL_LDAPR_ALL             0x38bfc000u
+
+// ARMv8.4/v8.5 PSTATE immediate forms (MSR DIT, #imm4 / MSR SSBS, #imm4 -> NOP)
+// ARM DDI 0487 C6.2.192: op1=011, CRn=0100, CRm=imm[3:0], op2=010(DIT)/001(SSBS), Rt=11111
+#define SWPAC_MASK_MSR_PSTATE_IMM       0xfffff0ffu
+#define SWPAC_VAL_MSR_DIT_IMM           0xd503405fu  // MSR DIT, #imm
+#define SWPAC_VAL_MSR_SSBS_IMM          0xd503403fu  // MSR SSBS, #imm
 
 // Trapping ARMv8.3-A PAC / Pointer Auth / JS-Convert encodings:
 #define SWPAC_INSN_RETAA                0xd65f0bffu
@@ -103,6 +115,8 @@ enum swpac_rewrite_kind {
     SWPAC_RW_LDR_UOFF,
     SWPAC_RW_LDUR_SIMM9,
     SWPAC_RW_LDR_PRE_SIMM9,
+    SWPAC_RW_LDAR_LRCPC,
+    SWPAC_RW_NOP_PSTATE_IMM,
 };
 
 typedef struct swpac_rewrite_plan {
@@ -131,6 +145,8 @@ typedef struct swpac_patcher_stats {
     uint32_t patched_blr;
     uint32_t patched_nop;
     uint32_t patched_ldraa;
+    uint32_t patched_ldapr;
+    uint32_t patched_pstate;
 } swpac_patcher_stats_t;
 
 // ============================================================================
@@ -288,6 +304,30 @@ static inline int swpac_compute_rewrite(uint32_t insn, int canonical_mode,
         }
     }
 
+    // 9. ARMv8.3 FEAT_LRCPC: LDAPRB/LDAPRH/LDAPR(32)/LDAPR(64) -> LDARB/LDARH/LDAR(32)/LDAR(64)
+    // Strictly checks all fixed opcode bits via 0x3FFFFC00u; preserves size[31:30], Rn[9:5] (incl. SP=31),
+    // and Rt[4:0] (incl. WZR/XZR=31). LDAR* is strictly stronger than LDAPR* (architecturally safe).
+    if ((insn & SWPAC_MASK_LDAPR_ALL) == SWPAC_VAL_LDAPR_ALL) {
+        uint32_t size = (insn >> 30) & 3u;
+        plan->new_insn = (size << 30) | SWPAC_INSN_LDAR_BASE | (insn & 0x3ffu);
+        plan->kind     = SWPAC_RW_LDAR_LRCPC;
+        plan->rn       = (uint8_t)((insn >> 5) & 31u);
+        plan->rt       = (uint8_t)(insn & 31u);
+        plan->rc       = SWPAC_PATCH_OK;
+        return SWPAC_PATCH_OK;
+    }
+
+    // 10. ARMv8.4/v8.5 PSTATE immediate forms: MSR DIT, #imm / MSR SSBS, #imm -> NOP.
+    // Note: system-register forms (`MSR DIT/SSBS, Xt` & `MRS Xt, DIT/SSBS`), FEAT_FCMA (`FCADD`/`FCMLA`),
+    // and FEAT_FlagM (`CFINV`/`RMIF`/`SETF8`/`SETF16`) do NOT match and remain strict Tier-3 fallbacks.
+    if ((insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_DIT_IMM ||
+        (insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_SSBS_IMM) {
+        plan->new_insn = SWPAC_INSN_NOP;
+        plan->kind     = SWPAC_RW_NOP_PSTATE_IMM;
+        plan->rc       = SWPAC_PATCH_OK;
+        return SWPAC_PATCH_OK;
+    }
+
     plan->rc = SWPAC_PATCH_ERR_OPNOTSUPP;
     return plan->rc;
 }
@@ -337,6 +377,8 @@ static inline void swpac_record_kind(swpac_patcher_stats_t *st, uint32_t kind) {
     case SWPAC_RW_LDR_UOFF:
     case SWPAC_RW_LDUR_SIMM9:
     case SWPAC_RW_LDR_PRE_SIMM9:  st->patched_ldraa++; break;
+    case SWPAC_RW_LDAR_LRCPC:     st->patched_ldapr++; break;
+    case SWPAC_RW_NOP_PSTATE_IMM: st->patched_pstate++; break;
     default: break;
     }
 }

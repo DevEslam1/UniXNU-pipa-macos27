@@ -306,17 +306,94 @@ static void test_atomic_patch_pipeline(void) {
     m.force_fault = 1;
     CHECK(swpac_patcher_apply(1, m.va_base + 24u, SWPAC_INSN_RETAB, 0, 1, &ops, &st) == SWPAC_PATCH_ERR_FAULT);
     CHECK(st.refused_fault == 2u);
+    m.force_fault = 0;
 
     CHECK(st.patched_total == 4u && st.patched_el0 == 3u && st.patched_el1 == 1u);
     CHECK(st.patched_ret == 1u && st.patched_blr == 1u && st.patched_nop == 1u && st.patched_ldraa == 1u);
+
+    // 9. Patch LDAPR64 -> LDAR64 and MSR DIT, #1 -> NOP via atomic pipeline & verify stats!
+    m.page[7] = 0xf8bfc3ffu;  // ldapr xzr, [sp] -> ldar xzr, [sp] (0xc8dfffff)
+    m.page[8] = 0xd503415fu;  // msr dit, #1     -> nop (0xd503201f)
+    m.page[9] = 0xd503413fu;  // msr ssbs, #1    -> nop (0xd503201f)
+    CHECK(swpac_patcher_apply(1, m.va_base + 28u, m.page[7], 0, 1, &ops, &st) == SWPAC_PATCH_OK);
+    CHECK(m.page[7] == 0xc8dfffffu && st.patched_ldapr == 1u);
+    CHECK(swpac_patcher_apply(1, m.va_base + 32u, m.page[8], 0, 1, &ops, &st) == SWPAC_PATCH_OK);
+    CHECK(m.page[8] == SWPAC_INSN_NOP && st.patched_pstate == 1u);
+    CHECK(swpac_patcher_apply(1, m.va_base + 36u, m.page[9], 1, 1, &ops, &st) == SWPAC_PATCH_OK);
+    CHECK(m.page[9] == SWPAC_INSN_NOP && st.patched_pstate == 2u && st.patched_el1 == 2u);
+}
+
+static void test_lrcpc_and_pstate_imm_rewrites(void) {
+    swpac_rewrite_plan_t p;
+
+    // Exhaustively verify all 4 FEAT_LRCPC sizes (B/H/32/64) across all Rn (0..31 incl. SP) & Rt (0..31 incl. WZR/XZR)
+    const uint32_t src_bases[4] = { 0x38bfc000u, 0x78bfc000u, 0xb8bfc000u, 0xf8bfc000u };
+    const uint32_t dst_bases[4] = { 0x08dffc00u, 0x48dffc00u, 0x88dffc00u, 0xc8dffc00u };
+    for (int sz = 0; sz < 4; ++sz) {
+        for (uint32_t rn = 0; rn < 32u; ++rn) {
+            uint32_t rt = (rn * 7u + 3u) & 31u;
+            uint32_t insn = src_bases[sz] | (rn << 5) | rt;
+            CHECK(swpac_compute_rewrite(insn, 1, &p) == SWPAC_PATCH_OK);
+            CHECK(p.kind == SWPAC_RW_LDAR_LRCPC);
+            CHECK(p.new_insn == (dst_bases[sz] | (rn << 5) | rt));
+            CHECK(p.rn == rn && p.rt == rt);
+        }
+        // Explicitly check SP (31) + WZR/XZR (31)
+        uint32_t sp_zr = src_bases[sz] | (31u << 5) | 31u;
+        CHECK(swpac_compute_rewrite(sp_zr, 1, &p) == SWPAC_PATCH_OK);
+        CHECK(p.new_insn == (dst_bases[sz] | 0x3ffu));
+        // Flipping fixed opcode bits in LDAPR: bit 10 on sz==3 (0xF8BFC400) is valid LDRAB [x0,#4088];
+        // on sz<3 bit 10 is unallocated, and bits 11/16/21 are unallocated across all 4 sizes!
+        if (sz < 3) {
+            CHECK(swpac_compute_rewrite(src_bases[sz] ^ (1u << 10), 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+        } else {
+            CHECK(swpac_compute_rewrite(src_bases[sz] ^ (1u << 10), 1, &p) == SWPAC_PATCH_OK && p.kind == SWPAC_RW_LDR_UOFF);
+        }
+        CHECK(swpac_compute_rewrite(src_bases[sz] ^ (1u << 11), 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+        CHECK(swpac_compute_rewrite(src_bases[sz] ^ (1u << 16), 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+        CHECK(swpac_compute_rewrite(src_bases[sz] ^ (1u << 21), 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+        // Non-canonical / QARMA mode MUST still refuse!
+        CHECK(swpac_compute_rewrite(sp_zr, 0, &p) == SWPAC_PATCH_ERR_MODE);
+    }
+
+    // Verify all 16 CRm immediates (0..15) for MSR DIT, #imm & MSR SSBS, #imm -> NOP
+    for (uint32_t imm = 0; imm < 16u; ++imm) {
+        uint32_t dit  = SWPAC_VAL_MSR_DIT_IMM  | (imm << 8);
+        uint32_t ssbs = SWPAC_VAL_MSR_SSBS_IMM | (imm << 8);
+        CHECK(swpac_compute_rewrite(dit,  1, &p) == SWPAC_PATCH_OK);
+        CHECK(p.new_insn == SWPAC_INSN_NOP && p.kind == SWPAC_RW_NOP_PSTATE_IMM);
+        CHECK(swpac_compute_rewrite(ssbs, 1, &p) == SWPAC_PATCH_OK);
+        CHECK(p.new_insn == SWPAC_INSN_NOP && p.kind == SWPAC_RW_NOP_PSTATE_IMM);
+        CHECK(swpac_compute_rewrite(dit,  0, &p) == SWPAC_PATCH_ERR_MODE);
+        CHECK(swpac_compute_rewrite(ssbs, 0, &p) == SWPAC_PATCH_ERR_MODE);
+    }
+    // Non-31 Rt on MSR PSTATE imm MUST refuse (unallocated)!
+    CHECK(swpac_compute_rewrite(0xd503415eu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+    CHECK(swpac_compute_rewrite(0xd503413eu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+    // Other PSTATE fields (e.g. MSR PAN, #1 = 0xD500419F, MSR DAIFSet, #3 = 0xD50343DF) MUST NEVER be rewritten!
+    CHECK(swpac_compute_rewrite(0xd500419fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+    CHECK(swpac_compute_rewrite(0xd50343dfu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+
+    // System-register forms of DIT/SSBS + FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
+    CHECK(swpac_compute_rewrite(0xd51b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR DIT, x0
+    CHECK(swpac_compute_rewrite(0xd53b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, DIT
+    CHECK(swpac_compute_rewrite(0xd51b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR SSBS, x0
+    CHECK(swpac_compute_rewrite(0xd53b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, SSBS
+    CHECK(swpac_compute_rewrite(0x6e82e420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCADD v0.4s, v1.4s, v2.4s, #90
+    CHECK(swpac_compute_rewrite(0x6e82c420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCMLA v0.4s, v1.4s, v2.4s, #0
+    CHECK(swpac_compute_rewrite(0xd500401fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // CFINV
+    CHECK(swpac_compute_rewrite(0x3a00080du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF8 w0
+    CHECK(swpac_compute_rewrite(0x3a00480du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF16 w0
+    CHECK(swpac_compute_rewrite(0xba00040fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // RMIF x0, #0, #0xf
 }
 
 int main(void) {
     test_ret_br_blr_rewrites();
     test_pac_aut_xpac_and_refusals();
     test_ldraa_ldrab_exhaustive_bounds();
+    test_lrcpc_and_pstate_imm_rewrites();
     test_par_el1_validation();
     test_atomic_patch_pipeline();
-    printf("SwPacPatcherTests: all tests passed (2048 LDRAA/B bounds, RET/BR/BLR/PAC/AUT/XPAC, QARMA/ERET/PACGA/FJCVTZS refusals, PAR_EL1, atomic CAS)\n");
+    printf("SwPacPatcherTests: all tests passed (2048 LDRAA/B bounds, RET/BR/BLR/PAC/AUT/XPAC, FEAT_LRCPC LDAPR->LDAR, MSR DIT/SSBS->NOP, FCMA/FlagM/QARMA refusals, PAR_EL1, atomic CAS)\n");
     return 0;
 }

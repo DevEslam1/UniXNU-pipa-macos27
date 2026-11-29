@@ -34,9 +34,10 @@ int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn, int is_el1, int canoni
 //   [0]=patched_total, [1]=patched_el0, [2]=patched_el1, [3]=refused_mode,
 //   [4]=refused_opcode, [5]=refused_range, [6]=refused_cas, [7]=refused_fault,
 //   [8]=already_patched, [9]=patched_ret, [10]=patched_br, [11]=patched_blr,
-//   [12]=patched_nop, [13]=patched_ldraa, [14]=enabled, [15]=reserved.
+//   [12]=patched_nop, [13]=patched_ldraa, [14]=enabled, [15]=patched_ldapr,
+//   [16]=patched_pstate, [17]=reserved.
 extern char native_swpac_patcher_row[160];
-extern volatile uint32_t native_swpac_patcher_stats[16];
+extern volatile uint32_t native_swpac_patcher_stats[18];
 
 #ifdef __cplusplus
 }

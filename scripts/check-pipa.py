@@ -226,10 +226,14 @@ def check_native_battery(device_root, errors, notes):
         'test-rewrite-arm64e-pac.py',
         'prepare-arm64e-rootfs.py',
         'test-prepare-arm64e-rootfs.py',
+        'setup-multiboot.py',
+        'test-multiboot.py',
         'extract-venus-firmware.py',
     ):
         if not (device_root / 'scripts' / script_name).is_file():
             errors.append(f'missing scripts/{script_name}')
+    if not (device_root / 'docs/MULTIBOOT.md').is_file():
+        errors.append('missing docs/MULTIBOOT.md')
     swpac_patches = [
         'patches/xnu-12377/series',
         'patches/xnu-12377/01-sw-pac-config-and-keys.patch',
