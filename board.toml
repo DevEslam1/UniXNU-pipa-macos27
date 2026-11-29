@@ -271,7 +271,7 @@ config_fragments = [
 ]
 patch_series = [
   "arch:patches/xnu/series",
-  "soc:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
   "device:patches/xnu-12377/series",
@@ -442,7 +442,7 @@ config_fragments = [
 ]
 patch_series = [
   "arch:patches/xnu/series",
-  "soc:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
   "device:patches/xnu-12377/series",
@@ -574,7 +574,7 @@ config_fragments = [
 ]
 patch_series = [
   "arch:patches/xnu/series",
-  "soc:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
   "device:patches/xnu-12377/series",
