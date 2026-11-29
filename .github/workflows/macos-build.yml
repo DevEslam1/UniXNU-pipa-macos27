@@ -78,7 +78,7 @@ jobs:
           ALL = [
               {
                   "id": "ipados-17.7.11",
-                  "os_flag": "",
+                  "os_flag": "17",
                   "profile": "ipados-17.7.11-21H461",
                   "defconfig": "pipa_defconfig",
                   "arm64e": False,
@@ -188,8 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p unixnu-deps
-          git clone --depth 1 https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
-          git -C unixnu-deps/UniXNU submodule update --init --depth 1 kits/XnuPrelink
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git unixnu-deps/UniXNU
           git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
 
@@ -349,7 +348,7 @@ jobs:
           fi
           cd "$UNIXNU_DIR"
           ./unixnu build payload -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
-            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" "${EXTRA_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/payload-${TARGET_ID}.log"
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/payload-${TARGET_ID}.log"
           exit "${PIPESTATUS[0]}"
 
       - name: Build userdata (dry-run by default; full when build_userdata=true)
@@ -370,7 +369,7 @@ jobs:
             UD_ARGS=()
           fi
           cd "$UNIXNU_DIR"
-          ./unixnu build userdata -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" "${UD_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/userdata-${TARGET_ID}.log"
+          ./unixnu build userdata -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" ${UD_ARGS[@]+"${UD_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/userdata-${TARGET_ID}.log"
           exit "${PIPESTATUS[0]}"
 
       - name: Pack flashable Android boot.img (with uefi-pipa SILICIUM_UEFI.fd + pipa.dtb)
@@ -395,7 +394,7 @@ jobs:
           ./unixnu bootimg -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" \
             --uefi "$UEFI_DIR" \
             --dtb "$UEFI_DIR/Resources/DTBs/pipa.dtb" \
-            "${RAMDISK_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/bootimg-${TARGET_ID}.log"
+            ${RAMDISK_ARGS[@]+"${RAMDISK_ARGS[@]}"} 2>&1 | tee "$RUNNER_TEMP/bootimg-${TARGET_ID}.log"
           exit "${PIPESTATUS[0]}"
 
       - name: Stage build logs and outputs for artifact upload

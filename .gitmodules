@@ -6,10 +6,6 @@
 	path = drivers/GopFramebuffer
 	url = https://github.com/xVanTuring/GopFramebuffer.git
 	branch = pipa
-[submodule "drivers/ArmCpu"]
-	path = drivers/ArmCpu
-	url = https://github.com/xVanTuring/ArmCpu.git
-	branch = pipa
 [submodule "drivers/NativeNovatekTouch"]
 	path = drivers/PipaNovatekTouch
 	url = https://github.com/xVanTuring/PipaNovatekTouch.git

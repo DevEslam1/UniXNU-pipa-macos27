@@ -57,7 +57,6 @@ include = [
   "AdrenoFirmware",
   "ArmSmmu4K",
   "AirNir",
-  "AdrenoMetal",
 ]
 
 # Android's userdata (sda34 on UFS LUN 0, 106.59 GiB), read from the tablet's GPT.
@@ -110,7 +109,6 @@ archives = [
 VirtioMmioBlock = "build-arm-driver.py VirtioMmioBlock --verified-root"
 AppleKeyStoreState = "build-gop-legacy-display.py"
 ShengHidInput = "build-gop-legacy-display.py"
-Adreno740 = "build-adreno650.py"
 
 # Mu-Silicium pipa UEFI firmware (uefi-pipa, Kona SM8250) with UniXNU, ramdisk block device, and DarwinBoot.
 [firmware]
@@ -262,7 +260,6 @@ include = [
   "AdrenoFirmware",
   "ArmSmmu4K",
   "AirNir",
-  "AdrenoMetal",
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
@@ -434,7 +431,6 @@ include = [
   "AdrenoFirmware",
   "ArmSmmu4K",
   "AirNir",
-  "AdrenoMetal",
 ]
 
 [os_overrides."ipados-27.0.1-24A446".kernel]
@@ -567,7 +563,6 @@ include = [
   "AdrenoFirmware",
   "ArmSmmu4K",
   "AirNir",
-  "AdrenoMetal",
 ]
 
 [os_overrides."ipados-26.5.2-23F84".kernel]
