@@ -11,6 +11,7 @@
 //
 // Hardware constants & pure break-before-make mux / PD logic live in UsbCBoard.h (host-tested by UsbCTests.c).
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>

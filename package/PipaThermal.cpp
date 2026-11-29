@@ -10,6 +10,7 @@
 // Hardware constants and pure policy live in ThermalBoard.h (host-tested by ThermalTests.c).
 // Publishes an IOService (`PipaThermal`) in IORegistry with live temperatures, active tier, and EPSS MHz.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>

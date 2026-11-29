@@ -18,6 +18,7 @@
 // Hardware constants, register offsets, and pure staged bring-up logic live in UsbHostBoard.h (host-tested by UsbHostTests.c).
 // Follows UniXNU/QcomDwc3.cpp for AppleUSBXHCI / IOUSBHostFamily handoff and TouchProbe.cpp / NativeBattery.cpp for MMIO/SPMI.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>

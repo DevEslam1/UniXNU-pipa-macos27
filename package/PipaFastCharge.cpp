@@ -13,6 +13,7 @@
 // Hardware constants, threshold encoders, integer ADC decoders, and safety gate live in FastChargeBoard.h
 // (host-tested by FastChargeTests.c).
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>

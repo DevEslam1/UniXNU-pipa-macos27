@@ -162,6 +162,7 @@ if not _have_full_inputs:
         'W const uint8_t native_venus_firmware[1] = {0};\n'
         'W const uint32_t native_venus_firmware_size = 0;\n'
         'W uint64_t native_pac_keys[11];\n'
+        'W volatile uint32_t armcpu_spi_ipi_base = 0;\n'
         'struct lx_platform; struct nw_board;\n'
         'W int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
         'W void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
