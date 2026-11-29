@@ -1,0 +1,70 @@
+Hook sleh_synchronous() for EL0 and non-reentrant EL1 Software PAC & FJCVTZS traps.
+
+When XNU_SW_PAC=1 (HAS_SW_PAC), any uncategorized synchronous exception
+(ESR_EC_UNCATEGORIZED, or ESR_EC_PAC_FAIL) from EL0 or EL1 is first offered to
+Tier 3 (`pipa_swpac_handle_sleh()` in `package/PipaSwPac.cpp`):
+  - EL0 path: dispatches directly to `pipa_swpac_handle_sleh(saved_state64(state), esr, 0)`.
+    If emulated (returns 1), returns straight to EL0 without delivering EXC_BAD_INSTRUCTION.
+  - EL1 path: protected by a per-CPU non-reentrant guard (`swpac_el1_active[cpu]`)
+    so any nested fault inside the emulator itself falls straight through to XNU's
+    normal kernel panic path instead of recursing.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2832,6 +2832,41 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ 	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
+ }
+ 
++#if defined(HAS_SW_PAC) && HAS_SW_PAC
++extern int pipa_swpac_handle_sleh(void *arm_saved_state64, uint64_t esr, int is_el1)
++    __attribute__((weak_import));
++
++static struct {
++	uint8_t active;
++} __attribute__((aligned(128))) swpac_el1_guard[MAX_CPUS];
++
++static bool
++swpac_try_handle_synchronous(arm_saved_state_t *state, uint64_t esr, bool is_el1)
++{
++	if (&pipa_swpac_handle_sleh == NULL) {
++		return false;
++	}
++	uint32_t ec = ESR_EC(esr);
++	if (ec != ESR_EC_UNCATEGORIZED && ec != ESR_EC_PAC_FAIL) {
++		return false;
++	}
++	if (!is_el1) {
++		return pipa_swpac_handle_sleh(saved_state64(state), esr, 0) != 0;
++	}
++	unsigned int cpu = (unsigned int)cpu_number();
++	if (cpu >= MAX_CPUS) {
++		return false;
++	}
++	if (os_atomic_xchg(&swpac_el1_guard[cpu].active, 1, acquire) != 0) {
++		/* Non-reentrant EL1 guard: nested fault falls through to kernel panic. */
++		return false;
++	}
++	int handled = pipa_swpac_handle_sleh(saved_state64(state), esr, 1);
++	os_atomic_store(&swpac_el1_guard[cpu].active, 0, release);
++	return handled != 0;
++}
++#endif /* HAS_SW_PAC */
++
+ void
+ sleh_synchronous(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+@@ -2840,5 +2875,13 @@ sleh_synchronous(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
+ 
++#if defined(HAS_SW_PAC) && HAS_SW_PAC
++	if (__improbable(ESR_EC(esr) == ESR_EC_UNCATEGORIZED || ESR_EC(esr) == ESR_EC_PAC_FAIL)) {
++		if (swpac_try_handle_synchronous(state, esr, !is_user)) {
++			return;
++		}
++	}
++#endif /* HAS_SW_PAC */
++
+ 	/*
+ 	 * Remaining synchronous exception classes proceed through standard XNU
+ 	 * EL0/EL1 dispatch (syscalls, aborts, breakpoints, panics).

@@ -1,0 +1,7 @@
+# Device XNU 12377 SW-PAC patches for Xiaomi Pad 6 (pipa, SM8250 — ARMv8.2-A without hardware FEAT_PAuth).
+# Applied by device:patches/xnu-12377/series AFTER arch:patches/xnu/series (native-pac-keys.patch,
+# native-pac-arm64-user-jop.patch, native-4k-shared-region-slide.patch, arm64e-threaded-starts.patch)
+# and os:patches/xnu/series.
+01-sw-pac-config-and-keys.patch
+02-sw-pac-canonical-pointers.patch
+03-sw-pac-sleh-synchronous.patch

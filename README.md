@@ -1,22 +1,41 @@
 # UniXNU-pipa-macos27
 
-Dual-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`, Qualcomm SM8250-AC / Snapdragon 870)** supporting:
+Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`, Qualcomm SM8250-AC / Snapdragon 870)** supporting four Apple OS profiles:
 
-- **iPadOS 17.7.11 (`21H461`, `arm64`, `xnu-10063.141.1`)** — default profile (`pipa_defconfig`), seeded from [`xVanTuring/UniXNU-pipa`](https://github.com/xVanTuring/UniXNU-pipa)
-- **macOS 27.3 (`26C5035r`, `arm64e`, `xnu-12377.121.6`)** — `--os macos-27` (`pipa_macos_defconfig`)
+| Profile (`board.toml`) | CLI Flag | Arch / XNU | Defconfig | `kernel_args` | Status |
+| --- | --- | --- | --- | --- | --- |
+| `ipados-17.7.11-21H461` (default) | `--os 17` | `arm64`, `xnu-10063.141.1` | `configs/pipa_defconfig` | 951 / 1000 B | Upstream baseline hardware-proven on `pipa`; new drivers host-verified only |
+| `ipados-26.5.2-23F84` (`iPad17,3`) | `--os 26` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados26_defconfig` | 772 / 1000 B | Host/static-verified only (untested on hardware) |
+| `ipados-27.0.1-24A446` (`iPad17,3`) | `--os 27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados27_defconfig` | 892 / 1000 B | Host/static-verified only (untested on hardware) |
+| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 947 / 1000 B | Host/static-verified only (untested on hardware) |
 
-> **Build-tested vs Hardware-untested Status**
+> **Honest Build-Tested vs Hardware-Untested Status**
 > - **Proven on hardware (upstream `xVanTuring/UniXNU-pipa`, iPadOS 17.7.11):** Mu-Silicium `uefi-pipa` menu, 8-core SMP (4× Cortex-A55 E-cluster + 4× Cortex-A77 P-cluster), UFS 3.1 root, Adreno 650 GPU + Metal/Turnip, Novatek NT36532 touch, PM8150 side buttons, ramoops log capture.
-> - **Verified statically / by host tests in this repository (NOT yet hardware-booted on tablet):**
->   - Format 2 SoC/board profile resolution (`./unixnu status --json`, `./unixnu defconfig` for both `ipados-17.7.11-21H461` and `macos-27.3-26C5035r`)
->   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97 vendor inputs, splash region in `Display Reserved`)
->   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for both `--ipad-identity` and `--macos-identity`
->   - `NativeBattery` (PM8150B gen4 fuel gauge + SMB5 charger) formulas, SPMI PPIDs, `TransportType`/`Type`/`FullyCharged` fixes, and build/probe/log hooks (`package/NativeBatteryReview.md`)
->   - All 12 new SM8250 peripheral drivers (Batch 1 + Batch 2) integrated and host-verified (**16/16 C11 host unit tests** compiled & executed natively with GCC 15 `-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings, exit 0; hardware-untested on tablet):
->     - **Batch 1:** `PipaUsbHost`, `PipaThermal`, `PipaWifiPcie` + `drivers/PipaAth11kWifi`, `PipaBacklight`, `PipaBluetooth`, `PipaAudio`
->     - **Batch 2:** `PipaUsbC` (PM8150B Type-C/PD + FSA4480), `PipaFastCharge` (BQ25970/SC8551/NU2105 33W), `PipaKeyboard` (`nanosic,803`), `PipaPenCharger` (`nuvolta,rx1665` + NT36532 WGP stylus), `PipaWcd9380` (SoundWire v1.5.1 mics & analog USB-C audio), `PipaSensorsSleep` (SLPI/Hall sensors + PSCI 1.0 deep sleep/idle)
-> - **CRITICAL ARCHITECTURAL CAVEAT FOR macOS 27 ON SM8250:**
->   SM8250 Kryo 585 (Cortex-A55 + Cortex-A77) implements **ARMv8.2-A** and **does NOT have hardware FEAT_PAuth (Pointer Authentication / PAC)** (`ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} == 0`). Upstream UniXNU's `macos-27.3-26C5035r` profile targets `arch = "arm64e"` (`native-pac-keys.patch`). While HINT-space PAC instructions (`PACIASP`/`AUTIASP`) are architecturally NOPs on ARMv8.2-A, non-HINT PAC instructions and PAC key MSRs (`APIAKey*`, `BLRAA`, etc.) will trap on bare SM8250 silicon without a PAC-capable CPU or software PAC emulation layer. Additionally, `scripts/build-gop-legacy-display.py` currently binds iPadOS 17.7.11 (`arm64-apple-ios17.0` / `0xfffffff0...`) display/HID/PMGR symbols; full macOS 27.3 (`26C5035r`, `xnu-12377` / `arm64e`) display linking requires generating `26C5035r` class fixtures from a macOS 27.3 kernelcache reference (analogous to `UniXNU-sheng`'s `build-gop-legacy-display-27.py`). This repository prepares the complete macOS 27.3 boot configuration, timebase reconciliation, ADT, and SM8250 drivers cleanly without masking those constraints.
+> - **Verified statically / by host unit tests in this repository (NOT yet hardware-booted on tablet):**
+>   - Format 2 SoC/board/component/archive/patch/payload resolution across all 4 OS profiles (`ipados-17.7.11-21H461`, `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, `macos-27.3-26C5035r`)
+>   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97/97 vendor inputs, splash region in `Display Reserved`, 17/17 integrated drivers wired, 3-tier SW-PAC stack & XNU 12377 patches present)
+>   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for `--ipad-identity`, `--ipad27-identity`, and `--macos-identity` (all 8 CPUs at real SM8250 19.2 MHz hardware timebase)
+>   - 3-tier **Software PAC + ARMv8.3+ Compatibility Layer** (`HAS_SW_PAC`) for ARMv8.2-A SM8250:
+>     - Tier 1 offline static ARM64e Mach-O / fileset / `dyld_shared_cache_arm64e` PAC rewriter (`scripts/rewrite-arm64e-pac.py`, 11/11 Python unit tests PASS)
+>     - Tier 2 trap-once dynamic in-place code patcher (`PipaSwPacPatcher`, `SwPacPatcherTests.c` PASS)
+>     - Tier 3 EL0+EL1 trap emulator (`PipaSwPac`, `SwPacTests.c` PASS) + `patches/xnu-12377/{series,01..03}` (`git apply --stat` clean)
+>   - All integrated SM8250 peripheral drivers (`NativeBattery` + Batch 1 + Batch 2 + Batch 3 `PipaVenus`, `PipaDisplay`, `PipaDisplayPort`): host C11 unit tests compiled & executed cleanly under GCC 15 (`-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings), firmware extractors verified against local stock firmware (zero proprietary blobs tracked in Git).
+> - **Known remaining build/hardware caveats (tracked transparently):**
+>   - **Hardware untested:** Neither the 3-tier SW-PAC stack (`arm64e` on ARMv8.2-A SM8250) nor the new Batch 1/2/3 peripheral drivers have been booted on physical tablet silicon yet.
+>   - **macOS build host required for full kernel/display/IPSW build:** The Linux host used to prepare this repo lacks LLVM/LLD 22 (`clang`/`lld-link`/`llvm-lib`/`llvm-rc`), `dtc`, `mtools`, Xcode 26.6, and Apple IPSWs.
+>   - **`xnu-12377` display bindings & `sleh.c` patch context:** `scripts/build-gop-legacy-display.py` still carries iPadOS 17.7.11 (`arm64-apple-ios17.0` / `0xfffffff0...`) class bindings; linking the display stack against `xnu-12377` (`ipados-26/27` / `macos-27`) requires generating `26C5035r`/`24A446` class fixtures from the fetched kernelcache (analogous to `UniXNU-sheng`'s `build-gop-legacy-display-27.py`). Additionally, `patches/xnu-12377/03-sw-pac-sleh-synchronous.patch` should have its `sleh_synchronous` context refreshed against fetched `xnu-12377.121.6` `osfmk/arm64/sleh.c` on the macOS build host (especially for iPadOS 26/27 profiles that do not apply `xnuconfig-timebase-trap-count.patch`).
+
+---
+
+## 3-Tier Software PAC + ARMv8.3+ Layer (`HAS_SW_PAC` for SM8250 ARMv8.2-A)
+
+Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2-A** and lacks hardware `FEAT_PAuth` (`ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} == 0`). Because iPadOS 26/27 and macOS 27 ship `arm64e` kernel/userspace binaries containing non-HINT ARMv8.3+ instructions (`PAC*`/`AUT*`/`XPAC*`/`PACGA`/`BRAA*`/`BLRAA*`/`RETAA/B`/`ERETAA/B`/`LDRAA/B`/`FJCVTZS`) and PAC key system registers (`AP*Key*_EL1`), all three `xnu-12377` defconfigs enable `CONFIG_XNU_SW_PAC=y` (`HAS_SW_PAC`) backed by three cooperating tiers:
+
+| Tier | Component | Role | Boot / CLI Control |
+| --- | --- | --- | --- |
+| **Tier 1 (Offline Static)** | `scripts/rewrite-arm64e-pac.py` + `scripts/test-rewrite-arm64e-pac.py` | Rewrites `arm64e` Mach-O, fileset kext, and `dyld_shared_cache_arm64e` `__text` sites offline (strictly skipping `LC_DATA_IN_CODE` ranges, `LDR`-literal pools, and out-of-range `LDRAA/B`) into native ARMv8.2-A instructions (`RET`, `BR`, `BLR`, `NOP`, `LDR`/`LDUR`) so 99%+ of sites execute at full native speed with zero traps. | `python3 scripts/rewrite-arm64e-pac.py --in <src> --out <dst> [--verify]` |
+| **Tier 2 (Trap-Once Dynamic)** | `package/SwPacPatcherBoard.h`, `package/PipaSwPacPatcher.{h,cpp}`, `package/SwPacPatcherTests.c` | Invoked lock-free from Tier 3 on eligible canonical-mode traps (`RETAA/B`, `BRAA*/BLRAA*`, non-HINT `PAC*/AUT*/XPAC*`, in-range `LDRAA/B`): resolves VA→PA via hardware `AT S1E0R/S1E1R` + `PAR_EL1`, validates Normal Cacheable DRAM bounds, atomically CAS-patches the kernel direct-map alias (`phystokv(pa)`), and synchronizes caches (`dsb ish; dc cvau; dsb ish; ic ivau; dsb ish; isb`). Strictly disabled in `sw-pac=qarma` mode or for `ERETAA/B`, `PACGA`, `FJCVTZS`, and out-of-range `LDRAA/B`. | `sw-pac-rewrite=1` (enabled in arm64e overrides) |
+| **Tier 3 (EL0+EL1 Trap Emulator + XNU 12377 Patches)** | `package/SwPacBoard.h`, `package/PipaSwPac.{h,cpp}`, `package/SwPacTests.c`, `patches/xnu-12377/{series,01..03}` | Suppresses `AP*Key*_EL1` MSR writes & `SCTLR_PAC_KEYS_ENABLED` while deriving boot-random `native_pac_keys` from `CNTPCT_EL0`; routes `vm_shared_region_slide_part_v5()` pointer signing through `pipa_swpac_sign_user_ptr()`; hooks `sleh_synchronous()` (EL0 + non-reentrant per-CPU EL1 guard) to emulate all ARMv8.3+ PAC/AUT/XPAC/PACGA/BRAA/BLRAA/RETAA/ERETAA/LDRAA/B instructions (canonical or 5-round software QARMA-64) plus bit-exact pure-integer IEEE-754 `FJCVTZS`. | `sw-pac=canonical` (default) \| `sw-pac=qarma` \| `sw-pac=off` |
 
 ---
 
@@ -24,28 +43,33 @@ Dual-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`, 
 
 | Path | Purpose |
 | --- | --- |
-| `board.toml` | Format 2 board definition (`ipados-17.7.11-21H461` default + `[os_overrides."macos-27.3-26C5035r"]`) |
+| `board.toml` | Format 2 board definition (`ipados-17.7.11-21H461` default + `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, `macos-27.3-26C5035r`) |
 | `feeds.toml` | Local SM8250 SoC feed (`socs/sm8250`) |
 | `socs/sm8250/` | SM8250 SoC profile (`soc.toml`, `configs/sm8250.config`, `dts/sm8250.dtsi`, `patches/xnu/series`) |
 | `dts/pipa.dts` | Board hardware DTS (`xiaomi,pipa`, DRAM `0x80000000+0x980000000`, includes `sm8250.dtsi`) |
 | `configs/pipa_defconfig` | Kernel defconfig for iPadOS 17.7.11 (`arm64`) |
-| `configs/pipa_macos_defconfig` | Kernel defconfig for macOS 27.3 (`26C5035r`, `xnu-12377.121.6`) |
-| `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity` and `--macos-identity`) |
-| `scripts/check-pipa.py` | Preflight verifier for `uefi-pipa`, `board.toml`, macOS 27 timebase/userdata checks, and `NativeBattery` |
-| `scripts/package.sh` | Standard UniXNU Format 2 packaging entrypoint (`--os 17` or `--os macos-27`) |
-| `scripts/kernel-round.sh` | Automated build + `fastboot boot` + ramoops log capture (`--os 17` or `--os macos-27`) |
+| `configs/pipa_ipados26_defconfig` | Kernel defconfig for iPadOS 26.5.2 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
+| `configs/pipa_ipados27_defconfig` | Kernel defconfig for iPadOS 27.0.1 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
+| `configs/pipa_macos_defconfig` | Kernel defconfig for macOS 27.3 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
+| `patches/xnu-12377/` | XNU 12377 `HAS_SW_PAC` patch series (`series`, `01-sw-pac-config-and-keys.patch`, `02-sw-pac-canonical-pointers.patch`, `03-sw-pac-sleh-synchronous.patch`) |
+| `scripts/rewrite-arm64e-pac.py` | Tier 1 offline static ARM64e PAC rewriter (`scripts/test-rewrite-arm64e-pac.py` test suite) |
+| `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity`, `--ipad27-identity`, `--macos-identity`) |
+| `scripts/check-pipa.py` | Preflight verifier for `uefi-pipa`, `board.toml` (all 4 OS profiles), timebase/userdata checks, `NativeBattery`, 17 integrated drivers, and 3-tier SW-PAC |
+| `scripts/package.sh` | Standard UniXNU Format 2 packaging entrypoint (`--os 17`, `--os 26`, `--os 27`, or `--os macos-27`) |
+| `scripts/kernel-round.sh` | Automated build + `fastboot boot` + ramoops log capture (`--os 17`, `--os 26`, `--os 27`, or `--os macos-27`) |
 | `scripts/uefi-round.sh` | Automated `uefi-pipa` firmware build + menu `fastboot boot` round |
-| `package/` | Board probes, `NativeBattery`, `TouchProbe`, `Buttons`, `GpuProbe`, `BootRamoops`, and host unit tests |
+| `package/` | Board probes, `NativeBattery`, 17 integrated SM8250 peripheral + SW-PAC drivers, `BootRamoops`, and host C11 unit tests |
+| `drivers/PipaAth11kWifi/` | Standalone QCA6390 hw2.0 (`ath11k_pci`) Wi-Fi driver kit (`scripts/build-pipa-ath11k.py`) |
 
 ---
 
-## SM8250 19.2 MHz vs macOS 27 24 MHz Timebase Reconciliation
+## SM8250 19.2 MHz vs 24 MHz Timebase Reconciliation
 
-SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`19200000` Hz)** (`sm8250.dtsi` `timer@17c20000`). macOS 27 userspace (CoreAudio, Swift clocks, QuartzCore) expects Apple Silicon's **24 MHz (`24000000` Hz)** timebase.
+SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`19200000` Hz)** (`sm8250.dtsi` `timer@17c20000`). macOS 27 and iPadOS 26/27 userspace (CoreAudio, Swift clocks, QuartzCore) expect Apple Silicon's **24 MHz (`24000000` Hz)** timebase.
 
 - Both `socs/sm8250/dts/sm8250.dtsi` and `scripts/make-pipa-adt.py` keep the **real hardware `timebase-frequency = 19200000`** so the kernel's hardware counter frequency is truthful.
-- `[os_overrides."macos-27.3-26C5035r".payload].kernel_args` passes `timebase-hz=24000000` and `timebase-user=1`.
-- UniXNU's `profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-droidvm-k27-parity.patch` (`native_virtual_timebase()`) reads the hardware 19.2 MHz frequency from ADT and computes the exact rational scale factor **`5/4` (`24000000 / 19200000`)**, scaling counter reads and decrementer writes cleanly.
+- All three `xnu-12377` overrides (`ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, `macos-27.3-26C5035r`) pass `timebase-hz=24000000` (with `timebase-user=1` on macOS 27).
+- UniXNU's `native_virtual_timebase()` reads the 19.2 MHz hardware frequency from ADT and computes the exact rational scale factor **`5/4` (`24000000 / 19200000`)**.
 
 ---
 
@@ -57,12 +81,13 @@ SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`192000
 | GICv3 | GICD `0x17a00000` (`0x10000`), GICR `0x17a60000` (`0x100000`, stride `0x20000`) | `sm8250.dtsi` |
 | Arch Timer | 19.2 MHz (`19200000` Hz), PSCI `smc` | `sm8250.dtsi` |
 | UFS 3.1 | `ufshc@1d84000` (`0x3000`), SPI 265, SMMU streams `0x0e0`/`0x4e0` | `sm8250.dtsi` |
-| Userdata (`sda34`) | LBA `0x293000..0x1d387fa` @ 4096 B/LBA = **106.59 GiB** (`data_gib = 84` for macOS 27) | Tablet GPT |
+| Userdata (`sda34`) | LBA `0x293000..0x1d387fa` @ 4096 B/LBA = **106.59 GiB** (`data_gib = 84` for macOS 27 / iPadOS 27) | Tablet GPT |
 | DRAM | Base `0x80000000`, span `0x980000000` (16 GB upgrade); `owned_memory_size = 0x170000000` (5.75 GiB) | Android `/memory` |
 | UEFI FD | Base `0x9FC00000`, size `0x300000` (3 MiB); `cont_splash_region@9c000000+0x2300000` inside `Display Reserved` | `uefi-pipa` |
 | Battery | PM8150B (SPMI USID 2): FG SOC `0x240`, FG Info `0x241`, FG MEMIF `0x243`, SMB5 `0x210..0x216`, 8840 mAh | `pipa.dts`, `NativeBatteryBoard.h` |
-| Touch | Novatek NT36532 on QUPv3 wrap0 SE4 (`0x00990000`), TLMM GPIO 8..11 + IRQ GPIO 39 | `TouchBoard.h` |
-| Display / GPU | Dual-DSI 1800×2880 (`mdss_dsi_m82_36_02_0a`), Adreno 650 (`0x06050002`) | `GpuPowerBoard.h` |
+| Touch & Stylus | Novatek NT36532 on QUPv3 wrap0 SE4 (`0x00990000`), TLMM GPIO 8..11 + IRQ GPIO 39; `nuvolta,rx1665` charger | `TouchBoard.h`, `PenChargerBoard.h` |
+| Display / DP / GPU | Dual-DSI 1800×2880 (`mdss_dsi_m82_36_02_0a`, 60/90/120/144 Hz), MDSS DP `0x0ae90000` + QMP v4 Combo PHY `0x088e8000`, Adreno 650 (`0x06050002`) | `DisplayBoard.h`, `DisplayPortBoard.h`, `GpuPowerBoard.h` |
+| Video Codec | SM8250 Venus Iris2 (`0x0aa00000`, HFI v6xx/v4, `venus.mbn` Xtensa ELF32) | `VenusBoard.h` |
 
 ---
 
@@ -72,42 +97,46 @@ SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`192000
 
 | Step | Required Tools | Notes |
 | --- | --- | --- |
-| Preflight & ADT scripts | `python3` (>= 3.11), `git` | Works on Linux or macOS |
+| Preflight, ADT & Tier 1 PAC rewriter | `python3` (>= 3.11), `git` | Works on Linux or macOS |
 | UEFI firmware (`uefi-pipa`) & UniXNU `.efi` package | `clang`, `lld-link`, `llvm-lib`, `llvm-rc` (LLVM/LLD 22 via `CLANG_BIN`), `make`, `python3` | `CLANGPDB` EDK II build |
-| Format 2 DTS -> DTB & FAT payload | `dtc`, `mtools` (`mformat`, `mcopy`) | |
+| Format 2 DTS → DTB & FAT payload | `dtc`, `mtools` (`mformat`, `mcopy`) | |
 | iPadOS 17.7.11 kernel on Linux | `sudo scripts/linux/setup-toolchain.py` (`cmake`, `ninja`, `make`, `unifdef`, `lzfse`, LLVM, migcom, iig) | See `UniXNU/docs/building.md` |
-| macOS 27.3 (`26C5035r`) kernel & Data seed | macOS host with **Xcode 26.6** (`xcrun --sdk macosx`), `hdiutil`/`diskutil` (or GitHub `macos-26` runner) | Also requires `UniversalMac_27.3_26C5035r_Restore.ipsw` |
+| iPadOS 26/27 & macOS 27 (`xnu-12377`) kernel & Data seed | macOS host with **Xcode 26.6** (`xcrun --sdk macosx`), `hdiutil`/`diskutil` | Requires matching Apple IPSW (`23F84`, `24A446`, or `26C5035r`) |
 
-### Preflight & Profile Inspection
+### Preflight, Tier 1 Rewriter & Profile Inspection
 
 ```sh
-# 1. Static firmware + board + macOS 27 + NativeBattery preflight
+# 1. Static firmware + all 4 OS profiles + NativeBattery + 17 drivers + 3-tier SW-PAC preflight
 UNIXNU_UEFI=../unixnu-deps/uefi-pipa python3 scripts/check-pipa.py
 
-# 2. Standalone ADT generation (macOS 27 and iPadOS 17)
+# 2. Tier 1 offline ARM64e PAC rewriter self-test
+python3 scripts/test-rewrite-arm64e-pac.py
+
+# 3. Standalone ADT generation (iPadOS 17, iPadOS 27, macOS 27)
+python3 scripts/make-pipa-adt.py --ipad27-identity --dram-size 0x980000000 \
+  --owned-memory-size 0x170000000 --owned-memory-excluded-ranges 64 --loader-inputs \
+  --packed-data-ramdisk --trust-cache --gpu-addon --root-policies \
+  --unique-chip-id 0123456789abcdef --chip-id 8142 --output build/pipa/boot/ipados27.adt
+
 python3 scripts/make-pipa-adt.py --macos-identity --dram-size 0x980000000 \
   --owned-memory-size 0x170000000 --owned-memory-excluded-ranges 64 --loader-inputs \
   --packed-data-ramdisk --trust-cache --gpu-addon --root-policies \
-  --unique-chip-id 0123456789abcdef --chip-id 6050 \
-  --output build/pipa/boot/macos27.adt
+  --unique-chip-id 0123456789abcdef --chip-id 6050 --output build/pipa/boot/macos27.adt
 
-# 3. Resolve profiles via UniXNU
+# 4. Resolve profiles via UniXNU
 cd ../unixnu-deps/UniXNU
 ./unixnu defconfig pipa_defconfig -D ../../unixnu-pipa-macos27
-./unixnu status --json -D ../../unixnu-pipa-macos27
-
+./unixnu defconfig pipa_ipados26_defconfig -D ../../unixnu-pipa-macos27 --os 26
+./unixnu defconfig pipa_ipados27_defconfig -D ../../unixnu-pipa-macos27 --os 27
 ./unixnu defconfig pipa_macos_defconfig -D ../../unixnu-pipa-macos27 --os macos-27
-./unixnu status --json -D ../../unixnu-pipa-macos27 --os macos-27
 ```
 
 ### Full Build (on a host with LLVM 22 + Xcode 26.6 / Linux toolchain)
 
 ```sh
-# Firmware & UniXNU UEFI package
+# Select --os 17, --os 26, --os 27, or --os macos-27
 ./unixnu build package -D ../../unixnu-pipa-macos27 --os macos-27
 ./unixnu build firmware -D ../../unixnu-pipa-macos27 --uefi ../uefi-pipa --os macos-27
-
-# macOS 27 kernel, Data seed, userdata, payload, and boot.img
 ./unixnu fetch -D ../../unixnu-pipa-macos27 --os macos-27
 ./unixnu ipsw fetch -D ../../unixnu-pipa-macos27 --os macos-27
 ./unixnu build kernel payload -D ../../unixnu-pipa-macos27 --os macos-27
@@ -115,13 +144,15 @@ cd ../unixnu-deps/UniXNU
 ./unixnu bootimg -D ../../unixnu-pipa-macos27 --uefi ../uefi-pipa --dtb ../uefi-pipa/Resources/DTBs/pipa.dtb --os macos-27
 ```
 
-### Integrated Peripheral Drivers (`package/` & `drivers/`)
+---
 
-| Subsystem | Files | Boot Arg | Host / Build Status | Hardware Status |
+## Integrated Drivers & SW-PAC Modules (`package/`, `drivers/`, `scripts/`)
+
+| Subsystem | Files | Boot Arg | Host / Build Verification | Hardware Status |
 | --- | --- | --- | --- | --- |
+| Battery (PM8150B FG/SMB5) | `NativeBattery.cpp`, `NativeBatteryBoard.h`, `NativeBatteryTests.c`, `NativeBatteryReview.md` | `pipa-battery=<0..2>` | `NativeBatteryTests.c` PASS | Untested on hardware |
 | USB Host (DWC3/xHCI) | `PipaUsbHost.{h,cpp}`, `UsbHostBoard.h`, `UsbHostTests.c` | `pipa-usb=<0..5>` | `UsbHostTests.c` PASS | Untested on hardware |
 | Thermal & EPSS CPUFreq | `PipaThermal.{h,cpp}`, `ThermalBoard.h`, `ThermalTests.c` | `pipa-thermal=<0..2>` | `ThermalTests.c` PASS | Untested on hardware |
-| Battery (PM8150B FG/SMB5) | `NativeBattery.cpp`, `NativeBatteryBoard.h`, `NativeBatteryTests.c`, `NativeBatteryReview.md` | `pipa-battery=<0..2>` | `NativeBatteryTests.c` PASS | Untested on hardware |
 | Wi-Fi (QCA6390 + PCIe0) | `PipaWifiPcie.{h,cpp}`, `WifiPcieBoard.h`, `WifiPcieTests.c`, `drivers/PipaAth11kWifi/` | `pipa-wifi=<1..5>` | `WifiPcieTests.c`, `PipaAth11kTests.c`, `build-pipa-ath11k.py --check`, `extract-wifi-firmware.py --verify` PASS | Untested on hardware |
 | Display Backlight (KTZ8866) | `PipaBacklight.{h,cpp}`, `BacklightBoard.h`, `BacklightTests.c` | `pipa-backlight=<0..4>` | `BacklightTests.c` PASS | Untested on hardware |
 | Bluetooth (QCA6390 H4) | `PipaBluetooth.{h,cpp}`, `BluetoothBoard.h`, `BluetoothTests.c` | `pipa-bt=<0..4>` | `BluetoothTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
@@ -132,14 +163,21 @@ cd ../unixnu-deps/UniXNU
 | 33W Fast Charging (BQ2597x/SC8551) | `PipaFastCharge.{h,cpp}`, `FastChargeBoard.h`, `FastChargeTests.c` | `pipa-fastcharge=<0..4>` | `FastChargeTests.c` PASS | Untested on hardware |
 | Official Magnetic Keyboard (`nanosic,803`) | `PipaKeyboard.{h,cpp}`, `KeyboardBoard.h`, `KeyboardTests.c` | `pipa-kbd=<0..4>` | `KeyboardTests.c` PASS | Untested on hardware |
 | Smart Pen Charger (`rx1665`) & WGP Stylus | `PipaPenCharger.{h,cpp}`, `PenChargerBoard.h`, `PenChargerTests.c` | `pipa-pen=<0..4>` | `PenChargerTests.c` PASS | Untested on hardware |
+| Hardware Video Codec (Venus Iris2 / HFI) | `PipaVenus.{h,cpp}`, `VenusBoard.h`, `VenusTests.c`, `scripts/extract-venus-firmware.py` | `pipa-venus=<0..4>` | `VenusTests.c`, `extract-venus-firmware.py --check` PASS | Untested on hardware |
+| Native MDSS/DPU + Dual-DSI Display (60–144 Hz) | `PipaDisplay.{h,cpp}`, `DisplayBoard.h`, `DisplayTests.c` | `pipa-display=<0..4>`, `pipa-display-hz=<60\|90\|120\|144>` | `DisplayTests.c` PASS | Untested on hardware |
+| USB-C DisplayPort Alt Mode (DP 1.4) | `PipaDisplayPort.{h,cpp}`, `DisplayPortBoard.h`, `DisplayPortTests.c` | `pipa-dp=<0..4>`, `pipa-dp-orient=<1\|2>` | `DisplayPortTests.c` PASS | Untested on hardware |
+| SW-PAC Tier 1 Offline Static Rewriter | `scripts/rewrite-arm64e-pac.py`, `scripts/test-rewrite-arm64e-pac.py` | Offline CLI | 11/11 Python `unittest` PASS | Untested on hardware |
+| SW-PAC Tier 2 Dynamic In-Place Patcher | `PipaSwPacPatcher.{h,cpp}`, `SwPacPatcherBoard.h`, `SwPacPatcherTests.c` | `sw-pac-rewrite=<0\|1>` | `SwPacPatcherTests.c` PASS | Untested on hardware |
+| SW-PAC Tier 3 EL0+EL1 Trap Emulator & XNU 12377 Patches | `PipaSwPac.{h,cpp}`, `SwPacBoard.h`, `SwPacTests.c`, `patches/xnu-12377/` | `sw-pac=<canonical\|qarma\|off>` | `SwPacTests.c` PASS, `git apply --stat` PASS | Untested on hardware |
 
 ### Proprietary Firmware Handling
 
-**No proprietary firmware blobs, IPSWs, DMGs, or secrets are ever committed to this repository.** All firmware binaries (`a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.elf`, `novatek_nt36532_m82_fw_tm.bin`, QCA6390 Wi-Fi/BT firmware, AW88261 ACF, ADSP ELF) are extracted locally into `.cache/firmware/` (gitignored):
+**No proprietary firmware blobs, IPSWs, DMGs, or secrets are ever committed to this repository.** All vendor firmware binaries (`a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.elf`, `novatek_nt36532_m82_fw_tm.bin`, QCA6390 Wi-Fi/BT firmware, AW88261 ACF, ADSP ELF, `venus.mbn`) are extracted locally into `.cache/firmware/` (gitignored):
 
 ```sh
 python3 scripts/extract-wifi-firmware.py --verify
 python3 scripts/extract-bt-audio-firmware.py --check
+python3 scripts/extract-venus-firmware.py --check
 ```
 
 ---

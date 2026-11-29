@@ -277,6 +277,7 @@ patch_series = [
   "soc:patches/xnu/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
+  "device:patches/xnu-12377/series",
 ]
 # NOTE: build-gop-legacy-display.py embeds both ShengHidInput and AppleKeyStoreState (mapped in
 # [kernel.embedded_components]) and currently carries iPadOS 17.7.11 (arm64-apple-ios17.0 /
@@ -448,6 +449,7 @@ patch_series = [
   "soc:patches/xnu/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
+  "device:patches/xnu-12377/series",
 ]
 archives = [
   "build-corecrypto-14.py",
@@ -580,6 +582,7 @@ patch_series = [
   "soc:patches/xnu/series",
   "os:patches/xnu/series",
   "device:patches/xnu/series",
+  "device:patches/xnu-12377/series",
 ]
 archives = [
   "build-corecrypto-14.py",

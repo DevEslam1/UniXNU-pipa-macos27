@@ -562,6 +562,7 @@ extern void pipa_venus_probe(void);
 extern void pipa_display_probe(void);
 extern void pipa_dp_probe(void);
 extern void pipa_swpac_patcher_init(void);
+extern void pipa_swpac_probe(void);
 extern void native_wifi_probe(void);
 extern void pipa_backlight_probe(void);
 extern void pipa_bt_probe(void);
@@ -599,6 +600,7 @@ void native_legacy_display_late_probe(void) {
     pipa_display_probe();
     pipa_dp_probe();
     pipa_swpac_patcher_init();
+    pipa_swpac_probe();
     native_wifi_probe();
     pipa_backlight_probe();
     pipa_bt_probe();

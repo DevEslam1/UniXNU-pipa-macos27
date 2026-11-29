@@ -205,6 +205,7 @@ def check_native_battery(device_root, errors, notes):
         ('PipaDisplay', 'DisplayBoard.h', 'DisplayTests.c', 'pipa_display_probe();'),
         ('PipaDisplayPort', 'DisplayPortBoard.h', 'DisplayPortTests.c', 'pipa_dp_probe();'),
         ('PipaSwPacPatcher', 'SwPacPatcherBoard.h', 'SwPacPatcherTests.c', 'pipa_swpac_patcher_init();'),
+        ('PipaSwPac', 'SwPacBoard.h', 'SwPacTests.c', 'pipa_swpac_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
@@ -216,13 +217,26 @@ def check_native_battery(device_root, errors, notes):
             errors.append(f'build-gop-legacy-display.py missing {drv}.cpp')
     if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
+    ramoops_text = ramoops_c.read_text()
+    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows'):
+        if sym not in ramoops_text:
+            errors.append(f'BootRamoops.c missing {sym} telemetry row')
     for script_name in ('rewrite-arm64e-pac.py', 'test-rewrite-arm64e-pac.py', 'extract-venus-firmware.py'):
         if not (device_root / 'scripts' / script_name).is_file():
             errors.append(f'missing scripts/{script_name}')
+    swpac_patches = [
+        'patches/xnu-12377/series',
+        'patches/xnu-12377/01-sw-pac-config-and-keys.patch',
+        'patches/xnu-12377/02-sw-pac-canonical-pointers.patch',
+        'patches/xnu-12377/03-sw-pac-sleh-synchronous.patch',
+    ]
+    for patch_rel in swpac_patches:
+        if not (device_root / patch_rel).is_file():
+            errors.append(f'missing SW-PAC XNU patch file: {patch_rel}')
 
     notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, TransportType/Type keys, and probe/log/build hooks verified')
     notes.append(f'Drivers ({len(integrated)}/{len(integrated)}): ' + ', '.join(d[0] for d in integrated) + ' wired cleanly')
-    notes.append('SW-PAC Tier 1 offline rewriter: scripts/rewrite-arm64e-pac.py + scripts/test-rewrite-arm64e-pac.py present')
+    notes.append('SW-PAC 3-tier stack: Tier 1 (rewrite-arm64e-pac.py) + Tier 2 (PipaSwPacPatcher) + Tier 3 (PipaSwPac + patches/xnu-12377/series) present & wired')
 
 
 def check_board_and_macos27(device_root, errors, notes):
@@ -260,6 +274,8 @@ def check_board_and_macos27(device_root, errors, notes):
                 errors.append(f'{os_key}: kernel_args missing timebase-hz=24000000')
             if 'sw-pac=canonical' not in ov_args and 'sw-pac=qarma' not in ov_args:
                 errors.append(f'{os_key}: kernel_args missing sw-pac=<canonical|qarma>')
+            if 'device:patches/xnu-12377/series' not in ov.get('kernel', {}).get('patch_series', []):
+                errors.append(f'{os_key}: kernel.patch_series missing device:patches/xnu-12377/series')
 
     # Check macOS 27.3 override.
     mac = board.get('os_overrides', {}).get('macos-27.3-26C5035r')
@@ -272,6 +288,8 @@ def check_board_and_macos27(device_root, errors, notes):
             errors.append('macos-27.3-26C5035r: kernel_args missing timebase-hz=24000000 (required for 19.2 MHz -> 24 MHz scaling)')
         if 'sw-pac=canonical' not in mac_args and 'sw-pac=qarma' not in mac_args:
             errors.append('macos-27.3-26C5035r: kernel_args missing sw-pac=<canonical|qarma>')
+        if 'device:patches/xnu-12377/series' not in mac.get('kernel', {}).get('patch_series', []):
+            errors.append('macos-27.3-26C5035r: kernel.patch_series missing device:patches/xnu-12377/series')
         if 'apfs-boot-shim=1' not in mac_args:
             errors.append('macos-27.3-26C5035r: kernel_args missing apfs-boot-shim=1')
         if 'pipa-battery=1' not in mac_args and 'pipa-battery=2' not in mac_args:

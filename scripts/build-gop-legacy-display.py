@@ -340,9 +340,12 @@ run([str(pen_source) if str(arg)==str(source) else str(pen_obj) if str(arg)==str
 venus_source=ROOT/'kits/pipa/PipaVenus.cpp';venus_obj=touch_dir/'PipaVenus.o'
 run([str(venus_source) if str(arg)==str(source) else str(venus_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
-# SW-PAC Tier 2 Trap-Once Dynamic In-Place Code Patcher (sw-pac-rewrite=1).
+# SW-PAC Tier 2 Trap-Once Dynamic In-Place Code Patcher (sw-pac-rewrite=1) and Tier 3 EL0+EL1 Trap Emulator (sw-pac=canonical|qarma|off).
 swpac_patcher_source=ROOT/'kits/pipa/PipaSwPacPatcher.cpp';swpac_patcher_obj=touch_dir/'PipaSwPacPatcher.o'
 run([str(swpac_patcher_source) if str(arg)==str(source) else str(swpac_patcher_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+swpac_source=ROOT/'kits/pipa/PipaSwPac.cpp';swpac_obj=touch_dir/'PipaSwPac.o'
+run([str(swpac_source) if str(arg)==str(source) else str(swpac_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
@@ -448,7 +451,7 @@ def c_compile(c_source,c_obj):
         elif not value.startswith('-W'):out.append(value)
         j+=1
     run(out+['-Wall','-Wextra','-Werror']+touch_includes,cwd=c_record['directory'])
-touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj]
+touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj,swpac_obj]
 # Buttons.c (pipa-buttons=1, the power and volume keys over SPMI for the HID input) and Gestures.c (pipa-gesture=<seconds>, the
 # scripted touches into the finger set the HID input reports) go the same way.
 for c_source in (ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/PipaNovatekTouch/NvtProtocol.c',firmware_c,ROOT/'kits/pipa/Buttons.c',
@@ -498,6 +501,7 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          disp_source,ROOT/'kits/pipa/PipaDisplay.h',ROOT/'kits/pipa/DisplayBoard.h',
          dp_source,ROOT/'kits/pipa/PipaDisplayPort.h',ROOT/'kits/pipa/DisplayPortBoard.h',
          swpac_patcher_source,ROOT/'kits/pipa/PipaSwPacPatcher.h',ROOT/'kits/pipa/SwPacPatcherBoard.h',
+         swpac_source,ROOT/'kits/pipa/PipaSwPac.h',ROOT/'kits/pipa/SwPacBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
