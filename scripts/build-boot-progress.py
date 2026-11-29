@@ -8,13 +8,19 @@ compile record of the previous XNU pass."""
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+try:
+    from kernel_target import ARCH as TARGET_ARCH, IOS_VERSION as TARGET_IOS
+except Exception:
+    TARGET_ARCH, TARGET_IOS = 'arm64', '17.0'
 source = ROOT / 'kits/pipa/BootRamoops.c'
 out = ROOT / 'build/boot-progress'
 out.mkdir(parents=True, exist_ok=True)
 obj, archive = out / 'BootRamoops.o', out / 'libBootProgress.a'
-subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64', '-mkernel', '-miphoneos-version-min=17.0',
+subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', TARGET_ARCH, '-mkernel', f'-miphoneos-version-min={TARGET_IOS}',
                 '-mgeneral-regs-only', '-Os', '-Wall', '-Wextra', '-Werror', '-c', source, '-o', obj], check=True)
 
 def compile_like(object_record, source, target, extra):

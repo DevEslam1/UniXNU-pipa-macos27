@@ -39,6 +39,97 @@ reference_candidate=next((reference_tree/d/'native-owner-mobile-graphics-candida
                          reference_tree/'build/xnu-prelink/native-owner-mobile-graphics-candidate.macho')
 reference_observation=reference_tree/'build/darwinboot-owner-hvf-mobile-graphics-legacy-class/gdb-stop.json'
 board_kernel=ROOT.parent/'kernel/kernel.macho'
+_gmu_fw=Path(os.environ.get('PIPA_GMU_FIRMWARE') or ROOT/'.cache/firmware/gpu/a650_gmu.bin')
+_sqe_fw=Path(os.environ.get('PIPA_SQE_FIRMWARE') or ROOT/'.cache/firmware/linux-firmware/a650_sqe.fw')
+_zap_fw=Path(os.environ.get('PIPA_ZAP_FIRMWARE') or ROOT/'.cache/firmware/gpu/a650_zap.elf')
+_touch_fw=Path(os.environ.get('PIPA_TOUCH_FIRMWARE') or ROOT/'.cache/firmware/touch/novatek_nt36532_m82_fw_tm.bin')
+_have_full_inputs=(reference_candidate.exists() and reference_observation.exists() and board_kernel.exists()
+                   and _gmu_fw.is_file() and _sqe_fw.is_file() and _zap_fw.is_file() and _touch_fw.is_file())
+if not _have_full_inputs:
+    # First-pass / CI build (analogous to build-platform-power.py when no reference kernel or
+    # proprietary GPU/touch firmware blobs are staged yet): compile all owned SM8250 peripheral
+    # drivers and 3-tier SW-PAC modules against real XNU Kernel.framework headers with -Werror
+    # and archive build/native-legacy-display/libNativeLegacyDisplay.late.a so the kernel links.
+    def _macho_any(data):
+        if len(data)>=12 and struct.unpack_from('<I',data,8)[0]&0xff==2:
+            data=data[:8]+bytes(4)+data[12:]
+        return macho(data)
+    def _text_bytes(path):
+        d=path.read_bytes();info=_macho_any(d)
+        sec=next(s for g in info['segments'] for s in g['sections'] if s['name']=='__text')
+        return d[sec['fileoff']:sec['fileoff']+sec['size']]
+    llvm=Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin'
+    r=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    cmd=[];args=r['arguments'];i=0;placeholder='__PIPA_SRC__'
+    while i<len(args):
+        value=args[i]
+        if value==r['file']:cmd.append(placeholder)
+        elif value=='-o':cmd+=['-o','__PIPA_OBJ__'];i+=1
+        elif value=='-Xclang' and i+1<len(args) and args[i+1].startswith('-W'):i+=1
+        elif not value.startswith('-W'):cmd.append(value)
+        i+=1
+    cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
+          '-Wno-c99-designator','-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion',
+          '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'kits/pipa'),
+          '-I',str(ROOT/'drivers/PipaAth11kWifi/include')]
+    def _cxx(src,obj):
+        c=[str(src) if x==placeholder else str(obj) if x=='__PIPA_OBJ__' else x for x in cmd]
+        run(c,cwd=r['directory'])
+    fp_dir=OUT/'first-pass';fp_dir.mkdir(exist_ok=True)
+    objs=[]
+    for name in ('PipaWifiPcie','PipaBacklight','PipaBluetooth','PipaAudio','PipaWcd9380',
+                 'PipaSensorsSleep','PipaKeyboard','PipaPenCharger','PipaVenus',
+                 'PipaSwPacPatcher','PipaSwPac','PipaCamera'):
+        o=fp_dir/f'{name}.o';_cxx(ROOT/'kits/pipa'/f'{name}.cpp',o);objs.append(o)
+    for name in ('NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
+                 'PipaDisplay','PipaDisplayPort'):
+        o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
+        _cxx(ROOT/'kits/pipa'/f'{name}.cpp',o)
+        run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
+             f'--globalize-symbol=__GLOBAL__sub_I_{name}.cpp',o,lo])
+        require(_text_bytes(o)==_text_bytes(lo),f'{name}: text changed during late init staging')
+        objs.append(lo)
+    stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
+    stub_cpp.write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        'extern "C" {\n'
+        'void native_battery_probe(void);\n'
+        'void pipa_thermal_probe(void);\n'
+        'void pipa_usb_host_probe(void);\n'
+        'void pipa_usbc_probe(void);\n'
+        'void pipa_fastcharge_probe(void);\n'
+        'void pipa_keyboard_probe(void);\n'
+        'void pipa_pen_charger_probe(void);\n'
+        'void pipa_venus_probe(void);\n'
+        'void pipa_display_probe(void);\n'
+        'void pipa_dp_probe(void);\n'
+        'void pipa_swpac_patcher_init(void);\n'
+        'void pipa_swpac_probe(void);\n'
+        'void pipa_camera_probe(void);\n'
+        'void native_wifi_probe(void);\n'
+        'void pipa_backlight_probe(void);\n'
+        'void pipa_bt_probe(void);\n'
+        'void pipa_audio_probe(void);\n'
+        'void pipa_wcd9380_probe(void);\n'
+        'void pipa_sensors_probe(void);\n'
+        'void pipa_sleep_probe(void);\n'
+        'void native_legacy_display_probe(void) {}\n'
+        'void native_legacy_display_late_probe(void) {\n'
+        '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
+        '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
+        '    pipa_usbc_probe(); pipa_fastcharge_probe(); pipa_keyboard_probe();\n'
+        '    pipa_pen_charger_probe(); pipa_venus_probe(); pipa_display_probe();\n'
+        '    pipa_dp_probe(); pipa_camera_probe(); native_wifi_probe();\n'
+        '    pipa_backlight_probe(); pipa_bt_probe(); pipa_audio_probe();\n'
+        '    pipa_wcd9380_probe(); pipa_sensors_probe(); pipa_sleep_probe();\n'
+        '}\n'
+        '}\n'
+    )
+    stub_o=fp_dir/'FirstPassLegacyDisplayStub.o';_cxx(stub_cpp,stub_o);objs.append(stub_o)
+    archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
+    run(['xcrun','ar','rcs',archive,*objs])
+    print(f'First-pass display/board archive built ({len(objs)} objects, all 18 pipa drivers + SW-PAC compiled -Werror -> {archive})')
+    raise SystemExit(0)
 require(reference_candidate.exists() and reference_observation.exists() and board_kernel.exists(),
         f'Missing the display reference ({reference_tree}) or this board\'s kernel ({board_kernel})')
 def segment_reader(path):

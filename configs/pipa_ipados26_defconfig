@@ -36,6 +36,7 @@ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 # SystemOS cryptex APFS volume UUID from UniXNU profiles/os/ipados-26.5.2-23F84/profile.toml.
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="7A23BAC7-E86D-4DF4-B181-E6D80F212AE5"
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-key/libVerifiedRootKey.a"
 
 # Ramoops boot progress, watchdog/process probes, and link stubs.
 CONFIG_XNU_BOOT_PROGRESS=y

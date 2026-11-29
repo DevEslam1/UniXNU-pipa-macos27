@@ -37,8 +37,27 @@ if not reference.is_file():
     stub = OUT / 'FirstPassStub.c'
     stub.write_text('// No reference kernel yet: the bridge needs one, so the first kernel links without it.\n'
                     'void sheng_pmgr_run(void);\nvoid sheng_pmgr_run(void)\n{\n}\n')
-    run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64', '-mkernel', '-miphoneos-version-min=17.0', '-Os',
-         '-c', stub, '-o', OUT / 'FirstPassStub.o'])
+    c_recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
+    if c_recipe.is_file():
+        rec = json.loads(c_recipe.read_text().strip().rstrip(','))
+        cmd, a, j = [], rec['arguments'], 0
+        while j < len(a):
+            v = a[j]
+            if v == rec['file']:
+                cmd.append(str(stub))
+            elif v in ('-o', '-MF', '-MT', '-MJ'):
+                if v == '-o':
+                    cmd.extend(['-o', str(OUT / 'FirstPassStub.o')])
+                j += 1
+            elif v == '-Xclang' and j + 1 < len(a) and a[j + 1].startswith('-W'):
+                j += 1
+            elif not v.startswith('-W') and v not in ('-MD', '-MP'):
+                cmd.append(v)
+            j += 1
+        run(cmd, cwd=rec['directory'])
+    else:
+        run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64', '-mkernel', '-miphoneos-version-min=17.0', '-Os',
+             '-c', stub, '-o', OUT / 'FirstPassStub.o'])
     (OUT / 'libShengPlatformPower.a').unlink(missing_ok=True)
     run(['xcrun', 'ar', 'rcs', OUT / 'libShengPlatformPower.a', OUT / 'FirstPassStub.o'])
     print('PMGR bridge: no reference kernel yet; linked a no-op sheng_pmgr_run. Build the kernel again to link the bridge.')

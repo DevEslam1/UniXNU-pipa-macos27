@@ -1,19 +1,19 @@
-Hook sleh_synchronous() for EL0 and non-reentrant EL1 Software PAC & FJCVTZS traps.
+Hook sleh_synchronous() for EL0 and non-reentrant EL1 Software PAC & ARMv8.3+/v8.4+ traps.
 
 When XNU_SW_PAC=1 (HAS_SW_PAC), any uncategorized synchronous exception
-(ESR_EC_UNCATEGORIZED, or ESR_EC_PAC_FAIL) from EL0 or EL1 is first offered to
+(ESR_EC_UNCATEGORIZED, or ESR_EC_PAC_FAIL) from EL0 or EL1 is offered to
 Tier 3 (`pipa_swpac_handle_sleh()` in `package/PipaSwPac.cpp`):
   - EL0 path: dispatches directly to `pipa_swpac_handle_sleh(saved_state64(state), esr, 0)`.
     If emulated (returns 1), returns straight to EL0 without delivering EXC_BAD_INSTRUCTION.
-  - EL1 path: protected by a per-CPU non-reentrant guard (`swpac_el1_active[cpu]`)
+  - EL1 path: protected by a per-CPU non-reentrant guard (`swpac_el1_guard[cpu]`)
     so any nested fault inside the emulator itself falls straight through to XNU's
     normal kernel panic path instead of recursing.
 
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2832,6 +2832,41 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
- 	os_atomic_inc(&native_timebase_traps[cpu_number()].count, relaxed);
+@@ -766,6 +766,41 @@ is_memory_error(uint64_t fault_code)
+ 	       is_table_walk_error(fault_code);
  }
  
 +#if defined(HAS_SW_PAC) && HAS_SW_PAC
@@ -21,7 +21,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +    __attribute__((weak_import));
 +
 +static struct {
-+	uint8_t active;
++	uint32_t active;
 +} __attribute__((aligned(128))) swpac_el1_guard[MAX_CPUS];
 +
 +static bool
@@ -30,7 +30,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +	if (&pipa_swpac_handle_sleh == NULL) {
 +		return false;
 +	}
-+	uint32_t ec = ESR_EC(esr);
++	esr_exception_class_t ec = ESR_EC(esr);
 +	if (ec != ESR_EC_UNCATEGORIZED && ec != ESR_EC_PAC_FAIL) {
 +		return false;
 +	}
@@ -41,30 +41,31 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 +	if (cpu >= MAX_CPUS) {
 +		return false;
 +	}
-+	if (os_atomic_xchg(&swpac_el1_guard[cpu].active, 1, acquire) != 0) {
++	if (os_atomic_xchg(&swpac_el1_guard[cpu].active, 1U, acquire) != 0U) {
 +		/* Non-reentrant EL1 guard: nested fault falls through to kernel panic. */
 +		return false;
 +	}
 +	int handled = pipa_swpac_handle_sleh(saved_state64(state), esr, 1);
-+	os_atomic_store(&swpac_el1_guard[cpu].active, 0, release);
++	os_atomic_store(&swpac_el1_guard[cpu].active, 0U, release);
 +	return handled != 0;
 +}
 +#endif /* HAS_SW_PAC */
 +
  void
- sleh_synchronous(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused bool did_initiate_panic_lockdown)
  {
-@@ -2840,5 +2875,13 @@ sleh_synchronous(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+@@ -804,6 +839,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  
 +#if defined(HAS_SW_PAC) && HAS_SW_PAC
-+	if (__improbable(ESR_EC(esr) == ESR_EC_UNCATEGORIZED || ESR_EC(esr) == ESR_EC_PAC_FAIL)) {
-+		if (swpac_try_handle_synchronous(state, esr, !is_user)) {
-+			return;
-+		}
++	if (__improbable((class == ESR_EC_UNCATEGORIZED || class == ESR_EC_PAC_FAIL) &&
++	    is_saved_state64(state) &&
++	    swpac_try_handle_synchronous(state, esr, !is_user))) {
++		return;
 +	}
 +#endif /* HAS_SW_PAC */
 +
- 	/*
- 	 * Remaining synchronous exception classes proceed through standard XNU
- 	 * EL0/EL1 dispatch (syscalls, aborts, breakpoints, panics).
+ #if CONFIG_SPTM
+ 	// Lockdown should only be initiated for kernel exceptions
+ 	assert(!(is_user && did_initiate_panic_lockdown));
