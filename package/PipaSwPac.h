@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Public interface for Tier 3 XNU EL0+EL1 Software PAC & ARMv8.3+ Trap Emulator (`PipaSwPac`).
+// Public interface for Tier 3 XNU EL0+EL1 Software PAC & ARMv8.3+/v8.4+ Trap Emulator (`PipaSwPac`).
 #ifndef PIPA_SWPAC_H
 #define PIPA_SWPAC_H
 
@@ -17,6 +17,10 @@ extern volatile uint64_t pipa_swpac_el1_traps;
 extern volatile uint64_t pipa_swpac_patched;
 extern volatile uint64_t pipa_swpac_ldraa;
 extern volatile uint64_t pipa_swpac_fjcvtzs;
+extern volatile uint64_t pipa_swpac_ldapr;
+extern volatile uint64_t pipa_swpac_fcma;
+extern volatile uint64_t pipa_swpac_flagm;
+extern volatile uint64_t pipa_swpac_pstate;
 extern volatile uint64_t pipa_swpac_mem_faults;
 extern volatile uint32_t pipa_swpac_mode;
 
@@ -25,7 +29,7 @@ extern volatile uint32_t pipa_swpac_mode;
 void pipa_swpac_probe(void);
 
 // Synchronous UNDEF trap hook invoked from XNU `osfmk/arm64/sleh.c` (`sleh_synchronous`):
-//   arm_saved_state: `arm_saved_state_t *` (opaque here for pure-C header portability)
+//   arm_saved_state: `arm_saved_state64_t *` (opaque here for pure-C header portability)
 //   esr:             raw `ESR_EL1`
 //   is_el1:          0 for EL0 user trap, 1 for EL1 kernel trap (non-reentrant fast path)
 // Returns 1 if the instruction was emulated (state updated), 0 to fall through to XNU's handler.

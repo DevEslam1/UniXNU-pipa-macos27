@@ -1,0 +1,286 @@
+name: UniXNU pipa CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      uefi_target:
+        description: "EDK II build target for uefi-pipa (DEBUG or RELEASE)"
+        required: false
+        default: "DEBUG"
+        type: choice
+        options:
+          - DEBUG
+          - RELEASE
+      init_binaries_submodule:
+        description: "Attempt to initialize uefi-pipa Binaries submodule and build SILICIUM_UEFI.fd"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-verify:
+    name: Host C11, Python, ADT & Format 2 Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+
+      - name: Install host build & DTS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc \
+            device-tree-compiler \
+            python3 \
+            git
+
+      - name: Compile and run all standalone C11 host unit tests (-Werror)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pipa-c11-tests
+          count=0
+          for src in package/*Tests.c drivers/PipaAth11kWifi/tools/PipaAth11kTests.c; do
+            base="$(basename "$src" .c)"
+            if [ "$base" = "A650GmuTests" ]; then
+              continue
+            fi
+            echo "=== C11 test: $src ==="
+            gcc -std=c11 -O2 -Wall -Wextra -Werror \
+              -Ipackage -Idrivers/PipaAth11kWifi/include \
+              "$src" -o "/tmp/pipa-c11-tests/$base"
+            "/tmp/pipa-c11-tests/$base"
+            count=$((count + 1))
+          done
+          echo "All $count standalone C11 host unit tests passed."
+          test "$count" -ge 24
+
+      - name: Run Python unit tests (Tier 1 rewriter, rootfs pipeline, multi-boot planner)
+        run: |
+          set -euo pipefail
+          python3 scripts/test-rewrite-arm64e-pac.py
+          python3 scripts/test-prepare-arm64e-rootfs.py
+          python3 scripts/test-multiboot.py
+
+      - name: Verify standalone ADT generation (iPadOS 17, iPadOS 27, macOS 27)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pipa-adt
+          python3 scripts/make-pipa-adt.py --ipad-identity \
+            --dram-size 0x980000000 --owned-memory-size 0x170000000 \
+            --packed-data-ramdisk --unique-chip-id 0123456789abcdef --chip-id 207 \
+            --output /tmp/pipa-adt/ipados17.adt
+          python3 scripts/make-pipa-adt.py --ipad27-identity \
+            --dram-size 0x980000000 --owned-memory-size 0x170000000 \
+            --owned-memory-excluded-ranges 64 --loader-inputs --packed-data-ramdisk \
+            --trust-cache --gpu-addon --root-policies \
+            --unique-chip-id 0123456789abcdef --chip-id 8142 \
+            --output /tmp/pipa-adt/ipados27.adt
+          python3 scripts/make-pipa-adt.py --macos-identity \
+            --dram-size 0x980000000 --owned-memory-size 0x170000000 \
+            --owned-memory-excluded-ranges 64 --loader-inputs --packed-data-ramdisk \
+            --trust-cache --gpu-addon --root-policies \
+            --unique-chip-id 0123456789abcdef --chip-id 6050 \
+            --output /tmp/pipa-adt/macos27.adt
+          ls -lh /tmp/pipa-adt/*.adt
+
+      - name: Validate XNU 12377 SW-PAC patches and board DTS compilation
+        run: |
+          set -euo pipefail
+          for p in patches/xnu-12377/*.patch; do
+            echo "--- $p ---"
+            git apply --stat "$p"
+          done
+          dtc -I dts -O dtb -i socs/sm8250/dts -o /tmp/pipa.dtb dts/pipa.dts
+          test -s /tmp/pipa.dtb
+
+      - name: Clone upstream UniXNU (shallow) and Ath12kWifi for Format 2 & kit verification
+        run: |
+          set -euo pipefail
+          mkdir -p ../unixnu-deps
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git -C ../unixnu-deps/UniXNU submodule update --init --depth 1 kits/XnuPrelink kits/AdrenoFirmware
+          git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git ../unixnu-deps/Ath12kWifi
+
+      - name: Run A650GmuTests, PipaAth11k ABI check, and check-pipa.py (--board-only)
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -Ipackage -I../unixnu-deps/UniXNU/kits/AdrenoFirmware \
+            package/A650GmuTests.c package/A650Gmu.c \
+            ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoFirmware.c \
+            ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoHfi.c \
+            ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoHfiStartup.c \
+            ../unixnu-deps/UniXNU/kits/AdrenoFirmware/AdrenoHfiVotes.c \
+            -o /tmp/pipa-c11-tests/A650GmuTests
+          /tmp/pipa-c11-tests/A650GmuTests
+          python3 scripts/build-pipa-ath11k.py --check
+          python3 scripts/check-pipa.py --board-only
+
+      - name: Verify UniXNU Format 2 resolution, archive_plan, patches.plan & kernel_args <= 1000B (all 4 OS profiles)
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          device_root = Path.cwd()
+          unixnu_root = (device_root / '../unixnu-deps/UniXNU').resolve()
+          out_root = Path('/tmp/unixnu-verify-4os')
+          sys.path.insert(0, str(unixnu_root / 'scripts'))
+
+          from unixnu import cli, feeds, components, kernel, patches, payload
+
+          expected_swpac = {
+              '01-sw-pac-config-and-keys.patch',
+              '02-sw-pac-canonical-pointers.patch',
+              '03-sw-pac-sleh-synchronous.patch',
+          }
+
+          for os_arg in (None, '26', '27', 'macos-27'):
+              argv = ['status', '-D', str(device_root), '--out', str(out_root)]
+              if os_arg:
+                  argv += ['--os', os_arg]
+              ns = cli.parser().parse_args(argv)
+              ctx = cli.Context(ns)
+              mods = feeds.resolve(ctx)
+              comps = components.resolve(ctx, mods)
+              plan = kernel.archive_plan(ctx)
+              plist = patches.plan(ctx, mods)
+              args = ctx.board.get('payload', {}).get('kernel_args', [])
+              payload.check_args(args)
+              joined = ' '.join(args)
+              assert len(joined) <= 1000, f'{os_arg}: kernel_args {len(joined)} > 1000'
+              patch_names = {p.name for p in plist}
+              if os_arg is not None:
+                  missing = expected_swpac - patch_names
+                  assert not missing, f'{os_arg}: missing SW-PAC patches {missing}'
+              print(
+                  f"PASS os={str(os_arg):9s} profile={ctx.board['board']['os_profile']:24s} "
+                  f"defconfig={ctx.config_name:24s} comps={len(comps):2d} "
+                  f"archives={len(plan):2d} patches={len(plist):3d} "
+                  f"kernel_args={len(joined)}/1000B"
+              )
+          PY
+
+      - name: Check repository hygiene (zero tracked proprietary blobs or build outputs)
+        run: |
+          set -euo pipefail
+          bad="$(git ls-files | grep -iE '\.(bin|fw|elf|mbn|ipsw|dmg|img|tgz|tar|gz|xz|zip|key|pem|p12)$|^\.cache/|^build/|^out/' || true)"
+          if [ -n "$bad" ]; then
+            echo "ERROR: tracked proprietary blobs or build outputs found:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "Hygiene OK: zero tracked proprietary blobs or build outputs."
+
+  uefi-build:
+    name: UEFI Preflight & Conditional uefi-pipa Build
+    runs-on: ubuntu-latest
+    needs: host-verify
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/Clang/LLD, EDK II, DTS & FAT tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            cmake \
+            ninja-build \
+            device-tree-compiler \
+            mtools \
+            nasm \
+            acpica-tools \
+            uuid-dev \
+            build-essential \
+            python3 \
+            git
+
+      - name: Resolve CLANG_BIN and verify UEFI toolchain tools
+        id: toolchain
+        run: |
+          set -euo pipefail
+          CLANG_DIR="$(dirname "$(command -v clang)")"
+          for tool in clang lld-link llvm-lib llvm-rc; do
+            if [ ! -x "$CLANG_DIR/$tool" ]; then
+              echo "ERROR: $tool not found in $CLANG_DIR"
+              exit 1
+            fi
+          done
+          echo "CLANG_BIN=$CLANG_DIR/" >> "$GITHUB_ENV"
+          clang --version | head -n 1
+          lld-link --version | head -n 1
+
+      - name: Clone UniXNU and uefi-pipa (shallow)
+        run: |
+          set -euo pipefail
+          mkdir -p ../unixnu-deps
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git ../unixnu-deps/UniXNU
+          git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git ../unixnu-deps/uefi-pipa
+
+      - name: Run uefi-pipa DSC/FDF/MemoryMapLib/splash preflight & UniXNU toolchain check
+        run: |
+          set -euo pipefail
+          UNIXNU_UEFI="$PWD/../unixnu-deps/uefi-pipa" \
+            python3 scripts/check-pipa.py --allow-missing-binaries
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          device_root = Path.cwd()
+          unixnu_root = (device_root / '../unixnu-deps/UniXNU').resolve()
+          sys.path.insert(0, str(unixnu_root / 'scripts'))
+          from unixnu import cli, firmware
+
+          ns = cli.parser().parse_args(['status', '-D', str(device_root), '--out', '/tmp/unixnu-uefi'])
+          ctx = cli.Context(ns)
+          firmware.preflight_toolchain(ctx)
+          print('UniXNU firmware.preflight_toolchain OK:', ctx.firmware_clang_bin)
+          PY
+
+      - name: Optionally initialize vendor Binaries submodule and build SILICIUM_UEFI.fd
+        id: build_fd
+        run: |
+          set -euo pipefail
+          UEFI_DIR="$PWD/../unixnu-deps/uefi-pipa"
+          UNIXNU_DIR="$PWD/../unixnu-deps/UniXNU"
+          TARGET="${{ inputs.uefi_target || 'DEBUG' }}"
+
+          if [ "${{ inputs.init_binaries_submodule }}" = "true" ]; then
+            git -C "$UEFI_DIR" submodule update --init --depth 1 Binaries || true
+          fi
+
+          if UNIXNU_UEFI="$UEFI_DIR" python3 scripts/check-pipa.py; then
+            echo "All Binaries/pipa vendor inputs present; building UniXNU UEFI package and uefi-pipa ($TARGET)..."
+            "$UNIXNU_DIR/unixnu" defconfig pipa_macos_defconfig -D "$PWD" --os macos-27 --out /tmp/unixnu-uefi
+            "$UNIXNU_DIR/unixnu" build package -D "$PWD" --os macos-27 --target "$TARGET" --out /tmp/unixnu-uefi
+            "$UNIXNU_DIR/unixnu" build firmware -D "$PWD" --uefi "$UEFI_DIR" --os macos-27 --target "$TARGET" --out /tmp/unixnu-uefi
+            FD_PATH="$UEFI_DIR/Build/pipaPkg/${TARGET}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+            if [ -f "$FD_PATH" ]; then
+              echo "fd_path=$FD_PATH" >> "$GITHUB_OUTPUT"
+              ls -lh "$FD_PATH"
+            fi
+          else
+            echo "Proprietary Binaries/pipa vendor blobs are not present in CI; DSC/FDF/MemoryMapLib/splash & toolchain preflight already passed."
+          fi
+
+      - name: Upload SILICIUM_UEFI.fd artifact (when built)
+        if: steps.build_fd.outputs.fd_path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-silicium-uefi-${{ inputs.uefi_target || 'DEBUG' }}
+          path: ${{ steps.build_fd.outputs.fd_path }}
+          retention-days: 14

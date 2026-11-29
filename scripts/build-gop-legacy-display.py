@@ -347,6 +347,10 @@ run([str(swpac_patcher_source) if str(arg)==str(source) else str(swpac_patcher_o
 swpac_source=ROOT/'kits/pipa/PipaSwPac.cpp';swpac_obj=touch_dir/'PipaSwPac.o'
 run([str(swpac_source) if str(arg)==str(source) else str(swpac_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+# Rear/Front Cameras (SM8250 CAMSS / OV13B10 + Hi-846 DTBO, pipa-camera=<1..4>).
+camera_source=ROOT/'kits/pipa/PipaCamera.cpp';camera_obj=touch_dir/'PipaCamera.o'
+run([str(camera_source) if str(arg)==str(source) else str(camera_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
 battery_source=ROOT/'kits/pipa/NativeBattery.cpp';battery_obj=OUT/'NativeBattery.o';battery_late=OUT/'NativeBattery.late.o'
@@ -451,7 +455,7 @@ def c_compile(c_source,c_obj):
         elif not value.startswith('-W'):out.append(value)
         j+=1
     run(out+['-Wall','-Wextra','-Werror']+touch_includes,cwd=c_record['directory'])
-touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj,swpac_obj]
+touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj,swpac_obj,camera_obj]
 # Buttons.c (pipa-buttons=1, the power and volume keys over SPMI for the HID input) and Gestures.c (pipa-gesture=<seconds>, the
 # scripted touches into the finger set the HID input reports) go the same way.
 for c_source in (ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/PipaNovatekTouch/NvtProtocol.c',firmware_c,ROOT/'kits/pipa/Buttons.c',
@@ -502,6 +506,7 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          dp_source,ROOT/'kits/pipa/PipaDisplayPort.h',ROOT/'kits/pipa/DisplayPortBoard.h',
          swpac_patcher_source,ROOT/'kits/pipa/PipaSwPacPatcher.h',ROOT/'kits/pipa/SwPacPatcherBoard.h',
          swpac_source,ROOT/'kits/pipa/PipaSwPac.h',ROOT/'kits/pipa/SwPacBoard.h',
+         camera_source,ROOT/'kits/pipa/PipaCamera.h',ROOT/'kits/pipa/CameraBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

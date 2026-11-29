@@ -206,6 +206,7 @@ def check_native_battery(device_root, errors, notes):
         ('PipaDisplayPort', 'DisplayPortBoard.h', 'DisplayPortTests.c', 'pipa_dp_probe();'),
         ('PipaSwPacPatcher', 'SwPacPatcherBoard.h', 'SwPacPatcherTests.c', 'pipa_swpac_patcher_init();'),
         ('PipaSwPac', 'SwPacBoard.h', 'SwPacTests.c', 'pipa_swpac_probe();'),
+        ('PipaCamera', 'CameraBoard.h', 'CameraTests.c', 'pipa_camera_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
@@ -218,7 +219,7 @@ def check_native_battery(device_root, errors, notes):
     if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
     ramoops_text = ramoops_c.read_text()
-    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows'):
+    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows', 'pipa_camera_row'):
         if sym not in ramoops_text:
             errors.append(f'BootRamoops.c missing {sym} telemetry row')
     for script_name in (
@@ -234,6 +235,8 @@ def check_native_battery(device_root, errors, notes):
             errors.append(f'missing scripts/{script_name}')
     if not (device_root / 'docs/MULTIBOOT.md').is_file():
         errors.append('missing docs/MULTIBOOT.md')
+    if not (device_root / '.github/workflows/ci.yml').is_file():
+        errors.append('missing .github/workflows/ci.yml')
     swpac_patches = [
         'patches/xnu-12377/series',
         'patches/xnu-12377/01-sw-pac-config-and-keys.patch',

@@ -13,13 +13,14 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 > - **Proven on hardware (upstream `xVanTuring/UniXNU-pipa`, iPadOS 17.7.11):** Mu-Silicium `uefi-pipa` menu, 8-core SMP (4× Cortex-A55 E-cluster + 4× Cortex-A77 P-cluster), UFS 3.1 root, Adreno 650 GPU + Metal/Turnip, Novatek NT36532 touch, PM8150 side buttons, ramoops log capture.
 > - **Verified statically / by host unit tests in this repository (NOT yet hardware-booted on tablet):**
 >   - Format 2 SoC/board/component/archive/patch/payload resolution across all 4 OS profiles (`ipados-17.7.11-21H461`, `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, `macos-27.3-26C5035r`)
->   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97/97 vendor inputs, splash region in `Display Reserved`, 17/17 integrated drivers wired, 3-tier SW-PAC stack & XNU 12377 patches present)
+>   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97/97 vendor inputs, splash region in `Display Reserved`, 18/18 integrated drivers wired, 3-tier SW-PAC stack, XNU 12377 patches, rootfs pipeline, multi-boot toolkit, and GitHub Actions CI workflow present)
 >   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for `--ipad-identity`, `--ipad27-identity`, and `--macos-identity` (all 8 CPUs at real SM8250 19.2 MHz hardware timebase)
->   - 3-tier **Software PAC + ARMv8.3+ Compatibility Layer** (`HAS_SW_PAC`) for ARMv8.2-A SM8250:
->     - Tier 1 offline static ARM64e Mach-O / fileset / `dyld_shared_cache_arm64e` PAC rewriter (`scripts/rewrite-arm64e-pac.py`, 11/11 Python unit tests PASS)
->     - Tier 2 trap-once dynamic in-place code patcher (`PipaSwPacPatcher`, `SwPacPatcherTests.c` PASS)
->     - Tier 3 EL0+EL1 trap emulator (`PipaSwPac`, `SwPacTests.c` PASS) + `patches/xnu-12377/{series,01..03}` (`git apply --stat` clean)
->   - All integrated SM8250 peripheral drivers (`NativeBattery` + Batch 1 + Batch 2 + Batch 3 `PipaVenus`, `PipaDisplay`, `PipaDisplayPort`): host C11 unit tests compiled & executed cleanly under GCC 15 (`-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings), firmware extractors verified against local stock firmware (zero proprietary blobs tracked in Git).
+>   - 3-tier **Software PAC + ARMv8.3/v8.4+ Compatibility Layer** (`HAS_SW_PAC`) for ARMv8.2-A SM8250:
+>     - Tier 1 offline static ARM64e Mach-O / fileset / `dyld_shared_cache_arm64e` (incl. `.01`/`.02`/`.symbols` subcaches) rewriter (`scripts/rewrite-arm64e-pac.py`, 14/14 Python tests PASS) + one-command rootfs pipeline (`scripts/prepare-arm64e-rootfs.py`, 3/3 Python tests PASS)
+>     - Tier 2 trap-once dynamic in-place code patcher (`PipaSwPacPatcher` — PAC/AUT/XPAC/BRAA/BLRAA/RETAA/LDRAA + `FEAT_LRCPC` `LDAPR*` + `MSR DIT/SSBS #imm`, `SwPacPatcherTests.c` PASS)
+>     - Tier 3 EL0+EL1 trap emulator (`PipaSwPac` — PAC/QARMA-64 + `FJCVTZS` + `FEAT_LRCPC` + pure-integer `FEAT_FCMA` `FCADD`/`FCMLA` + `FEAT_FlagM` `CFINV`/`RMIF`/`SETF8`/`SETF16` + `DIT`/`SSBS`, `SwPacTests.c` PASS) + `patches/xnu-12377/{series,01..03}` (`git apply --stat` clean)
+>   - All integrated SM8250 peripheral drivers (**100% DTS hardware coverage**: `NativeBattery` + Batch 1 + Batch 2 + Batch 3 `PipaVenus`, `PipaDisplay`, `PipaDisplayPort` + Track A `PipaCamera`): **24 standalone C11 host tests** (+ `A650GmuTests` in CI) compiled & executed cleanly under GCC 15 (`-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings), firmware extractors verified against local stock firmware (zero proprietary blobs tracked in Git).
+>   - Safe `--dry-run`-default **Multi-OS Dual-Boot Toolkit** ([`docs/MULTIBOOT.md`](docs/MULTIBOOT.md), `scripts/setup-multiboot.py`, 7/7 Python tests PASS) and **GitHub Actions CI** (`.github/workflows/ci.yml`: `host-verify` + `uefi-build`).
 > - **Known remaining build/hardware caveats (tracked transparently):**
 >   - **Hardware untested:** Neither the 3-tier SW-PAC stack (`arm64e` on ARMv8.2-A SM8250) nor the new Batch 1/2/3 peripheral drivers have been booted on physical tablet silicon yet.
 >   - **macOS build host required for full kernel/display/IPSW build:** The Linux host used to prepare this repo lacks LLVM/LLD 22 (`clang`/`lld-link`/`llvm-lib`/`llvm-rc`), `dtc`, `mtools`, Xcode 26.6, and Apple IPSWs.
@@ -33,9 +34,9 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 
 | Tier | Component | Role | Boot / CLI Control |
 | --- | --- | --- | --- |
-| **Tier 1 (Offline Static)** | `scripts/rewrite-arm64e-pac.py` + `scripts/test-rewrite-arm64e-pac.py` | Rewrites `arm64e` Mach-O, fileset kext, and `dyld_shared_cache_arm64e` `__text` sites offline (strictly skipping `LC_DATA_IN_CODE` ranges, `LDR`-literal pools, and out-of-range `LDRAA/B`) into native ARMv8.2-A instructions (`RET`, `BR`, `BLR`, `NOP`, `LDR`/`LDUR`) so 99%+ of sites execute at full native speed with zero traps. | `python3 scripts/rewrite-arm64e-pac.py --in <src> --out <dst> [--verify]` |
-| **Tier 2 (Trap-Once Dynamic)** | `package/SwPacPatcherBoard.h`, `package/PipaSwPacPatcher.{h,cpp}`, `package/SwPacPatcherTests.c` | Invoked lock-free from Tier 3 on eligible canonical-mode traps (`RETAA/B`, `BRAA*/BLRAA*`, non-HINT `PAC*/AUT*/XPAC*`, in-range `LDRAA/B`): resolves VA→PA via hardware `AT S1E0R/S1E1R` + `PAR_EL1`, validates Normal Cacheable DRAM bounds, atomically CAS-patches the kernel direct-map alias (`phystokv(pa)`), and synchronizes caches (`dsb ish; dc cvau; dsb ish; ic ivau; dsb ish; isb`). Strictly disabled in `sw-pac=qarma` mode or for `ERETAA/B`, `PACGA`, `FJCVTZS`, and out-of-range `LDRAA/B`. | `sw-pac-rewrite=1` (enabled in arm64e overrides) |
-| **Tier 3 (EL0+EL1 Trap Emulator + XNU 12377 Patches)** | `package/SwPacBoard.h`, `package/PipaSwPac.{h,cpp}`, `package/SwPacTests.c`, `patches/xnu-12377/{series,01..03}` | Suppresses `AP*Key*_EL1` MSR writes & `SCTLR_PAC_KEYS_ENABLED` while deriving boot-random `native_pac_keys` from `CNTPCT_EL0`; routes `vm_shared_region_slide_part_v5()` pointer signing through `pipa_swpac_sign_user_ptr()`; hooks `sleh_synchronous()` (EL0 + non-reentrant per-CPU EL1 guard) to emulate all ARMv8.3+ PAC/AUT/XPAC/PACGA/BRAA/BLRAA/RETAA/ERETAA/LDRAA/B instructions (canonical or 5-round software QARMA-64) plus bit-exact pure-integer IEEE-754 `FJCVTZS`. | `sw-pac=canonical` (default) \| `sw-pac=qarma` \| `sw-pac=off` |
+| **Tier 1 (Offline Static + Rootfs Pipeline)** | `scripts/rewrite-arm64e-pac.py`, `scripts/prepare-arm64e-rootfs.py` (+ `test-*.py`) | Rewrites `arm64e` Mach-O, fileset kext, and `dyld_shared_cache_arm64e` (incl. split `.01`/`.02`/`.symbols` subcaches) `__text` sites offline (strictly skipping `LC_DATA_IN_CODE` ranges, `LDR`-literal pools, and out-of-range `LDRAA/B`) into native ARMv8.2-A instructions (`RET`, `BR`, `BLR`, `NOP`, `LDR`/`LDUR`, `LDARB`/`LDARH`/`LDAR`, `MSR DIT/SSBS #imm -> NOP`) while reporting exact Tier-3 fallback counts (`FCADD`/`FCMLA`/`FlagM`/`DIT`/`SSBS` sysregs). One-command rootfs pipeline walks an extracted IPSW/rootfs staging dir and emits a SHA-256 JSON manifest + `codesign`/`ldid`/`trustcache` recipe. | `python3 scripts/prepare-arm64e-rootfs.py <rootfs> --output-dir <out> --verify --stats --manifest manifest.json -j $(nproc)` |
+| **Tier 2 (Trap-Once Dynamic)** | `package/SwPacPatcherBoard.h`, `package/PipaSwPacPatcher.{h,cpp}`, `package/SwPacPatcherTests.c` | Invoked lock-free from Tier 3 on eligible canonical-mode traps (`RETAA/B`, `BRAA*/BLRAA*`, non-HINT `PAC*/AUT*/XPAC*`, in-range `LDRAA/B`, `FEAT_LRCPC` `LDAPRB/H/32/64 -> LDARB/H/32/64`, `MSR DIT/SSBS #imm -> NOP`): resolves VA→PA via hardware `AT S1E0R/S1E1R` + `PAR_EL1`, validates Normal Cacheable DRAM bounds, atomically CAS-patches the kernel direct-map alias (`phystokv(pa)`), and synchronizes caches (`dsb ish; dc cvau; dsb ish; ic ivau; dsb ish; isb`). Strictly disabled in `sw-pac=qarma` mode or for `ERETAA/B`, `PACGA`, `FJCVTZS`, `FCMA`, `FlagM`, sysreg `DIT`/`SSBS`, and out-of-range `LDRAA/B`. | `sw-pac-rewrite=1` (enabled in arm64e overrides) |
+| **Tier 3 (EL0+EL1 Trap Emulator + XNU 12377 Patches)** | `package/SwPacBoard.h`, `package/PipaSwPac.{h,cpp}`, `package/SwPacTests.c`, `patches/xnu-12377/{series,01..03}` | Suppresses `AP*Key*_EL1` MSR writes & `SCTLR_PAC_KEYS_ENABLED` while deriving boot-random `native_pac_keys` from `CNTPCT_EL0`; routes `vm_shared_region_slide_part_v5()` pointer signing through `pipa_swpac_sign_user_ptr()`; hooks `sleh_synchronous()` (EL0 + non-reentrant per-CPU EL1 guard) to emulate all ARMv8.3/v8.4+ PAC/AUT/XPAC/PACGA/BRAA/BLRAA/RETAA/ERETAA/LDRAA/B (canonical or 5-round software QARMA-64), pure-integer IEEE-754 `FJCVTZS`, `FEAT_LRCPC` (`LDAPR*`), pure-integer `FEAT_FCMA` (`FCADD`/`FCMLA` scalar/vector/indexed), `FEAT_FlagM` (`CFINV`/`RMIF`/`SETF8`/`SETF16`), and `DIT`/`SSBS` sysreg + PSTATE forms. | `sw-pac=canonical` (default) \| `sw-pac=qarma` \| `sw-pac=off` |
 
 ---
 
@@ -52,9 +53,12 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 | `configs/pipa_ipados27_defconfig` | Kernel defconfig for iPadOS 27.0.1 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
 | `configs/pipa_macos_defconfig` | Kernel defconfig for macOS 27.3 (`arm64e`, `CONFIG_XNU_SW_PAC=y`) |
 | `patches/xnu-12377/` | XNU 12377 `HAS_SW_PAC` patch series (`series`, `01-sw-pac-config-and-keys.patch`, `02-sw-pac-canonical-pointers.patch`, `03-sw-pac-sleh-synchronous.patch`) |
-| `scripts/rewrite-arm64e-pac.py` | Tier 1 offline static ARM64e PAC rewriter (`scripts/test-rewrite-arm64e-pac.py` test suite) |
+| `scripts/rewrite-arm64e-pac.py` | Tier 1 offline static ARM64e PAC/LRCPC/PSTATE rewriter (`scripts/test-rewrite-arm64e-pac.py`, 14 tests) |
+| `scripts/prepare-arm64e-rootfs.py` | One-command Tier 1 rootfs / IPSW / `dyld_shared_cache` staging pipeline (`scripts/test-prepare-arm64e-rootfs.py`, 3 tests) |
+| `scripts/setup-multiboot.py` | Safe `--dry-run`-default GPT multi-OS dual-boot planner (`docs/MULTIBOOT.md`, `scripts/test-multiboot.py`, 7 tests) |
+| `.github/workflows/ci.yml` | GitHub Actions CI (`host-verify` + conditional `uefi-build`) |
 | `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity`, `--ipad27-identity`, `--macos-identity`) |
-| `scripts/check-pipa.py` | Preflight verifier for `uefi-pipa`, `board.toml` (all 4 OS profiles), timebase/userdata checks, `NativeBattery`, 17 integrated drivers, and 3-tier SW-PAC |
+| `scripts/check-pipa.py` | Preflight verifier for `uefi-pipa`, `board.toml` (all 4 OS profiles), timebase/userdata checks, `NativeBattery`, 18 integrated drivers, 3-tier SW-PAC, multi-boot & CI |
 | `scripts/package.sh` | Standard UniXNU Format 2 packaging entrypoint (`--os 17`, `--os 26`, `--os 27`, or `--os macos-27`) |
 | `scripts/kernel-round.sh` | Automated build + `fastboot boot` + ramoops log capture (`--os 17`, `--os 26`, `--os 27`, or `--os macos-27`) |
 | `scripts/uefi-round.sh` | Automated `uefi-pipa` firmware build + menu `fastboot boot` round |
@@ -88,6 +92,7 @@ SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`192000
 | Touch & Stylus | Novatek NT36532 on QUPv3 wrap0 SE4 (`0x00990000`), TLMM GPIO 8..11 + IRQ GPIO 39; `nuvolta,rx1665` charger | `TouchBoard.h`, `PenChargerBoard.h` |
 | Display / DP / GPU | Dual-DSI 1800×2880 (`mdss_dsi_m82_36_02_0a`, 60/90/120/144 Hz), MDSS DP `0x0ae90000` + QMP v4 Combo PHY `0x088e8000`, Adreno 650 (`0x06050002`) | `DisplayBoard.h`, `DisplayPortBoard.h`, `GpuPowerBoard.h` |
 | Video Codec | SM8250 Venus Iris2 (`0x0aa00000`, HFI v6xx/v4, `venus.mbn` Xtensa ELF32) | `VenusBoard.h` |
+| Cameras (CAMSS) | `camcc@0x0ad00000`, rear 13 MP `ovti,ov13b10` (`cci0_i2c0` @ `0x10`, CSIPHY1→CSID0→VFE0), front 8 MP DTBO `qcom,cam-sensor` / `hi846` (`cci1_i2c1` @ `0x20`/`0x21`, CSIPHY4→CSID2→VFE_LITE0) | `CameraBoard.h`, `dtbo_16.dts` |
 
 ---
 
@@ -109,8 +114,13 @@ SM8250's architectural generic timer (`CNTFRQ_EL0`) ticks at **19.2 MHz (`192000
 # 1. Static firmware + all 4 OS profiles + NativeBattery + 17 drivers + 3-tier SW-PAC preflight
 UNIXNU_UEFI=../unixnu-deps/uefi-pipa python3 scripts/check-pipa.py
 
-# 2. Tier 1 offline ARM64e PAC rewriter self-test
+# 2. Tier 1 offline ARM64e PAC rewriter, rootfs pipeline & multi-boot planner self-tests
 python3 scripts/test-rewrite-arm64e-pac.py
+python3 scripts/test-prepare-arm64e-rootfs.py
+python3 scripts/test-multiboot.py
+
+# 2b. Preview safe --dry-run multi-OS GPT dual-boot layout (see docs/MULTIBOOT.md)
+python3 scripts/setup-multiboot.py --storage 128gb --preset dual-android-unixnu --unixnu-os 27
 
 # 3. Standalone ADT generation (iPadOS 17, iPadOS 27, macOS 27)
 python3 scripts/make-pipa-adt.py --ipad27-identity --dram-size 0x980000000 \
@@ -166,9 +176,12 @@ cd ../unixnu-deps/UniXNU
 | Hardware Video Codec (Venus Iris2 / HFI) | `PipaVenus.{h,cpp}`, `VenusBoard.h`, `VenusTests.c`, `scripts/extract-venus-firmware.py` | `pipa-venus=<0..4>` | `VenusTests.c`, `extract-venus-firmware.py --check` PASS | Untested on hardware |
 | Native MDSS/DPU + Dual-DSI Display (60–144 Hz) | `PipaDisplay.{h,cpp}`, `DisplayBoard.h`, `DisplayTests.c` | `pipa-display=<0..4>`, `pipa-display-hz=<60\|90\|120\|144>` | `DisplayTests.c` PASS | Untested on hardware |
 | USB-C DisplayPort Alt Mode (DP 1.4) | `PipaDisplayPort.{h,cpp}`, `DisplayPortBoard.h`, `DisplayPortTests.c` | `pipa-dp=<0..4>`, `pipa-dp-orient=<1\|2>` | `DisplayPortTests.c` PASS | Untested on hardware |
-| SW-PAC Tier 1 Offline Static Rewriter | `scripts/rewrite-arm64e-pac.py`, `scripts/test-rewrite-arm64e-pac.py` | Offline CLI | 11/11 Python `unittest` PASS | Untested on hardware |
+| Rear & Front Cameras (CAMSS / OV13B10 + Hi-846 DTBO) | `PipaCamera.{h,cpp}`, `CameraBoard.h`, `CameraTests.c` | `pipa-camera=<0..4>` | `CameraTests.c` PASS | Untested on hardware |
+| SW-PAC Tier 1 Rewriter & Rootfs Pipeline | `scripts/rewrite-arm64e-pac.py`, `scripts/prepare-arm64e-rootfs.py` (+ `test-*.py`) | Offline CLI | 14/14 + 3/3 Python `unittest` PASS | Untested on hardware |
 | SW-PAC Tier 2 Dynamic In-Place Patcher | `PipaSwPacPatcher.{h,cpp}`, `SwPacPatcherBoard.h`, `SwPacPatcherTests.c` | `sw-pac-rewrite=<0\|1>` | `SwPacPatcherTests.c` PASS | Untested on hardware |
 | SW-PAC Tier 3 EL0+EL1 Trap Emulator & XNU 12377 Patches | `PipaSwPac.{h,cpp}`, `SwPacBoard.h`, `SwPacTests.c`, `patches/xnu-12377/` | `sw-pac=<canonical\|qarma\|off>` | `SwPacTests.c` PASS, `git apply --stat` PASS | Untested on hardware |
+| Multi-OS Partitioning / Dual-Boot Toolkit | `docs/MULTIBOOT.md`, `scripts/setup-multiboot.py`, `scripts/test-multiboot.py` | `--dry-run` CLI | 7/7 Python `unittest` PASS | Dry-run planner (host-verified) |
+| GitHub Actions CI (`host-verify` + `uefi-build`) | `.github/workflows/ci.yml` | GitHub Actions | YAML & local command parity PASS | Runs on `ubuntu-latest` |
 
 ### Proprietary Firmware Handling
 

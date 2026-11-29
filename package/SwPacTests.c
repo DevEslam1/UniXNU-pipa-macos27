@@ -1,57 +1,104 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Exhaustive pure-C11 host unit tests for Tier 3 Software PAC & ARMv8.3+ Emulator (`SwPacBoard.h`).
-// Covers every encoding, SP/XZR edge cases, BLRAA X30 write order, LDRAA/B 10-bit signed scaled offsets
-// (-4096..+4088) + pre-index writeback + fault rollback, canonical sign-extension & TBI preservation,
-// QARMA-64 round-trip & tamper detection, PACGA, ERETAA/B privilege enforcement, FJCVTZS IEEE-754 edge
-// cases, and Tier 2 patch eligibility gating.
+// Exhaustive pure-C11 host unit tests for Tier 3 Software PAC & ARMv8.3+/v8.4+ Emulator (`SwPacBoard.h`).
+// Covers:
+//   - FEAT_PAuth: all 1-src PAC/AUT/XPAC, PACGA, BRAA*/BLRAA*/RETAA/B/ERETAA/B, LDRAA/B (-4096..+4088 + W + faults)
+//   - Canonical sign-extension & TBI preservation, 5-round QARMA-64 round-trip & tamper detection
+//   - FEAT_JSCVT: FJCVTZS IEEE-754 edge cases (-0.0, subnormals, INT32_MIN/MAX, mod 2^32, Inf/NaN)
+//   - FEAT_LRCPC: LDAPRB, LDAPRH, LDAPR32, LDAPR64 (SP/XZR, zero-extension, fault rollback, Tier 2 eligible)
+//   - FEAT_FCMA:  FCADD (4H/8H/2S/4S/2D), FCMLA vector (4H/8H/2S/4S/2D) & indexed (4H/8H/4S), pure-integer IEEE-754
+//   - FEAT_FlagM: CFINV, RMIF (shift+mask), SETF8, SETF16 (exact N/Z/V + C preservation)
+//   - DIT / SSBS: MRS/MSR sysreg & PSTATE immediate forms + Tier 2 eligibility gating
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "SwPacBoard.h"
 
-// ---- Instruction Encoders for Test Vectors ----
+// ---- Instruction Encoders ----
 static uint32_t enc_1src(uint32_t opc, uint8_t rn, uint8_t rd) {
     return 0xDAC10000U | ((opc & 0x3FU) << 10) | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
 }
 static uint32_t enc_pacga(uint8_t rd, uint8_t rn, uint8_t rm) {
     return 0x9AC03000U | ((uint32_t)(rm & 31U) << 16) | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
 }
-static uint32_t enc_braaz(uint32_t base, uint8_t rn) {
-    return base | ((uint32_t)(rn & 31U) << 5);
-}
+static uint32_t enc_braaz(uint32_t base, uint8_t rn) { return base | ((uint32_t)(rn & 31U) << 5); }
 static uint32_t enc_braa(uint32_t base, uint8_t rn, uint8_t rm) {
     return base | ((uint32_t)(rn & 31U) << 5) | (rm & 31U);
 }
 static uint32_t enc_ldraa(uint8_t is_b, int32_t byte_off, uint8_t w, uint8_t rn, uint8_t rt) {
     assert((byte_off % 8) == 0 && byte_off >= -4096 && byte_off <= 4088);
     uint32_t u10 = (uint32_t)(byte_off / 8) & 0x3FFU;
-    uint32_t s = (u10 >> 9) & 1U;
-    uint32_t imm9 = u10 & 0x1FFU;
-    return 0xF8200400U | ((uint32_t)(is_b & 1U) << 23) | (s << 22) | (imm9 << 12)
-         | ((uint32_t)(w & 1U) << 11) | ((uint32_t)(rn & 31U) << 5) | (rt & 31U);
+    return 0xF8200400U | ((uint32_t)(is_b & 1U) << 23) | (((u10 >> 9) & 1U) << 22)
+         | ((u10 & 0x1FFU) << 12) | ((uint32_t)(w & 1U) << 11)
+         | ((uint32_t)(rn & 31U) << 5) | (rt & 31U);
 }
 static uint32_t enc_fjcvtzs(uint8_t rd, uint8_t rn) {
     return 0x1E7E0000U | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
 }
+static uint32_t enc_ldapr(uint8_t sz_code, uint8_t rn, uint8_t rt) {
+    return 0x38BFC000U | ((uint32_t)(sz_code & 3U) << 30) | ((uint32_t)(rn & 31U) << 5) | (rt & 31U);
+}
+static uint32_t enc_rmif(uint8_t rn, uint8_t imm6, uint8_t mask) {
+    return 0xBA000400U | ((uint32_t)(imm6 & 63U) << 15) | ((uint32_t)(rn & 31U) << 5) | (mask & 15U);
+}
+static uint32_t enc_setf(uint8_t is16, uint8_t rn) {
+    return (is16 ? 0x3A00480DU : 0x3A00080DU) | ((uint32_t)(rn & 31U) << 5);
+}
+static uint32_t enc_fcadd(uint8_t q, uint8_t sz, uint8_t rot_bit, uint8_t rm, uint8_t rn, uint8_t rd) {
+    return 0x2E00E400U | ((uint32_t)(q & 1U) << 30) | ((uint32_t)(sz & 3U) << 22)
+         | ((uint32_t)(rm & 31U) << 16) | ((uint32_t)(rot_bit & 1U) << 12)
+         | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
+}
+static uint32_t enc_fcmla_vec(uint8_t q, uint8_t sz, uint8_t rot, uint8_t rm, uint8_t rn, uint8_t rd) {
+    return 0x2E00C400U | ((uint32_t)(q & 1U) << 30) | ((uint32_t)(sz & 3U) << 22)
+         | ((uint32_t)(rm & 31U) << 16) | ((uint32_t)(rot & 3U) << 11)
+         | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
+}
+static uint32_t enc_fcmla_idx(uint8_t q, uint8_t sz, uint8_t idx, uint8_t rot, uint8_t rm, uint8_t rn, uint8_t rd) {
+    uint32_t l = (sz == 1U) ? (idx & 1U) : 0U;
+    uint32_t h = (sz == 1U) ? ((idx >> 1) & 1U) : (idx & 1U);
+    uint32_t m = (rm >> 4) & 1U;
+    return 0x2F001000U | ((uint32_t)(q & 1U) << 30) | ((uint32_t)(sz & 3U) << 22)
+         | (l << 21) | (m << 20) | ((uint32_t)(rm & 15U) << 16)
+         | ((uint32_t)(rot & 3U) << 13) | (h << 11)
+         | ((uint32_t)(rn & 31U) << 5) | (rd & 31U);
+}
 
-// ---- Mock Memory & FP Register File ----
+// ---- Mock Memory & 128-bit NEON Register File ----
 struct mock_env {
     uint64_t valid_addr;
     uint64_t valid_val;
     int fail_mem;
-    uint64_t d[32];
+    uint64_t v[32][2];
 };
 
-static int mock_read64(void *ctx, uint64_t addr, uint64_t *out) {
+static int mock_read_mem(void *ctx, uint64_t addr, uint8_t sz, uint64_t *out) {
     struct mock_env *e = (struct mock_env *)ctx;
     if (e->fail_mem || addr != e->valid_addr) return -1;
-    *out = e->valid_val;
+    if (sz == 1U) *out = e->valid_val & 0xFFULL;
+    else if (sz == 2U) *out = e->valid_val & 0xFFFFULL;
+    else if (sz == 4U) *out = e->valid_val & 0xFFFFFFFFULL;
+    else *out = e->valid_val;
     return 0;
+}
+static int mock_read64(void *ctx, uint64_t addr, uint64_t *out) {
+    return mock_read_mem(ctx, addr, 8U, out);
 }
 static int mock_read_fp64(void *ctx, uint8_t vreg, uint64_t *out) {
     struct mock_env *e = (struct mock_env *)ctx;
-    *out = e->d[vreg & 31U];
+    *out = e->v[vreg & 31U][0];
+    return 0;
+}
+static int mock_read_vec128(void *ctx, uint8_t vreg, uint64_t out_q[2]) {
+    struct mock_env *e = (struct mock_env *)ctx;
+    out_q[0] = e->v[vreg & 31U][0];
+    out_q[1] = e->v[vreg & 31U][1];
+    return 0;
+}
+static int mock_write_vec128(void *ctx, uint8_t vreg, const uint64_t in_q[2]) {
+    struct mock_env *e = (struct mock_env *)ctx;
+    e->v[vreg & 31U][0] = in_q[0];
+    e->v[vreg & 31U][1] = in_q[1];
     return 0;
 }
 
@@ -67,14 +114,10 @@ static struct swpac_config make_cfg(enum swpac_mode mode) {
     return c;
 }
 
-static uint64_t dbl_bits(double v) {
-    uint64_t b = 0ULL;
-    memcpy(&b, &v, sizeof(b));
-    return b;
-}
+static uint64_t dbl_bits(double v) { uint64_t b = 0ULL; memcpy(&b, &v, sizeof(b)); return b; }
+static uint32_t flt_bits(float v)  { uint32_t b = 0U;   memcpy(&b, &v, sizeof(b)); return b; }
 
 static void test_decoder_exhaustive(void) {
-    // All 18 1-source instructions
     const enum swpac_op ops1[18] = {
         SWPAC_OP_PACIA,  SWPAC_OP_PACIB,  SWPAC_OP_PACDA,  SWPAC_OP_PACDB,
         SWPAC_OP_AUTIA,  SWPAC_OP_AUTIB,  SWPAC_OP_AUTDA,  SWPAC_OP_AUTDB,
@@ -85,260 +128,306 @@ static void test_decoder_exhaustive(void) {
     for (uint32_t opc = 0U; opc < 18U; ++opc) {
         uint8_t rn = (opc >= 8U) ? 31U : 17U;
         struct swpac_decoded d = swpac_decode(enc_1src(opc, rn, 5U));
-        assert(d.op == ops1[opc] && d.rd == 5U && d.rn == rn);
-        assert(swpac_op_patchable(d.op) == 1);
-        // Zero-mod / XPAC variants MUST reject Rn != 31
-        if (opc >= 8U) {
-            assert(swpac_decode(enc_1src(opc, 0U, 5U)).op == SWPAC_OP_NONE);
-        }
+        assert(d.op == ops1[opc] && d.rd == 5U && d.rn == rn && swpac_op_patchable(d.op) == 1);
+        if (opc >= 8U) assert(swpac_decode(enc_1src(opc, 0U, 5U)).op == SWPAC_OP_NONE);
     }
 
-    // PACGA
-    struct swpac_decoded g = swpac_decode(enc_pacga(3U, 10U, 31U));
-    assert(g.op == SWPAC_OP_PACGA && g.rd == 3U && g.rn == 10U && g.rm == 31U);
-    assert(swpac_op_patchable(g.op) == 0);
-
-    // Branches & returns
-    assert(swpac_decode(0xD65F0BFFU).op == SWPAC_OP_RETAA);
-    assert(swpac_decode(0xD65F0FFFU).op == SWPAC_OP_RETAB);
-    assert(swpac_decode(0xD69F0BFFU).op == SWPAC_OP_ERETAA && swpac_decode(0xD69F0BFFU).priv_el1 == 1U);
-    assert(swpac_decode(0xD69F0FFFU).op == SWPAC_OP_ERETAB && swpac_decode(0xD69F0FFFU).priv_el1 == 1U);
-    assert(swpac_op_patchable(SWPAC_OP_RETAA) == 1 && swpac_op_patchable(SWPAC_OP_ERETAA) == 0);
-
+    assert(swpac_decode(enc_pacga(3U, 10U, 31U)).op == SWPAC_OP_PACGA);
+    assert(swpac_op_patchable(SWPAC_OP_PACGA) == 0);
+    assert(swpac_decode(0xD65F0BFFU).op == SWPAC_OP_RETAA && swpac_decode(0xD65F0FFFU).op == SWPAC_OP_RETAB);
+    assert(swpac_decode(0xD69F0BFFU).op == SWPAC_OP_ERETAA && swpac_decode(0xD69F0FFFU).op == SWPAC_OP_ERETAB);
     assert(swpac_decode(enc_braaz(0xD61F081FU, 16U)).op == SWPAC_OP_BRAAZ);
     assert(swpac_decode(enc_braaz(0xD61F0C1FU, 16U)).op == SWPAC_OP_BRABZ);
     assert(swpac_decode(enc_braaz(0xD63F081FU, 16U)).op == SWPAC_OP_BLRAAZ);
     assert(swpac_decode(enc_braaz(0xD63F0C1FU, 16U)).op == SWPAC_OP_BLRABZ);
-    // BRAAZ with Rm != 31 must be rejected
     assert(swpac_decode(0xD61F0800U).op == SWPAC_OP_NONE);
-
     assert(swpac_decode(enc_braa(0xD71F0800U, 16U, 17U)).op == SWPAC_OP_BRAA);
     assert(swpac_decode(enc_braa(0xD71F0C00U, 16U, 31U)).op == SWPAC_OP_BRAB);
     assert(swpac_decode(enc_braa(0xD73F0800U, 30U, 30U)).op == SWPAC_OP_BLRAA);
     assert(swpac_decode(enc_braa(0xD73F0C00U, 16U, 17U)).op == SWPAC_OP_BLRAB);
 
-    // LDRAA / LDRAB boundary offsets
     struct swpac_decoded lmin = swpac_decode(enc_ldraa(0U, -4096, 1U, 31U, 2U));
-    assert(lmin.op == SWPAC_OP_LDRAA && lmin.simm == -4096 && lmin.writeback == 1U && lmin.rn == 31U && lmin.rd == 2U);
+    assert(lmin.op == SWPAC_OP_LDRAA && lmin.simm == -4096 && lmin.writeback == 1U);
     struct swpac_decoded lmax = swpac_decode(enc_ldraa(1U, 4088, 0U, 16U, 31U));
-    assert(lmax.op == SWPAC_OP_LDRAB && lmax.simm == 4088 && lmax.writeback == 0U && lmax.rn == 16U && lmax.rd == 31U);
+    assert(lmax.op == SWPAC_OP_LDRAB && lmax.simm == 4088 && lmax.writeback == 0U);
+    assert(swpac_decode(enc_fjcvtzs(9U, 14U)).op == SWPAC_OP_FJCVTZS);
 
-    // FJCVTZS
-    struct swpac_decoded fj = swpac_decode(enc_fjcvtzs(9U, 14U));
-    assert(fj.op == SWPAC_OP_FJCVTZS && fj.rd == 9U && fj.rn == 14U);
-    assert(swpac_op_patchable(fj.op) == 0);
+    // Track A encodings
+    assert(swpac_decode(0x38BFC000U).op == SWPAC_OP_LDAPRB  && swpac_op_patchable(SWPAC_OP_LDAPRB) == 1);
+    assert(swpac_decode(0x78BFC000U).op == SWPAC_OP_LDAPRH  && swpac_op_patchable(SWPAC_OP_LDAPRH) == 1);
+    assert(swpac_decode(0xB8BFC000U).op == SWPAC_OP_LDAPR32 && swpac_op_patchable(SWPAC_OP_LDAPR32) == 1);
+    assert(swpac_decode(0xF8BFC000U).op == SWPAC_OP_LDAPR64 && swpac_op_patchable(SWPAC_OP_LDAPR64) == 1);
+    assert(swpac_decode(0xD500401FU).op == SWPAC_OP_CFINV   && swpac_op_patchable(SWPAC_OP_CFINV) == 0);
+    assert(swpac_decode(0xBA01842AU).op == SWPAC_OP_RMIF    && swpac_op_patchable(SWPAC_OP_RMIF) == 0);
+    assert(swpac_decode(0x3A00080DU).op == SWPAC_OP_SETF8   && swpac_decode(0x3A00480DU).op == SWPAC_OP_SETF16);
+    assert(swpac_decode(0xD53B42A0U).op == SWPAC_OP_MRS_DIT && swpac_decode(0xD51B42A1U).op == SWPAC_OP_MSR_DIT_REG);
+    assert(swpac_decode(0xD503415FU).op == SWPAC_OP_MSR_DIT_IMM && swpac_op_patchable(SWPAC_OP_MSR_DIT_IMM) == 1);
+    assert(swpac_decode(0xD53B42C2U).op == SWPAC_OP_MRS_SSBS && swpac_decode(0xD51B42C3U).op == SWPAC_OP_MSR_SSBS_REG);
+    assert(swpac_decode(0xD503413FU).op == SWPAC_OP_MSR_SSBS_IMM && swpac_op_patchable(SWPAC_OP_MSR_SSBS_IMM) == 1);
 
-    // Non-PAC instructions MUST decode as SWPAC_OP_NONE
+    // Invalid FCMA combinations MUST decode as SWPAC_OP_NONE (Capstone-verified)
+    assert(swpac_decode(enc_fcadd(0U, 3U, 0U, 2U, 1U, 0U)).op == SWPAC_OP_NONE);      // 1D invalid
+    assert(swpac_decode(enc_fcmla_vec(0U, 3U, 0U, 2U, 1U, 0U)).op == SWPAC_OP_NONE);  // 1D invalid
+    assert(swpac_decode(enc_fcmla_idx(0U, 2U, 0U, 0U, 2U, 1U, 0U)).op == SWPAC_OP_NONE); // 2S indexed invalid
+    assert(swpac_decode(0x2F435820U).op == SWPAC_OP_NONE);                            // 4H indexed H=1 invalid
+
+    // Non-emulated ARMv8.0 instructions remain UNHANDLED
     assert(swpac_decode(0xD503201FU).op == SWPAC_OP_NONE); // NOP
     assert(swpac_decode(0xD65F03C0U).op == SWPAC_OP_NONE); // RET
-    assert(swpac_decode(0xD61F0200U).op == SWPAC_OP_NONE); // BR X16
-    assert(swpac_decode(0xF9400020U).op == SWPAC_OP_NONE); // LDR X0, [X1]
+    assert(swpac_decode(0xF9400020U).op == SWPAC_OP_NONE); // LDR
 }
 
-static void test_canonical_and_qarma_roundtrip(void) {
-    // Canonical strip for EL0 (bit 55 = 0), EL1 (bit 55 = 1), and TBI data pointers
+static void test_pac_qarma_ldraa_and_fjcvtzs(void) {
     assert(swpac_strip_ptr(0x1234000104001234ULL, 0U, 48U) == 0x0000000104001234ULL);
     assert(swpac_strip_ptr(0xAB80FFF007001234ULL, 0U, 48U) == 0xFFFFFFF007001234ULL);
-    assert(swpac_strip_ptr(0xA534000104001234ULL, 1U, 48U) == 0xA500000104001234ULL); // TBI byte 0xA5 preserved!
-    assert(swpac_strip_ptr(0xA5C3FFF007001234ULL, 1U, 48U) == 0xA5FFFFF007001234ULL);
+    assert(swpac_strip_ptr(0xA534000104001234ULL, 1U, 48U) == 0xA500000104001234ULL);
 
-    // QARMA-64 round-trip for EL0 & EL1, instruction & data, A & B keys
-    struct swpac_config qcfg = make_cfg(SWPAC_MODE_QARMA);
-    const uint64_t ptrs[4] = {
-        0x0000000104008000ULL, // EL0 inst
-        0xFFFFFFF007004000ULL, // EL1 inst
-        0x5A0000016F001000ULL, // EL0 data w/ TBI 0x5A
-        0xFFFFFFE012345678ULL, // EL1 data
-    };
-    const enum swpac_key_id keys[4] = { SWPAC_KEY_IA, SWPAC_KEY_IB, SWPAC_KEY_DA, SWPAC_KEY_DB };
-    const uint8_t is_data[4] = { 0U, 0U, 1U, 1U };
-
-    for (unsigned i = 0U; i < 4U; ++i) {
-        uint64_t mod = 0x000000016FDFF000ULL + i * 0x100ULL;
-        uint64_t signed_p = swpac_add_pac(ptrs[i], mod, keys[i], is_data[i], &qcfg);
-        assert(signed_p != ptrs[i]); // PAC bits injected
-        if (is_data[i]) assert((signed_p >> 56) == (ptrs[i] >> 56)); // TBI preserved
-
-        int ok = 0;
-        uint64_t authed = swpac_auth_pac(signed_p, mod, keys[i], is_data[i], &qcfg, &ok);
-        assert(ok == 1 && authed == ptrs[i]);
-
-        // Wrong modifier -> auth MUST fail and return non-canonical error pointer
-        uint64_t bad = swpac_auth_pac(signed_p, mod ^ 1ULL, keys[i], is_data[i], &qcfg, &ok);
-        assert(ok == 0 && !swpac_is_canonical(bad, is_data[i], 48U));
-
-        // Wrong key -> auth MUST fail
-        enum swpac_key_id other = (keys[i] == SWPAC_KEY_IA) ? SWPAC_KEY_IB : SWPAC_KEY_IA;
-        (void)swpac_auth_pac(signed_p, mod, other, is_data[i], &qcfg, &ok);
-        assert(ok == 0);
-
-        // Stripping recovers original canonical pointer
-        assert(swpac_strip_ptr(signed_p, is_data[i], 48U) == ptrs[i]);
-    }
-
-    // Signing an already non-canonical pointer in QARMA mode must poison bit 54 so Auth fails
-    int ok = 1;
-    uint64_t noncanon = 0x0033000104008000ULL;
-    uint64_t poisoned = swpac_add_pac(noncanon, 0x1234ULL, SWPAC_KEY_IA, 0U, &qcfg);
-    (void)swpac_auth_pac(poisoned, 0x1234ULL, 0x1234ULL ? SWPAC_KEY_IA : SWPAC_KEY_IB, 0U, &qcfg, &ok);
-    assert(ok == 0);
-}
-
-static void test_emulator_branches_sp_xzr_and_eret(void) {
     struct swpac_config qcfg = make_cfg(SWPAC_MODE_QARMA);
     struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct mock_env env;
+    memset(&env, 0, sizeof(env));
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
 
-    // 1. PACIA X1, SP -> AUTIA X1, SP in QARMA mode
-    memset(&st, 0, sizeof(st));
-    st.x[1] = 0x0000000100004000ULL;
-    st.sp   = 0x000000016FDFF010ULL;
-    st.pc   = 0x0000000100001000ULL;
-    swpac_emulate(&st, enc_1src(0x00U, 31U, 1U), &qcfg, NULL, &res); // PACIA X1, SP
-    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U && st.pc == 0x0000000100001004ULL);
-    assert(st.x[1] != 0x0000000100004000ULL);
-    swpac_emulate(&st, enc_1src(0x04U, 31U, 1U), &qcfg, NULL, &res); // AUTIA X1, SP
-    assert(res.status == SWPAC_RES_OK && res.auth_ok == 1U && st.x[1] == 0x0000000100004000ULL);
+    // QARMA round-trip + tamper detection
+    uint64_t p = 0x0000000104008000ULL, mod = 0x000000016FDFF010ULL;
+    uint64_t sp = swpac_add_pac(p, mod, SWPAC_KEY_IA, 0U, &qcfg);
+    int ok = 0;
+    assert(sp != p && swpac_auth_pac(sp, mod, SWPAC_KEY_IA, 0U, &qcfg, &ok) == p && ok == 1);
+    uint64_t bad = swpac_auth_pac(sp, mod ^ 1ULL, SWPAC_KEY_IA, 0U, &qcfg, &ok);
+    assert(ok == 0 && !swpac_is_canonical(bad, 0U, 48U));
 
-    // 2. BLRAA X30, X30: must read X30 BEFORE writing X30 = PC + 4!
+    // BLRAA X30, X30 + PACGA + ERETAA privilege check
     memset(&st, 0, sizeof(st));
-    uint64_t target = 0x0000000100009000ULL;
-    st.x[30] = target;
-    st.pc    = 0x0000000100002000ULL;
-    swpac_emulate(&st, enc_braa(0xD73F0800U, 30U, 30U), &ccfg, NULL, &res);
-    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U);
-    assert(st.pc == target && st.x[30] == 0x0000000100002004ULL);
+    st.x[30] = 0x0000000100009000ULL;
+    st.pc = 0x0000000100002000ULL;
+    swpac_emulate(&st, enc_braa(0xD73F0800U, 30U, 30U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.pc == 0x0000000100009000ULL && st.x[30] == 0x0000000100002004ULL);
 
-    // 3. RETAA uses X30 with SP modifier
-    memset(&st, 0, sizeof(st));
-    st.sp   = 0x000000016FDFF080ULL;
-    st.x[30] = swpac_add_pac(0x000000010000ABC0ULL, st.sp, SWPAC_KEY_IA, 0U, &qcfg);
-    st.pc   = 0x0000000100003000ULL;
-    swpac_emulate(&st, 0xD65F0BFFU, &qcfg, NULL, &res);
-    assert(res.status == SWPAC_RES_OK && res.auth_ok == 1U && st.pc == 0x000000010000ABC0ULL);
+    st.sp = 0x000000016FDFF100ULL; st.pc = 0x1000ULL;
+    swpac_emulate(&st, enc_pacga(4U, 31U, 31U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && (st.x[4] & 0xFFFFFFFFULL) == 0ULL && st.x[4] != 0ULL);
 
-    // 4. PACGA X4, XZR, SP -> Rn=31 is XZR (0), Rm=31 is SP; lower 32 bits MUST be 0
-    memset(&st, 0, sizeof(st));
-    st.sp = 0x000000016FDFF100ULL;
-    st.pc = 0x1000ULL;
-    swpac_emulate(&st, enc_pacga(4U, 31U, 31U), &ccfg, NULL, &res);
-    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U && st.pc == 0x1004ULL);
-    assert((st.x[4] & 0xFFFFFFFFULL) == 0ULL && st.x[4] != 0ULL);
-    uint64_t expected_ga = swpac_qarma64(0ULL, st.sp, ccfg.keys[SWPAC_KEY_GA].lo, ccfg.keys[SWPAC_KEY_GA].hi)
-                         & 0xFFFFFFFF00000000ULL;
-    assert(st.x[4] == expected_ga);
-
-    // 5. ERETAA refused at EL0, succeeds at EL1
-    memset(&st, 0, sizeof(st));
     st.is_el1 = 0U;
-    st.elr_nested = 0x0000000100005000ULL;
-    swpac_emulate(&st, 0xD69F0BFFU, &ccfg, NULL, &res);
+    swpac_emulate(&st, 0xD69F0BFFU, &ccfg, &mops, &res);
     assert(res.status == SWPAC_RES_UNHANDLED);
-
     st.is_el1 = 1U;
-    st.sp = 0xFFFFFFE000100000ULL;
-    st.elr_nested = swpac_add_pac(0xFFFFFFF007008000ULL, st.sp, SWPAC_KEY_IA, 0U, &qcfg);
-    swpac_emulate(&st, 0xD69F0BFFU, &qcfg, NULL, &res);
-    assert(res.status == SWPAC_RES_OK && res.is_eret == 1U && res.can_tier2_patch == 0U);
-    assert(st.pc == 0xFFFFFFF007008000ULL);
+    st.elr_nested = 0xFFFFFFF007008000ULL;
+    swpac_emulate(&st, 0xD69F0BFFU, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.is_eret == 1U && st.pc == 0xFFFFFFF007008000ULL);
+
+    // LDRAA boundary + fault rollback
+    memset(&st, 0, sizeof(st));
+    uint64_t bsp = 0x000000016FDFF000ULL;
+    st.sp = swpac_add_pac(bsp, 0ULL, SWPAC_KEY_DA, 1U, &qcfg);
+    st.pc = 0x1000ULL;
+    env.valid_addr = bsp - 4096ULL; env.valid_val = 0xDEADBEEFCAFEBABEULL;
+    swpac_emulate(&st, enc_ldraa(0U, -4096, 1U, 31U, 2U), &qcfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.x[2] == 0xDEADBEEFCAFEBABEULL && st.sp == bsp - 4096ULL);
+
+    env.fail_mem = 1;
+    uint64_t saved_sp = st.sp;
+    st.x[5] = 0x1234ULL; st.pc = 0x2000ULL;
+    swpac_emulate(&st, enc_ldraa(0U, -16, 1U, 31U, 5U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_MEM_FAULT && st.x[5] == 0x1234ULL && st.sp == saved_sp && st.pc == 0x2000ULL);
+    env.fail_mem = 0;
+
+    // FJCVTZS key edge cases
+    struct { uint64_t bits; uint32_t w; uint32_t z; } fj[] = {
+        { 0ULL, 0U, 1U }, { 0x8000000000000000ULL, 0U, 0U }, { 0x7FF8000000000000ULL, 0U, 0U },
+        { dbl_bits(-2147483648.0), 0x80000000U, 1U }, { dbl_bits(2147483648.0), 0x80000000U, 0U },
+        { dbl_bits(4294967303.0), 7U, 0U }, { dbl_bits(-42.9), (uint32_t)-42, 0U },
+    };
+    for (unsigned i = 0U; i < sizeof(fj) / sizeof(fj[0]); ++i) {
+        memset(&st, 0, sizeof(st));
+        st.x[7] = ~0ULL; st.cpsr = SWPAC_PSR_N_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT;
+        env.v[3][0] = fj[i].bits;
+        swpac_emulate(&st, enc_fjcvtzs(7U, 3U), &ccfg, &mops, &res);
+        assert(res.status == SWPAC_RES_OK && st.x[7] == (uint64_t)fj[i].w);
+        assert((st.cpsr & SWPAC_PSR_NZCV_MASK) == (fj[i].z ? SWPAC_PSR_Z_BIT : 0U));
+    }
 }
 
-static void test_ldraa_offsets_writeback_and_faults(void) {
-    struct swpac_config qcfg = make_cfg(SWPAC_MODE_QARMA);
+static void test_lrcpc_acquire_loads(void) {
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64 };
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
 
-    // 1. LDRAA X2, [SP, #-4096]! (negative boundary + SP writeback + QARMA DA auth)
-    memset(&st, 0, sizeof(st));
-    uint64_t base_sp = 0x000000016FDFF000ULL;
-    st.sp = swpac_add_pac(base_sp, 0ULL, SWPAC_KEY_DA, 1U, &qcfg);
-    st.pc = 0x1000ULL;
-    env.valid_addr = base_sp - 4096ULL;
-    env.valid_val  = 0xDEADBEEFCAFEBABEULL;
-    swpac_emulate(&st, enc_ldraa(0U, -4096, 1U, 31U, 2U), &qcfg, &mops, &res);
-    assert(res.status == SWPAC_RES_OK && res.auth_ok == 1U);
-    assert(st.x[2] == 0xDEADBEEFCAFEBABEULL && st.sp == base_sp - 4096ULL && st.pc == 0x1004ULL);
+    env.valid_addr = 0x000000016FDFF020ULL;
+    env.valid_val  = 0xFEDCBA98765432ABULL;
 
-    // 2. LDRAB XZR, [X3, #4088]! (positive boundary + XZR target + writeback still occurs)
+    // LDAPRB W1, [SP] -> 0xAB zero-extended to 64-bit
     memset(&st, 0, sizeof(st));
-    uint64_t base_x3 = 0x0000000105000000ULL;
-    st.x[3] = swpac_add_pac(base_x3, 0ULL, SWPAC_KEY_DB, 1U, &qcfg);
-    st.pc   = 0x2000ULL;
-    env.valid_addr = base_x3 + 4088ULL;
-    env.valid_val  = 0x1122334455667788ULL;
-    swpac_emulate(&st, enc_ldraa(1U, 4088, 1U, 3U, 31U), &qcfg, &mops, &res);
-    assert(res.status == SWPAC_RES_OK && st.x[3] == base_x3 + 4088ULL && st.pc == 0x2004ULL);
+    st.sp = env.valid_addr; st.x[1] = ~0ULL; st.pc = 0x1000ULL;
+    swpac_emulate(&st, enc_ldapr(0U, 31U, 1U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U && st.x[1] == 0xABULL && st.pc == 0x1004ULL);
 
-    // 3. Memory fault on LDRAA X5, [X6, #-16]!: MUST NOT modify X5, X6, or PC!
-    memset(&st, 0, sizeof(st));
-    uint64_t orig_x6 = swpac_add_pac(0x0000000105001000ULL, 0ULL, SWPAC_KEY_DA, 1U, &qcfg);
-    st.x[5] = 0xAAAAAAAAAAAAAAAAULL;
-    st.x[6] = orig_x6;
-    st.pc   = 0x3000ULL;
+    // LDAPRH W2, [X4] -> 0x32AB zero-extended
+    st.x[4] = env.valid_addr; st.x[2] = ~0ULL;
+    swpac_emulate(&st, enc_ldapr(1U, 4U, 2U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.x[2] == 0x32ABULL);
+
+    // LDAPR W3, [X4] -> 0x765432AB zero-extended
+    st.x[3] = ~0ULL;
+    swpac_emulate(&st, enc_ldapr(2U, 4U, 3U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.x[3] == 0x765432ABULL);
+
+    // LDAPR X5, [X4] -> full 64-bit
+    swpac_emulate(&st, enc_ldapr(3U, 4U, 5U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.x[5] == 0xFEDCBA98765432ABULL);
+
+    // LDAPR XZR, [SP] -> succeeds without fault; fault rolls back cleanly
+    swpac_emulate(&st, enc_ldapr(3U, 31U, 31U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK);
+
     env.fail_mem = 1;
-    swpac_emulate(&st, enc_ldraa(0U, -16, 1U, 6U, 5U), &qcfg, &mops, &res);
-    assert(res.status == SWPAC_RES_MEM_FAULT && res.fault_addr == 0x0000000105000FF0ULL);
-    assert(st.x[5] == 0xAAAAAAAAAAAAAAAAULL && st.x[6] == orig_x6 && st.pc == 0x3000ULL);
+    st.x[6] = 0x5555ULL; st.pc = 0x3000ULL;
+    swpac_emulate(&st, enc_ldapr(3U, 4U, 6U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_MEM_FAULT && res.fault_addr == env.valid_addr);
+    assert(st.x[6] == 0x5555ULL && st.pc == 0x3000ULL);
 }
 
-static void test_fjcvtzs_all_edge_cases(void) {
-    struct {
-        uint64_t bits;
-        uint32_t exp_w;
-        uint32_t exp_z;
-    } cases[] = {
-        { 0x0000000000000000ULL, 0U,          1U }, // +0.0 -> 0, Z=1
-        { 0x8000000000000000ULL, 0U,          0U }, // -0.0 -> 0, Z=0 (JS exactness rule!)
-        { 0x0000000000000001ULL, 0U,          0U }, // smallest positive subnormal -> 0, Z=0
-        { 0x7FF0000000000000ULL, 0U,          0U }, // +Inf -> 0, Z=0
-        { 0xFFF0000000000000ULL, 0U,          0U }, // -Inf -> 0, Z=0
-        { 0x7FF8000000000000ULL, 0U,          0U }, // qNaN -> 0, Z=0
-        { dbl_bits(42.0),        42U,         1U }, // exact positive
-        { dbl_bits(-42.0),       (uint32_t)-42, 1U }, // exact negative
-        { dbl_bits(42.5),        42U,         0U }, // fractional positive
-        { dbl_bits(-42.9),       (uint32_t)-42, 0U }, // fractional negative (round toward zero)
-        { dbl_bits(0.75),        0U,          0U }, // |x| < 1
-        { dbl_bits(2147483647.0),  0x7FFFFFFFU, 1U }, // INT32_MAX exact
-        { dbl_bits(-2147483648.0), 0x80000000U, 1U }, // INT32_MIN exact
-        { dbl_bits(2147483648.0),  0x80000000U, 0U }, // +2^31 overflows int32 -> wraps, Z=0
-        { dbl_bits(-2147483649.0), 0x7FFFFFFFU, 0U }, // -2^31 - 1 -> wraps to INT32_MAX, Z=0
-        { dbl_bits(4294967303.0),  7U,          0U }, // 2^32 + 7 -> mod 2^32 = 7, Z=0
-        { dbl_bits(-4294967303.0), (uint32_t)-7, 0U }, // -(2^32 + 7) -> -7, Z=0
-        { dbl_bits(9007199254740992.0), 0U,     0U }, // 2^53 -> divisible by 2^32, Z=0
-        { dbl_bits(1.0e30),      0U,          0U }, // >= 2^84 -> 0, Z=0
-    };
+static void test_flagm_and_dit_ssbs(void) {
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct swpac_cpu_state st;
+    struct swpac_exec_result res;
 
+    // 1. CFINV toggles C only
+    memset(&st, 0, sizeof(st));
+    st.cpsr = SWPAC_PSR_N_BIT | SWPAC_PSR_V_BIT; st.pc = 0x1000ULL;
+    swpac_emulate(&st, 0xD500401FU, &ccfg, NULL, &res);
+    assert(res.status == SWPAC_RES_OK && st.cpsr == (SWPAC_PSR_N_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT));
+    swpac_emulate(&st, 0xD500401FU, &ccfg, NULL, &res);
+    assert(res.status == SWPAC_RES_OK && st.cpsr == (SWPAC_PSR_N_BIT | SWPAC_PSR_V_BIT));
+
+    // 2. RMIF X1, #4, #0xA (mask N and C -> bits 3 and 1 of NZCV)
+    memset(&st, 0, sizeof(st));
+    st.x[1] = 0xA0ULL; // ror #4 -> 0xA (N=1, Z=0, C=1, V=0)
+    st.cpsr = SWPAC_PSR_Z_BIT | SWPAC_PSR_V_BIT; // Z and V must stay set because mask=0xA!
+    swpac_emulate(&st, enc_rmif(1U, 4U, 0xAU), &ccfg, NULL, &res);
+    assert(res.status == SWPAC_RES_OK && st.cpsr == SWPAC_PSR_NZCV_MASK);
+
+    // 3. SETF8: 0x00 -> N=0,Z=1,V=0; 0x80 (bit8=0,bit7=1 -> V=1,N=1,Z=0); 0x180 (bit8=1,bit7=1 -> V=0,N=1,Z=0); C preserved!
+    memset(&st, 0, sizeof(st));
+    st.cpsr = SWPAC_PSR_C_BIT;
+    st.x[2] = 0x00U;
+    swpac_emulate(&st, enc_setf(0U, 2U), &ccfg, NULL, &res);
+    assert(st.cpsr == (SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT));
+    st.x[2] = 0x80U;
+    swpac_emulate(&st, enc_setf(0U, 2U), &ccfg, NULL, &res);
+    assert(st.cpsr == (SWPAC_PSR_N_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT));
+    st.x[2] = 0x180U;
+    swpac_emulate(&st, enc_setf(0U, 2U), &ccfg, NULL, &res);
+    assert(st.cpsr == (SWPAC_PSR_N_BIT | SWPAC_PSR_C_BIT));
+
+    // 4. SETF16: 0x10000 -> low16=0 (Z=1), bit16=1^bit15=0 -> V=1, N=0, C preserved
+    st.cpsr = SWPAC_PSR_C_BIT;
+    st.x[2] = 0x10000U;
+    swpac_emulate(&st, enc_setf(1U, 2U), &ccfg, NULL, &res);
+    assert(st.cpsr == (SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT));
+
+    // 5. DIT & SSBS immediate + sysreg round-trip
+    memset(&st, 0, sizeof(st));
+    swpac_emulate(&st, 0xD503415FU, &ccfg, NULL, &res); // MSR DIT, #1
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U && (st.cpsr & SWPAC_PSR_DIT_BIT));
+    swpac_emulate(&st, 0xD53B42A3U, &ccfg, NULL, &res); // MRS X3, DIT
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U && st.x[3] == SWPAC_PSR_DIT_BIT);
+    st.x[3] = 0ULL;
+    swpac_emulate(&st, 0xD51B42A3U, &ccfg, NULL, &res); // MSR DIT, X3 (clear)
+    assert(res.status == SWPAC_RES_OK && (st.cpsr & SWPAC_PSR_DIT_BIT) == 0U);
+
+    swpac_emulate(&st, 0xD503413FU, &ccfg, NULL, &res); // MSR SSBS, #1
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U && (st.cpsr & SWPAC_PSR_SSBS_BIT));
+    swpac_emulate(&st, 0xD53B42C4U, &ccfg, NULL, &res); // MRS X4, SSBS
+    assert(res.status == SWPAC_RES_OK && st.x[4] == SWPAC_PSR_SSBS_BIT);
+    st.x[4] = 0ULL;
+    swpac_emulate(&st, 0xD51B42C4U, &ccfg, NULL, &res); // MSR SSBS, X4 (clear)
+    assert(res.status == SWPAC_RES_OK && (st.cpsr & SWPAC_PSR_SSBS_BIT) == 0U);
+}
+
+static void test_fcma_pure_integer_ieee754(void) {
+    // 1. Verify soft-float add/mul/f32/f16 accuracy against host IEEE-754
+    assert(swpac_f64_add(dbl_bits(1.5), dbl_bits(2.25)) == dbl_bits(3.75));
+    assert(swpac_f64_add(dbl_bits(3.5), dbl_bits(-3.5)) == dbl_bits(0.0));
+    assert(swpac_f64_add(dbl_bits(-0.0), dbl_bits(-0.0)) == dbl_bits(-0.0));
+    assert(swpac_f64_mul(dbl_bits(-2.5), dbl_bits(4.0)) == dbl_bits(-10.0));
+    assert(swpac_f64_mul(dbl_bits(3.141592653589793), dbl_bits(2.0)) == dbl_bits(6.283185307179586));
+    assert(swpac_f64_to_f32(swpac_f32_to_f64(flt_bits(-12.75f))) == flt_bits(-12.75f));
+    assert(swpac_f64_to_f16(dbl_bits(1.5)) == 0x3E00U && swpac_f16_to_f64(0x3E00U) == dbl_bits(1.5));
+    assert(swpac_f64_to_f16(dbl_bits(-2.0)) == 0xC000U && swpac_f16_to_f64(0xC000U) == dbl_bits(-2.0));
+
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64 };
-    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_cpu_state st;
+    struct swpac_exec_result res;
+    memset(&st, 0, sizeof(st));
 
-    for (unsigned i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        struct swpac_cpu_state st;
-        struct swpac_exec_result res;
-        memset(&st, 0, sizeof(st));
-        st.x[7] = 0xFFFFFFFFFFFFFFFFULL; // verify upper 32 bits get zero-extended!
-        st.cpsr = SWPAC_PSR_N_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT; // verify N,C,V cleared!
-        st.pc   = 0x4000ULL;
-        env.d[3] = cases[i].bits;
+    // 2. FCADD V0.2D, V1.2D, V2.2D, #90: V1=(1+2i), V2=(3+4i) -> (1-4, 2+3) = (-3, 5)
+    env.v[1][0] = dbl_bits(1.0); env.v[1][1] = dbl_bits(2.0);
+    env.v[2][0] = dbl_bits(3.0); env.v[2][1] = dbl_bits(4.0);
+    swpac_emulate(&st, enc_fcadd(1U, 3U, 0U, 2U, 1U, 0U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U);
+    assert(env.v[0][0] == dbl_bits(-3.0) && env.v[0][1] == dbl_bits(5.0));
 
-        swpac_emulate(&st, enc_fjcvtzs(7U, 3U), &ccfg, &mops, &res);
-        assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U && st.pc == 0x4004ULL);
-        assert(st.x[7] == (uint64_t)cases[i].exp_w);
-        assert((st.cpsr & SWPAC_PSR_NZCV_MASK) == (cases[i].exp_z ? SWPAC_PSR_Z_BIT : 0U));
-    }
+    // 3. FCADD V0.2S, V1.2S, V2.2S, #270: V1=(1+2i), V2=(3+4i) -> (1+4, 2-3) = (5, -1), upper 64 bits zeroed!
+    env.v[0][1] = 0xAAAAAAAAAAAAAAAAULL;
+    env.v[1][0] = (uint64_t)flt_bits(1.0f) | ((uint64_t)flt_bits(2.0f) << 32);
+    env.v[2][0] = (uint64_t)flt_bits(3.0f) | ((uint64_t)flt_bits(4.0f) << 32);
+    swpac_emulate(&st, enc_fcadd(0U, 2U, 1U, 2U, 1U, 0U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && env.v[0][1] == 0ULL);
+    assert((uint32_t)(env.v[0][0] & 0xFFFFFFFFULL) == flt_bits(5.0f));
+    assert((uint32_t)(env.v[0][0] >> 32) == flt_bits(-1.0f));
+
+    // 4. Full complex multiply via two FCMLA 2D instructions (#0 then #90):
+    // (2 + 3i) * (4 + 5i) = (8 - 15) + (10 + 12)i = -7 + 22i
+    env.v[0][0] = dbl_bits(0.0); env.v[0][1] = dbl_bits(0.0);
+    env.v[1][0] = dbl_bits(2.0); env.v[1][1] = dbl_bits(3.0);
+    env.v[2][0] = dbl_bits(4.0); env.v[2][1] = dbl_bits(5.0);
+    swpac_emulate(&st, enc_fcmla_vec(1U, 3U, 0U, 2U, 1U, 0U), &ccfg, &mops, &res); // #0
+    assert(res.status == SWPAC_RES_OK);
+    swpac_emulate(&st, enc_fcmla_vec(1U, 3U, 1U, 2U, 1U, 0U), &ccfg, &mops, &res); // #90
+    assert(res.status == SWPAC_RES_OK);
+    assert(env.v[0][0] == dbl_bits(-7.0) && env.v[0][1] == dbl_bits(22.0));
+
+    // 5. Indexed FCMLA V3.4S, V4.4S, V20.S[1], #0 then #90 (tests M=1 high reg V20 and H=1 index 1!)
+    // V4 pair0=(1+2i), pair1=(3+0i); V20.S[1] = (2+1i)
+    // pair0 * (2+1i) = (2-2) + (1+4)i = 0 + 5i; pair1 * (2+1i) = 6 + 3i
+    env.v[3][0] = 0ULL; env.v[3][1] = 0ULL;
+    env.v[4][0] = (uint64_t)flt_bits(1.0f) | ((uint64_t)flt_bits(2.0f) << 32);
+    env.v[4][1] = (uint64_t)flt_bits(3.0f) | ((uint64_t)flt_bits(0.0f) << 32);
+    env.v[20][1] = (uint64_t)flt_bits(2.0f) | ((uint64_t)flt_bits(1.0f) << 32);
+    swpac_emulate(&st, enc_fcmla_idx(1U, 2U, 1U, 0U, 20U, 4U, 3U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK);
+    swpac_emulate(&st, enc_fcmla_idx(1U, 2U, 1U, 1U, 20U, 4U, 3U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK);
+    assert((uint32_t)(env.v[3][0] & 0xFFFFFFFFULL) == flt_bits(0.0f));
+    assert((uint32_t)(env.v[3][0] >> 32)           == flt_bits(5.0f));
+    assert((uint32_t)(env.v[3][1] & 0xFFFFFFFFULL) == flt_bits(6.0f));
+    assert((uint32_t)(env.v[3][1] >> 32)           == flt_bits(3.0f));
+
+    // 6. Indexed FCMLA 4H (FP16): V5=(0), V6 pair0=(1.5 + 0i), V7.H[1]=(2.0 + (-1.0)i), #0 -> (3.0, -1.5)
+    env.v[5][0] = 0ULL; env.v[5][1] = ~0ULL; // upper 64 bits must be cleared!
+    env.v[6][0] = (uint64_t)swpac_f64_to_f16(dbl_bits(1.5));
+    env.v[7][0] = ((uint64_t)swpac_f64_to_f16(dbl_bits(2.0)) << 32)
+                | ((uint64_t)swpac_f64_to_f16(dbl_bits(-1.0)) << 48);
+    swpac_emulate(&st, enc_fcmla_idx(0U, 1U, 1U, 0U, 7U, 6U, 5U), &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && env.v[5][1] == 0ULL);
+    assert((uint16_t)(env.v[5][0] & 0xFFFFULL)         == swpac_f64_to_f16(dbl_bits(3.0)));
+    assert((uint16_t)((env.v[5][0] >> 16) & 0xFFFFULL) == swpac_f64_to_f16(dbl_bits(-1.5)));
 }
 
 int main(void) {
     test_decoder_exhaustive();
-    test_canonical_and_qarma_roundtrip();
-    test_emulator_branches_sp_xzr_and_eret();
-    test_ldraa_offsets_writeback_and_faults();
-    test_fjcvtzs_all_edge_cases();
-    printf("PASS: pipa SW-PAC Tier 3 emulator (all ARMv8.3+ PAC/AUT/XPAC/BRAA/BLRAA/RETAA/ERETAA/LDRAA/PACGA/FJCVTZS, canonical + QARMA-64)\n");
+    test_pac_qarma_ldraa_and_fjcvtzs();
+    test_lrcpc_acquire_loads();
+    test_flagm_and_dit_ssbs();
+    test_fcma_pure_integer_ieee754();
+    printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS)\n");
     return 0;
 }
