@@ -26,12 +26,23 @@ Strictly respects:
       * W=0, offset in [0, +4088]                 -> `LDR Xt, [Xn, #off]` (unsigned imm12)
       * W=0, offset in [-256, -8]                 -> `LDUR Xt, [Xn, #off]` (signed imm9)
       * W=1, offset in [-256, +248]               -> `LDR Xt, [Xn, #off]!` (pre-index simm9)
+  - ARMv8.3 `FEAT_LRCPC`:
+      * `LDAPRB Wt, [Xn|SP]` (0x38BFC000)         -> `LDARB Wt, [Xn|SP]` (0x08DFFC00)
+      * `LDAPRH Wt, [Xn|SP]` (0x78BFC000)         -> `LDARH Wt, [Xn|SP]` (0x48DFFC00)
+      * `LDAPR  Wt, [Xn|SP]` (0xB8BFC000)         -> `LDAR  Wt, [Xn|SP]` (0x88DFFC00)
+      * `LDAPR  Xt, [Xn|SP]` (0xF8BFC000)         -> `LDAR  Xt, [Xn|SP]` (0xC8DFFC00)
+  - ARMv8.4/v8.5 PSTATE immediate:
+      * `MSR DIT,  #imm4`    (0xD5034x5F)         -> `NOP` (0xD503201F)
+      * `MSR SSBS, #imm4`    (0xD5034x3F)         -> `NOP` (0xD503201F)
 
 Strictly NOT rewritten (left intact and counted for Tier 3 trap emulator):
   - Out-of-range `LDRAA`/`LDRAB` (W=0 offset < -256; W=1 offset < -256 or > +248)
   - `ERETAA`, `ERETAB` (exception return)
   - `PACGA` (32-bit generic MAC output into Xd)
   - `FJCVTZS` (ARMv8.3-A JS float-to-int32 conversion)
+  - ARMv8.3 `FEAT_FCMA`: `FCADD`, `FCMLA` (vector & indexed)
+  - ARMv8.4 `FEAT_FlagM`: `CFINV`, `RMIF`, `SETF8`, `SETF16`
+  - ARMv8.4/v8.5 `MRS`/`MSR` register forms for `DIT`/`SSBS`
   - HINT-space PAC instructions (`PACIASP/IBSP/AUTIASP/IBSP/.../XPACLRI`) are already
     native hardware NOPs on ARMv8.2-A and are left untouched (counted as `hint_nop_native`).
 """
@@ -190,6 +201,31 @@ BRANCH_REG_MOD_OPS = {
     0xD73F0C00: ("blrab", ARM64_BLR_BASE),
 }
 
+# ARMv8.3 FEAT_LRCPC: LDAPR* -> LDAR* (stronger acquire ordering; 100% safe on ARMv8.2-A)
+LRCPC_TO_LDAR_OPS = {
+    0x38BFC000: ("ldaprb", 0x08DFFC00),
+    0x78BFC000: ("ldaprh", 0x48DFFC00),
+    0xB8BFC000: ("ldapr32", 0x88DFFC00),
+    0xF8BFC000: ("ldapr64", 0xC8DFFC00),
+}
+
+# ARMv8.4/v8.5 PSTATE immediate forms: MSR SSBS/DIT, #imm4 -> NOP
+PSTATE_IMM_OPS = {
+    0xD503403F: "msr_ssbs_imm",
+    0xD503405F: "msr_dit_imm",
+}
+
+# ARMv8.4/v8.5 system-register forms (kept as Tier-3 fallback)
+SYSREG_DIT_SSBS_OPS = {
+    0xD53B42A0: "mrs_dit",
+    0xD51B42A0: "msr_dit_reg",
+    0xD53B42C0: "mrs_ssbs",
+    0xD51B42C0: "msr_ssbs_reg",
+}
+
+LDAPR_MNEMONICS = frozenset({"ldaprb", "ldaprh", "ldapr32", "ldapr64"})
+PSTATE_MNEMONICS = frozenset({"msr_dit_imm", "msr_ssbs_imm"})
+
 # Status tokens returned by decode_and_rewrite_word:
 #   "unchanged"       - normal non-PAC instruction
 #   "hint_nop_native" - ARMv8.3 HINT-space PAC instruction (already native NOP on ARMv8.2-A)
@@ -276,9 +312,55 @@ def decode_and_rewrite_word(word: int) -> tuple[int, str, str]:
             return word, "fallback", f"{base_name}_oob"
 
         # Pre-index writeback (W == 1): 9-bit signed unscaled immediate [-256, +248]
-        if -256 <= byte_off <= 248:
+        # Also refuse constrained-unpredictable writeback (Rn == Rt && Rn != 31).
+        if -256 <= byte_off <= 248 and not (rn == rt and rn != 31):
             return ARM64_LDR_PRE_BASE | ((byte_off & 0x1FF) << 12) | (rn << 5) | rt, "rewritten", f"{base_name}_pre"
         return word, "fallback", f"{base_name}_pre_oob"
+
+    # 10. ARMv8.3 FEAT_LRCPC: LDAPRB/LDAPRH/LDAPR32/LDAPR64 -> LDARB/LDARH/LDAR32/LDAR64
+    lrcpc = LRCPC_TO_LDAR_OPS.get(top_10)
+    if lrcpc is not None:
+        name, ldar_base = lrcpc
+        return ldar_base | (word & 0x3FF), "rewritten", name
+
+    # 11. ARMv8.4/v8.5 PSTATE immediate: MSR SSBS/DIT, #imm4 -> NOP
+    pstate_name = PSTATE_IMM_OPS.get(word & 0xFFFFF0FF)
+    if pstate_name is not None:
+        return ARM64_NOP, "rewritten", pstate_name
+
+    # 12. ARMv8.4/v8.5 MRS/MSR register forms for DIT/SSBS -> Tier-3 fallback
+    sysreg_name = SYSREG_DIT_SSBS_OPS.get(top_5)
+    if sysreg_name is not None:
+        return word, "fallback", sysreg_name
+
+    # 13. ARMv8.4 FEAT_FlagM: CFINV, RMIF, SETF8, SETF16 -> Tier-3 fallback
+    if word == 0xD500401F:
+        return word, "fallback", "cfinv"
+    if (word & 0xFFE07C10) == 0xBA000400:
+        return word, "fallback", "rmif"
+    top_10_rm = word & 0xFFFFFC1F
+    if top_10_rm == 0x3A00080D:
+        return word, "fallback", "setf8"
+    if top_10_rm == 0x3A00480D:
+        return word, "fallback", "setf16"
+
+    # 14. ARMv8.3 FEAT_FCMA: FCADD, FCMLA (vector & indexed) -> Tier-3 fallback
+    if (word & 0xBF20EC00) == 0x2E00E400:
+        q_bit = (word >> 30) & 1
+        sz = (word >> 22) & 3
+        if sz in (1, 2) or (sz == 3 and q_bit == 1):
+            return word, "fallback", "fcadd"
+    if (word & 0xBF20E400) == 0x2E00C400:
+        q_bit = (word >> 30) & 1
+        sz = (word >> 22) & 3
+        if sz in (1, 2) or (sz == 3 and q_bit == 1):
+            return word, "fallback", "fcmla"
+    if (word & 0xBF009400) == 0x2F001000:
+        q_bit = (word >> 30) & 1
+        sz = (word >> 22) & 3
+        l_bit = (word >> 21) & 1
+        if sz == 1 or (sz == 2 and q_bit == 1 and l_bit == 0):
+            return word, "fallback", "fcmla_elem"
 
     return word, "unchanged", ""
 
@@ -597,7 +679,7 @@ def _collect_slices(data: bytes | bytearray, *, allow_arm64: bool) -> tuple[str,
 
     seen: set[int] = set()
 
-    # Check Dyld Shared Cache header
+    # Check Dyld Shared Cache header (primary cache OR split .01/.02/.symbols subcache)
     if data[:7] == DYLD_CACHE_PREFIX and b"arm64e" in data[:16]:
         # dyld_cache_header: mappingOffset @ +16, mappingCount @ +20, imagesOffsetOld @ +24, imagesCountOld @ +28
         if len(data) < 48:
@@ -612,30 +694,87 @@ def _collect_slices(data: bytes | bytearray, *, allow_arm64: bool) -> tuple[str,
             mo = map_off + i * 32
             if mo + 32 > len(data):
                 break
-            m_addr, m_size, m_foff, _maxp, _initp = struct.unpack_from("<QQQII", data, mo)
-            mappings.append((m_addr, m_size, m_foff))
+            m_addr, m_size, m_foff, m_maxp, m_initp = struct.unpack_from("<QQQII", data, mo)
+            mappings.append((m_addr, m_size, m_foff, m_maxp, m_initp))
 
         def vm_to_file(va: int) -> int | None:
-            for m_addr, m_size, m_foff in mappings:
+            for m_addr, m_size, m_foff, _mp, _ip in mappings:
                 if m_addr <= va < m_addr + m_size:
                     return m_foff + (va - m_addr)
             return None
 
         slices = []
-        for i in range(img_cnt):
-            io = img_off + i * 32
-            if io + 32 > len(data):
-                break
-            img_addr, _mtime, _inode, path_off, _pad = struct.unpack_from("<QQQII", data, io)
-            foff = vm_to_file(img_addr)
-            if foff is None or foff + 32 > len(data):
+        if img_cnt > 0:
+            for i in range(img_cnt):
+                io = img_off + i * 32
+                if io + 32 > len(data):
+                    break
+                img_addr, _mtime, _inode, path_off, _pad = struct.unpack_from("<QQQII", data, io)
+                foff = vm_to_file(img_addr)
+                if foff is None or foff + 32 > len(data):
+                    continue
+                if struct.unpack_from("<I", data, foff)[0] != MH_MAGIC_64:
+                    continue
+                name = _cstr(data[path_off : path_off + 256]) if path_off < len(data) else f"dsc_img_{i}"
+                slices.append(_parse_macho64_image(data, foff, len(data) - foff, allow_arm64=allow_arm64,
+                                                   image_label=name, seen_images=seen, data_base_offset=0))
+            return "dyld_shared_cache", slices
+
+        # Split subcache (.01/.02/.symbols): images live in primary cache, so inspect executable mappings directly.
+        exec_sections = []
+        for idx, (m_addr, m_size, m_foff, m_maxp, m_initp) in enumerate(mappings):
+            if not ((m_initp & VM_PROT_EXECUTE) or (m_maxp & VM_PROT_EXECUTE)):
                 continue
-            if struct.unpack_from("<I", data, foff)[0] != MH_MAGIC_64:
+            if m_size < 4 or m_foff + m_size > len(data):
                 continue
-            name = _cstr(data[path_off : path_off + 256]) if path_off < len(data) else f"dsc_img_{i}"
-            slices.append(_parse_macho64_image(data, foff, len(data) - foff, allow_arm64=allow_arm64,
-                                               image_label=name, seen_images=seen, data_base_offset=0))
-        return "dyld_shared_cache", slices
+            # If the executable mapping contains page-aligned Mach-O 64 headers, parse them for LC_DATA_IN_CODE!
+            found_embedded = False
+            for scan_off in range(m_foff, m_foff + m_size - 31, 4096):
+                if struct.unpack_from("<I", data, scan_off)[0] == MH_MAGIC_64:
+                    cputype = struct.unpack_from("<I", data, scan_off + 4)[0]
+                    if cputype == CPU_TYPE_ARM64:
+                        try:
+                            slices.append(_parse_macho64_image(
+                                data, scan_off, len(data) - scan_off, allow_arm64=allow_arm64,
+                                image_label=f"subcache_img@{scan_off:#x}", seen_images=seen, data_base_offset=0
+                            ))
+                            found_embedded = True
+                        except ValueError:
+                            pass
+            if not found_embedded:
+                # Skip subcache header page at file offset 0 (dyld_cache_header + mappings live before code)
+                code_start = m_foff
+                if code_start == 0:
+                    hdr_end = (map_off + map_cnt * 32 + 15) & ~15
+                    code_start = min(m_foff + m_size, hdr_end)
+                code_len = (m_foff + m_size) - code_start
+                if code_len >= 4:
+                    exec_sections.append({
+                        "image": f"subcache_map[{idx}]",
+                        "segname": "__TEXT",
+                        "sectname": "__text",
+                        "fileoff": code_start,
+                        "size": code_len,
+                        "vmaddr": m_addr + (code_start - m_foff),
+                    })
+        if exec_sections:
+            slices.append({
+                "image": "dyld_subcache",
+                "offset": 0,
+                "size": len(data),
+                "cputype": CPU_TYPE_ARM64,
+                "cpusubtype": CPU_SUBTYPE_ARM64E,
+                "filetype": 0,
+                "eligible": True,
+                "is_arm64e": True,
+                "has_code_signature": False,
+                "sections": exec_sections,
+                "data_in_code": [],
+                "children": [],
+            })
+        if not slices:
+            return "dyld_shared_subcache_symbols", []
+        return "dyld_shared_subcache", slices
 
     magic_be = struct.unpack_from(">I", data, 0)[0]
     if magic_be in (FAT_MAGIC, FAT_MAGIC_64):
@@ -863,6 +1002,11 @@ def rewrite_macho_bytes(
             raise RuntimeError("Verification failed: fallback instruction count changed after rewrite!")
         verified = True
 
+    rewritten_ldapr_total = sum(v for k, v in total_rewritten.items() if k in LDAPR_MNEMONICS)
+    rewritten_pstate_total = sum(v for k, v in total_rewritten.items() if k in PSTATE_MNEMONICS)
+    rewritten_total_sum = sum(total_rewritten.values())
+    rewritten_pac_total = rewritten_total_sum - rewritten_ldapr_total - rewritten_pstate_total
+
     report = {
         "container": container_kind,
         "input_size": len(data),
@@ -879,7 +1023,10 @@ def rewrite_macho_bytes(
         "data_in_code_ranges": total_dic_ranges,
         "ldr_literal_ranges": total_ldr_ranges,
         "known_literal_pools": known_pools_all,
-        "rewritten_total": sum(total_rewritten.values()),
+        "rewritten_total": rewritten_total_sum,
+        "rewritten_pac_total": rewritten_pac_total,
+        "rewritten_ldapr_total": rewritten_ldapr_total,
+        "rewritten_pstate_total": rewritten_pstate_total,
         "fallback_total": sum(total_fallback.values()),
         "hint_nop_native_total": sum(total_hint.values()),
         "rewritten_by_opcode": dict(sorted(total_rewritten.items())),
@@ -950,8 +1097,9 @@ def _format_human_summary(rep: dict, show_stats: bool) -> str:
         f"({rep['container']}, slices={rep['slices_eligible']}/{rep['slices_total']}, "
         f"sections={rep['sections_scanned']}, insns={rep['instructions_scanned']}, "
         f"excluded_words={rep['words_excluded']}, "
-        f"rewritten={rep['rewritten_total']}, fallback={rep['fallback_total']}, "
-        f"hint_native={rep['hint_nop_native_total']})"
+        f"rewritten={rep['rewritten_total']} "
+        f"[pac={rep['rewritten_pac_total']}, ldapr={rep['rewritten_ldapr_total']}, pstate={rep['rewritten_pstate_total']}], "
+        f"fallback={rep['fallback_total']}, hint_native={rep['hint_nop_native_total']})"
     ]
     if show_stats:
         if rep["rewritten_by_opcode"]:

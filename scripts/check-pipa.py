@@ -221,7 +221,13 @@ def check_native_battery(device_root, errors, notes):
     for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows'):
         if sym not in ramoops_text:
             errors.append(f'BootRamoops.c missing {sym} telemetry row')
-    for script_name in ('rewrite-arm64e-pac.py', 'test-rewrite-arm64e-pac.py', 'extract-venus-firmware.py'):
+    for script_name in (
+        'rewrite-arm64e-pac.py',
+        'test-rewrite-arm64e-pac.py',
+        'prepare-arm64e-rootfs.py',
+        'test-prepare-arm64e-rootfs.py',
+        'extract-venus-firmware.py',
+    ):
         if not (device_root / 'scripts' / script_name).is_file():
             errors.append(f'missing scripts/{script_name}')
     swpac_patches = [
@@ -332,6 +338,8 @@ def main():
                         help='Path to device repo (default: auto-detect from script location)')
     parser.add_argument('--board-only', action='store_true',
                         help='Run only board/macOS 27/NativeBattery checks without requiring UNIXNU_UEFI')
+    parser.add_argument('--allow-missing-binaries', action='store_true',
+                        help='Report missing Binaries/pipa vendor blobs as notes instead of errors (for blob-free CI)')
     args = parser.parse_args()
 
     device_root = Path(args.device).expanduser() if args.device else Path(__file__).resolve().parents[1]
@@ -389,7 +397,10 @@ def main():
             inputs.update(re.findall(r'Binaries/pipa/[^\s}]+', include.read_text()))
         missing = sorted(p for p in inputs if not (uefi / p).is_file())
         if missing:
-            errors.append(f'{len(missing)} Binaries/pipa inputs are missing (Binaries submodule not checked out?)')
+            if args.allow_missing_binaries:
+                notes.append(f'{len(missing)}/{len(inputs)} proprietary Binaries/pipa inputs absent (--allow-missing-binaries)')
+            else:
+                errors.append(f'{len(missing)} Binaries/pipa inputs are missing (Binaries submodule not checked out?)')
 
         dtb = uefi / 'Resources/DTBs/pipa.dtb'
         splash = []

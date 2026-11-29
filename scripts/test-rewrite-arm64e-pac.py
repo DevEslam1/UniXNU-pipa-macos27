@@ -292,6 +292,68 @@ class TestInstructionRewriter(unittest.TestCase):
                 nw, st, mn = MOD.decode_and_rewrite_word(w)
                 self.assertEqual((nw, st, mn), (w, "fallback", f"{name}_pre_oob"))
 
+            # W=1, constrained-unpredictable Rn == Rt && Rn != 31 -> strictly fallback
+            w_unpred = enc_ldraa(m_key, 8, 1, 5, 5)
+            self.assertEqual(MOD.decode_and_rewrite_word(w_unpred), (w_unpred, "fallback", f"{name}_pre_oob"))
+            # W=1, Rn == 31 (SP) && Rt == 31 (XZR) IS valid -> rewritten!
+            w_sp_xzr = enc_ldraa(m_key, -16, 1, 31, 31)
+            self.assertEqual(
+                MOD.decode_and_rewrite_word(w_sp_xzr),
+                (enc_ldr_pre(-16, 31, 31), "rewritten", f"{name}_pre"),
+            )
+
+    def test_armv83_lrcpc_and_armv84_pstate_rewrites(self):
+        # FEAT_LRCPC: LDAPRB/LDAPRH/LDAPR32/LDAPR64 -> LDARB/LDARH/LDAR32/LDAR64 (incl. SP/WZR/XZR)
+        lrcpc_cases = [
+            (0x38BFC000, 0x08DFFC00, "ldaprb"),
+            (0x78BFC000, 0x48DFFC00, "ldaprh"),
+            (0xB8BFC000, 0x88DFFC00, "ldapr32"),
+            (0xF8BFC000, 0xC8DFFC00, "ldapr64"),
+        ]
+        for src_base, dst_base, name in lrcpc_cases:
+            for rn, rt in ((0, 0), (1, 31), (31, 0), (31, 31), (19, 20)):
+                w = src_base | (rn << 5) | rt
+                want = dst_base | (rn << 5) | rt
+                self.assertEqual(MOD.decode_and_rewrite_word(w), (want, "rewritten", name))
+
+        # FEAT_DIT / FEAT_SSBS PSTATE immediate forms (all 16 CRm values 0..15) -> NOP
+        for crm in range(16):
+            w_ssbs = 0xD503403F | (crm << 8)
+            w_dit = 0xD503405F | (crm << 8)
+            self.assertEqual(MOD.decode_and_rewrite_word(w_ssbs), (MOD.ARM64_NOP, "rewritten", "msr_ssbs_imm"))
+            self.assertEqual(MOD.decode_and_rewrite_word(w_dit), (MOD.ARM64_NOP, "rewritten", "msr_dit_imm"))
+
+        # Other PSTATE immediates (e.g. DAIFSet=0xD50341DF, SPSel=0xD50041BF, PAN=0xD500419F) must stay UNCHANGED!
+        for w in (0xD50341DF, 0xD50341FF, 0xD50041BF, 0xD500419F, 0xD503417F):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "unchanged", ""))
+
+    def test_armv83_fcma_armv84_flagm_and_sysreg_fallbacks(self):
+        # FEAT_FlagM: CFINV, RMIF, SETF8, SETF16 -> fallback (untouched)
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD500401F), (0xD500401F, "fallback", "cfinv"))
+        for w in (0xBA000400, 0xBA1F87EF):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "fallback", "rmif"))
+        # RMIF with bit 4 set is UNALLOCATED -> unchanged
+        self.assertEqual(MOD.decode_and_rewrite_word(0xBA000410), (0xBA000410, "unchanged", ""))
+        self.assertEqual(MOD.decode_and_rewrite_word(0x3A00080D | (5 << 5)), (0x3A00080D | (5 << 5), "fallback", "setf8"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0x3A00480D | (30 << 5)), (0x3A00480D | (30 << 5), "fallback", "setf16"))
+
+        # FEAT_FCMA: FCADD & FCMLA (vector + indexed) -> fallback (untouched)
+        for w in (0x2E40E400, 0x6E40E400, 0x2E80E400, 0x6E80E400, 0x6EC0E400, 0x6EC0F400):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "fallback", "fcadd"))
+        for w in (0x2E40C400, 0x6E40C400, 0x2E80C400, 0x6E80C400, 0x6EC0C400, 0x6EC0DC00):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "fallback", "fcmla"))
+        for w in (0x2F401000, 0x6F403000, 0x6F805000, 0x6F807000):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "fallback", "fcmla_elem"))
+        # Invalid FCMA size=00 or Q=0,size=11 must NOT match
+        for w in (0x2E00E400, 0x2EC0E400, 0x2E00C400, 0x2EC0C400, 0x2F801000):
+            self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "unchanged", ""))
+
+        # MRS/MSR register forms for DIT/SSBS -> fallback (untouched)
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42A0), (0xD53B42A0, "fallback", "mrs_dit"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42A1), (0xD51B42A1, "fallback", "msr_dit_reg"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42C2), (0xD53B42C2, "fallback", "mrs_ssbs"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42C3), (0xD51B42C3, "fallback", "msr_ssbs_reg"))
+
     def test_strict_fallbacks_and_hint_nops_and_non_pac(self):
         # Strictly untouched fallbacks
         self.assertEqual(MOD.decode_and_rewrite_word(0xD69F0BFF), (0xD69F0BFF, "fallback", "eretaa"))
@@ -589,6 +651,44 @@ class TestMachOContainerRewriting(unittest.TestCase):
         self.assertEqual(rep["hint_nop_native_total"], 1)
         out_words = list(struct.unpack_from("<4I", out_bytes, 0x280))
         self.assertEqual(out_words, [0xD503237F, MOD.ARM64_NOP, enc_ldr_uoff(8, 1, 0), MOD.ARM64_RET])
+
+    def test_dyld_split_subcache_and_symbols_subcache(self):
+        # 1. Split executable subcache (.01): imagesCount=0, 1 RX mapping with raw ARM64e code
+        code_words = [
+            0xD65F0BFF,  # retaa -> RET
+            0xF8BFC020,  # ldapr x0, [x1] -> LDAR x0, [x1]
+            0xD503415F,  # msr dit, #1 -> NOP
+            0x6E80C400,  # fcmla v0.4s -> fallback
+        ]
+        sub01 = bytearray(0x200)
+        sub01[:16] = b"dyld_v1  arm64e\x00"
+        struct.pack_into("<IIII", sub01, 16, 0x40, 1, 0, 0)
+        struct.pack_into("<QQQII", sub01, 0x40, 0x190000000, 0x100, 0x100, 5, 5)  # RX mapping @ 0x100
+        sub01[0x100 : 0x110] = pack_words(code_words)
+
+        out01, rep01 = MOD.rewrite_macho_bytes(bytes(sub01), verify=True)
+        self.assertEqual(rep01["container"], "dyld_shared_subcache")
+        self.assertTrue(rep01["verified"])
+        self.assertEqual(rep01["rewritten_total"], 3)
+        self.assertEqual(rep01["rewritten_pac_total"], 1)
+        self.assertEqual(rep01["rewritten_ldapr_total"], 1)
+        self.assertEqual(rep01["rewritten_pstate_total"], 1)
+        self.assertEqual(rep01["fallback_total"], 1)
+        self.assertEqual(
+            list(struct.unpack_from("<4I", out01, 0x100)),
+            [MOD.ARM64_RET, 0xC8DFFC20, MOD.ARM64_NOP, 0x6E80C400],
+        )
+
+        # 2. Split .symbols subcache: non-executable mapping only -> 0 rewrites, bytes untouched!
+        sym = bytearray(0x200)
+        sym[:16] = b"dyld_v1  arm64e\x00"
+        struct.pack_into("<IIII", sym, 16, 0x40, 1, 0, 0)
+        struct.pack_into("<QQQII", sym, 0x40, 0x1A0000000, 0x100, 0x100, 1, 1)  # RO mapping only
+        sym[0x100 : 0x110] = pack_words(code_words)
+        out_sym, rep_sym = MOD.rewrite_macho_bytes(bytes(sym), verify=True)
+        self.assertEqual(rep_sym["container"], "dyld_shared_subcache_symbols")
+        self.assertEqual(rep_sym["rewritten_total"], 0)
+        self.assertEqual(out_sym, bytes(sym))
 
 
 if __name__ == "__main__":
