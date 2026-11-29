@@ -43,6 +43,20 @@ if [ "$os_mode" = "macos-27" ] || [ "$os_mode" = "macos-27.3-26C5035r" ]; then
   ipsw=${UNIXNU_IPSW:-$unixnu/out/ipsw/UniversalMac_27.3_26C5035r_Restore.ipsw}
   data_seed=${PIPA_DATA_SEED:-$unixnu/out/$out_sub/runtime/data.dbr}
   skip_setup_flag=""
+elif [ "$os_mode" = "27" ] || [ "$os_mode" = "ipados-27" ] || [ "$os_mode" = "ipados-27.0.1-24A446" ]; then
+  os_flags="--os 27"
+  defconfig="pipa_ipados27_defconfig"
+  out_sub="pipa/ipados-27.0.1-24A446/pipa_ipados27"
+  ipsw=${UNIXNU_IPSW:-$unixnu/out/ipsw/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw}
+  data_seed=${PIPA_DATA_SEED:-build/owner-data-fixture/owner-data-8g.dbr}
+  skip_setup_flag="--skip-setup"
+elif [ "$os_mode" = "26" ] || [ "$os_mode" = "ipados-26" ] || [ "$os_mode" = "ipados-26.5.2-23F84" ]; then
+  os_flags="--os 26"
+  defconfig="pipa_ipados26_defconfig"
+  out_sub="pipa/ipados-26.5.2-23F84/pipa_ipados26"
+  ipsw=${UNIXNU_IPSW:-$unixnu/out/ipsw/iPad17,1,iPad17,2,iPad17,3,iPad17,4_26.5.2_23F84_Restore.ipsw}
+  data_seed=${PIPA_DATA_SEED:-build/owner-data-fixture/owner-data-8g.dbr}
+  skip_setup_flag="--skip-setup"
 else
   os_flags=""
   defconfig="pipa_defconfig"

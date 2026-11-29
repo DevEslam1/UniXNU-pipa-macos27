@@ -132,6 +132,8 @@ def main():
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument('--ipad-identity', action='store_true',
                           help='Emit iPad7,1 (J120) identity for iPadOS 17.7.11')
+    identity.add_argument('--ipad27-identity', action='store_true',
+                          help='Emit iPad17,3 (J820AP) identity and 256-byte seed for iPadOS 27.0.1 / 26.5.2')
     identity.add_argument('--macos-identity', action='store_true',
                           help='Emit Mac17,11 (K114cAP) identity, /chosen/asmb boot policy, and 256-byte seed for macOS 27.3')
     parser.add_argument('--cpu-regs', default='0,0x100,0x200,0x300,0x400,0x500,0x600,0x700',
@@ -177,12 +179,13 @@ def main():
             or any(reg < 0 or reg > 0x700 or reg & 0xff for reg in cpu_regs)):
         parser.error('--cpu-regs: up to eight distinct Affinity1-numbered cores 0x000..0x700, boot CPU 0 first')
 
+    is_xnu12377 = args.macos_identity or args.ipad27_identity
     cpus = [node('cpu%d' % index, [
         ('state', b'running\0' if index == 0 else b'waiting\0'),
         ('reg', struct.pack('<I', reg)),
         ('device_type', b'cpu\0'),
         ('compatible', b'arm,cortex-a55\0' if reg >> 8 < LITTLE_CORES else b'arm,cortex-a77\0'),
-        ('cluster-type', struct.pack('<I', ord('E' if reg >> 8 < LITTLE_CORES else 'P')) if args.macos_identity
+        ('cluster-type', struct.pack('<I', ord('E' if reg >> 8 < LITTLE_CORES else 'P')) if is_xnu12377
          else (b'E\0' if reg >> 8 < LITTLE_CORES else b'P\0')),
         ('timebase-frequency', struct.pack('<I', TIMEBASE)),
     ]) for index, reg in enumerate(cpu_regs)]
@@ -195,6 +198,14 @@ def main():
             ('manufacturer', b'Apple Inc.\0'),
             ('secure-root-prefix', b'md\0'),
             ('compatible', b'K114cAP\0xiaomi,pipa\0qcom,sm8250\0'),
+            ('#address-cells', struct.pack('<I', 2)),
+            ('#size-cells', struct.pack('<I', 2)),
+        ]
+    elif args.ipad27_identity:
+        root_props = [
+            ('model', b'iPad17,3\0'),
+            ('target-type', b'J820\0'),
+            ('compatible', b'J820AP\0xiaomi,pipa\0qcom,sm8250\0'),
             ('#address-cells', struct.pack('<I', 2)),
             ('#size-cells', struct.pack('<I', 2)),
         ]
@@ -214,8 +225,8 @@ def main():
             ('#size-cells', struct.pack('<I', 2)),
         ]
 
-    # xnu-12377 (macOS 27) requires 256 bytes of random-seed; xnu-10063 reads the first 64.
-    seed_bytes = 256 if args.macos_identity else 64
+    # xnu-12377 (macOS 27 / iPadOS 27 / iPadOS 26) requires 256 bytes of random-seed; xnu-10063 reads 64.
+    seed_bytes = 256 if is_xnu12377 else 64
     boot_uuid = (str(uuid.UUID(args.root_match_volume_uuid)).upper()
                  if args.root_match_volume_uuid else MACOS27_DEFAULT_BOOT_UUID)
 
@@ -231,11 +242,13 @@ def main():
            ('apfs-preboot-uuid', boot_uuid.encode() + b'\0'),
            ('board-id', struct.pack('<I', 4)),
            ('security-domain', struct.pack('<I', 1))] if args.macos_identity else []),
+        *([('board-id', struct.pack('<I', 12)),
+           ('security-domain', struct.pack('<I', 1))] if args.ipad27_identity else []),
         *([('certificate-production-status', struct.pack('<I', 0)),
            ('effective-production-status-ap', struct.pack('<I', 0)),
            ('certificate-security-mode', struct.pack('<I', 1)),
            ('effective-security-mode-sep', struct.pack('<I', 1))]
-          if (args.ipad_identity or args.macos_identity) else []),
+          if (args.ipad_identity or is_xnu12377) else []),
         *([('ephemeral-storage', struct.pack('<I', 1))]
           if ((args.data_ramdisk or args.packed_data_ramdisk) and not args.persistent_data) else []),
         *([('darwinboot-memory-size', struct.pack('<Q', args.owned_memory_size))]
@@ -279,6 +292,16 @@ def main():
 
     if args.macos_identity:
         product_props = macos_product_properties()
+    elif args.ipad27_identity:
+        product_props = [
+            ('product-name', b'iPad Pro (13-inch)\0'),
+            ('model', b'xiaomi,pipa\0'),
+            ('product-description', b'iPad Pro (13-inch)\0'),
+            ('artwork-device-idiom', b'pad\0'),
+            ('artwork-scale-factor', struct.pack('<I', 2)),
+            ('artwork-display-gamut', b'P3\0'),
+            ('thin-bezel', struct.pack('<I', 1)),
+        ]
     elif args.ipad_identity:
         product_props = [
             ('product-name', b'iPad Pro (12.9-inch) (2nd generation)\0'),
@@ -317,7 +340,7 @@ def main():
         *([node('buttons', [('compatible', b'buttons\0'),
                             ('device_type', b'buttons\0'),
                             ('button-names', b'hold\0voldown\0volup\0'),
-                            ('home-button-type', struct.pack('<I', 2))])] if args.ipad_identity else []),
+                            ('home-button-type', struct.pack('<I', 2))])] if (args.ipad_identity or args.ipad27_identity) else []),
         node('product', product_props),
         node('arm-io', [
             ('device_type', b'arm-io\0'),
@@ -328,7 +351,9 @@ def main():
     ])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(tree)
-    mode = 'macos-27' if args.macos_identity else ('ipados-17' if args.ipad_identity else 'minimal')
+    mode = ('macos-27' if args.macos_identity else
+            'ipados-27' if args.ipad27_identity else
+            'ipados-17' if args.ipad_identity else 'minimal')
     print(f'pipa ADT ({mode}): {len(tree)} bytes, dram {args.dram_size:#x}, cpus {len(cpus)}, hw_timebase {TIMEBASE}')
 
 

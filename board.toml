@@ -1,16 +1,20 @@
 # Board description of the Xiaomi Pad 6 (pipa, SM8250-AC), Format 2, read by the unixnu build driver.
 #
-# Dual-OS configuration:
-#   - Default profile: ipados-17.7.11-21H461 (arm64, xnu-10063.141.1, hardware-proven on pipa)
-#   - macOS 27 profile (--os macos-27): macos-27.3-26C5035r (arm64e, xnu-12377.121.6)
+# Multi-OS configuration:
+#   - Default profile (--os 17):       ipados-17.7.11-21H461 (arm64,  xnu-10063.141.1, hardware-proven on pipa)
+#   - iPadOS 26 profile (--os 26):     ipados-26.5.2-23F84   (arm64e, xnu-12377.121.6, HAS_SW_PAC)
+#   - iPadOS 27 profile (--os 27):     ipados-27.0.1-24A446  (arm64e, xnu-12377.121.6, HAS_SW_PAC, iPad17,3)
+#   - macOS 27 profile (--os macos-27): macos-27.3-26C5035r  (arm64e, xnu-12377.121.6, HAS_SW_PAC, Mac17,11)
 #
-# ARCHITECTURAL NOTE FOR macOS 27 ON SM8250:
+# SOFTWARE PAC ARCHITECTURE FOR ARMv8.2-A SM8250:
 #   SM8250 (Kryo 585: 4x Cortex-A55 + 4x Cortex-A77) is ARMv8.2-A and lacks hardware FEAT_PAuth (PAC).
-#   Upstream UniXNU macos-27.3-26C5035r selects arch = "arm64e" (native PAC keys). On real SM8250
-#   hardware, non-HINT PAC instructions / key-register MSRs trap unless running on a PAC-capable CPU
-#   or with a software/emulated PAC layer. All SM8250 hardware values (19.2 MHz counter scaled via
-#   timebase-hz=24000000, userdata geometry, DRAM banks, GICv3, UFS, Adreno 650, PM8150B battery)
-#   are accurately configured below; macOS 27 hardware execution on SM8250 remains UNVERIFIED.
+#   All arm64e profiles (iPadOS 26/27, macOS 27) enable CONFIG_XNU_SW_PAC=y (HAS_SW_PAC) with the
+#   3-tier Software PAC + ARMv8.3+ compatibility layer:
+#     - Tier 1: offline static Mach-O/prelink/shared-cache PAC rewriter (scripts/rewrite-arm64e-pac.py)
+#     - Tier 2: trap-once dynamic in-place code patcher (sw-pac-rewrite=1)
+#     - Tier 3: EL0+EL1 trap emulator + non-PAC XNU 12377 kernel guards (sw-pac=canonical|qarma)
+#   Hardware timebase stays 19.2 MHz in DTS/ADT and scales by exact 5/4 via timebase-hz=24000000.
+#   Note: arm64e (iPadOS 26/27 & macOS 27) hardware execution on SM8250 remains UNVERIFIED on tablet.
 
 schema_version = 2
 
@@ -27,6 +31,8 @@ unixnu = "../unixnu-deps/UniXNU"
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "pipa_defconfig"
+"ipados-26.5.2-23F84" = "pipa_ipados26_defconfig"
+"ipados-27.0.1-24A446" = "pipa_ipados27_defconfig"
 "macos-27.3-26C5035r" = "pipa_macos_defconfig"
 
 [device_tree]
@@ -319,6 +325,8 @@ kernel_args = [
   "acm_fastsim=1",
   "timebase-hz=24000000",
   "timebase-user=1",
+  "sw-pac=canonical",
+  "sw-pac-rewrite=1",
   "cs-lazy=1",
   "boot-payload-release=1",
   "armcpu-edge=1",
@@ -398,3 +406,247 @@ wifi_bin_prefix = "bin"
 
 [os_overrides."macos-27.3-26C5035r".bootimg]
 template = false
+
+# ============================================================================
+# iPadOS 27.0.1 (24A446, iPad17,3 / J820AP) override — selected via `--os 27`
+# ============================================================================
+[os_overrides."ipados-27.0.1-24A446"]
+remove = [
+  "payload.trust_cache_sha256",
+  "kernel.embedded_components.VirtioMmioBlock",
+]
+
+[os_overrides."ipados-27.0.1-24A446".components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "ShengHidInput",
+  "QcomGeniSpi",
+  "AdrenoPM4",
+  "AdrenoFirmware",
+  "ArmSmmu4K",
+  "AirNir",
+  "AdrenoMetal",
+]
+
+[os_overrides."ipados-27.0.1-24A446".kernel]
+defconfig = "pipa_ipados27_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8250.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-arm-driver.py PipaUfs --sm8250",
+  "component:RamBlock",
+  "build-link-stubs.py",
+  "build-platform-power.py",
+  "build-adreno650.py",
+  "build-adreno740-accelerator.py --component Adreno650",
+  "build-pipa-ath11k.py",
+  "component:SoftwareAES",
+  "build-gop-legacy-display.py",
+]
+
+[os_overrides."ipados-27.0.1-24A446".payload]
+timeout = 2
+size_mib = 224
+title = "Xiaomi Pad 6 (pipa): iPadOS 27.0.1 (24A446, SW-PAC)"
+# Uses 3-tier SW-PAC (sw-pac=canonical, sw-pac-rewrite=1) + 19.2 MHz -> 24 MHz timebase scaling.
+# Batch 2/3 opt-in bring-up args (pipa-usbc, pipa-fastcharge, pipa-kbd, pipa-pen, pipa-wcd9380,
+# pipa-sensors, pipa-sleep, pipa-venus) stay default-off to preserve headroom under 1000 bytes.
+kernel_args = [
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "ml-timeout-lock-panic-scale=40",
+  "use_contiguous_hint=0",
+  "timebase-hz=24000000",
+  "sw-pac=canonical",
+  "sw-pac-rewrite=1",
+  "armcpu-edge=1",
+  "sheng-pmgr=2",
+  "native-ufs-root=1",
+  "native-ufs-diagnostics=1",
+  "sheng-data-persist=2",
+  "-no_corpses",
+  "sheng-disable-watchdogd=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-key-events=1",
+  "sheng-aks=1",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "sheng-touch-hid=1",
+  "sheng-vsync=60",
+  "sheng-vsync-fixed=1",
+  "sheng-smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-spi-ipi=1",
+  "pipa-cpufreq=1",
+  "pipa-touch=5",
+  "pipa-buttons=1",
+  "pipa-battery=1",
+  "pipa-wifi=1",
+  "pipa-backlight=1",
+  "pipa-bt=1",
+  "pipa-audio=1",
+  "pipa-usb=1",
+  "pipa-thermal=1",
+  "pipa-gpu=12",
+  "sheng-gpu-addon=1",
+  "sheng-fb-gpu=1",
+  "pipa-restart-after=240",
+]
+
+[os_overrides."ipados-27.0.1-24A446".payload.adt]
+# 0x8142 (33090), chip_id of iPad17,3 / J820AP (from profiles/os/ipados-27.0.1-24A446/profile.toml).
+chip_id = "8142"
+owned_memory_size = "0x170000000"
+owned_memory_excluded_ranges = 64
+loader_inputs = true
+owned_memory_outside_ranges = 64
+root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
+
+[os_overrides."ipados-27.0.1-24A446".payload.runtime]
+target = "ipados27"
+build = "24A446"
+gpu_addon = true
+data_gib = 84
+
+# ============================================================================
+# iPadOS 26.5.2 (23F84, iPad17,3 / J820AP) override — selected via `--os 26`
+# ============================================================================
+[os_overrides."ipados-26.5.2-23F84"]
+remove = [
+  "payload.trust_cache_sha256",
+  "kernel.embedded_components.VirtioMmioBlock",
+]
+
+[os_overrides."ipados-26.5.2-23F84".components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "ShengHidInput",
+  "QcomGeniSpi",
+  "AdrenoPM4",
+  "AdrenoFirmware",
+  "ArmSmmu4K",
+  "AirNir",
+  "AdrenoMetal",
+]
+
+[os_overrides."ipados-26.5.2-23F84".kernel]
+defconfig = "pipa_ipados26_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8250.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-arm-driver.py PipaUfs --sm8250",
+  "component:RamBlock",
+  "build-link-stubs.py",
+  "build-platform-power.py",
+  "build-adreno650.py",
+  "build-adreno740-accelerator.py --component Adreno650",
+  "build-pipa-ath11k.py",
+  "component:SoftwareAES",
+  "build-gop-legacy-display.py",
+]
+
+[os_overrides."ipados-26.5.2-23F84".payload]
+timeout = 2
+size_mib = 224
+title = "Xiaomi Pad 6 (pipa): iPadOS 26.5.2 (23F84, SW-PAC)"
+kernel_args = [
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "ml-timeout-lock-panic-scale=40",
+  "timebase-hz=24000000",
+  "sw-pac=canonical",
+  "sw-pac-rewrite=1",
+  "sheng-pmgr=2",
+  "native-ufs-root=1",
+  "native-ufs-diagnostics=1",
+  "sheng-data-persist=2",
+  "-no_corpses",
+  "sheng-disable-watchdogd=1",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-key-events=1",
+  "sheng-aks=1",
+  "offline-hid-input=1",
+  "offline-hid-home=1",
+  "sheng-touch-hid=1",
+  "sheng-vsync=60",
+  "sheng-vsync-fixed=1",
+  "sheng-smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-spi-ipi=1",
+  "pipa-cpufreq=1",
+  "pipa-touch=5",
+  "pipa-buttons=1",
+  "pipa-battery=1",
+  "pipa-wifi=1",
+  "pipa-thermal=1",
+  "pipa-gpu=12",
+  "sheng-gpu-addon=1",
+  "sheng-fb-gpu=1",
+  "pipa-restart-after=240",
+]
+
+[os_overrides."ipados-26.5.2-23F84".payload.adt]
+chip_id = "8142"
+owned_memory_size = "0x170000000"
+root_match_volume_uuid = "546DFF4A-4172-4026-9F1B-7FDAD45F3D2E"

@@ -215,7 +215,7 @@ def check_native_battery(device_root, errors, notes):
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
 
     notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, TransportType/Type keys, and probe/log/build hooks verified')
-    notes.append('Drivers (12/12): PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio, PipaWcd9380, PipaSensorsSleep, PipaUsbC, PipaFastCharge, PipaKeyboard, PipaPenCharger wired cleanly')
+    notes.append('Drivers (13/13): PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio, PipaWcd9380, PipaSensorsSleep, PipaUsbC, PipaFastCharge, PipaKeyboard, PipaPenCharger, PipaVenus wired cleanly')
 
 
 def check_board_and_macos27(device_root, errors, notes):
@@ -228,11 +228,31 @@ def check_board_and_macos27(device_root, errors, notes):
         errors.append('board.toml: expected schema_version = 2 for dual iPadOS 17 / macOS 27 profile support')
 
     check_defconfig(device_root / 'configs/pipa_defconfig', errors)
+    check_defconfig(device_root / 'configs/pipa_ipados26_defconfig', errors)
+    check_defconfig(device_root / 'configs/pipa_ipados27_defconfig', errors)
     check_defconfig(device_root / 'configs/pipa_macos_defconfig', errors)
+
+    for cfg_name in ('pipa_ipados26_defconfig', 'pipa_ipados27_defconfig', 'pipa_macos_defconfig'):
+        cfg_path = device_root / 'configs' / cfg_name
+        if cfg_path.is_file() and 'CONFIG_XNU_SW_PAC=y' not in cfg_path.read_text():
+            errors.append(f'{cfg_name}: missing CONFIG_XNU_SW_PAC=y for arm64e on ARMv8.2-A SM8250')
 
     # Check default (iPadOS 17) kernel_args.
     base_args = board.get('payload', {}).get('kernel_args', [])
     check_kernel_args('ipados-17.7.11-21H461', base_args, errors, notes)
+
+    # Check iPadOS 26 & iPadOS 27 arm64e overrides.
+    for os_key in ('ipados-26.5.2-23F84', 'ipados-27.0.1-24A446'):
+        ov = board.get('os_overrides', {}).get(os_key)
+        if not ov:
+            errors.append(f'board.toml: missing [os_overrides."{os_key}"]')
+        else:
+            ov_args = ov.get('payload', {}).get('kernel_args', [])
+            check_kernel_args(os_key, ov_args, errors, notes)
+            if 'timebase-hz=24000000' not in ov_args:
+                errors.append(f'{os_key}: kernel_args missing timebase-hz=24000000')
+            if 'sw-pac=canonical' not in ov_args and 'sw-pac=qarma' not in ov_args:
+                errors.append(f'{os_key}: kernel_args missing sw-pac=<canonical|qarma>')
 
     # Check macOS 27.3 override.
     mac = board.get('os_overrides', {}).get('macos-27.3-26C5035r')
@@ -243,6 +263,8 @@ def check_board_and_macos27(device_root, errors, notes):
         check_kernel_args('macos-27.3-26C5035r', mac_args, errors, notes)
         if 'timebase-hz=24000000' not in mac_args:
             errors.append('macos-27.3-26C5035r: kernel_args missing timebase-hz=24000000 (required for 19.2 MHz -> 24 MHz scaling)')
+        if 'sw-pac=canonical' not in mac_args and 'sw-pac=qarma' not in mac_args:
+            errors.append('macos-27.3-26C5035r: kernel_args missing sw-pac=<canonical|qarma>')
         if 'apfs-boot-shim=1' not in mac_args:
             errors.append('macos-27.3-26C5035r: kernel_args missing apfs-boot-shim=1')
         if 'pipa-battery=1' not in mac_args and 'pipa-battery=2' not in mac_args:
