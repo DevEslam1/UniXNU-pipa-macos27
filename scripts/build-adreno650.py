@@ -7,15 +7,17 @@ SMMU context and memory (NativeAdrenoGmuContext/Memory), the HFI kit (kits/Adren
 (package/A650Gmu.c). NativeAdrenoService.cpp (sheng's A740 service) stays out; the board probe (package/GpuProbe.cpp,
 pipa-gpu=<mode>) drives these objects. No firmware is embedded here: the GMU, SQE and zap images are the board probe's
 (build-gop-legacy-display.py)."""
-import json, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
+DEVICE = Path(os.environ['UNIXNU_DEVICE']).expanduser() if os.environ.get('UNIXNU_DEVICE') else ROOT
 c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
 cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 out = ROOT / 'build/adreno650'
 out.mkdir(parents=True, exist_ok=True)
-driver = ROOT / 'drivers/Adreno650'
-sources = sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')) + [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
+driver = next((p for p in (DEVICE / 'drivers/Adreno650', ROOT / 'drivers/Adreno650') if (p / 'NativeAdrenoGpuContext.cpp').is_file()), ROOT / 'drivers/Adreno650')
+smmu_dir = next((p for p in (ROOT / 'kits/ArmSmmu4K', DEVICE / 'kits/ArmSmmu4K') if list(p.glob('ArmSmmu4K*.c'))), ROOT / 'kits/ArmSmmu4K')
+sources = sorted(smmu_dir.glob('ArmSmmu4K*.c')) + [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
 # The HFI kit and the A650 cold start that uses it.
 sources += [ROOT / 'kits/AdrenoFirmware' / (name + '.c') for name in ('AdrenoFirmware', 'AdrenoHfi', 'AdrenoHfiStartup', 'AdrenoHfiVotes')]
 sources += [ROOT / 'kits/pipa/A650Gmu.c']
@@ -45,7 +47,7 @@ for source in sources:
         elif not value.startswith('-W') and value not in ('-MD', '-MP'):
             command.append(value)
         i += 1
-    command += ['-I', str(ROOT / 'kits/AdrenoPM4'), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(ROOT / 'kits/AdrenoFirmware'),
+    command += ['-I', str(ROOT / 'kits/AdrenoPM4'), '-I', str(smmu_dir), '-I', str(ROOT / 'kits/AdrenoFirmware'),
                 '-I', str(ROOT / 'kits/pipa'), '-I', str(ROOT / '.cache/xnu-work/osfmk'),
                 '-I', str(driver), '-Wall', '-Wextra', '-Werror',
                 '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',

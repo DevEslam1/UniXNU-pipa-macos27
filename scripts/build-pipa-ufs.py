@@ -22,9 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from kernel_target import ARCH, TRIPLE, check_object
 
-source = ROOT / 'drivers/PipaUfs/NativeUfs.cpp'
+DEVICE = Path(os.environ['UNIXNU_DEVICE']).expanduser() if os.environ.get('UNIXNU_DEVICE') else ROOT
+source = next(
+    (p for p in (DEVICE / 'drivers/PipaUfs/NativeUfs.cpp', ROOT / 'drivers/PipaUfs/NativeUfs.cpp') if p.is_file()),
+    ROOT / 'drivers/PipaUfs/NativeUfs.cpp',
+)
 if not source.is_file():
-    sys.exit(f'build-pipa-ufs: missing {source}')
+    sys.exit(f'build-pipa-ufs: missing {source} (UNIXNU_DEVICE={os.environ.get("UNIXNU_DEVICE", "")})')
 
 recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
 record = json.loads(recipe.read_text().strip().rstrip(','))

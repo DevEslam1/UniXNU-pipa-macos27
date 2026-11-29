@@ -29,7 +29,7 @@ extern "C" {
 #include "PipaWifiPcie.h"
 #include "SmmuBypass.h"
 #include "WifiPcieBoard.h"
-#include "../drivers/PipaAth11kWifi/include/pipa_ath11k_abi.h"
+#include "pipa_ath11k_abi.h"
 
 extern uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 

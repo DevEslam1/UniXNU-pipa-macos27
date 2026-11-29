@@ -13,21 +13,19 @@ Emit canonical unsigned pointers in 4K shared-region paging and zero SCTLR PAC b
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
-@@ -250,6 +250,14 @@
- /* D-Cache. */
- #define MMU_CLINE   6
+@@ -621,7 +621,12 @@
+ // 13    PACDB_ENABLED  AddPACDB and AuthDB functions enabled
+ #define SCTLR_PACDB_ENABLED       (1ULL << 13)
  
 +#if defined(HAS_SW_PAC) && HAS_SW_PAC
 +/* ARMv8.2-A CPUs lack FEAT_PAuth; keep SCTLR_EL1 EnIA/EnIB/EnDA/EnDB RES0. */
-+#ifdef SCTLR_PAC_KEYS_ENABLED
-+#undef SCTLR_PAC_KEYS_ENABLED
-+#endif
-+#define SCTLR_PAC_KEYS_ENABLED 0ULL
++#define SCTLR_PAC_KEYS_ENABLED    0ULL
++#else
+ #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
 +#endif /* HAS_SW_PAC */
-+
- #elif defined (VMAPPLE)
+ #endif /* defined(HAS_APPLE_PAC) */
  
- /* I-Cache. */
+ // 36    BT1 PACIxSP acts as a BTI C landing pad rather than BTI JC at EL1
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 --- a/osfmk/vm/vm_shared_region.c
 +++ b/osfmk/vm/vm_shared_region.c

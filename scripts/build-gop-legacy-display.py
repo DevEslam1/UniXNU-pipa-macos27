@@ -68,10 +68,13 @@ if not _have_full_inputs:
         elif value=='-Xclang' and i+1<len(args) and args[i+1].startswith('-W'):i+=1
         elif not value.startswith('-W'):cmd.append(value)
         i+=1
+    device_dir=Path(os.environ['UNIXNU_DEVICE']).expanduser() if os.environ.get('UNIXNU_DEVICE') else ROOT
+    ath11k_inc=next((p for p in (device_dir/'drivers/PipaAth11kWifi/include',ROOT/'drivers/PipaAth11kWifi/include') if p.is_dir()),
+                    ROOT/'drivers/PipaAth11kWifi/include')
     cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
           '-Wno-c99-designator','-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion',
           '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'kits/pipa'),
-          '-I',str(ROOT/'drivers/PipaAth11kWifi/include')]
+          '-I',str(ath11k_inc)]
     def _cxx(src,obj):
         c=[str(src) if x==placeholder else str(obj) if x=='__PIPA_OBJ__' else x for x in cmd]
         run(c,cwd=r['directory'])
