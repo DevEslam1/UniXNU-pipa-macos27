@@ -558,6 +558,7 @@ extern void pipa_usbc_probe(void);
 extern void pipa_fastcharge_probe(void);
 extern void pipa_keyboard_probe(void);
 extern void pipa_pen_charger_probe(void);
+extern void pipa_venus_probe(void);
 extern void native_wifi_probe(void);
 extern void pipa_backlight_probe(void);
 extern void pipa_bt_probe(void);
@@ -591,6 +592,7 @@ void native_legacy_display_late_probe(void) {
     pipa_fastcharge_probe();
     pipa_keyboard_probe();
     pipa_pen_charger_probe();
+    pipa_venus_probe();
     native_wifi_probe();
     pipa_backlight_probe();
     pipa_bt_probe();
