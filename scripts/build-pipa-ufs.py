@@ -118,17 +118,15 @@ if ARCH == 'arm64e':
         'OSDefineOperatorMethods(IOBlockStorageDevice)\n',
     ))
 
-    # Adapt PipaUfs/NativeUfs.cpp (xnu-10063 VM API) to xnu-12377 without mutating the submodule.
+    # Adapt PipaUfs/NativeUfs.cpp (xnu-10063 VM headers) to xnu-12377 without mutating the submodule:
+    # kmem_alloc/kmem_free moved to <vm/vm_kern_xnu.h> and vm_map_protect swapped (set_max, new_prot).
     ufs_text = source.read_text()
-    old_kmem = (
-        '  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,\n'
-        '                  static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {'
-    )
-    new_kmem = (
-        '  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes) != KERN_SUCCESS) {'
-    )
-    if old_kmem in ufs_text:
-        ufs_text = ufs_text.replace(old_kmem, new_kmem, 1)
+    if '#include <vm/vm_kern.h>' in ufs_text:
+        ufs_text = ufs_text.replace(
+            '#include <vm/vm_kern.h>',
+            '#include <vm/vm_kern.h>\n#include <vm/vm_kern_xnu.h>',
+            1,
+        )
     if '#include <vm/vm_map.h>' in ufs_text:
         ufs_text = ufs_text.replace(
             '#include <vm/vm_map.h>',

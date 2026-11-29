@@ -536,7 +536,8 @@ void wifiThread(void *, wait_result_t) {
     // Stage 4: allocate 64 MiB contiguous DMA pool + 4 KiB MSI target page, configure SMMU pass-through, BAR0, MSI.
     gWifi.dmaLock = IOLockAlloc();
     gWifi.dmaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         WPB_WIFI_DMA_WINDOW_BYTES + 4096ULL, 0xffffffffULL);
     if (!gWifi.dmaLock || !gWifi.dmaDesc || gWifi.dmaDesc->prepare() != kIOReturnSuccess) {
         native_wifi_error = -31;
