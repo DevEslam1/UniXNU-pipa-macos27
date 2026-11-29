@@ -317,9 +317,9 @@ jobs:
           if [ -f "$KERNEL_MACHO" ]; then
             OUT_MACHO="$WORK_DIR/kernel/kernel.swpac.macho"
             python3 device/scripts/rewrite-arm64e-pac.py \
-              --in "$KERNEL_MACHO" \
-              --out "$OUT_MACHO" \
-              --verify --stats --json | tee "$RUNNER_TEMP/swpac-tier1-${TARGET_ID}.json"
+              "$KERNEL_MACHO" \
+              --output "$OUT_MACHO" \
+              --allow-arm64 --verify --stats --json | tee "$RUNNER_TEMP/swpac-tier1-${TARGET_ID}.json"
             mv "$OUT_MACHO" "$KERNEL_MACHO"
             echo "Tier 1 rewritten $KERNEL_MACHO cleanly."
           else
@@ -454,7 +454,7 @@ jobs:
             echo "| bootimg | ${{ steps.bootimg.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "${{ steps.kernel.outcome }}" != "success" ] || [ "${{ steps.bootimg.outcome }}" != "success" ]; then
+          if [ "${{ steps.kernel.outcome }}" != "success" ] || [ "${{ steps.payload.outcome }}" != "success" ] || [ "${{ steps.bootimg.outcome }}" != "success" ]; then
             echo "::error::Build for ${TARGET_ID} did not complete cleanly (kernel=${{ steps.kernel.outcome }}, payload=${{ steps.payload.outcome }}, bootimg=${{ steps.bootimg.outcome }}). Check uploaded logs artifact."
             exit 1
           fi
