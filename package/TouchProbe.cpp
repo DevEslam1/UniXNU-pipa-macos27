@@ -596,6 +596,11 @@ static void touchThread(void *, wait_result_t) {
             }
             wdt = 0;
             if (!nvt_points_checksum_ok(data)) {++s->bad; continue;}
+            {
+                extern void pipa_pen_handle_touch_frame(const uint8_t *, size_t, uint32_t, uint32_t) __attribute__((weak_import));
+                if (&pipa_pen_handle_touch_frame)
+                    pipa_pen_handle_touch_frame(data, NVT_POINT_DATA_LEN, s->info.abs_x_max, s->info.abs_y_max);
+            }
             native_touch_valid = native_touch_valid + 1;
             struct nvt_point pts[NVT_POINT_SLOTS];
             unsigned n = nvt_parse_points(data, &s->info, pts, NVT_POINT_SLOTS);

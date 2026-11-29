@@ -12,13 +12,9 @@ Dual-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`, 
 >   - `uefi-pipa` preflight (`scripts/check-pipa.py`: 42 descriptors, 97 vendor inputs, splash region in `Display Reserved`)
 >   - Standalone ADT generation (`scripts/make-pipa-adt.py`) for both `--ipad-identity` and `--macos-identity`
 >   - `NativeBattery` (PM8150B gen4 fuel gauge + SMB5 charger) formulas, SPMI PPIDs, `TransportType`/`Type`/`FullyCharged` fixes, and build/probe/log hooks (`package/NativeBatteryReview.md`)
->   - All 6 new SM8250 peripheral drivers integrated and host-verified (10/10 C11 host unit tests compiled & executed natively with `-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings, exit 0; hardware-untested on tablet):
->     - `PipaUsbHost` (SM8250 DWC3/xHCI + QUSB2/QMP PHYs + PM8150B Type-C/OTG)
->     - `PipaThermal` (SM8250 TSENS v2 25 sensors + EPSS 5-tier hysteresis governor)
->     - `PipaWifiPcie` + `drivers/PipaAth11kWifi` (SM8250 PCIe0 + QCA6390 `ath11k_pci` over `Ath12kWifi` `nw_abi.h`)
->     - `PipaBacklight` (Kinetic KTZ8866 on QUP1 SE3 `i2c11`)
->     - `PipaBluetooth` (QCA6390 HS-UART / HCI H4 on QUP0 SE6 `uart6`)
->     - `PipaAudio` (Quad AW88261 smart amps on `i2c1`/`i2c3` + Tertiary TDM + LPASS/ADSP/WCD9380 + CoreAudio bridge)
+>   - All 12 new SM8250 peripheral drivers (Batch 1 + Batch 2) integrated and host-verified (**16/16 C11 host unit tests** compiled & executed natively with GCC 15 `-std=c11 -O2 -Wall -Wextra -Werror`, 0 warnings, exit 0; hardware-untested on tablet):
+>     - **Batch 1:** `PipaUsbHost`, `PipaThermal`, `PipaWifiPcie` + `drivers/PipaAth11kWifi`, `PipaBacklight`, `PipaBluetooth`, `PipaAudio`
+>     - **Batch 2:** `PipaUsbC` (PM8150B Type-C/PD + FSA4480), `PipaFastCharge` (BQ25970/SC8551/NU2105 33W), `PipaKeyboard` (`nanosic,803`), `PipaPenCharger` (`nuvolta,rx1665` + NT36532 WGP stylus), `PipaWcd9380` (SoundWire v1.5.1 mics & analog USB-C audio), `PipaSensorsSleep` (SLPI/Hall sensors + PSCI 1.0 deep sleep/idle)
 > - **CRITICAL ARCHITECTURAL CAVEAT FOR macOS 27 ON SM8250:**
 >   SM8250 Kryo 585 (Cortex-A55 + Cortex-A77) implements **ARMv8.2-A** and **does NOT have hardware FEAT_PAuth (Pointer Authentication / PAC)** (`ID_AA64ISAR1_EL1.{APA,API,GPA,GPI} == 0`). Upstream UniXNU's `macos-27.3-26C5035r` profile targets `arch = "arm64e"` (`native-pac-keys.patch`). While HINT-space PAC instructions (`PACIASP`/`AUTIASP`) are architecturally NOPs on ARMv8.2-A, non-HINT PAC instructions and PAC key MSRs (`APIAKey*`, `BLRAA`, etc.) will trap on bare SM8250 silicon without a PAC-capable CPU or software PAC emulation layer. Additionally, `scripts/build-gop-legacy-display.py` currently binds iPadOS 17.7.11 (`arm64-apple-ios17.0` / `0xfffffff0...`) display/HID/PMGR symbols; full macOS 27.3 (`26C5035r`, `xnu-12377` / `arm64e`) display linking requires generating `26C5035r` class fixtures from a macOS 27.3 kernelcache reference (analogous to `UniXNU-sheng`'s `build-gop-legacy-display-27.py`). This repository prepares the complete macOS 27.3 boot configuration, timebase reconciliation, ADT, and SM8250 drivers cleanly without masking those constraints.
 
@@ -130,6 +126,12 @@ cd ../unixnu-deps/UniXNU
 | Display Backlight (KTZ8866) | `PipaBacklight.{h,cpp}`, `BacklightBoard.h`, `BacklightTests.c` | `pipa-backlight=<0..4>` | `BacklightTests.c` PASS | Untested on hardware |
 | Bluetooth (QCA6390 H4) | `PipaBluetooth.{h,cpp}`, `BluetoothBoard.h`, `BluetoothTests.c` | `pipa-bt=<0..4>` | `BluetoothTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
 | Internal Audio (Quad AW88261) | `PipaAudio.{h,cpp}`, `AudioBoard.h`, `AudioTests.c` | `pipa-audio=<0..5>` | `AudioTests.c`, `extract-bt-audio-firmware.py --check` PASS | Untested on hardware |
+| WCD9380 Mics & Analog USB-C Audio | `PipaWcd9380.{h,cpp}`, `Wcd9380Board.h`, `Wcd9380Tests.c` | `pipa-wcd9380=<0..4>` | `Wcd9380Tests.c` PASS | Untested on hardware |
+| Sensors (SLPI/Hall) & PSCI Sleep | `PipaSensorsSleep.{h,cpp}`, `SensorsSleepBoard.h`, `SensorsSleepTests.c` | `pipa-sensors=<0..3>`, `pipa-sleep=<0..3>` | `SensorsSleepTests.c` PASS | Untested on hardware |
+| USB-C Role Switch & FSA4480 Mux | `PipaUsbC.{h,cpp}`, `UsbCBoard.h`, `UsbCTests.c` | `pipa-usbc=<0..4>` | `UsbCTests.c` PASS | Untested on hardware |
+| 33W Fast Charging (BQ2597x/SC8551) | `PipaFastCharge.{h,cpp}`, `FastChargeBoard.h`, `FastChargeTests.c` | `pipa-fastcharge=<0..4>` | `FastChargeTests.c` PASS | Untested on hardware |
+| Official Magnetic Keyboard (`nanosic,803`) | `PipaKeyboard.{h,cpp}`, `KeyboardBoard.h`, `KeyboardTests.c` | `pipa-kbd=<0..4>` | `KeyboardTests.c` PASS | Untested on hardware |
+| Smart Pen Charger (`rx1665`) & WGP Stylus | `PipaPenCharger.{h,cpp}`, `PenChargerBoard.h`, `PenChargerTests.c` | `pipa-pen=<0..4>` | `PenChargerTests.c` PASS | Untested on hardware |
 
 ### Proprietary Firmware Handling
 

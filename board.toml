@@ -304,6 +304,9 @@ title = "Xiaomi Pad 6 (pipa): macOS 27.3 (26C5035r)"
 #   macos-droidvm-k27-parity.patch (native_virtual_timebase), scaling hardware counter ticks
 #   by exact 5/4 (24 MHz / 19.2 MHz) so macOS 27 CoreAudio, Swift clocks, and userspace see
 #   a 24 MHz timebase; timebase-user=1 enables scaled userspace reads.
+# Batch 2 opt-in bring-up boot args (default off to preserve headroom under DarwinBoot's 1000B limit;
+# pass via `--kernel-arg`): pipa-usbc=1..4, pipa-fastcharge=1..4, pipa-kbd=1..4, pipa-pen=1..4,
+# pipa-wcd9380=1..4, pipa-sensors=1..3, pipa-sleep=1..3.
 # All arguments stay well below DarwinBoot's 1000-byte kernel command line limit.
 kernel_args = [
   "debug=0x14e",

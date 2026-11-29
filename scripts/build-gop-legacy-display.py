@@ -329,6 +329,13 @@ run([str(wcd_source) if str(arg)==str(source) else str(wcd_obj) if str(arg)==str
 sensors_source=ROOT/'kits/pipa/PipaSensorsSleep.cpp';sensors_obj=touch_dir/'PipaSensorsSleep.o'
 run([str(sensors_source) if str(arg)==str(source) else str(sensors_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+# Official Magnetic Keyboard (nanosic,803) and Smart Pen Wireless Charger (nuvolta,rx1665) + WGP Stylus.
+kbd_source=ROOT/'kits/pipa/PipaKeyboard.cpp';kbd_obj=touch_dir/'PipaKeyboard.o'
+run([str(kbd_source) if str(arg)==str(source) else str(kbd_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+pen_source=ROOT/'kits/pipa/PipaPenCharger.cpp';pen_obj=touch_dir/'PipaPenCharger.o'
+run([str(pen_source) if str(arg)==str(source) else str(pen_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
 battery_source=ROOT/'kits/pipa/NativeBattery.cpp';battery_obj=OUT/'NativeBattery.o';battery_late=OUT/'NativeBattery.late.o'
@@ -354,6 +361,21 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
      thermal_obj,thermal_late])
 require(code(thermal_obj.read_bytes(),macho(thermal_obj.read_bytes()))==code(thermal_late.read_bytes(),macho(thermal_late.read_bytes())),
         'Owned thermal instructions unchanged by late init staging')
+# USB-C Role/FSA4480 (PipaUsbC.cpp) and 33W FastCharge (PipaFastCharge.cpp): late __GLOBAL__sub_I_* staging.
+usbc_source=ROOT/'kits/pipa/PipaUsbC.cpp';usbc_obj=OUT/'PipaUsbC.o';usbc_late=OUT/'PipaUsbC.late.o'
+run([str(usbc_source) if str(arg)==str(source) else str(usbc_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaUsbC.cpp',
+     usbc_obj,usbc_late])
+require(code(usbc_obj.read_bytes(),macho(usbc_obj.read_bytes()))==code(usbc_late.read_bytes(),macho(usbc_late.read_bytes())),
+        'Owned USB-C instructions unchanged by late init staging')
+fc_source=ROOT/'kits/pipa/PipaFastCharge.cpp';fc_obj=OUT/'PipaFastCharge.o';fc_late=OUT/'PipaFastCharge.late.o'
+run([str(fc_source) if str(arg)==str(source) else str(fc_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaFastCharge.cpp',
+     fc_obj,fc_late])
+require(code(fc_obj.read_bytes(),macho(fc_obj.read_bytes()))==code(fc_late.read_bytes(),macho(fc_late.read_bytes())),
+        'Owned fast-charge instructions unchanged by late init staging')
 gmu_firmware=Path(os.environ.get('PIPA_GMU_FIRMWARE') or ROOT/'.cache/firmware/gpu/a650_gmu.bin')
 require(gmu_firmware.is_file(),f'Missing the GMU firmware {gmu_firmware} (the vendor partition\'s /firmware/a650_gmu.bin)')
 gmu_blob=gmu_firmware.read_bytes()
@@ -403,7 +425,7 @@ def c_compile(c_source,c_obj):
         elif not value.startswith('-W'):out.append(value)
         j+=1
     run(out+['-Wall','-Wextra','-Werror']+touch_includes,cwd=c_record['directory'])
-touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj]
+touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj]
 # Buttons.c (pipa-buttons=1, the power and volume keys over SPMI for the HID input) and Gestures.c (pipa-gesture=<seconds>, the
 # scripted touches into the finger set the HID input reports) go the same way.
 for c_source in (ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/PipaNovatekTouch/NvtProtocol.c',firmware_c,ROOT/'kits/pipa/Buttons.c',
@@ -428,7 +450,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
-     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,usb_late,thermal_late,*touch_objs])
+     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,usb_late,thermal_late,usbc_late,fc_late,*touch_objs])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
          keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',probe_source,
@@ -445,6 +467,10 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          audio_source,ROOT/'kits/pipa/PipaAudio.h',ROOT/'kits/pipa/AudioBoard.h',
          wcd_source,ROOT/'kits/pipa/PipaWcd9380.h',ROOT/'kits/pipa/Wcd9380Board.h',
          sensors_source,ROOT/'kits/pipa/PipaSensorsSleep.h',ROOT/'kits/pipa/SensorsSleepBoard.h',
+         usbc_source,ROOT/'kits/pipa/PipaUsbC.h',ROOT/'kits/pipa/UsbCBoard.h',
+         fc_source,ROOT/'kits/pipa/PipaFastCharge.h',ROOT/'kits/pipa/FastChargeBoard.h',
+         kbd_source,ROOT/'kits/pipa/PipaKeyboard.h',ROOT/'kits/pipa/KeyboardBoard.h',
+         pen_source,ROOT/'kits/pipa/PipaPenCharger.h',ROOT/'kits/pipa/PenChargerBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

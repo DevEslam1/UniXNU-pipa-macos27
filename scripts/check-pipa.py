@@ -197,6 +197,10 @@ def check_native_battery(device_root, errors, notes):
         ('PipaAudio', 'AudioBoard.h', 'AudioTests.c', 'pipa_audio_probe();'),
         ('PipaWcd9380', 'Wcd9380Board.h', 'Wcd9380Tests.c', 'pipa_wcd9380_probe();'),
         ('PipaSensorsSleep', 'SensorsSleepBoard.h', 'SensorsSleepTests.c', 'pipa_sensors_probe();'),
+        ('PipaUsbC', 'UsbCBoard.h', 'UsbCTests.c', 'pipa_usbc_probe();'),
+        ('PipaFastCharge', 'FastChargeBoard.h', 'FastChargeTests.c', 'pipa_fastcharge_probe();'),
+        ('PipaKeyboard', 'KeyboardBoard.h', 'KeyboardTests.c', 'pipa_keyboard_probe();'),
+        ('PipaPenCharger', 'PenChargerBoard.h', 'PenChargerTests.c', 'pipa_pen_charger_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
@@ -206,9 +210,11 @@ def check_native_battery(device_root, errors, notes):
             errors.append(f'LegacyDisplayProbe.cpp missing {hook}')
         if f'{drv}.cpp' not in bld_text:
             errors.append(f'build-gop-legacy-display.py missing {drv}.cpp')
+    if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
+        errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
 
     notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, TransportType/Type keys, and probe/log/build hooks verified')
-    notes.append('Drivers: PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio wired cleanly')
+    notes.append('Drivers (12/12): PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio, PipaWcd9380, PipaSensorsSleep, PipaUsbC, PipaFastCharge, PipaKeyboard, PipaPenCharger wired cleanly')
 
 
 def check_board_and_macos27(device_root, errors, notes):

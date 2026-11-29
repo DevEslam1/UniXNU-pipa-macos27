@@ -632,10 +632,15 @@ static void thermal_status(void) {
   last[sizeof last - 1] = 0;
   touch_row("thermal: ", last, sizeof last);
 }
-// WCD9380 SoundWire codec (pipa-wcd9380=<0..4>) and Sensors/PSCI Sleep (pipa-sensors=<0..3>, pipa-sleep=<0..3>).
+// WCD9380 SoundWire codec (pipa-wcd9380=<0..4>), Sensors/PSCI Sleep (pipa-sensors=<0..3>, pipa-sleep=<0..3>),
+// USB-C/FSA4480 (pipa-usbc=<0..4>), 33W FastCharge (pipa-fastcharge=<0..4>), Keyboard (pipa-kbd=<0..4>), Pen (pipa-pen=<0..4>).
 extern char pipa_wcd9380_row[128] __attribute__((weak_import));
 extern char pipa_sensors_row[128] __attribute__((weak_import));
 extern char pipa_sleep_row[128] __attribute__((weak_import));
+extern char native_usbc_row[160] __attribute__((weak_import));
+extern char native_fastcharge_row[160] __attribute__((weak_import));
+extern char native_kbd_rows[4][120] __attribute__((weak_import));
+extern char native_pen_rows[4][120] __attribute__((weak_import));
 static void log_row_on_change(const char *prefix, const char *src, char *last, unsigned cap) {
   if (!src || !src[0]) return;
   int diff = 0;
@@ -653,9 +658,18 @@ static void log_row_on_change(const char *prefix, const char *src, char *last, u
 }
 static void batch2_bt_audio_status(void) {
   static char last_wcd[128], last_sens[128], last_sleep[128];
+  static char last_usbc[160], last_fc[160], last_kbd[4][120], last_pen[4][120];
   if (&pipa_wcd9380_row) log_row_on_change("wcd9380: ", pipa_wcd9380_row, last_wcd, sizeof last_wcd);
   if (&pipa_sensors_row) log_row_on_change("sensors: ", pipa_sensors_row, last_sens, sizeof last_sens);
   if (&pipa_sleep_row) log_row_on_change("sleep: ", pipa_sleep_row, last_sleep, sizeof last_sleep);
+  if (&native_usbc_row) log_row_on_change("usbc: ", native_usbc_row, last_usbc, sizeof last_usbc);
+  if (&native_fastcharge_row) log_row_on_change("fastcharge: ", native_fastcharge_row, last_fc, sizeof last_fc);
+  if (&native_kbd_rows) {
+    for (unsigned i = 0; i < 4; ++i) log_row_on_change("kbd: ", native_kbd_rows[i], last_kbd[i], sizeof last_kbd[i]);
+  }
+  if (&native_pen_rows) {
+    for (unsigned i = 0; i < 4; ++i) log_row_on_change("pen: ", native_pen_rows[i], last_pen[i], sizeof last_pen[i]);
+  }
 }
 // The scripted touches (Gestures.c, pipa-gesture=<seconds>): one row per step in a ring of eight, each printed once, and the
 // error at which the script gave up. A step's row carries the HID reports it caused (the event reached the event driver) and the
