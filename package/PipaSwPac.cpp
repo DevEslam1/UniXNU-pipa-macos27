@@ -33,7 +33,9 @@
 extern "C" {
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+#ifndef copyin
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
+#endif
 uint64_t kvtophys(uint64_t addr);
 extern uint64_t native_pac_keys[11] __attribute__((weak_import));
 }
