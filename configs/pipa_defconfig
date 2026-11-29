@@ -43,7 +43,7 @@ CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="8846FE78-2910-4297-AF97-D59BB6F8FC16"
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="73F1FA24-4189-446D-96D4-FB6324EBE955"
-CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-key/libVerifiedRootKey.a"
+CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-xnu/libVerifiedRootProbe.a"
 # The boot progress hooks, implemented by the board's ramoops kernel log (package/BootRamoops.c, scripts/build-boot-progress.py)
 # instead of sheng's progress page: stages, process events and the message buffer go into the stock ramoops console zone.
 # STANDALONE: the build does not insist on the progress page's inputs.

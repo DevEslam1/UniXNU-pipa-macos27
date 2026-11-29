@@ -94,8 +94,8 @@ archives = [
   "build-libpthread-kernel.py",
   "build-link-stubs.py",
   "build-platform-power.py",
-  # The 395-byte owner root anchor and the XNU crypto adapter.
-  "build-verified-root-key.py --pin 70a5ea346d2d779a7ef43eb4ed8b17f54488e160d8c2a6d6420969664e3ae798",
+  # VerifiedRoot XNU crypto adapter & policy archive.
+  "build-verified-root-probe.py",
   # Adreno650 (NativeAdreno for Adreno 650) with GMU SMMU context, HFI kit, and A650 cold start.
   "build-adreno650.py",
   "build-adreno740-accelerator.py --component Adreno650",

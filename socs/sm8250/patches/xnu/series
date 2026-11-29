@@ -1,1 +1,5 @@
-# SM8250 SoC XNU patch series (empty; board- or OS-specific patches live in their own series).
+# SM8250 SoC XNU patches applied after arch:patches/xnu/series and before os:patches/xnu/series.
+# - native-smp-secondary.patch: MAX_CPUS=8 and Affinity1 MPIDR masking (SM8250 cores 0x000..0x700)
+# - sheng-platform-power.patch: XNU_SHENG_PMGR hook in bsd_init.c (required by zzz-boot-progress.patch)
+native-smp-secondary.patch
+sheng-platform-power.patch
