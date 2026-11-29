@@ -195,6 +195,8 @@ def check_native_battery(device_root, errors, notes):
         ('PipaBacklight', 'BacklightBoard.h', 'BacklightTests.c', 'pipa_backlight_probe();'),
         ('PipaBluetooth', 'BluetoothBoard.h', 'BluetoothTests.c', 'pipa_bt_probe();'),
         ('PipaAudio', 'AudioBoard.h', 'AudioTests.c', 'pipa_audio_probe();'),
+        ('PipaWcd9380', 'Wcd9380Board.h', 'Wcd9380Tests.c', 'pipa_wcd9380_probe();'),
+        ('PipaSensorsSleep', 'SensorsSleepBoard.h', 'SensorsSleepTests.c', 'pipa_sensors_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):

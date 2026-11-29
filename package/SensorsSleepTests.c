@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for SensorsSleepBoard.h (Xiaomi Pad 6 pipa: SLPI/SSC + Hall lid GPIOs + PSCI 1.0 deep sleep/idle).
+// Build & run: cc -std=c11 -O2 -Wall -Wextra -Werror package/SensorsSleepTests.c -o /tmp/sens_tests && /tmp/sens_tests
+#include "SensorsSleepBoard.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void put_le64(uint8_t *p, uint64_t v) {
+    put_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+int main(void) {
+    // 1. Verify SLPI/SSC remoteproc, memory, PAS ID, IPCC, and SMEM facts (sm8250.dtsi + pipamainline.dts).
+    CHECK(SENS_SLPI_BASE == 0x05c00000ULL && SENS_SLPI_SIZE == 0x4000ULL);
+    CHECK(SENS_SLPI_MEM_BASE == 0x88c00000ULL && SENS_SLPI_MEM_SIZE == 0x02f00000ULL);
+    CHECK(SENS_SLPI_PAS_ID == 12u && SENS_SLPI_CRASH_SMEM == 424u);
+    CHECK(SENS_SLPI_SMP2P_OUT_SMEM == 481u && SENS_SLPI_SMP2P_IN_SMEM == 430u && SENS_SLPI_REMOTE_PID == 3u);
+    CHECK(SENS_IPCC_BASE == 0x00408000ULL && SENS_IPCC_GIC_SPI == 229u && SENS_IPCC_INTID == 261u);
+    CHECK(SENS_SMEM_BASE == 0x80900000ULL && SENS_QMI_SNS_CLIENT_SVC == 400u);
+
+    // 2. Verify Hall Effect TLMM tile addresses (110/121 NORTH, 136/138 WEST) and active-low debouncing.
+    CHECK(SENS_TLMM_BASE + sens_tlmm_ctl(SENS_GPIO_HALL_LID)   == 0x0f96e000ULL);
+    CHECK(SENS_TLMM_BASE + sens_tlmm_io(SENS_GPIO_HALL_LID)    == 0x0f96e004ULL);
+    CHECK(SENS_TLMM_BASE + sens_tlmm_ctl(SENS_GPIO_HALL_FOLIO) == 0x0f979000ULL);
+    CHECK(SENS_TLMM_BASE + sens_tlmm_ctl(SENS_GPIO_HALL_PEN_3) == 0x0f188000ULL);
+    CHECK(SENS_TLMM_BASE + sens_tlmm_ctl(SENS_GPIO_HALL_PEN_4) == 0x0f18a000ULL);
+    CHECK(sens_hall_is_closed(0u) == 1 && sens_hall_is_closed(1u) == 0);
+
+    int state = 0;
+    unsigned cnt = 0;
+    CHECK(sens_hall_debounce(1, &state, &cnt) == 0 && state == 0 && cnt == 1u);
+    CHECK(sens_hall_debounce(0, &state, &cnt) == 0 && state == 0 && cnt == 0u); // glitch reset
+    CHECK(sens_hall_debounce(1, &state, &cnt) == 0);
+    CHECK(sens_hall_debounce(1, &state, &cnt) == 0);
+    CHECK(sens_hall_debounce(1, &state, &cnt) == 1 && state == 1 && cnt == 0u); // 3 consecutive samples
+
+    // 3. Verify QMI SNS_CLIENT_SVC 7-byte header round-trip.
+    struct sens_qmi_hdr h_in = { SENS_QMI_CTL_REQ, 0x1234u, SENS_QMI_MSG_CLIENT_REQ, 0x0042u };
+    uint8_t qbuf[16];
+    CHECK(sens_qmi_encode_hdr(qbuf, sizeof qbuf, &h_in) == SENS_QMI_HDR_SIZE);
+    struct sens_qmi_hdr h_out = {0};
+    CHECK(sens_qmi_decode_hdr(qbuf, SENS_QMI_HDR_SIZE, &h_out) == 0);
+    CHECK(h_out.ctl_flags == SENS_QMI_CTL_REQ && h_out.txn_id == 0x1234u &&
+          h_out.msg_id == SENS_QMI_MSG_CLIENT_REQ && h_out.msg_len == 0x0042u);
+
+    // 4. Verify PSCI 1.0 SMC function IDs, version decode, and extended power-state encoding.
+    CHECK(PSCI_FN_VERSION == 0x84000000u && PSCI_FN64_CPU_SUSPEND == 0xC4000001u);
+    CHECK(PSCI_FN64_CPU_ON == 0xC4000003u && PSCI_FN_FEATURES == 0x8400000Au);
+    CHECK(PSCI_FN64_SYSTEM_SUSPEND == 0xC400000Eu && PSCI_FN64_STAT_RESIDENCY == 0xC4000010u);
+    CHECK(psci_version_major(0x00010001u) == 1u && psci_version_minor(0x00010001u) == 1u);
+    CHECK(psci_ext_is_powerdown(SM8250_PSCI_WFI_STANDBY) == 0);
+    CHECK(psci_ext_is_powerdown(SM8250_PSCI_CPU_PC) == 1 && psci_ext_state_id(SM8250_PSCI_CPU_PC) == 0x4u);
+    CHECK(psci_ext_is_powerdown(SM8250_PSCI_CLUSTER_PC) == 1 && psci_ext_state_id(SM8250_PSCI_CLUSTER_PC) == 0x0100C244u);
+
+    // 5. Verify SM8250 CPU/cluster idle selection against exact DTS residency thresholds (3934 / 4488 / 9987 us).
+    struct psci_idle_decision dec = {0};
+    psci_select_sm8250_idle(0u, 10000u, 0, 1, &dec); // powerdown disabled -> WFI standby
+    CHECK(dec.power_state == SM8250_PSCI_WFI_STANDBY && !dec.is_powerdown);
+
+    psci_select_sm8250_idle(0u, 3933u, 1, 1, &dec); // Silver just below 3934 us -> WFI
+    CHECK(dec.power_state == SM8250_PSCI_WFI_STANDBY && !dec.is_powerdown);
+    psci_select_sm8250_idle(0u, 3934u, 1, 0, &dec); // Silver at 3934 us -> CPU PC
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && dec.is_powerdown && !dec.is_cluster && dec.entry_latency_us == 360u);
+
+    psci_select_sm8250_idle(7u, 4487u, 1, 1, &dec); // Gold/Prime just below 4488 us -> WFI
+    CHECK(dec.power_state == SM8250_PSCI_WFI_STANDBY && !dec.is_powerdown);
+    psci_select_sm8250_idle(7u, 4488u, 1, 1, &dec); // Gold/Prime at 4488 us -> CPU PC
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && dec.is_powerdown && !dec.is_cluster && dec.entry_latency_us == 702u);
+
+    psci_select_sm8250_idle(7u, 9987u, 1, 1, &dec); // Cluster at 9987 us -> Cluster PC
+    CHECK(dec.power_state == SM8250_PSCI_CLUSTER_PC && dec.is_powerdown && dec.is_cluster && dec.exit_latency_us == 6562u);
+
+    // 6. Verify 19.2 MHz XO tick conversion and qcom,rpmh-stats (0x0c3f0000) 48-byte record parser.
+    CHECK(SLEEP_PDC_BASE == 0x0b220000ULL && SLEEP_AOSS_QMP_BASE == 0x0c300000ULL && SLEEP_RPMH_STATS_BASE == 0x0c3f0000ULL);
+    CHECK(sleep_xo_ticks_to_us(19200000ULL) == 1000000ULL);
+    CHECK(sleep_xo_ticks_to_us(192000000000ULL) == 10000000000ULL);
+
+    uint8_t rec[SLEEP_RPMH_REC_SIZE];
+    memset(rec, 0, sizeof rec);
+    put_le32(rec + 0, SLEEP_STAT_TYPE_CXSD);
+    put_le32(rec + 4, 42u);
+    put_le64(rec + 8, 19200000ULL);
+    put_le64(rec + 16, 38400000ULL);
+    put_le64(rec + 24, 192000000ULL); // 10 seconds = 10,000,000 us
+    struct sleep_rpmh_stat st = {0};
+    CHECK(sleep_parse_rpmh_stat(rec, sizeof rec, &st) == 0);
+    CHECK(st.stat_type == SLEEP_STAT_TYPE_CXSD && st.count == 42u && st.accumulated_us == 10000000ULL);
+    put_le32(rec + 0, 0xDEADBEEFu);
+    CHECK(sleep_parse_rpmh_stat(rec, sizeof rec, &st) == -2);
+
+    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats)");
+    return 0;
+}

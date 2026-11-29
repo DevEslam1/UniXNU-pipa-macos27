@@ -632,6 +632,31 @@ static void thermal_status(void) {
   last[sizeof last - 1] = 0;
   touch_row("thermal: ", last, sizeof last);
 }
+// WCD9380 SoundWire codec (pipa-wcd9380=<0..4>) and Sensors/PSCI Sleep (pipa-sensors=<0..3>, pipa-sleep=<0..3>).
+extern char pipa_wcd9380_row[128] __attribute__((weak_import));
+extern char pipa_sensors_row[128] __attribute__((weak_import));
+extern char pipa_sleep_row[128] __attribute__((weak_import));
+static void log_row_on_change(const char *prefix, const char *src, char *last, unsigned cap) {
+  if (!src || !src[0]) return;
+  int diff = 0;
+  for (unsigned i = 0; i < cap; ++i) {
+    if (last[i] != src[i]) {diff = 1; break;}
+    if (!last[i]) break;
+  }
+  if (!diff) return;
+  for (unsigned i = 0; i < cap; ++i) {
+    last[i] = src[i];
+    if (!last[i]) break;
+  }
+  last[cap - 1] = 0;
+  touch_row(prefix, last, cap);
+}
+static void batch2_bt_audio_status(void) {
+  static char last_wcd[128], last_sens[128], last_sleep[128];
+  if (&pipa_wcd9380_row) log_row_on_change("wcd9380: ", pipa_wcd9380_row, last_wcd, sizeof last_wcd);
+  if (&pipa_sensors_row) log_row_on_change("sensors: ", pipa_sensors_row, last_sens, sizeof last_sens);
+  if (&pipa_sleep_row) log_row_on_change("sleep: ", pipa_sleep_row, last_sleep, sizeof last_sleep);
+}
 // The scripted touches (Gestures.c, pipa-gesture=<seconds>): one row per step in a ring of eight, each printed once, and the
 // error at which the script gave up. A step's row carries the HID reports it caused (the event reached the event driver) and the
 // presented frames (the UI reacted).
@@ -1282,6 +1307,7 @@ static void writer(void *argument, int result) {
     battery_status();
     usb_status();
     thermal_status();
+    batch2_bt_audio_status();
     gesture_status();
     gpu_status(pass % 100 == 0);
     mdss_status(pass % 100 == 0);
