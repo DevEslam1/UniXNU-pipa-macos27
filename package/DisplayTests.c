@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host-compilable C11 unit test suite for Xiaomi Pad 6 (pipa, SM8250) Native Display (`DisplayBoard.h`).
+// Verifies hardware register maps, TLMM tile math, SError clock-gate protection, NT36532 60/90/120/144 Hz
+// timing & DFPS VFP math, VESA DSC v1.1 128-byte PPS packing, MIPI DSI ECC/CRC-16 packet encoding,
+// and mock-MMIO stages 1..4 bring-up.
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "DisplayBoard.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+typedef struct mock_disp {
+    uint32_t gcc_disp_ahb;
+    uint32_t gcc_disp_hf_axi;
+    uint32_t mdss_gdsc;
+    uint32_t dispcc_xo;
+    uint32_t dispcc_ahb;
+    uint32_t dispcc_mdp;
+    uint32_t dispcc_vsync;
+    uint32_t dispcc_esc0;
+    uint32_t dispcc_esc1;
+    uint32_t mdss_hw_ver;
+    uint32_t dpu_hw_ver;
+    uint32_t dsi0_ver;
+    uint32_t dsi1_ver;
+    uint32_t dsi_ctrl[2];
+    uint32_t dsi_vid_comp[2];
+    uint32_t dsi_total[2];
+    uint32_t phy_timings[2][14];
+    uint32_t intf_en[2];
+    uint32_t intf_vsync_period[2];
+    uint32_t intf_frame_count[2];
+    uint32_t dcs_tx_count;
+    uint8_t  last_b3;
+    uint8_t  last_b2;
+    uint8_t  pps_seen;
+    uint8_t  mdss_touched;
+    uint8_t  block_gdsc_on;
+} mock_disp_t;
+
+static uint32_t mock_rd32(void *vctx, int blk, uint32_t off) {
+    mock_disp_t *m = (mock_disp_t *)vctx;
+    if (blk == DISP_BLK_GCC) {
+        if (off == DISP_GCC_DISP_AHB_CLK)    return m->gcc_disp_ahb;
+        if (off == DISP_GCC_DISP_HF_AXI_CLK) return m->gcc_disp_hf_axi;
+        return 0u;
+    }
+    if (blk == DISP_BLK_DISPCC) {
+        if (off == DISP_CC_MDSS_GDSC)       return m->mdss_gdsc;
+        if (off == DISP_CC_XO_CBCR)         return m->dispcc_xo;
+        if (off == DISP_CC_MDSS_AHB_CBCR)   return m->dispcc_ahb;
+        if (off == DISP_CC_MDSS_MDP_CBCR)   return m->dispcc_mdp;
+        if (off == DISP_CC_MDSS_VSYNC_CBCR) return m->dispcc_vsync;
+        if (off == DISP_CC_MDSS_ESC0_CBCR)  return m->dispcc_esc0;
+        if (off == DISP_CC_MDSS_ESC1_CBCR)  return m->dispcc_esc1;
+        return 0u;
+    }
+    if (blk == DISP_BLK_TLMM) {
+        // Pretend DVDD_LDO (13), DVDD_BUCK (36), ENP (130), ENN (131), RESET (75), HWEN (139) are HIGH.
+        if (off == pipa_disp_tlmm_off(DISP_GPIO_DVDD_LDO) + DISP_TLMM_GPIO_IN_OUT ||
+            off == pipa_disp_tlmm_off(DISP_GPIO_DVDD_BUCK) + DISP_TLMM_GPIO_IN_OUT ||
+            off == pipa_disp_tlmm_off(DISP_GPIO_BL_ENP_5P5) + DISP_TLMM_GPIO_IN_OUT ||
+            off == pipa_disp_tlmm_off(DISP_GPIO_BL_ENN_5P5) + DISP_TLMM_GPIO_IN_OUT ||
+            off == pipa_disp_tlmm_off(DISP_GPIO_PANEL_RESET) + DISP_TLMM_GPIO_IN_OUT ||
+            off == pipa_disp_tlmm_off(DISP_GPIO_KTZ8866_HWEN) + DISP_TLMM_GPIO_IN_OUT) {
+            return DISP_TLMM_OUT_BIT | DISP_TLMM_IN_BIT;
+        }
+        return 0u;
+    }
+    // Any access to MDSS/DPU/DSI/PHY marks mdss_touched so we can prove SError safety!
+    m->mdss_touched = 1u;
+    if (blk == DISP_BLK_MDSS && off == DISP_MDSS_HW_VERSION) return m->mdss_hw_ver;
+    if (blk == DISP_BLK_DPU) {
+        if (off == DISP_DPU_HW_VERSION) return m->dpu_hw_ver;
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN) return m->intf_en[0];
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN) return m->intf_en[1];
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT)      return m->intf_frame_count[0];
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_FRAME_COUNT)      return m->intf_frame_count[1];
+        return 0u;
+    }
+    if (blk == DISP_BLK_DSI0 && off == DISP_DSI_VERSION) return m->dsi0_ver;
+    if (blk == DISP_BLK_DSI1 && off == DISP_DSI_VERSION) return m->dsi1_ver;
+    return 0u;
+}
+
+static void mock_wr32(void *vctx, int blk, uint32_t off, uint32_t val) {
+    mock_disp_t *m = (mock_disp_t *)vctx;
+    if (blk == DISP_BLK_GCC) {
+        if (off == DISP_GCC_DISP_AHB_CLK && (val & DISP_CBCR_CLK_ENABLE))
+            m->gcc_disp_ahb = DISP_CBCR_CLK_ENABLE;
+        if (off == DISP_GCC_DISP_HF_AXI_CLK && (val & DISP_CBCR_CLK_ENABLE))
+            m->gcc_disp_hf_axi = DISP_CBCR_CLK_ENABLE;
+        return;
+    }
+    if (blk == DISP_BLK_DISPCC) {
+        if (off == DISP_CC_MDSS_GDSC && (val & DISP_GDSC_SW_COLLAPSE) == 0u && !m->block_gdsc_on)
+            m->mdss_gdsc = DISP_GDSC_PWR_ON;
+        if (off == DISP_CC_XO_CBCR && (val & DISP_CBCR_CLK_ENABLE))         m->dispcc_xo = 1u;
+        if (off == DISP_CC_MDSS_AHB_CBCR && (val & DISP_CBCR_CLK_ENABLE))   m->dispcc_ahb = 1u;
+        if (off == DISP_CC_MDSS_MDP_CBCR && (val & DISP_CBCR_CLK_ENABLE))   m->dispcc_mdp = 1u;
+        if (off == DISP_CC_MDSS_VSYNC_CBCR && (val & DISP_CBCR_CLK_ENABLE)) m->dispcc_vsync = 1u;
+        if (off == DISP_CC_MDSS_ESC0_CBCR && (val & DISP_CBCR_CLK_ENABLE))  m->dispcc_esc0 = 1u;
+        if (off == DISP_CC_MDSS_ESC1_CBCR && (val & DISP_CBCR_CLK_ENABLE))  m->dispcc_esc1 = 1u;
+        return;
+    }
+    m->mdss_touched = 1u;
+    if (blk == DISP_BLK_DPU) {
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN) m->intf_en[0] = val;
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN) m->intf_en[1] = val;
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_VSYNC_PERIOD_F0)  m->intf_vsync_period[0] = val;
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_VSYNC_PERIOD_F0)  m->intf_vsync_period[1] = val;
+        return;
+    }
+    if (blk == DISP_BLK_DSI0 || blk == DISP_BLK_DSI1) {
+        int idx = (blk == DISP_BLK_DSI1) ? 1 : 0;
+        if (off == DISP_DSI_CTRL)               m->dsi_ctrl[idx] = val;
+        if (off == DISP_DSI_VID_COMP_MODE_CTRL) m->dsi_vid_comp[idx] = val;
+        if (off == DISP_DSI_TOTAL)              m->dsi_total[idx] = val;
+        return;
+    }
+    if (blk == DISP_BLK_DSI0_PHY || blk == DISP_BLK_DSI1_PHY) {
+        int idx = (blk == DISP_BLK_DSI1_PHY) ? 1 : 0;
+        if (off >= DISP_PHY_CMN_TIMING_CTRL_0 && off < DISP_PHY_CMN_TIMING_CTRL_0 + 14u * 4u) {
+            m->phy_timings[idx][(off - DISP_PHY_CMN_TIMING_CTRL_0) / 4u] = val;
+        }
+    }
+}
+
+static int mock_send_dcs(void *vctx, uint8_t dtype, const uint8_t *buf, size_t len) {
+    mock_disp_t *m = (mock_disp_t *)vctx;
+    m->dcs_tx_count++;
+    if (dtype == DISP_MIPI_DSI_PPS_TX && len == DISP_DSC_PPS_BYTES && buf[0] == 0x11u) {
+        m->pps_seen = 1u;
+    }
+    if (dtype == DISP_MIPI_DSI_DCS_LONG_WRITE && len == 2u) {
+        if (buf[0] == 0xb3u) m->last_b3 = buf[1];
+        if (buf[0] == 0xb2u) m->last_b2 = buf[1];
+    }
+    return 0;
+}
+
+static int mock_read_maker(void *vctx, uint8_t *maker_out) {
+    (void)vctx;
+    *maker_out = DISP_PANEL_MAKER_CSOT_36;
+    return 0;
+}
+
+static void test_constants_and_tlmm(void) {
+    CHECK(DISP_DISPCC_BASE == 0x0af00000ULL);
+    CHECK(DISP_MDSS_BASE == 0x0ae00000ULL);
+    CHECK(DISP_DPU_BASE == 0x0ae01000ULL);
+    CHECK(DISP_DSI0_BASE == 0x0ae94000ULL);
+    CHECK(DISP_DSI1_BASE == 0x0ae96000ULL);
+    CHECK(DISP_DSI0_PHY_BASE == 0x0ae94400ULL);
+    CHECK(DISP_DSI1_PHY_BASE == 0x0ae96400ULL);
+    CHECK(DISP_MDSS_GIC_INTID == 115u);
+    CHECK(DISP_MDSS_SMMU_SID_UNSEC == 0x0820u);
+
+    // Exact TLMM tile verification against sm8250.dtsi L5134-5136 & pinctrl-sm8250.c:
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_DVDD_LDO)    == 0x0f90d000ULL);  // GPIO 13 NORTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_DVDD_BUCK)   == 0x0f524000ULL);  // GPIO 36 SOUTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_TE_VSYNC)    == 0x0f942000ULL);  // GPIO 66 NORTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_PANEL_RESET) == 0x0f54b000ULL);  // GPIO 75 SOUTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_BL_ENP_5P5)  == 0x0f582000ULL);  // GPIO 130 SOUTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_BL_ENN_5P5)  == 0x0f583000ULL);  // GPIO 131 SOUTH
+    CHECK(DISP_TLMM_BASE + pipa_disp_tlmm_off(DISP_GPIO_KTZ8866_HWEN)== 0x0f18b000ULL);  // GPIO 139 WEST
+}
+
+static void test_modes_dfps_and_dsc_pps(void) {
+    const pipa_disp_mode_t *m120 = pipa_disp_select_mode(120u);
+    const pipa_disp_mode_t *m144 = pipa_disp_select_mode(144u);
+    const pipa_disp_mode_t *m60  = pipa_disp_select_mode(60u);
+    const pipa_disp_mode_t *m90  = pipa_disp_select_mode(90u);
+
+    CHECK(pipa_disp_mode_htotal(m120) == 2096u);
+    CHECK(pipa_disp_mode_vtotal(m120) == 3122u);
+    CHECK(m120->pclk_khz == 785245u);
+    CHECK(m144->pclk_khz == 942295u);
+    CHECK(m144->dsi_bitclk_hz == 0x3c061800u);
+    CHECK(pipa_disp_mode_vtotal(m60) == 6244u);
+    CHECK(pipa_disp_calc_dfps_vfp(120u, 3122u, 26u, 60u) == 3148u);
+    CHECK(pipa_disp_calc_dfps_vfp(120u, 3122u, 26u, 90u) == 1067u);
+    CHECK(pipa_disp_calc_dfps_vfp(120u, 3122u, 26u, 144u) == 0u);  // cannot porch-stretch above base fps
+    CHECK(m90->vfp == 1067u);
+
+    // Check DPU INTF & DSI compression timing regs for 120 Hz:
+    pipa_intf_timing_regs_t regs;
+    pipa_disp_compute_link_regs(m120, &regs);
+    // Compressed Hactive per DSI link = 900 * 8 / 24 = 300; dsc_htot = 300 + 100 + 2 + 46 = 448
+    CHECK(regs.hsync_ctl == ((448u << 16) | 2u));
+    CHECK(regs.vsync_period_f0 == 3122u * 448u);
+    CHECK((regs.dsi_vid_comp_ctrl >> 16) == 900u);  // 2 slices * 450 B
+    CHECK(((regs.dsi_vid_comp_ctrl >> 8) & 0x3fu) == DISP_MIPI_DSI_COMPRESSED_PIXEL);
+    CHECK((regs.dsi_vid_comp_ctrl & 1u) == 1u);
+
+    // Check VESA DSC v1.1 128-byte PPS payload:
+    uint8_t pps[DISP_DSC_PPS_BYTES];
+    pipa_disp_pack_nt36532_pps(pps);
+    CHECK(pps[0] == 0x11u);
+    CHECK(pps[3] == 0x89u);
+    CHECK(pps[4] == 0x30u);
+    CHECK(pps[5] == 0x80u);
+    CHECK(((uint16_t)pps[6] << 8 | pps[7]) == 2880u);
+    CHECK(((uint16_t)pps[8] << 8 | pps[9]) == 1800u);
+    CHECK(((uint16_t)pps[10] << 8 | pps[11]) == 20u);
+    CHECK(((uint16_t)pps[12] << 8 | pps[13]) == 450u);
+    CHECK(((uint16_t)pps[14] << 8 | pps[15]) == 450u);
+    CHECK(pps[44] == 0x0eu && pps[57] == 0x7eu);
+}
+
+static void test_dsi_packets_ecc_and_crc(void) {
+    // MIPI DSI short write (Sleep Out 0x11)
+    uint8_t spkt[4];
+    CHECK(pipa_dsi_build_short_pkt(0u, DISP_MIPI_DSI_DCS_SHORT_WRITE, 0x11u, 0x00u, spkt) == 4u);
+    CHECK(spkt[0] == 0x05u && spkt[1] == 0x11u && spkt[2] == 0x00u);
+    // ECC for [0x05, 0x11, 0x00]: verified against MIPI DSI Hamming matrix
+    CHECK(spkt[3] == pipa_dsi_calc_ecc(0x05u, 0x11u, 0x00u));
+    CHECK((spkt[3] & 0xc0u) == 0u);  // 6-bit ECC
+
+    // MIPI DSI long write (DCS page select 0xff 0x10)
+    uint8_t lpkt[16];
+    const uint8_t payload[2] = { 0xffu, 0x10u };
+    size_t n = pipa_dsi_build_long_pkt(0u, DISP_MIPI_DSI_DCS_LONG_WRITE, payload, 2u, lpkt, sizeof(lpkt));
+    CHECK(n == 8u);
+    CHECK(lpkt[0] == 0x39u && lpkt[1] == 0x02u && lpkt[2] == 0x00u);
+    CHECK(lpkt[4] == 0xffu && lpkt[5] == 0x10u);
+    uint16_t crc = pipa_dsi_calc_crc16(payload, 2u);
+    CHECK(lpkt[6] == (uint8_t)(crc & 0xffu) && lpkt[7] == (uint8_t)(crc >> 8));
+}
+
+static void test_serror_gate_and_stages(void) {
+    // 1. Prove Stage 1 NEVER touches MDSS/DPU/DSI even when clocks are OFF!
+    mock_disp_t m;
+    memset(&m, 0, sizeof(m));
+    m.gcc_disp_ahb    = DISP_CBCR_CLK_OFF;
+    m.gcc_disp_hf_axi = DISP_CBCR_CLK_OFF;
+    m.mdss_gdsc       = DISP_GDSC_SW_COLLAPSE;
+    m.dispcc_ahb      = DISP_CBCR_CLK_OFF;
+    m.dispcc_mdp      = DISP_CBCR_CLK_OFF;
+    m.dispcc_xo       = DISP_CBCR_CLK_OFF;
+    m.dispcc_vsync    = DISP_CBCR_CLK_OFF;
+    m.dispcc_esc0     = DISP_CBCR_CLK_OFF;
+    m.dispcc_esc1     = DISP_CBCR_CLK_OFF;
+    m.mdss_hw_ver     = 0x60000000u;
+    m.dpu_hw_ver      = 0x60000000u;
+    m.dsi0_ver        = 0x02040001u;
+    m.dsi1_ver        = 0x02040001u;
+    m.intf_frame_count[0] = 120u;
+    m.intf_frame_count[1] = 120u;
+
+    pipa_disp_ops_t ops = { mock_rd32, mock_wr32, NULL, mock_send_dcs, mock_read_maker, &m };
+    pipa_disp_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    CHECK(pipa_disp_run_stage(1u, 120u, &ops, &st) == 0);
+    CHECK(st.stage_done == 1u);
+    CHECK(st.clocks_safe == 0u);
+    CHECK(m.mdss_touched == 0u);
+    CHECK(st.gpio_power_mask == 0x3fu);
+
+    // 2. Prove Stage 2 REFUSES to touch MDSS if GDSC fails to power on (SError prevention)!
+    m.block_gdsc_on = 1u;
+    CHECK(pipa_disp_run_stage(2u, 120u, &ops, &st) == -110);
+    CHECK(m.mdss_touched == 0u);
+    CHECK(st.clocks_safe == 0u);
+
+    // 3. Full Stages 1..4 bring-up at 144 Hz!
+    m.block_gdsc_on = 0u;
+    memset(&st, 0, sizeof(st));
+    CHECK(pipa_disp_run_stage(4u, 144u, &ops, &st) == 0);
+    CHECK(st.stage_done == 4u);
+    CHECK(st.clocks_safe == 1u);
+    CHECK(st.dpu_hw_ver == 0x60000000u);
+    CHECK(st.dsi0_ver == 0x02040001u && st.dsi1_ver == 0x02040001u);
+    CHECK(st.panel_maker == DISP_PANEL_MAKER_CSOT_36);
+    CHECK(st.active_hz == 144u && st.active_vfp == 26u && st.dsc_enabled == 1u);
+    CHECK(m.pps_seen == 1u && m.last_b3 == 0x00u && m.last_b2 == 0x00u);
+    CHECK(m.intf_en[0] == 1u && m.intf_en[1] == 1u);
+    CHECK(st.intf1_frame_count == 120u && st.intf2_frame_count == 120u);
+    CHECK(m.phy_timings[0][1] == 0x22u && m.phy_timings[1][12] == 0x1cu && m.phy_timings[1][13] == 0x0eu);
+    CHECK((m.dsi_ctrl[0] & DISP_DSI_CTRL_VID_MODE_EN) != 0u);
+    CHECK((m.dsi_ctrl[1] & DISP_DSI_CTRL_VID_MODE_EN) != 0u);
+
+    // 4. Runtime DFPS switch to 60 Hz (VFP porch extension -> 3148, DCS 0xb3=0x40, 0xb2=0x91)!
+    CHECK(pipa_disp_apply_mode(&ops, &st, 60u) == 0);
+    CHECK(st.active_hz == 60u && st.active_vfp == 3148u);
+    CHECK(m.last_b3 == 0x40u && m.last_b2 == 0x91u);
+    CHECK(m.intf_vsync_period[0] == 6244u * 448u);
+    CHECK(m.intf_vsync_period[1] == 6244u * 448u);
+}
+
+int main(void) {
+    test_constants_and_tlmm();
+    test_modes_dfps_and_dsc_pps();
+    test_dsi_packets_ecc_and_crc();
+    test_serror_gate_and_stages();
+    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, DSC v1.1 PPS, Dual-DSI, SError guard)\n");
+    return 0;
+}

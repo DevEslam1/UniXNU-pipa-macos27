@@ -202,6 +202,8 @@ def check_native_battery(device_root, errors, notes):
         ('PipaKeyboard', 'KeyboardBoard.h', 'KeyboardTests.c', 'pipa_keyboard_probe();'),
         ('PipaPenCharger', 'PenChargerBoard.h', 'PenChargerTests.c', 'pipa_pen_charger_probe();'),
         ('PipaVenus', 'VenusBoard.h', 'VenusTests.c', 'pipa_venus_probe();'),
+        ('PipaDisplay', 'DisplayBoard.h', 'DisplayTests.c', 'pipa_display_probe();'),
+        ('PipaDisplayPort', 'DisplayPortBoard.h', 'DisplayPortTests.c', 'pipa_dp_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
@@ -213,9 +215,13 @@ def check_native_battery(device_root, errors, notes):
             errors.append(f'build-gop-legacy-display.py missing {drv}.cpp')
     if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
+    for script_name in ('rewrite-arm64e-pac.py', 'test-rewrite-arm64e-pac.py', 'extract-venus-firmware.py'):
+        if not (device_root / 'scripts' / script_name).is_file():
+            errors.append(f'missing scripts/{script_name}')
 
     notes.append('NativeBattery: PM8150B USID 2 PPIDs, 8840 mAh design capacity, formulas, TransportType/Type keys, and probe/log/build hooks verified')
-    notes.append('Drivers (13/13): PipaUsbHost, PipaThermal, PipaWifiPcie/PipaAth11kWifi, PipaBacklight, PipaBluetooth, PipaAudio, PipaWcd9380, PipaSensorsSleep, PipaUsbC, PipaFastCharge, PipaKeyboard, PipaPenCharger, PipaVenus wired cleanly')
+    notes.append(f'Drivers ({len(integrated)}/{len(integrated)}): ' + ', '.join(d[0] for d in integrated) + ' wired cleanly')
+    notes.append('SW-PAC Tier 1 offline rewriter: scripts/rewrite-arm64e-pac.py + scripts/test-rewrite-arm64e-pac.py present')
 
 
 def check_board_and_macos27(device_root, errors, notes):

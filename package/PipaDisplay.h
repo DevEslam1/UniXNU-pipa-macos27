@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Public kernel entry point, refresh-rate switch API, and diagnostic telemetry exports for
+// Xiaomi Pad 6 (pipa, SM8250) Native MDSS/DPU + Dual-DSI NT36532 Display (`PipaDisplay`).
+// Boot arguments:
+//   pipa-display=<0..4>     0 = disabled (default);
+//                           1 = SError-proof read-only GCC/DISPCC/GDSC/TLMM snapshot;
+//                           2 = enable GCC/DISPCC/MDSS_GDSC + probe DPU SDE 6.0 & Dual-DSI IDs;
+//                           3 = configure 7nm Dual-DSI PHYs, VESA DSC v1.1 PPS, and target Hz mode;
+//                           4 = activate Dual-DSI video + INTF1/2 timing & publish `PipaDisplay` IOService.
+//   pipa-display-hz=<hz>    60, 90, 120 (default), or 144 Hz.
+#ifndef PIPA_DISPLAY_H
+#define PIPA_DISPLAY_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Kernel entry point (idempotent; started from LegacyDisplayProbe.cpp late probe).
+void pipa_display_probe(void);
+
+// Runtime DFPS refresh-rate switch (60 / 90 / 120 / 144 Hz); returns 0 on success.
+int pipa_display_set_refresh_hz(uint32_t hz);
+
+// Returns current active refresh rate in Hz (0 if not initialized).
+uint32_t pipa_display_get_refresh_hz(void);
+
+// Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
+extern char native_display_row[160];
+extern volatile uint32_t native_display_stats[16];
+extern volatile int native_display_error;
+extern volatile uint32_t native_display_stage_done;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // PIPA_DISPLAY_H

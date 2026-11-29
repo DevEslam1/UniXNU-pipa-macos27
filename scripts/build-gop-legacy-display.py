@@ -380,6 +380,21 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
      fc_obj,fc_late])
 require(code(fc_obj.read_bytes(),macho(fc_obj.read_bytes()))==code(fc_late.read_bytes(),macho(fc_late.read_bytes())),
         'Owned fast-charge instructions unchanged by late init staging')
+# Native MDSS/DPU + Dual-DSI Display (PipaDisplay.cpp) and USB-C DP Alt Mode (PipaDisplayPort.cpp): late __GLOBAL__sub_I_* staging.
+disp_source=ROOT/'kits/pipa/PipaDisplay.cpp';disp_obj=OUT/'PipaDisplay.o';disp_late=OUT/'PipaDisplay.late.o'
+run([str(disp_source) if str(arg)==str(source) else str(disp_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaDisplay.cpp',
+     disp_obj,disp_late])
+require(code(disp_obj.read_bytes(),macho(disp_obj.read_bytes()))==code(disp_late.read_bytes(),macho(disp_late.read_bytes())),
+        'Owned native display instructions unchanged by late init staging')
+dp_source=ROOT/'kits/pipa/PipaDisplayPort.cpp';dp_obj=OUT/'PipaDisplayPort.o';dp_late=OUT/'PipaDisplayPort.late.o'
+run([str(dp_source) if str(arg)==str(source) else str(dp_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaDisplayPort.cpp',
+     dp_obj,dp_late])
+require(code(dp_obj.read_bytes(),macho(dp_obj.read_bytes()))==code(dp_late.read_bytes(),macho(dp_late.read_bytes())),
+        'Owned DisplayPort instructions unchanged by late init staging')
 gmu_firmware=Path(os.environ.get('PIPA_GMU_FIRMWARE') or ROOT/'.cache/firmware/gpu/a650_gmu.bin')
 require(gmu_firmware.is_file(),f'Missing the GMU firmware {gmu_firmware} (the vendor partition\'s /firmware/a650_gmu.bin)')
 gmu_blob=gmu_firmware.read_bytes()
@@ -454,7 +469,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
 require(code((keyevents/'NativeKeyStoreEvents.o').read_bytes(),macho((keyevents/'NativeKeyStoreEvents.o').read_bytes()))==
         code(keyevents_late.read_bytes(),macho(keyevents_late.read_bytes())),'Owned event-service instructions unchanged by late init staging')
 run(['xcrun','ar','rcs',archive,late,OUT/'original-bindings.o',OUT/'LegacyDisplayProbe.o',keystore_obj,keyevents_late,
-     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,usb_late,thermal_late,usbc_late,fc_late,*touch_objs])
+     hid_obj,touch_obj,hid_dir/'NativeHidInput.late.o',hid_dir/'hid-original-bindings.o',battery_late,usb_late,thermal_late,usbc_late,fc_late,disp_late,dp_late,*touch_objs])
 sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/GopFramebuffer/NativeLegacyRequest.h',source,
          keystore_source,ROOT/'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',hid_source,touch_source,
          ROOT/'drivers/ShengHidInput/NativeHidInput.cpp',ROOT/'scripts/build-sheng-hid-input.py',probe_source,
@@ -476,6 +491,8 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          kbd_source,ROOT/'kits/pipa/PipaKeyboard.h',ROOT/'kits/pipa/KeyboardBoard.h',
          pen_source,ROOT/'kits/pipa/PipaPenCharger.h',ROOT/'kits/pipa/PenChargerBoard.h',
          venus_source,ROOT/'kits/pipa/PipaVenus.h',ROOT/'kits/pipa/VenusBoard.h',
+         disp_source,ROOT/'kits/pipa/PipaDisplay.h',ROOT/'kits/pipa/DisplayBoard.h',
+         dp_source,ROOT/'kits/pipa/PipaDisplayPort.h',ROOT/'kits/pipa/DisplayPortBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')
