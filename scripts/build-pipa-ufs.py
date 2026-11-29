@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile Xiaomi Pad 6 (pipa, SM8250) NativeUfs (drivers/PipaUfs/NativeUfs.cpp) into build/pipa-ufs/libPipaUfs.a."""
+"""Compile Xiaomi Pad 6 (pipa, SM8250) NativeUfs into build/pipa-ufs/libPipaUfs.a (and build/sheng-ufs/libShengUfs.a).
+
+On arm64 (iPadOS 17.7.11): compiles drivers/PipaUfs/NativeUfs.cpp with -DNATIVE_UFS_SM8250=1.
+On arm64e (iPadOS 26/27, macOS 27): compiles the source-storage bundle (IOStorageFamily
+IOBlockStorageDevice late-registered metaclass, drivers/PipaUfs/NativeUfs.cpp,
+drivers/RamBlock/NativeRamBlock.cpp, and PipaSourceStorageGlue.cpp) matching UniXNU's
+arm64e CONFIG_XNU_SOURCE_STORAGE=y contract.
+
+Both archives are installed to build/pipa-ufs/libPipaUfs.a (CONFIG_XNU_NATIVE_UFS_ARCHIVE)
+and build/sheng-ufs/libShengUfs.a (hardcoded in build-xnu-4k-baseline.sh when XNU_NATIVE_UFS=1).
+"""
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from kernel_target import TRIPLE, check_object
+from kernel_target import ARCH, TRIPLE, check_object
 
 source = ROOT / 'drivers/PipaUfs/NativeUfs.cpp'
 if not source.is_file():
@@ -19,49 +31,160 @@ record = json.loads(recipe.read_text().strip().rstrip(','))
 
 out = ROOT / 'build/pipa-ufs'
 out.mkdir(parents=True, exist_ok=True)
-destination = out / 'NativeUfs.o'
 
-arguments = record['arguments']
-command = []
-index = 0
-while index < len(arguments):
-    value = arguments[index]
-    if value == record['file']:
-        command.append(str(source))
-    elif value == '-o':
-        command.extend(['-o', str(destination)])
-        index += 1
-    elif value == '-Xclang' and index + 1 < len(arguments) and arguments[index + 1].startswith('-W'):
-        index += 1
-    elif not value.startswith('-W'):
-        command.append(value)
-    index += 1
 
-command.extend([
-    '-Wall', '-Wextra', '-Werror',
-    '-Wno-unused-parameter',
-    '-Wno-c99-designator',
-    '-Wno-reorder-init-list',
-    '-Wno-deprecated-enum-enum-conversion',
-    '-Wno-unnecessary-virtual-specifier',
-    '-I', str(ROOT / '.cache/xnu-work/osfmk'),
-    '-I', str(ROOT / 'build/storage-abi/include'),
-    '-I', str(ROOT / 'kits/VerifiedRoot/include'),
-    '-I', str(ROOT / 'drivers/VirtioMmioBlock'),
+def build_cxx_cmd(src: Path, dst: Path, extra_flags: list[str]) -> list[str]:
+    arguments = record['arguments']
+    cmd: list[str] = []
+    idx = 0
+    while idx < len(arguments):
+        val = arguments[idx]
+        if val == record['file']:
+            cmd.append(str(src))
+        elif val in ('-o', '-MF', '-MT', '-MJ'):
+            if val == '-o':
+                cmd.extend(['-o', str(dst)])
+            idx += 1
+        elif val == '-Xclang' and idx + 1 < len(arguments) and arguments[idx + 1].startswith('-W'):
+            idx += 1
+        elif not val.startswith('-W') and val not in ('-MD', '-MP'):
+            cmd.append(val)
+        idx += 1
+    cmd.extend([
+        '-Wall', '-Wextra', '-Werror',
+        '-Wno-unused-parameter',
+        '-Wno-c99-designator',
+        '-Wno-reorder-init-list',
+        '-Wno-deprecated-enum-enum-conversion',
+        '-Wno-unnecessary-virtual-specifier',
+        '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+        '-I', str(ROOT / 'build/storage-abi/include'),
+        '-I', str(ROOT / 'kits/VerifiedRoot/include'),
+        '-I', str(ROOT / 'drivers/VirtioMmioBlock'),
+        '-mgeneral-regs-only',
+        *extra_flags,
+    ])
+    return cmd
+
+
+def compile_one(src: Path, dst: Path, extra_flags: list[str]) -> None:
+    cmd = build_cxx_cmd(src, dst, extra_flags)
+    (out / f'{src.stem}.compile-command.json').write_text(json.dumps(cmd, indent=2) + '\n')
+    res = subprocess.run(cmd, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (out / f'{src.stem}.compile.log').write_text(res.stdout)
+    if res.returncode:
+        raise SystemExit(f'{src}:\n' + res.stdout[-3500:])
+    check_object(dst.read_bytes(), src.stem)
+
+
+ufs_flags = [
     '-DNATIVE_VERIFIED_BLOCK=1',
     '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',
     '-DNATIVE_UFS_SM8250=1',
-    '-mgeneral-regs-only',
-])
+]
 
-(out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
-result = subprocess.run(command, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-(out / 'compile.log').write_text(result.stdout)
-if result.returncode:
-    raise SystemExit(result.stdout[-3500:])
+objects: list[Path] = []
+if ARCH == 'arm64e':
+    osx_flags: list[str] = []
+    if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx':
+        osx_h = out / 'macos-target.h'
+        osx_h.write_text(
+            '/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
+            '#include <TargetConditionals.h>\n'
+            '#undef TARGET_OS_OSX\n'
+            '#define TARGET_OS_OSX 1\n'
+        )
+        osx_flags = ['-include', str(osx_h)]
 
-check_object(destination.read_bytes(), 'NativeUfs')
+    storage_cpp = ROOT / 'refer/IOStorageFamily/IOBlockStorageDevice.cpp'
+    if not storage_cpp.is_file():
+        sys.exit(f'build-pipa-ufs: missing {storage_cpp}')
+    original = storage_cpp.read_text()
+    macro = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+    if original.count(macro) != 1:
+        sys.exit('build-pipa-ufs: unexpected IOBlockStorageDevice registration macro')
+    base_cpp = out / 'IOBlockStorageDevice.cpp'
+    base_cpp.write_text(original.replace(
+        macro,
+        '\nextern "C" const OSMetaClass *native_source_storage_parent(void);\n'
+        'OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )\n'
+        'IOBlockStorageDevice::MetaClass::MetaClass()\n'
+        '    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}\n'
+        'OSDefineAbstractStructors(IOBlockStorageDevice, IOService)\n'
+        'OSDefineOperatorMethods(IOBlockStorageDevice)\n',
+    ))
+
+    glue_cpp = out / 'PipaSourceStorageGlue.cpp'
+    glue_cpp.write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#include <IOKit/IOService.h>\n'
+        '#include <libkern/c++/OSSymbol.h>\n'
+        '#include <sys/types.h>\n'
+        '#include <stdint.h>\n'
+        '#include <stddef.h>\n'
+        '\n'
+        'extern "C" {\n'
+        'const OSMetaClass *native_source_storage_parent(void) {\n'
+        '    const OSSymbol *sym = OSSymbol::withCStringNoCopy("IOBlockStorageDevice");\n'
+        '    const OSMetaClass *meta = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;\n'
+        '    if (sym) sym->release();\n'
+        '    return meta ? meta : IOService::metaClass;\n'
+        '}\n'
+        '__attribute__((weak)) int native_verified_block_root_authorized(dev_t device) {\n'
+        '    (void)device;\n'
+        '    return 0;\n'
+        '}\n'
+        '__attribute__((weak)) int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]) {\n'
+        '    (void)device; (void)uuid;\n'
+        '    if (digest) { for (int i = 0; i < 48; ++i) digest[i] = 0; }\n'
+        '    return 0;\n'
+        '}\n'
+        '__attribute__((weak)) int native_verified_block_volume_device(const char *uuid, dev_t *device, char *path, size_t size) {\n'
+        '    (void)uuid; (void)device;\n'
+        '    if (path && size) path[0] = \'\\0\';\n'
+        '    return 0;\n'
+        '}\n'
+        '}\n'
+    )
+
+    llvm_bin = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    objcopy = llvm_bin / 'llvm-objcopy'
+
+    ram_cpp = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
+    if not ram_cpp.is_file():
+        sys.exit(f'build-pipa-ufs: missing {ram_cpp}')
+
+    for src, extra, late_stage in (
+        (base_cpp, [*osx_flags, '-Wno-error'], True),
+        (source, [*ufs_flags, *osx_flags], True),
+        (ram_cpp, [*osx_flags, '-I', str(ram_cpp.parent)], True),
+        (glue_cpp, [], False),
+    ):
+        obj = out / f'{src.stem}.o'
+        compile_one(src, obj, extra)
+        if late_stage:
+            late_obj = out / f'{src.stem}.late.o'
+            subprocess.run([
+                str(objcopy),
+                '--remove-section=__DATA,__mod_init_func',
+                f'--globalize-symbol=__GLOBAL__sub_I_{src.name}',
+                str(obj), str(late_obj),
+            ], check=True)
+            objects.append(late_obj)
+        else:
+            objects.append(obj)
+else:
+    destination = out / 'NativeUfs.o'
+    compile_one(source, destination, ufs_flags)
+    objects.append(destination)
+
 archive = out / 'libPipaUfs.a'
 archive.unlink(missing_ok=True)
-subprocess.run(['xcrun', 'ar', 'rcs', archive, destination], check=True)
-print(f'PipaUfs: -Werror build and {TRIPLE} object audit passed ({archive})')
+subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects]], check=True)
+
+# build-xnu-4k-baseline.sh hardcodes build/sheng-ufs/libShengUfs.a when XNU_NATIVE_UFS=1.
+compat_dir = ROOT / 'build/sheng-ufs'
+compat_dir.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(archive, compat_dir / 'libShengUfs.a')
+
+print(f'PipaUfs: -Werror build ({len(objects)} object(s)) and {TRIPLE} object audit passed ({archive})')

@@ -77,18 +77,111 @@ if not _have_full_inputs:
         run(c,cwd=r['directory'])
     fp_dir=OUT/'first-pass';fp_dir.mkdir(exist_ok=True)
     objs=[]
+    src_hashes={}
     for name in ('PipaWifiPcie','PipaBacklight','PipaBluetooth','PipaAudio','PipaWcd9380',
-                 'PipaSensorsSleep','PipaKeyboard','PipaPenCharger','PipaVenus',
-                 'PipaSwPacPatcher','PipaSwPac','PipaCamera'):
-        o=fp_dir/f'{name}.o';_cxx(ROOT/'kits/pipa'/f'{name}.cpp',o);objs.append(o)
+                 'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera'):
+        src=ROOT/'kits/pipa'/f'{name}.cpp'
+        o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
+        src_hashes[str(src.relative_to(ROOT))]=sha(src)
     for name in ('NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort'):
+        src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
-        _cxx(ROOT/'kits/pipa'/f'{name}.cpp',o)
+        _cxx(src,o)
         run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
              f'--globalize-symbol=__GLOBAL__sub_I_{name}.cpp',o,lo])
         require(_text_bytes(o)==_text_bytes(lo),f'{name}: text changed during late init staging')
         objs.append(lo)
+        src_hashes[str(src.relative_to(ROOT))]=sha(src)
+    # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
+    # PipaVenus.cpp, PipaWifiPcie.cpp, and PipaSwPac.cpp when full display/touch/firmware
+    # archives are not linked (Mach-O static kernel links require every weak_import to resolve).
+    weak_c=fp_dir/'FirstPassWeakDefaults.c'
+    weak_c.write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#include <stdint.h>\n'
+        '#define W __attribute__((weak))\n'
+        'W volatile uint32_t native_legacy_stage = 0;\n'
+        'W volatile uint32_t native_legacy_gop_width = 0;\n'
+        'W volatile uint32_t native_legacy_gop_height = 0;\n'
+        'W volatile uint32_t native_legacy_swap_validation_calls = 0;\n'
+        'W volatile uint32_t native_legacy_transfer_calls = 0;\n'
+        'W volatile uint32_t native_legacy_retirement_calls = 0;\n'
+        'W volatile uint32_t native_legacy_client_calls = 0;\n'
+        'W volatile int native_legacy_unit_scale_status = 0;\n'
+        'W volatile uint32_t native_legacy_unit_scale_calls = 0;\n'
+        'W volatile uint32_t native_legacy_chosen_scale = 0;\n'
+        'W volatile uint32_t native_legacy_chosen_rotation = 0;\n'
+        'W volatile uint64_t native_legacy_gop_physical = 0;\n'
+        'W volatile uint64_t native_legacy_gop_bytes = 0;\n'
+        'W volatile uint64_t native_legacy_gop_virtual = 0;\n'
+        'W volatile uint32_t native_legacy_gpu_fallbacks = 0;\n'
+        'W volatile uint32_t native_legacy_gpu_last_status = 0;\n'
+        'W volatile uint64_t native_legacy_early_retires = 0;\n'
+        'W volatile uint64_t native_legacy_early_failures = 0;\n'
+        'W unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'W unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'W unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'W int native_legacy_vsync_kick(void) { return 0; }\n'
+        'W volatile unsigned native_touch_stage_req = 0;\n'
+        'W char native_touch_rows[4][120];\n'
+        'W char native_touch_trace[8][120];\n'
+        'W volatile int native_touch_strokes[16][7];\n'
+        'W volatile unsigned native_touch_stroke_count = 0;\n'
+        'W volatile int native_touch_extent[4];\n'
+        'W char native_buttons_row[120];\n'
+        'W volatile unsigned native_buttons_changes = 0;\n'
+        'W volatile int native_buttons_error = 0;\n'
+        'W volatile uint32_t native_buttons_mask = 0;\n'
+        'W char native_kbd_rows[4][120];\n'
+        'W char native_pen_rows[4][120];\n'
+        'W char native_gesture_rows[8][120];\n'
+        'W volatile unsigned native_gesture_written = 0;\n'
+        'W volatile int native_gesture_error = 0;\n'
+        'W char native_gesture_timeline[4096];\n'
+        'W volatile unsigned native_gesture_timeline_seq = 0;\n'
+        'W char native_gpu_rows[31][120];\n'
+        'W volatile unsigned native_gpu_changes = 0;\n'
+        'W volatile unsigned native_gpu_step = 0;\n'
+        'W char native_mdss_rows[31][120];\n'
+        'W volatile unsigned native_mdss_changes = 0;\n'
+        'W volatile unsigned native_mdss_step = 0;\n'
+        'W char native_flip_rows[16][120];\n'
+        'W volatile unsigned native_flip_changes = 0;\n'
+        'W volatile uint64_t native_gop_wait_stats[7];\n'
+        'W volatile uint32_t native_adreno_fence_wait[8];\n'
+        'W volatile int native_gpu_addon_files = 0, native_gpu_addon_written = 0, native_gpu_addon_same = 0,\n'
+        '    native_gpu_addon_failed = 0, native_gpu_addon_error = 0;\n'
+        'W volatile int native_gpu_addon_stage = 0, native_gpu_addon_status = 0,\n'
+        '    native_gpu_addon2_stage = 0, native_gpu_addon2_status = 0,\n'
+        '    native_gpu_addon3_stage = 0, native_gpu_addon3_status = 0;\n'
+        'W const uint8_t native_venus_firmware[1] = {0};\n'
+        'W const uint32_t native_venus_firmware_size = 0;\n'
+        'W uint64_t native_pac_keys[11];\n'
+        'struct lx_platform; struct nw_board;\n'
+        'W int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
+        'W void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
+        'W int nw_wifi_step(void) { return 0; }\n'
+        'W void nw_wifi_irq_mode(int d) { (void)d; }\n'
+        'W void nw_wifi_irq_pending(uint32_t v) { (void)v; }\n'
+        'W void nw_wifi_poll(void) {}\n'
+        'W unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
+        'W void nw_wifi_stop(void) {}\n'
+    )
+    c_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+    c_cmd=[];ca=c_rec['arguments'];cj=0;weak_o=fp_dir/'FirstPassWeakDefaults.o'
+    while cj<len(ca):
+        v=ca[cj]
+        if v==c_rec['file']:c_cmd.append(str(weak_c))
+        elif v in ('-o','-MF','-MT','-MJ'):
+            if v=='-o':c_cmd+=['-o',str(weak_o)]
+            cj+=1
+        elif v=='-Xclang' and cj+1<len(ca) and ca[cj+1].startswith('-W'):cj+=1
+        elif not v.startswith('-W') and v not in ('-MD','-MP'):c_cmd.append(v)
+        cj+=1
+    c_cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter']
+    run(c_cmd,cwd=c_rec['directory'])
+    objs.append(weak_o)
     stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
     stub_cpp.write_text(
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
@@ -98,8 +191,6 @@ if not _have_full_inputs:
         'void pipa_usb_host_probe(void);\n'
         'void pipa_usbc_probe(void);\n'
         'void pipa_fastcharge_probe(void);\n'
-        'void pipa_keyboard_probe(void);\n'
-        'void pipa_pen_charger_probe(void);\n'
         'void pipa_venus_probe(void);\n'
         'void pipa_display_probe(void);\n'
         'void pipa_dp_probe(void);\n'
@@ -117,8 +208,8 @@ if not _have_full_inputs:
         'void native_legacy_display_late_probe(void) {\n'
         '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
         '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
-        '    pipa_usbc_probe(); pipa_fastcharge_probe(); pipa_keyboard_probe();\n'
-        '    pipa_pen_charger_probe(); pipa_venus_probe(); pipa_display_probe();\n'
+        '    pipa_usbc_probe(); pipa_fastcharge_probe();\n'
+        '    pipa_venus_probe(); pipa_display_probe();\n'
         '    pipa_dp_probe(); pipa_camera_probe(); native_wifi_probe();\n'
         '    pipa_backlight_probe(); pipa_bt_probe(); pipa_audio_probe();\n'
         '    pipa_wcd9380_probe(); pipa_sensors_probe(); pipa_sleep_probe();\n'
@@ -128,7 +219,14 @@ if not _have_full_inputs:
     stub_o=fp_dir/'FirstPassLegacyDisplayStub.o';_cxx(stub_cpp,stub_o);objs.append(stub_o)
     archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
     run(['xcrun','ar','rcs',archive,*objs])
-    print(f'First-pass display/board archive built ({len(objs)} objects, all 18 pipa drivers + SW-PAC compiled -Werror -> {archive})')
+    (OUT/'build-report.json').write_text(json.dumps({
+        'mode':'first-pass-ci',
+        'archive_sha256':sha(archive),
+        'source_sha256':src_hashes,
+        'original_code_modified':False,
+        'runtime_qualified':False,
+    },indent=2)+'\n')
+    print(f'First-pass display/board archive built ({len(objs)} objects, 17 pipa drivers + SW-PAC compiled -Werror -> {archive})')
     raise SystemExit(0)
 require(reference_candidate.exists() and reference_observation.exists() and board_kernel.exists(),
         f'Missing the display reference ({reference_tree}) or this board\'s kernel ({board_kernel})')

@@ -87,9 +87,9 @@ archives = [
   # drivers/PipaUfs: the SM8250 host with the verified block device and root publication.
   "build-pipa-ufs.py",
   "build-arm-driver.py VirtioMmioBlock --verified-root",
-  "build-virtio-mmio-bindings.py --component VirtioMmioBlock --directory build/virtio-mmio-block-verified",
+  "build-pipa-storage-bindings.py --component VirtioMmioBlock --directory build/virtio-mmio-block-verified",
   "component:RamBlock",
-  "build-virtio-mmio-bindings.py --component RamBlock --directory build/ram-block",
+  "build-pipa-storage-bindings.py --component RamBlock --directory build/ram-block",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-link-stubs.py",
@@ -98,7 +98,6 @@ archives = [
   "build-verified-root-key.py",
   # Adreno650 (NativeAdreno for Adreno 650) with GMU SMMU context, HFI kit, and A650 cold start.
   "build-adreno650.py",
-  "build-adreno740-accelerator.py --component Adreno650",
   # QCA6390 hw2.0 (ath11k_pci) Wi-Fi stack archive.
   "build-pipa-ath11k.py",
   # Display, key store stand-in, HID input, touch, buttons, GPU probe, Wi-Fi PCIe0, and NativeBattery.
@@ -240,17 +239,16 @@ remove = [
   "payload.trust_cache_sha256",
   "payload.adt.ipad_identity",
   "adt.buttons",
-  "kernel.embedded_components.VirtioMmioBlock",
 ]
 
 [os_overrides."macos-27.3-26C5035r".components]
 include = [
   "ArmDTPlatform",
   "ArmCpu",
-  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
   "VerifiedRoot",
+  "VirtioMmioBlock",
   "RamBlock",
   "GopFramebuffer",
   "AppleKeyStoreState",
@@ -288,16 +286,17 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "build-pipa-ufs.py",
-  "component:RamBlock",
   "build-link-stubs.py",
   "build-platform-power.py",
   "build-verified-root-key.py",
   "build-adreno650.py",
-  "build-adreno740-accelerator.py --component Adreno650",
   "build-pipa-ath11k.py",
-  "component:SoftwareAES",
   "build-gop-legacy-display.py",
 ]
+
+[os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+RamBlock = "build-pipa-ufs.py"
+VirtioMmioBlock = "build-pipa-ufs.py"
 
 [os_overrides."macos-27.3-26C5035r".payload]
 timeout = 1
@@ -412,17 +411,16 @@ template = false
 [os_overrides."ipados-27.0.1-24A446"]
 remove = [
   "payload.trust_cache_sha256",
-  "kernel.embedded_components.VirtioMmioBlock",
 ]
 
 [os_overrides."ipados-27.0.1-24A446".components]
 include = [
   "ArmDTPlatform",
   "ArmCpu",
-  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
   "VerifiedRoot",
+  "VirtioMmioBlock",
   "RamBlock",
   "GopFramebuffer",
   "AppleKeyStoreState",
@@ -455,16 +453,17 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "build-pipa-ufs.py",
-  "component:RamBlock",
   "build-link-stubs.py",
   "build-platform-power.py",
   "build-verified-root-key.py",
   "build-adreno650.py",
-  "build-adreno740-accelerator.py --component Adreno650",
   "build-pipa-ath11k.py",
-  "component:SoftwareAES",
   "build-gop-legacy-display.py",
 ]
+
+[os_overrides."ipados-27.0.1-24A446".kernel.embedded_components]
+RamBlock = "build-pipa-ufs.py"
+VirtioMmioBlock = "build-pipa-ufs.py"
 
 [os_overrides."ipados-27.0.1-24A446".payload]
 timeout = 2
@@ -545,17 +544,16 @@ data_gib = 84
 [os_overrides."ipados-26.5.2-23F84"]
 remove = [
   "payload.trust_cache_sha256",
-  "kernel.embedded_components.VirtioMmioBlock",
 ]
 
 [os_overrides."ipados-26.5.2-23F84".components]
 include = [
   "ArmDTPlatform",
   "ArmCpu",
-  "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
   "VerifiedRoot",
+  "VirtioMmioBlock",
   "RamBlock",
   "GopFramebuffer",
   "AppleKeyStoreState",
@@ -588,16 +586,17 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "build-pipa-ufs.py",
-  "component:RamBlock",
   "build-link-stubs.py",
   "build-platform-power.py",
   "build-verified-root-key.py",
   "build-adreno650.py",
-  "build-adreno740-accelerator.py --component Adreno650",
   "build-pipa-ath11k.py",
-  "component:SoftwareAES",
   "build-gop-legacy-display.py",
 ]
+
+[os_overrides."ipados-26.5.2-23F84".kernel.embedded_components]
+RamBlock = "build-pipa-ufs.py"
+VirtioMmioBlock = "build-pipa-ufs.py"
 
 [os_overrides."ipados-26.5.2-23F84".payload]
 timeout = 2
