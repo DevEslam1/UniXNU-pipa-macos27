@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for BluetoothBoard.h (Xiaomi Pad 6 pipa, QCA6390 Bluetooth on QUP0 SE6 uart6).
+// Build & run: cc -std=c11 -Wall -Wextra -Werror package/BluetoothTests.c -o /tmp/bt_tests && /tmp/bt_tests
+#include "BluetoothBoard.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+int main(void) {
+    // 1. Verify QUP0 SE6 (uart6) addresses, IRQ, SMMU SID, and GCC vote bits (sm8250.dtsi + gcc-sm8250.c).
+    CHECK(BT_QUP_WRAPPER_BASE == 0x009c0000ULL);
+    CHECK(BT_SE_BASE == 0x00998000ULL && BT_SE_SIZE == 0x4000ULL);
+    CHECK(BT_SE_GIC_SPI == 607u && BT_SE_INTID == 639u);
+    CHECK(BT_QUP_SMMU_SID == 0x5a3u);
+    CHECK(BT_VOTE_ALL == ((1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 16)));
+    CHECK(BT_HALT_S6 == 0x1772cu && BT_S6_RCG == 0x17730u);
+
+    // 2. Verify TLMM NORTH tile addresses for UART6 pins (16..19), WLAN_EN (20), BT_EN (21), and SW_CTRL (124).
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_UART_CTS) == 0x0f910000ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_UART_RTS) == 0x0f911000ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_UART_TX)  == 0x0f912000ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_UART_RX)  == 0x0f913000ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_BT_EN)    == 0x0f915000ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_io(BT_GPIO_BT_EN)     == 0x0f915004ULL);
+    CHECK(BT_TLMM_BASE + bt_tlmm_ctl(BT_GPIO_SW_CTRL)  == 0x0f97c000ULL);
+    CHECK(bt_pin_cfg(BT_FUNC_QUP6, BT_DRIVE_2MA, BT_PULL_NONE, 0u) == (1u << 2));
+    CHECK(bt_pin_cfg(BT_FUNC_GPIO, BT_DRIVE_16MA, BT_PULL_UP, 1u) == (3u | (7u << 6) | (1u << 9)));
+
+    // 3. Verify GENI UART protocol extraction, all 12 verified s6 RCG entries (max 100 MHz), and baud clock selection.
+    CHECK(bt_geni_proto(0x00000201u) == BT_GENI_PROTO_UART);
+    CHECK(BT_S6_FREQ_COUNT == 12u && kBtS6FreqTable[BT_S6_FREQ_COUNT - 1u].freq_hz == 100000000ULL);
+    uint64_t levels[BT_S6_FREQ_COUNT];
+    for (unsigned i = 0; i < BT_S6_FREQ_COUNT; ++i) {
+        const struct bt_rcg_freq *f = &kBtS6FreqTable[i];
+        uint32_t cfg = bt_rcg_cfg(f->src_sel, f->pre_div, f->n);
+        uint32_t mr  = bt_rcg_m_reg(f->m);
+        uint32_t nr  = bt_rcg_n_reg(f->m, f->n);
+        CHECK(bt_rcg_rate_hz(cfg, mr, nr) == f->freq_hz);
+        levels[i] = f->freq_hz;
+    }
+    // Spot-check exact RCG2 register encodings for 7.3728 MHz (idx 0) and 48 MHz (idx 5).
+    CHECK(bt_rcg_cfg(BT_SRC_GPLL0_EVEN, 1u, 15625u) == 0x2601u);
+    CHECK(bt_rcg_m_reg(384u) == 0x0180u && bt_rcg_n_reg(384u, 15625u) == 0xC476u && bt_rcg_d_reg(15625u) == 0xC2F6u);
+    CHECK(bt_rcg_cfg(BT_SRC_GPLL0_EVEN, 1u, 25u) == 0x2601u);
+    CHECK(bt_rcg_m_reg(4u) == 0x0004u && bt_rcg_n_reg(4u, 25u) == 0xFFEAu && bt_rcg_d_reg(25u) == 0xFFE6u);
+
+    struct bt_uart_clock_choice clk = {0};
+    // 7.3728 MHz / (16 * 4) = 115200 exactly (0 bps error).
+    CHECK(bt_choose_uart_clock(levels, BT_S6_FREQ_COUNT, BT_UART_OVERSAMPLING_V2, BT_INIT_BAUD, &clk) == 0);
+    CHECK(clk.actual_baud == 115200u && clk.error_bps == 0u && clk.div == 4u && clk.sclk_hz == 7372800ULL && clk.level == 0u);
+    // 48 MHz / (16 * 1) = 3000000 exactly (0 bps error; BT_OPER_BAUD).
+    CHECK(BT_OPER_BAUD == 3000000u);
+    CHECK(bt_choose_uart_clock(levels, BT_S6_FREQ_COUNT, BT_UART_OVERSAMPLING_V2, BT_OPER_BAUD, &clk) == 0);
+    CHECK(clk.actual_baud == 3000000u && clk.error_bps == 0u && clk.div == 1u && clk.sclk_hz == 48000000ULL && clk.level == 5u);
+
+    // 4. Verify H4 HCI command builders (HCI_Reset, EDL_PATCH_VER_REQ, QCA_SET_BAUDRATE).
+    uint8_t pkt[32];
+    CHECK(bt_build_hci_reset(pkt, sizeof pkt) == 4u);
+    CHECK(pkt[0] == 0x01u && pkt[1] == 0x03u && pkt[2] == 0x0Cu && pkt[3] == 0x00u);
+
+    CHECK(bt_build_qca_ver_req(pkt, sizeof pkt) == 5u);
+    CHECK(pkt[0] == 0x01u && pkt[1] == 0x00u && pkt[2] == 0xFCu && pkt[3] == 0x01u && pkt[4] == 0x19u);
+
+    CHECK(bt_build_qca_set_baud(pkt, sizeof pkt, BT_OPER_BAUD) == 5u);
+    CHECK(pkt[0] == 0x01u && pkt[1] == 0x48u && pkt[2] == 0xFCu && pkt[3] == 0x01u && pkt[4] == BT_QCA_BAUD_3000000);
+    CHECK(bt_build_qca_set_baud(pkt, sizeof pkt, 12345u) == 0u);
+
+    // 5. Verify QCA6390 version VSE parser (ROM v2.0 -> 0x0200 -> fw_rom_ver 0x20 -> htbtfw20.tlv / htnv20.bin).
+    const uint8_t ver_evt[17] = {
+        0x04u, 0xFFu, 0x0Eu, 0x00u, 0x19u,
+        0x08u, 0x00u, 0x00u, 0x00u, // product_id = 0x00000008
+        0x00u, 0x00u,               // patch_ver = 0
+        0x00u, 0x02u,               // rom_ver = 0x0200
+        0x10u, 0x01u, 0x01u, 0x40u  // soc_id = 0x40010110 (QCA6390 Hastings)
+    };
+    struct bt_qca_version ver = {0};
+    CHECK(bt_parse_qca_ver_evt(ver_evt, sizeof ver_evt, &ver) == 0);
+    CHECK(ver.rom_ver == 0x0200u && ver.soc_id == 0x40010110u);
+    CHECK(ver.soc_ver == 0x01100200u && ver.fw_rom_ver == 0x20u);
+    // Also check ROM v1.0 -> 0x0100 -> fw_rom_ver 0x10 -> htbtfw10.tlv / htnv10.bin.
+    CHECK(bt_qca_fw_rom_ver(bt_qca_soc_ver(0x40010110u, 0x0100u)) == 0x10u);
+
+    // 6. Verify QCA TLV header parsing against actual pipa htbtfw20.tlv (188628 bytes) & htnv20.bin (5733 bytes) headers.
+    const uint8_t htbtfw20_hdr[4] = {0x01u, 0xD0u, 0xE0u, 0x02u}; // type=1, len=0x02E0D0 = 188624 (+4 = 188628)
+    struct bt_qca_tlv_info tlv = {0};
+    CHECK(bt_parse_qca_tlv_header(htbtfw20_hdr, 188628u, &tlv) == 0);
+    CHECK(tlv.type == BT_QCA_TLV_TYPE_PATCH && tlv.payload_len == 188624u && tlv.total_len == 188628u);
+    CHECK(tlv.segments == (188628u + 242u) / 243u);
+
+    const uint8_t htnv20_hdr[4] = {0x02u, 0x61u, 0x16u, 0x00u}; // type=2, len=0x001661 = 5729 (+4 = 5733)
+    CHECK(bt_parse_qca_tlv_header(htnv20_hdr, 5733u, &tlv) == 0);
+    CHECK(tlv.type == BT_QCA_TLV_TYPE_NVM && tlv.payload_len == 5729u && tlv.total_len == 5733u);
+    // Reject truncated/mismatched length or invalid type.
+    CHECK(bt_parse_qca_tlv_header(htnv20_hdr, 100u, &tlv) != 0);
+
+    // 7. Verify EDL TLV segment command framing.
+    uint8_t seg_cmd[260];
+    uint8_t sample_seg[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+    CHECK(bt_build_qca_tlv_seg_cmd(seg_cmd, sizeof seg_cmd, sample_seg, 4u) == 10u);
+    CHECK(seg_cmd[0] == 0x01u && seg_cmd[1] == 0x00u && seg_cmd[2] == 0xFCu &&
+          seg_cmd[3] == 6u && seg_cmd[4] == 0x1Eu && seg_cmd[5] == 4u &&
+          seg_cmd[6] == 0xDEu && seg_cmd[9] == 0xEFu);
+
+    puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI clocks, H4/EDL QCA6390 TLV)");
+    return 0;
+}

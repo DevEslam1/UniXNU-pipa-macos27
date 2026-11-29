@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Public interface for pipa's internal audio driver (quad AW88261 smart amps + LPASS/ADSP + CoreAudio bridge).
+#ifndef PIPA_AUDIO_H
+#define PIPA_AUDIO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Boot-log status row and counters (consumed by BootRamoops.c or diagnostics).
+extern char pipa_audio_row[128];
+extern volatile uint32_t pipa_audio_stage_req;
+extern volatile uint32_t pipa_audio_stage_done;
+extern volatile uint32_t pipa_audio_amps_probed;
+extern volatile uint32_t pipa_audio_amps_active;
+extern volatile uint32_t pipa_audio_volume_pct;
+extern volatile uint32_t pipa_audio_muted;
+extern volatile int pipa_audio_error;
+
+// Weak-linked optional AW88261 ACF tuning blob (staged from .cache/firmware/audio/aw882xx_acf.bin).
+extern const uint8_t pipa_audio_acf_fw[] __attribute__((weak_import));
+extern const uint32_t pipa_audio_acf_size __attribute__((weak_import));
+
+// Staged entry point invoked from LegacyDisplayProbe.cpp's late probe (boot arg: pipa-audio=<0..5>).
+void pipa_audio_probe(void);
+
+// Runtime master volume (0..100%) and mute controls across all active AW88261 speaker amplifiers.
+int pipa_audio_set_volume_percent(unsigned percent);
+int pipa_audio_set_mute(int muted);
+
+#ifdef __cplusplus
+}
+
+#ifdef KERNEL
+#include <IOKit/IOService.h>
+
+#if defined(__has_include)
+#if __has_include(<IOKit/audio/IOAudioDevice.h>) && __has_include(<IOKit/audio/IOAudioEngine.h>)
+#define PIPA_HAVE_IOAUDIO_FAMILY 1
+#include <IOKit/audio/IOAudioDevice.h>
+#include <IOKit/audio/IOAudioEngine.h>
+#include <IOKit/audio/IOAudioStream.h>
+#include <IOKit/audio/IOAudioLevelControl.h>
+#include <IOKit/audio/IOAudioToggleControl.h>
+#endif
+#endif
+
+#if defined(PIPA_HAVE_IOAUDIO_FAMILY)
+class PipaAudioEngine : public IOAudioEngine {
+    OSDeclareDefaultStructors(PipaAudioEngine)
+
+    void *sampleBuf = nullptr;
+    size_t sampleBufBytes = 0;
+
+public:
+    bool initHardware(IOService *provider) override;
+    void free(void) override;
+    IOReturn performAudioEngineStart(void) override;
+    IOReturn performAudioEngineStop(void) override;
+    UInt32 getCurrentSampleFrame(void) override;
+    IOReturn performFormatChange(IOAudioStream *audioStream, const IOAudioStreamFormat *newFormat,
+                                 const IOAudioSampleRate *newSampleRate) override;
+};
+
+class PipaAudioDevice : public IOAudioDevice {
+    OSDeclareDefaultStructors(PipaAudioDevice)
+
+public:
+    bool initHardware(IOService *provider) override;
+    static IOReturn volumeChangeHandler(OSObject *target, IOAudioControl *volumeControl,
+                                        SInt32 oldValue, SInt32 newValue);
+    static IOReturn muteChangeHandler(OSObject *target, IOAudioControl *muteControl,
+                                      SInt32 oldValue, SInt32 newValue);
+};
+#else
+// Lightweight CoreAudio / IOAudio2-compatible IOKit bridge when macOS IOAudioFamily headers are not in the XNU SDK.
+class PipaAudioEngine : public IOService {
+    OSDeclareDefaultStructors(PipaAudioEngine)
+
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn setStreaming(bool active);
+};
+
+class PipaAudioDevice : public IOService {
+    OSDeclareDefaultStructors(PipaAudioDevice)
+
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn setProperties(OSObject *properties) override;
+    void publishTelemetry(void);
+};
+#endif
+#endif
+#endif
+
+#endif

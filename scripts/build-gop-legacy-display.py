@@ -312,6 +312,16 @@ run([str(flip_source) if str(arg)==str(source) else str(flip_obj) if str(arg)==s
 wifi_source=ROOT/'kits/pipa/PipaWifiPcie.cpp';wifi_obj=touch_dir/'PipaWifiPcie.o'
 run([str(wifi_source) if str(arg)==str(source) else str(wifi_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa'),'-I',str(ROOT/'drivers/PipaAth11kWifi/include')],cwd=r['directory'])
+# Display backlight (KTZ8866), Bluetooth (QCA6390 HS-UART), and Internal Audio (quad AW88261 + LPASS/ADSP).
+backlight_source=ROOT/'kits/pipa/PipaBacklight.cpp';backlight_obj=touch_dir/'PipaBacklight.o'
+run([str(backlight_source) if str(arg)==str(source) else str(backlight_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+bt_source=ROOT/'kits/pipa/PipaBluetooth.cpp';bt_obj=touch_dir/'PipaBluetooth.o'
+run([str(bt_source) if str(arg)==str(source) else str(bt_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+audio_source=ROOT/'kits/pipa/PipaAudio.cpp';audio_obj=touch_dir/'PipaAudio.o'
+run([str(audio_source) if str(arg)==str(source) else str(audio_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
 battery_source=ROOT/'kits/pipa/NativeBattery.cpp';battery_obj=OUT/'NativeBattery.o';battery_late=OUT/'NativeBattery.late.o'
@@ -370,7 +380,7 @@ def c_compile(c_source,c_obj):
         elif not value.startswith('-W'):out.append(value)
         j+=1
     run(out+['-Wall','-Wextra','-Werror']+touch_includes,cwd=c_record['directory'])
-touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj]
+touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj]
 # Buttons.c (pipa-buttons=1, the power and volume keys over SPMI for the HID input) and Gestures.c (pipa-gesture=<seconds>, the
 # scripted touches into the finger set the HID input reports) go the same way.
 for c_source in (ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/PipaNovatekTouch/NvtProtocol.c',firmware_c,ROOT/'kits/pipa/Buttons.c',
@@ -405,6 +415,9 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          ROOT/'kits/pipa/Gestures.c',ROOT/'kits/pipa/GesturesCore.h',
          battery_source,ROOT/'kits/pipa/NativeBatteryBoard.h',
          wifi_source,ROOT/'kits/pipa/PipaWifiPcie.h',ROOT/'kits/pipa/WifiPcieBoard.h',
+         backlight_source,ROOT/'kits/pipa/PipaBacklight.h',ROOT/'kits/pipa/BacklightBoard.h',
+         bt_source,ROOT/'kits/pipa/PipaBluetooth.h',ROOT/'kits/pipa/BluetoothBoard.h',
+         audio_source,ROOT/'kits/pipa/PipaAudio.h',ROOT/'kits/pipa/AudioBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

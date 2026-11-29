@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// pipa (Xiaomi Pad 6, SM8250 "kona") QCA6390 Bluetooth board facts and pure helpers for PipaBluetooth.cpp;
+// host-tested by BluetoothTests.c.
+//
+// Hardware: Qualcomm QCA6390 Bluetooth 5.1 controller on QUPv3 wrapper 0 SE6 (uart6, 4-wire HS-UART with CTS/RTS),
+// powered through the shared qca6390-pmu (BT_EN = TLMM GPIO 21 active-high; co-located WLAN_EN = GPIO 20).
+// Firmware: QCA TLV rampatch (htbtfw10.tlv / htbtfw20.tlv) and NVM (htnv10.bin / htnv20.bin) selected by ROM version.
+//
+// Sources:
+//   - ref_linux/sm8250-xiaomi-pipa-pipamainline.dts (lines 42-44 aliases, 169-229 qca6390-pmu, 1289-1307 bt/wlan_en_state, 1622-1634 uart6)
+//   - pipa_firmware/dtb/dtbo_dts/dtbo_16.dts (lines 12012-12030 bt_qca6390: bt-reset-gpio=0x15/21, bt-sw-ctrl-gpio=0x7c/124)
+//   - ref_linux/sm8250.dtsi (lines 1364-1374 qupv3_id_0, 1708-1723 uart6, 5762-5765 qup_uart6_default)
+//   - ref_linux/gcc-sm8250.c (lines 487-494 s6_clk_src, 2067-2091 wrap0 core, 2201-2217 wrap0_s6_clk, 2505-2531 wrap0 m/s_ahb)
+//   - Linux mainline drivers/pinctrl/qcom/pinctrl-sm8250.c (PINGROUP 16..21 and 124: all NORTH; 16..19 func 1 = qup6)
+//   - Linux mainline include/linux/soc/qcom/geni-se.h & drivers/tty/serial/qcom_geni_serial.c (GENI UART registers & dividers)
+//   - Linux mainline drivers/bluetooth/btqca.h, btqca.c, hci_qca.c (HCI H4, EDL opcodes, QCA6390 baudrate & TLV framing)
+#ifndef PIPA_BLUETOOTH_BOARD_H
+#define PIPA_BLUETOOTH_BOARD_H
+#include <stddef.h>
+#include <stdint.h>
+
+// QUPv3 wrapper 0 and serial engine uart6 (QUP0 SE6): sm8250.dtsi lines 1364-1374, 1708-1723.
+#define BT_QUP_WRAPPER_BASE     0x009c0000ULL
+#define BT_QUP_WRAPPER_SIZE     0x6000ULL
+#define BT_QUP_SMMU_SID         0x5a3u
+#define BT_SE_BASE              0x00998000ULL
+#define BT_SE_SIZE              0x4000ULL
+#define BT_SE_GIC_SPI           607u
+#define BT_SE_INTID             (BT_SE_GIC_SPI + 32u)
+
+// GCC clocks: ref_linux/gcc-sm8250.c (GCC base 0x00100000, QUP vote reg 0x52008).
+#define BT_GCC_BASE             0x00100000ULL
+#define BT_GCC_VOTE_ENABLE      0x52008u
+#define BT_VOTE_WRAP0_M_AHB     (1u << 6)   // gcc_qupv3_wrap_0_m_ahb_clk, halt 0x17004
+#define BT_VOTE_WRAP0_S_AHB     (1u << 7)   // gcc_qupv3_wrap_0_s_ahb_clk, halt 0x17008
+#define BT_VOTE_WRAP0_CORE      (1u << 8)   // gcc_qupv3_wrap0_core_clk, halt 0x23000
+#define BT_VOTE_WRAP0_CORE_2X   (1u << 9)   // gcc_qupv3_wrap0_core_2x_clk, halt 0x23008
+#define BT_VOTE_WRAP0_S6        (1u << 16)  // gcc_qupv3_wrap0_s6_clk, halt 0x1772c
+#define BT_VOTE_ALL             (BT_VOTE_WRAP0_M_AHB | BT_VOTE_WRAP0_S_AHB | \
+                                 BT_VOTE_WRAP0_CORE | BT_VOTE_WRAP0_CORE_2X | BT_VOTE_WRAP0_S6)
+#define BT_HALT_M_AHB           0x17004u
+#define BT_HALT_S_AHB           0x17008u
+#define BT_HALT_S6              0x1772cu
+#define BT_HALT_CORE            0x23000u
+#define BT_HALT_CORE_2X         0x23008u
+#define BT_S6_RCG               0x17730u    // gcc_qupv3_wrap0_s6_clk_src cmd_rcgr (mnd=16, hid=5, parent_map_0)
+#define BT_GCC_GPLL0_ENABLE     0x52018u    // GPLL0 vote bit 0
+#define BT_GCC_GPLL0_MODE       0x00000u    // Lucid PLL MODE, LOCK_DET bit 31
+#define BT_RCG_CMD              0x00u       // bit 0 = UPDATE
+#define BT_RCG_CFG              0x04u       // bits 4:0 hid, bits 10:8 src_sel, bits 13:12 mode (2 = dual-edge)
+#define BT_RCG_M                0x08u
+#define BT_RCG_N                0x0Cu
+#define BT_RCG_D                0x10u
+#define BT_RCG_DFSR_CMD         0x14u
+#define BT_RCG_CMD_UPDATE       (1u << 0)
+#define BT_SRC_TCXO             0u          // gcc_parent_map_0: bi_tcxo = 19.2 MHz
+#define BT_SRC_GPLL0_MAIN       1u          // gcc_parent_map_0: gpll0 = 600 MHz
+#define BT_SRC_GPLL0_EVEN       6u          // gcc_parent_map_0: gpll0_out_even = 300 MHz
+#define BT_CBCR_CLK_OFF         (1u << 31)
+
+// TLMM: all uart6 and QCA6390 BT control GPIOs reside in the NORTH tile (+0x900000 from 0x0f000000).
+#define BT_TLMM_BASE            0x0f000000ULL
+#define BT_TILE_NORTH           0x900000u
+#define BT_GPIO_STRIDE          0x1000u
+#define BT_GPIO_UART_CTS        16u         // qup_uart6_default: gpio16..19, func 1 = qup6
+#define BT_GPIO_UART_RTS        17u
+#define BT_GPIO_UART_TX         18u
+#define BT_GPIO_UART_RX         19u
+#define BT_GPIO_WLAN_EN         20u         // qca6390-pmu wlan-enable-gpios (active-high)
+#define BT_GPIO_BT_EN           21u         // qca6390-pmu bt-enable-gpios (active-high, 16 mA, pull-up)
+#define BT_GPIO_SW_CTRL         124u        // stock dtbo_16 qca,bt-sw-ctrl-gpio (0x7c, NORTH)
+#define BT_FUNC_GPIO            0u
+#define BT_FUNC_QUP6            1u
+#define BT_DRIVE_2MA            0u
+#define BT_DRIVE_16MA           7u          // drive-strength = <16> -> (16/2 - 1) = 7
+#define BT_PULL_NONE            0u
+#define BT_PULL_UP              3u
+
+// GENI SE common and UART registers (geni-se.h & qcom_geni_serial.c).
+#define BT_GENI_FORCE_DEFAULT   0x020u
+#define BT_GENI_OUTPUT_CTRL     0x024u
+#define BT_GENI_STATUS          0x040u
+#define BT_GENI_SER_M_CLK_CFG   0x048u
+#define BT_GENI_SER_S_CLK_CFG   0x04cu
+#define BT_GENI_FW_REVISION_RO  0x068u
+#define BT_GENI_CLK_SEL         0x07cu
+#define BT_UART_LOOPBACK_CFG    0x22cu
+#define BT_UART_IO_MACRO_CTRL   0x240u
+#define BT_GENI_BYTE_GRAN       0x254u
+#define BT_GENI_DMA_MODE_EN     0x258u
+#define BT_UART_TX_TRANS_CFG    0x25cu
+#define BT_GENI_TX_PACKING_CFG0 0x260u
+#define BT_GENI_TX_PACKING_CFG1 0x264u
+#define BT_UART_TX_WORD_LEN     0x268u
+#define BT_UART_TX_STOP_BIT_LEN 0x26cu
+#define BT_UART_TX_TRANS_LEN    0x270u
+#define BT_UART_RX_TRANS_CFG    0x280u
+#define BT_GENI_RX_PACKING_CFG0 0x284u
+#define BT_GENI_RX_PACKING_CFG1 0x288u
+#define BT_UART_RX_WORD_LEN     0x28cu
+#define BT_UART_RX_STALE_CNT    0x294u
+#define BT_UART_TX_PARITY_CFG   0x2a4u
+#define BT_UART_RX_PARITY_CFG   0x2a8u
+#define BT_UART_MANUAL_RFR      0x2acu
+#define BT_GENI_M_CMD0          0x600u
+#define BT_GENI_M_CMD_CTRL      0x604u
+#define BT_GENI_M_IRQ_STATUS    0x610u
+#define BT_GENI_M_IRQ_CLEAR     0x618u
+#define BT_GENI_S_CMD0          0x630u
+#define BT_GENI_S_CMD_CTRL      0x634u
+#define BT_GENI_S_IRQ_STATUS    0x640u
+#define BT_GENI_S_IRQ_CLEAR     0x648u
+#define BT_GENI_TX_FIFO0        0x700u
+#define BT_GENI_RX_FIFO0        0x780u
+#define BT_GENI_TX_FIFO_STATUS  0x800u
+#define BT_GENI_RX_FIFO_STATUS  0x804u
+#define BT_GENI_RX_RFR_WM       0x814u
+
+#define BT_GENI_PROTO_UART      2u          // enum geni_se_protocol_type GENI_SE_UART
+#define BT_GENI_FW_PROTO_SHIFT  8u
+#define BT_GENI_FW_PROTO_MASK   0xFFu
+#define BT_GENI_M_CMD_ACTIVE    (1u << 0)
+#define BT_GENI_S_CMD_ACTIVE    (1u << 12)
+#define BT_GENI_SER_CLK_EN      (1u << 0)
+#define BT_GENI_CLK_DIV_SHIFT   4u
+#define BT_GENI_M_CMD_DONE      (1u << 0)
+#define BT_GENI_M_CMD_CANCEL    (1u << 2)
+#define BT_GENI_S_CMD_CANCEL    (1u << 2)
+#define BT_GENI_S_RX_WM_IRQ     (1u << 26)
+#define BT_GENI_S_RX_LAST_IRQ   (1u << 27)
+#define BT_GENI_RX_WC_MASK      0x01FFFFFFu
+#define BT_GENI_RX_LAST_BIT     (1u << 31)
+#define BT_GENI_RX_LAST_VALID_SHIFT 28u
+
+// GENI UART bitfields (qcom_geni_serial.c lines 50-97).
+#define BT_UART_TX_PAR_EN       (1u << 0)
+#define BT_UART_CTS_MASK        (1u << 1)   // 1 = ignore CTS (no flow control), 0 = honor CTS
+#define BT_UART_RX_PAR_EN       (1u << 4)
+#define BT_UART_STOP_1BIT       0u
+#define BT_UART_LOOPBACK_BOTH   0x3u        // RX_TX_SORTED | CTS_RTS_SORTED
+#define BT_UART_MANUAL_RFR_EN   (1u << 31)
+#define BT_UART_RFR_NOT_READY   (1u << 1)
+#define BT_UART_RFR_READY       (1u << 0)
+#define BT_UART_START_TX_CMD    (1u << 27)
+#define BT_UART_START_RX_CMD    (1u << 27)
+#define BT_UART_OVERSAMPLING_V1 32u         // GENI < 2.5
+#define BT_UART_OVERSAMPLING_V2 16u         // GENI >= 2.5 (SM8250 QUPv3)
+
+// QCA6390 UART speeds and HCI/EDL protocol constants (Linux drivers/bluetooth/btqca.h & hci_qca.c).
+// 3000000 bps is achieved with 0 bps error from 48 MHz / (16 * 1) in ftbl_gcc_qupv3_wrap0_s2_clk_src (max 100 MHz).
+#define BT_INIT_BAUD            115200u
+#define BT_OPER_BAUD            3000000u
+
+// Exact 12-entry frequency table for gcc_qupv3_wrap0_s6_clk_src (ref_linux/gcc-sm8250.c lines 400-414, 487-494).
+#define BT_S6_FREQ_COUNT        12u
+struct bt_rcg_freq {
+    uint64_t freq_hz;
+    uint8_t  src_sel;   // gcc_parent_map_0: 0=TCXO (19.2M), 1=GPLL0_MAIN (600M), 6=GPLL0_EVEN (300M)
+    uint8_t  pre_div;   // integer divider h -> hid = 2*h - 1
+    uint16_t m;
+    uint16_t n;
+};
+
+static const struct bt_rcg_freq kBtS6FreqTable[BT_S6_FREQ_COUNT] = {
+    {   7372800ULL, BT_SRC_GPLL0_EVEN, 1u,  384u, 15625u },
+    {  14745600ULL, BT_SRC_GPLL0_EVEN, 1u,  768u, 15625u },
+    {  19200000ULL, BT_SRC_TCXO,       1u,    0u,     0u },
+    {  29491200ULL, BT_SRC_GPLL0_EVEN, 1u, 1536u, 15625u },
+    {  32000000ULL, BT_SRC_GPLL0_EVEN, 1u,    8u,    75u },
+    {  48000000ULL, BT_SRC_GPLL0_EVEN, 1u,    4u,    25u },
+    {  50000000ULL, BT_SRC_GPLL0_EVEN, 6u,    0u,     0u },
+    {  64000000ULL, BT_SRC_GPLL0_EVEN, 1u,   16u,    75u },
+    {  75000000ULL, BT_SRC_GPLL0_EVEN, 4u,    0u,     0u },
+    {  80000000ULL, BT_SRC_GPLL0_EVEN, 1u,    4u,    15u },
+    {  96000000ULL, BT_SRC_GPLL0_EVEN, 1u,    8u,    25u },
+    { 100000000ULL, BT_SRC_GPLL0_MAIN, 6u,    0u,     0u },
+};
+
+#define BT_HCI_PKT_CMD          0x01u
+#define BT_HCI_PKT_ACL          0x02u
+#define BT_HCI_PKT_SCO          0x03u
+#define BT_HCI_PKT_EVT          0x04u
+
+#define BT_HCI_EVT_CMD_COMPLETE 0x0Eu
+#define BT_HCI_EVT_CMD_STATUS   0x0Fu
+#define BT_HCI_EVT_VENDOR       0xFFu
+
+#define BT_HCI_OP_RESET         0x0C03u
+#define BT_QCA_OP_EDL_PATCH     0xFC00u
+#define BT_QCA_OP_PRE_SHUTDOWN  0xFC08u
+#define BT_QCA_OP_DISABLE_LOG   0xFC17u
+#define BT_QCA_OP_SET_BAUDRATE  0xFC48u
+
+#define BT_QCA_EDL_PATCH_VER    0x19u
+#define BT_QCA_EDL_PATCH_TLV    0x1Eu
+#define BT_QCA_EDL_BUILD_INFO   0x20u
+#define BT_QCA_EDL_VER_RES_EVT  0x19u
+#define BT_QCA_EDL_APP_VER_EVT  0x02u
+#define BT_QCA_EDL_TLV_RES_EVT  0x04u
+#define BT_QCA_EDL_CMD_RES_EVT  0x00u
+#define BT_QCA_EDL_BAUD_RES_EVT 0x92u
+#define BT_QCA_DISABLE_LOG_SUB  0x14u
+#define BT_QCA_MAX_TLV_SEG      243u
+
+// QCA baudrate enum codes (Linux btqca.h lines 58-76).
+#define BT_QCA_BAUD_115200      0u
+#define BT_QCA_BAUD_230400      5u
+#define BT_QCA_BAUD_460800      7u
+#define BT_QCA_BAUD_921600      10u
+#define BT_QCA_BAUD_1000000     11u
+#define BT_QCA_BAUD_2000000     13u
+#define BT_QCA_BAUD_3000000     14u
+#define BT_QCA_BAUD_4000000     15u
+#define BT_QCA_BAUD_3200000     17u
+
+// QCA TLV firmware container types (pipa_firmware/bt/htbtfw{10,20}.tlv & htnv{10,20}.bin).
+#define BT_QCA_TLV_TYPE_PATCH   1u
+#define BT_QCA_TLV_TYPE_NVM     2u
+
+struct bt_uart_clock_choice {
+    unsigned level;
+    unsigned div;
+    uint64_t sclk_hz;
+    uint64_t actual_baud;
+    uint64_t error_bps;
+};
+
+struct bt_qca_version {
+    uint32_t product_id;
+    uint16_t patch_ver;
+    uint16_t rom_ver;
+    uint32_t soc_id;
+    uint32_t soc_ver;
+    uint8_t  fw_rom_ver;
+};
+
+struct bt_qca_tlv_info {
+    uint8_t  type;
+    uint32_t payload_len;
+    uint32_t total_len;
+    uint32_t segments;
+};
+
+static inline uint32_t bt_tlmm_ctl(unsigned gpio) {
+    return BT_TILE_NORTH + (uint32_t)gpio * BT_GPIO_STRIDE;
+}
+
+static inline uint32_t bt_tlmm_io(unsigned gpio) {
+    return bt_tlmm_ctl(gpio) + 4u;
+}
+
+static inline uint32_t bt_pin_cfg(unsigned func, unsigned drive_code, unsigned pull, unsigned oe) {
+    return (pull & 3u) | ((func & 15u) << 2) | ((drive_code & 7u) << 6) | ((oe ? 1u : 0u) << 9);
+}
+
+static inline unsigned bt_geni_proto(uint32_t fw_rev_ro) {
+    return (fw_rev_ro >> BT_GENI_FW_PROTO_SHIFT) & BT_GENI_FW_PROTO_MASK;
+}
+
+static inline uint32_t bt_geni_clk_cfg(unsigned div) {
+    return BT_GENI_SER_CLK_EN | (((uint32_t)div & 0xFFFu) << BT_GENI_CLK_DIV_SHIFT);
+}
+
+// GCC RCG2 register encoders/decoders (Linux drivers/clk/qcom/clk-rcg2.c, mnd_width=16, hid_width=5).
+static inline uint64_t bt_src_rate_hz(unsigned src_sel) {
+    if (src_sel == BT_SRC_TCXO)       return 19200000ULL;
+    if (src_sel == BT_SRC_GPLL0_MAIN) return 600000000ULL;
+    if (src_sel == BT_SRC_GPLL0_EVEN) return 300000000ULL;
+    return 0ULL;
+}
+
+static inline uint32_t bt_rcg_cfg(unsigned src_sel, unsigned pre_div, uint16_t n) {
+    unsigned hid = (pre_div > 0u) ? ((2u * pre_div - 1u) & 0x1Fu) : 0u;
+    unsigned mode = (n != 0u) ? 2u : 0u; // dual-edge M/N mode when n != 0
+    return (hid & 0x1Fu) | (((uint32_t)src_sel & 7u) << 8) | ((mode & 3u) << 12);
+}
+
+static inline uint32_t bt_rcg_m_reg(uint16_t m) {
+    return (uint32_t)m;
+}
+
+static inline uint32_t bt_rcg_n_reg(uint16_t m, uint16_t n) {
+    return (n != 0u) ? ((~(uint32_t)(n - m)) & 0xFFFFu) : 0u;
+}
+
+static inline uint32_t bt_rcg_d_reg(uint16_t n) {
+    return (n != 0u) ? ((~(uint32_t)n) & 0xFFFFu) : 0u;
+}
+
+static inline uint64_t bt_rcg_rate_hz(uint32_t cfg, uint32_t mreg, uint32_t nreg) {
+    unsigned hid  = cfg & 0x1Fu;
+    unsigned src  = (cfg >> 8) & 7u;
+    unsigned mode = (cfg >> 12) & 3u;
+    uint64_t rate = bt_src_rate_hz(src);
+    if (!rate) return 0ULL;
+    if (hid) {
+        rate = (rate * 2ULL) / (uint64_t)(hid + 1u);
+    }
+    if (mode) {
+        uint32_t m = mreg & 0xFFFFu;
+        uint32_t n = ((~nreg) & 0xFFFFu) + m;
+        if (n) rate = (rate * (uint64_t)m) / (uint64_t)n;
+    }
+    return rate;
+}
+
+// Map UART baud rate to QCA vendor command code (Linux hci_qca.c qca_get_baudrate_value).
+static inline int bt_qca_baud_code(uint32_t baud) {
+    switch (baud) {
+        case 115200u:  return (int)BT_QCA_BAUD_115200;
+        case 230400u:  return (int)BT_QCA_BAUD_230400;
+        case 460800u:  return (int)BT_QCA_BAUD_460800;
+        case 921600u:  return (int)BT_QCA_BAUD_921600;
+        case 1000000u: return (int)BT_QCA_BAUD_1000000;
+        case 2000000u: return (int)BT_QCA_BAUD_2000000;
+        case 3000000u: return (int)BT_QCA_BAUD_3000000;
+        case 3200000u: return (int)BT_QCA_BAUD_3200000;
+        case 4000000u: return (int)BT_QCA_BAUD_4000000;
+        default:       return -1;
+    }
+}
+
+// Pick the best GENI source clock level & divider for target UART baud with given oversampling (16 or 32).
+// Rejects solutions with > 2% baud error. Returns 0 on success.
+static inline int bt_choose_uart_clock(const uint64_t *level_hz, unsigned n, unsigned oversampling,
+                                       uint32_t target_baud, struct bt_uart_clock_choice *out) {
+    if (!level_hz || !n || !oversampling || !target_baud || !out) return -1;
+    int found = 0;
+    uint64_t denom_base = (uint64_t)oversampling * (uint64_t)target_baud;
+    uint64_t max_err = (uint64_t)target_baud / 50u; // 2% tolerance
+    if (max_err < 1u) max_err = 1u;
+
+    for (unsigned l = 0; l < n; ++l) {
+        uint64_t f = level_hz[l];
+        if (!f) continue;
+        uint64_t d = (f + denom_base / 2u) / denom_base;
+        if (d < 1u) d = 1u;
+        if (d > 0xFFFu) continue;
+        uint64_t actual = f / ((uint64_t)oversampling * d);
+        uint64_t err = (actual > target_baud) ? (actual - target_baud) : (target_baud - actual);
+        if (err > max_err) continue;
+        if (!found || err < out->error_bps || (err == out->error_bps && d < out->div)) {
+            out->level = l;
+            out->div = (unsigned)d;
+            out->sclk_hz = f;
+            out->actual_baud = actual;
+            out->error_bps = err;
+            found = 1;
+        }
+    }
+    return found ? 0 : -1;
+}
+
+// Build an H4 HCI command packet (type 0x01 + 16-bit LE opcode + param_len + params). Returns total byte length.
+static inline size_t bt_build_hci_cmd(uint8_t *buf, size_t cap, uint16_t opcode,
+                                      const uint8_t *params, uint8_t param_len) {
+    size_t total = 4u + (size_t)param_len;
+    if (!buf || cap < total) return 0u;
+    buf[0] = (uint8_t)BT_HCI_PKT_CMD;
+    buf[1] = (uint8_t)(opcode & 0xFFu);
+    buf[2] = (uint8_t)((opcode >> 8) & 0xFFu);
+    buf[3] = param_len;
+    for (uint8_t i = 0; i < param_len; ++i) {
+        buf[4u + i] = params ? params[i] : 0u;
+    }
+    return total;
+}
+
+static inline size_t bt_build_hci_reset(uint8_t *buf, size_t cap) {
+    return bt_build_hci_cmd(buf, cap, BT_HCI_OP_RESET, NULL, 0u);
+}
+
+static inline size_t bt_build_qca_ver_req(uint8_t *buf, size_t cap) {
+    uint8_t sub = (uint8_t)BT_QCA_EDL_PATCH_VER;
+    return bt_build_hci_cmd(buf, cap, BT_QCA_OP_EDL_PATCH, &sub, 1u);
+}
+
+static inline size_t bt_build_qca_set_baud(uint8_t *buf, size_t cap, uint32_t baud) {
+    int code = bt_qca_baud_code(baud);
+    if (code < 0) return 0u;
+    uint8_t c = (uint8_t)code;
+    return bt_build_hci_cmd(buf, cap, BT_QCA_OP_SET_BAUDRATE, &c, 1u);
+}
+
+// Linux btqca.c line 763 & 777: compute soc_ver and firmware ROM revision byte (e.g. 0x10 or 0x20 for QCA6390).
+static inline uint32_t bt_qca_soc_ver(uint32_t soc_id, uint16_t rom_ver) {
+    return ((soc_id & 0xFFFFu) << 16) | (uint32_t)rom_ver;
+}
+
+static inline uint8_t bt_qca_fw_rom_ver(uint32_t soc_ver) {
+    return (uint8_t)(((soc_ver & 0x00000F00u) >> 4) | (soc_ver & 0x0000000Fu));
+}
+
+// Parse H4 Vendor-Specific Event response to EDL_PATCH_VER_REQ_CMD (0x04 0xFF <len> 0x00 0x19 <12-byte qca_btsoc_version>).
+// Returns 0 on success.
+static inline int bt_parse_qca_ver_evt(const uint8_t *pkt, size_t len, struct bt_qca_version *out) {
+    if (!pkt || !out || len < 17u) return -1;
+    if (pkt[0] != BT_HCI_PKT_EVT || pkt[1] != BT_HCI_EVT_VENDOR) return -2;
+    uint8_t plen = pkt[2];
+    if ((size_t)plen + 3u > len || plen < 14u) return -3;
+    if (pkt[3] != BT_QCA_EDL_CMD_RES_EVT) return -4;
+    if (pkt[4] != BT_QCA_EDL_VER_RES_EVT && pkt[4] != BT_QCA_EDL_APP_VER_EVT) return -5;
+
+    const uint8_t *v = pkt + 5;
+    out->product_id = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+    out->patch_ver  = (uint16_t)((uint16_t)v[4] | ((uint16_t)v[5] << 8));
+    out->rom_ver    = (uint16_t)((uint16_t)v[6] | ((uint16_t)v[7] << 8));
+    out->soc_id     = (uint32_t)v[8] | ((uint32_t)v[9] << 8) | ((uint32_t)v[10] << 16) | ((uint32_t)v[11] << 24);
+    if (out->soc_id == 0u || out->rom_ver == 0u) return -6;
+    out->soc_ver    = bt_qca_soc_ver(out->soc_id, out->rom_ver);
+    out->fw_rom_ver = bt_qca_fw_rom_ver(out->soc_ver);
+    return 0;
+}
+
+// Parse and validate a QCA TLV header (byte 0 = type 1/2, bytes 1..3 = 24-bit LE payload length). Returns 0 on success.
+static inline int bt_parse_qca_tlv_header(const uint8_t *data, size_t len, struct bt_qca_tlv_info *out) {
+    if (!data || !out || len < 4u) return -1;
+    uint8_t type = data[0];
+    if (type != BT_QCA_TLV_TYPE_PATCH && type != BT_QCA_TLV_TYPE_NVM) return -2;
+    uint32_t plen = (uint32_t)data[1] | ((uint32_t)data[2] << 8) | ((uint32_t)data[3] << 16);
+    if (plen == 0u || (size_t)plen + 4u != len) return -3;
+    out->type = type;
+    out->payload_len = plen;
+    out->total_len = plen + 4u;
+    out->segments = (out->total_len + BT_QCA_MAX_TLV_SEG - 1u) / BT_QCA_MAX_TLV_SEG;
+    return 0;
+}
+
+// Build one EDL_PATCH_TLV_REQ_CMD H4 packet for a <= 243 byte chunk of TLV data. Returns packet byte length.
+static inline size_t bt_build_qca_tlv_seg_cmd(uint8_t *buf, size_t cap, const uint8_t *seg, uint8_t seg_len) {
+    if (!buf || !seg || seg_len == 0u || seg_len > BT_QCA_MAX_TLV_SEG) return 0u;
+    uint8_t param_len = (uint8_t)(seg_len + 2u);
+    size_t total = 4u + (size_t)param_len;
+    if (cap < total) return 0u;
+    buf[0] = (uint8_t)BT_HCI_PKT_CMD;
+    buf[1] = (uint8_t)(BT_QCA_OP_EDL_PATCH & 0xFFu);
+    buf[2] = (uint8_t)((BT_QCA_OP_EDL_PATCH >> 8) & 0xFFu);
+    buf[3] = param_len;
+    buf[4] = (uint8_t)BT_QCA_EDL_PATCH_TLV;
+    buf[5] = seg_len;
+    for (uint8_t i = 0; i < seg_len; ++i) {
+        buf[6u + i] = seg[i];
+    }
+    return total;
+}
+
+#endif
