@@ -73,7 +73,7 @@ if not _have_full_inputs:
                     ROOT/'drivers/PipaAth11kWifi/include')
     cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
           '-Wno-c99-designator','-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion',
-          '-Wno-deprecated-anon-enum-enum-conversion',
+          '-Wno-deprecated-anon-enum-enum-conversion','-Wno-deprecated-volatile',
           '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'kits/pipa'),
           '-I',str(ath11k_inc)]
     def _cxx(src,obj):

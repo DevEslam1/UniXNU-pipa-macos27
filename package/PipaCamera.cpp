@@ -776,7 +776,7 @@ extern "C" int pipa_camera_submit_frame_buf(uint32_t sensor_id, uint64_t phys_ad
                  static_cast<uint32_t>(phys_addr));
             wr32(vfeBase, cam_vfe_reg_update_off(isLite), cam_vfe_reg_update_rdi_bit(isLite, 0u));
         }
-        pipa_camera_frames_rx++;
+        pipa_camera_frames_rx = pipa_camera_frames_rx + 1U;
     }
     IOLockUnlock(gCam.lock);
     if (gService) gService->publishTelemetry();
