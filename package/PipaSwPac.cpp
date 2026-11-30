@@ -51,6 +51,15 @@ struct swpac_xnu_ss64 {
     uint32_t pad;
 };
 
+// Binary-compatible mirror of XNU `arm_neon_saved_state64_t` (`osfmk/mach/arm/thread_status.h`).
+// `SPILL_REGISTERS` saves q0..q31 here on exception entry and `exception_return` reloads them
+// from here before `eret`, so NEON emulation MUST read/write this saved buffer to persist!
+struct swpac_xnu_ns64 {
+    uint64_t q[32][2];
+    uint32_t fpsr;
+    uint32_t fpcr;
+};
+
 char pipa_swpac_row[160];
 volatile uint64_t pipa_swpac_el0_traps;
 volatile uint64_t pipa_swpac_el1_traps;
@@ -61,6 +70,7 @@ volatile uint64_t pipa_swpac_ldapr;
 volatile uint64_t pipa_swpac_fcma;
 volatile uint64_t pipa_swpac_flagm;
 volatile uint64_t pipa_swpac_pstate;
+volatile uint64_t pipa_swpac_sha3;
 volatile uint64_t pipa_swpac_mem_faults;
 volatile uint64_t pipa_swpac_fast_hits;
 volatile uint32_t pipa_swpac_mode = SWPAC_MODE_CANONICAL;
@@ -92,7 +102,7 @@ const char *modeName(enum swpac_mode m) {
 
 void updateRow(void) {
     snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu m=%s",
+             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu sha3=%llu m=%s",
              static_cast<unsigned long long>(pipa_swpac_el0_traps),
              static_cast<unsigned long long>(pipa_swpac_el1_traps),
              static_cast<unsigned long long>(pipa_swpac_patched),
@@ -102,6 +112,7 @@ void updateRow(void) {
              static_cast<unsigned long long>(pipa_swpac_flagm),
              static_cast<unsigned long long>(pipa_swpac_pstate),
              static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
+             static_cast<unsigned long long>(pipa_swpac_sha3),
              modeName(gCfg.mode));
 }
 
@@ -218,6 +229,7 @@ int writeLiveVec128(uint8_t vreg, const uint64_t inQ[2]) {
 
 struct TrapMemCtx {
     int isEl1;
+    swpac_xnu_ns64 *neon;
 };
 
 int safeRead32(uint64_t va, int isEl1, uint32_t *outInsn) {
@@ -250,7 +262,11 @@ int trapRead64(void *ctx, uint64_t addr, uint64_t *outVal) {
 }
 
 int trapReadFp64(void *ctx, uint8_t vreg, uint64_t *outBits) {
-    (void)ctx;
+    TrapMemCtx *m = static_cast<TrapMemCtx *>(ctx);
+    if (m && m->neon) {
+        *outBits = m->neon->q[vreg & 31U][0];
+        return 0;
+    }
     uint64_t q[2] = { 0ULL, 0ULL };
     if (readLiveVec128(vreg, q) != 0) return -1;
     *outBits = q[0];
@@ -258,12 +274,22 @@ int trapReadFp64(void *ctx, uint8_t vreg, uint64_t *outBits) {
 }
 
 int trapReadVec128(void *ctx, uint8_t vreg, uint64_t outQ[2]) {
-    (void)ctx;
+    TrapMemCtx *m = static_cast<TrapMemCtx *>(ctx);
+    if (m && m->neon) {
+        outQ[0] = m->neon->q[vreg & 31U][0];
+        outQ[1] = m->neon->q[vreg & 31U][1];
+        return 0;
+    }
     return readLiveVec128(vreg, outQ);
 }
 
 int trapWriteVec128(void *ctx, uint8_t vreg, const uint64_t inQ[2]) {
-    (void)ctx;
+    TrapMemCtx *m = static_cast<TrapMemCtx *>(ctx);
+    if (m && m->neon) {
+        m->neon->q[vreg & 31U][0] = inQ[0];
+        m->neon->q[vreg & 31U][1] = inQ[1];
+        return 0;
+    }
     return writeLiveVec128(vreg, inQ);
 }
 
@@ -312,6 +338,7 @@ void PipaSwPac::publishTelemetry(void) {
     setProperty("FCMAEmulated", static_cast<uint64_t>(pipa_swpac_fcma), 64);
     setProperty("FlagMEmulated", static_cast<uint64_t>(pipa_swpac_flagm), 64);
     setProperty("PstateEmulated", static_cast<uint64_t>(pipa_swpac_pstate), 64);
+    setProperty("SHA3Emulated", static_cast<uint64_t>(pipa_swpac_sha3), 64);
     setProperty("MemoryFaults", static_cast<uint64_t>(pipa_swpac_mem_faults), 64);
     setProperty("FastPathHits", static_cast<uint64_t>(pipa_swpac_fast_hits), 64);
     setProperty("Tier2Available", (&pipa_swpac_try_patch != nullptr) ? 1ULL : 0ULL, 32);
@@ -323,13 +350,14 @@ extern "C" uint64_t pipa_swpac_sign_user_ptr(uint64_t ptr, uint32_t key_id, uint
     return swpac_add_pac(ptr, discriminator, k, isData, &gCfg);
 }
 
-extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int is_el1) {
+extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {
     if (__builtin_expect(!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED, 0)) return 0;
 
     uint32_t ec = static_cast<uint32_t>((esr >> SWPAC_ESR_EC_SHIFT) & SWPAC_ESR_EC_MASK);
     if (__builtin_expect(ec != SWPAC_ESR_EC_UNCATEGORIZED && ec != SWPAC_ESR_EC_PAC_FAIL, 0)) return 0;
 
     swpac_xnu_ss64 *ss = static_cast<swpac_xnu_ss64 *>(arm_saved_state);
+    swpac_xnu_ns64 *ns = static_cast<swpac_xnu_ns64 *>(arm_neon_state);
     uint64_t pc = ss->pc;
     uint32_t insn = 0U;
     if (__builtin_expect(safeRead32(pc, is_el1, &insn) != 0, 0)) return 0;
@@ -339,6 +367,22 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
 
     struct swpac_decoded d = swpac_decode(insn);
     if (__builtin_expect(d.op == SWPAC_OP_NONE || (d.priv_el1 && !is_el1), 0)) return 0;
+
+    // Zero-copy fast path for pure 128-bit NEON crypto (FEAT_SHA3: EOR3/BCAX/RAX1/XAR & FEAT_SHA512):
+    // operates directly on saved `arm_neon_saved_state64_t` (persisted across `exception_return` `ldp q0..q31`).
+    if (ns && swpac_op_is_neon_crypto(d.op)) {
+        swpac_exec_neon_crypto_direct(ns->q, &d);
+        ss->pc = pc + 4ULL;
+        incRelaxed(&pipa_swpac_sha3);
+        incRelaxed(&pipa_swpac_fast_hits);
+        uint64_t total = is_el1
+            ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
+            : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+            updateRow();
+        }
+        return 1;
+    }
 
     // Zero-copy canonical fast path for pure GPR/PC FEAT_PAuth ops (PAC*/AUT*/XPAC*/BRAA*/BLRAA*/RETAA/B):
     // updates only the 1-2 touched registers directly in `ss` without a 272-byte stack copy or barriers.
@@ -387,7 +431,7 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     st.is_el1     = is_el1 ? 1U : 0U;
     st.elr_nested = ss->pc;
 
-    TrapMemCtx mctx = { is_el1 };
+    TrapMemCtx mctx = { is_el1, ns };
     struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128 };
     struct swpac_exec_result res;
     swpac_emulate_decoded(&st, &d, &gCfg, &mops, &res);
@@ -442,6 +486,16 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     case SWPAC_OP_MSR_SSBS_IMM:
         incRelaxed(&pipa_swpac_pstate);
         break;
+    case SWPAC_OP_EOR3:
+    case SWPAC_OP_BCAX:
+    case SWPAC_OP_RAX1:
+    case SWPAC_OP_XAR:
+    case SWPAC_OP_SHA512H:
+    case SWPAC_OP_SHA512H2:
+    case SWPAC_OP_SHA512SU0:
+    case SWPAC_OP_SHA512SU1:
+        incRelaxed(&pipa_swpac_sha3);
+        break;
     default:
         break;
     }
@@ -457,6 +511,10 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
         updateRow();
     }
     return 1;
+}
+
+extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int is_el1) {
+    return pipa_swpac_handle_sleh_ctx(arm_saved_state, nullptr, esr, is_el1);
 }
 
 extern "C" void pipa_swpac_probe(void) {

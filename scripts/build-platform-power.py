@@ -9,6 +9,7 @@ reads is linked from the IPSW cache of the unixnu driver.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -33,7 +34,7 @@ def require(value, message):
 
 
 reference = ROOT.parent / 'kernel/kernel.macho'
-if not reference.is_file():
+if os.environ.get('UNIXNU_XNU_ARCH', 'arm64') == 'arm64e' or not reference.is_file():
     stub = OUT / 'FirstPassStub.c'
     stub.write_text('// No reference kernel yet: the bridge needs one, so the first kernel links without it.\n'
                     'void sheng_pmgr_run(void);\nvoid sheng_pmgr_run(void)\n{\n}\n')

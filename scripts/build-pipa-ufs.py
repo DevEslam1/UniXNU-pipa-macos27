@@ -61,6 +61,8 @@ def build_cxx_cmd(src: Path, dst: Path, extra_flags: list[str]) -> list[str]:
         '-Wno-reorder-init-list',
         '-Wno-deprecated-enum-enum-conversion',
         '-Wno-unnecessary-virtual-specifier',
+        '-Wno-unknown-warning-option',
+        '-Wno-missing-designated-field-initializers',
         '-I', str(ROOT / '.cache/xnu-work/osfmk'),
         '-I', str(ROOT / 'build/storage-abi/include'),
         '-I', str(ROOT / 'kits/VerifiedRoot/include'),
@@ -150,19 +152,61 @@ if ARCH == 'arm64e':
     glue_cpp = out / 'PipaSourceStorageGlue.cpp'
     glue_cpp.write_text(
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#include <IOKit/IOLib.h>\n'
         '#include <IOKit/IOService.h>\n'
+        '#include <libkern/c++/OSDictionary.h>\n'
+        '#include <libkern/c++/OSMetaClass.h>\n'
         '#include <libkern/c++/OSSymbol.h>\n'
+        '#include <mach/kmod.h>\n'
         '#include <sys/types.h>\n'
         '#include <stdint.h>\n'
         '#include <stddef.h>\n'
         '\n'
         'extern "C" {\n'
+        'extern kmod_info_t g_kernel_kmod_info;\n'
+        'extern kern_return_t OSKextLoadKextWithIdentifier(const char *);\n'
+        'void pipa_ioblock_static_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");\n'
+        'void pipa_ufs_static_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");\n'
+        'void pipa_ramblock_static_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");\n'
+        '\n'
         'const OSMetaClass *native_source_storage_parent(void) {\n'
         '    const OSSymbol *sym = OSSymbol::withCStringNoCopy("IOBlockStorageDevice");\n'
         '    const OSMetaClass *meta = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;\n'
         '    if (sym) sym->release();\n'
         '    return meta ? meta : IOService::metaClass;\n'
         '}\n'
+        '\n'
+        'static void kick_service_matching(OSDictionary *matching) {\n'
+        '    if (!matching) return;\n'
+        '    IOService *svc = IOService::copyMatchingService(matching);\n'
+        '    matching->release();\n'
+        '    if (svc) {\n'
+        '        svc->registerService();\n'
+        '        svc->release();\n'
+        '    }\n'
+        '}\n'
+        '\n'
+        'void pipa_source_storage_probe(void) {\n'
+        '    static int registered;\n'
+        '    if (registered) return;\n'
+        '    registered = 1;\n'
+        '    kern_return_t kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");\n'
+        '    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);\n'
+        '    if (!handle) {\n'
+        '        IOLog("PipaSourceStorage: preModLoad failed (IOStorageFamily=%d)\\n", kext);\n'
+        '        return;\n'
+        '    }\n'
+        '    pipa_ioblock_static_init();\n'
+        '    pipa_ufs_static_init();\n'
+        '    pipa_ramblock_static_init();\n'
+        '    kern_return_t post = OSMetaClass::postModLoad(handle);\n'
+        '    IOLog("PipaSourceStorage: IOStorageFamily=%d postModLoad=%d\\n", kext, post);\n'
+        '    if (post == KERN_SUCCESS) {\n'
+        '        kick_service_matching(IOService::serviceMatching("IOPlatformExpertDevice"));\n'
+        '        kick_service_matching(IOService::nameMatching("ufshc"));\n'
+        '    }\n'
+        '}\n'
+        '\n'
         '__attribute__((weak)) int native_verified_block_root_authorized(dev_t device) {\n'
         '    (void)device;\n'
         '    return 0;\n'
@@ -215,6 +259,14 @@ else:
     destination = out / 'NativeUfs.o'
     compile_one(source, destination, ufs_flags)
     objects.append(destination)
+    glue_cpp = out / 'PipaSourceStorageGlue.cpp'
+    glue_cpp.write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        'extern "C" void pipa_source_storage_probe(void) {}\n'
+    )
+    glue_obj = out / 'PipaSourceStorageGlue.o'
+    compile_one(glue_cpp, glue_obj, [])
+    objects.append(glue_obj)
 
 archive = out / 'libPipaUfs.a'
 archive.unlink(missing_ok=True)

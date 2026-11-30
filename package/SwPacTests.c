@@ -436,7 +436,7 @@ static void test_fast_path_prefilter_and_throughput(void) {
             assert(swpac_decode((b << 24) | 0xBFC000U).op == SWPAC_OP_NONE);
         }
     }
-    assert(active_top8 == 16U);
+    assert(active_top8 == 17U);
 
     // Every emulated instruction family must pass swpac_may_be_emulated() == 1.
     const uint32_t all_valid[] = {
@@ -453,6 +453,8 @@ static void test_fast_path_prefilter_and_throughput(void) {
         enc_fcadd(0U, 2U, 0U, 2U, 1U, 0U), enc_fcadd(1U, 3U, 1U, 2U, 1U, 0U),
         enc_fcmla_vec(0U, 1U, 2U, 2U, 1U, 0U), enc_fcmla_vec(1U, 3U, 3U, 2U, 1U, 0U),
         enc_fcmla_idx(0U, 1U, 0U, 0U, 2U, 1U, 0U), enc_fcmla_idx(1U, 2U, 1U, 1U, 20U, 4U, 3U),
+        0xCE0148D7U, 0xCE261CA4U, 0xCE6A8D28U, 0xCE8D4D8BU, // FEAT_SHA3: EOR3 (real FairPlayIOKit crash), BCAX, RAX1, XAR
+        0xCE7C83BBU, 0xCE78873BU, 0xCEC08020U, 0xCE7F88E0U, // FEAT_SHA512: SHA512H, SHA512H2, SHA512SU0, SHA512SU1
     };
     for (unsigned i = 0U; i < sizeof(all_valid) / sizeof(all_valid[0]); ++i) {
         assert(swpac_may_be_emulated(all_valid[i]) == 1);
@@ -546,6 +548,134 @@ static void test_fast_path_prefilter_and_throughput(void) {
     assert(__atomic_load_n(&reject_ctr, __ATOMIC_RELAXED) == 200000ULL);
 }
 
+static void test_sha3_and_sha512_crypto(void) {
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct mock_env env;
+    memset(&env, 0, sizeof(env));
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_cpu_state st;
+    struct swpac_exec_result res;
+    memset(&st, 0, sizeof(st));
+
+    // 1. Real Mi Pad 6 macOS 27.3 FairPlayIOKit crash: 0xce0148d7 = eor3 v23.16b, v6.16b, v1.16b, v18.16b
+    struct swpac_decoded d = swpac_decode(0xCE0148D7U);
+    assert(d.op == SWPAC_OP_EOR3 && d.rd == 23U && d.rn == 6U && d.rm == 1U && d.aux0 == 18U);
+    assert(swpac_op_is_neon_crypto(d.op) == 1 && swpac_op_patchable(d.op) == 0 && swpac_op_is_fast_canonical(d.op) == 0);
+    // Reject invalid bit15=1 EOR3/BCAX encodings
+    assert(swpac_decode(0xCE028C20U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xCE228C20U).op == SWPAC_OP_NONE);
+
+    env.v[6][0]  = 0x0123456789ABCDEFULL; env.v[6][1]  = 0xFEDCBA9876543210ULL;
+    env.v[1][0]  = 0xAAAAAAAAAAAAAAAAULL; env.v[1][1]  = 0x5555555555555555ULL;
+    env.v[18][0] = 0x0F0F0F0F0F0F0F0FULL; env.v[18][1] = 0xF0F0F0F0F0F0F0F0ULL;
+    st.pc = 0xFFFFFFF00A2F21B0ULL;
+    swpac_emulate(&st, 0xCE0148D7U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && st.pc == 0xFFFFFFF00A2F21B4ULL);
+    assert(env.v[23][0] == (env.v[6][0] ^ env.v[1][0] ^ env.v[18][0]));
+    assert(env.v[23][1] == (env.v[6][1] ^ env.v[1][1] ^ env.v[18][1]));
+
+    // Verify direct zero-copy helper matches swpac_emulate() bit-for-bit
+    uint64_t qcopy[32][2];
+    memcpy(qcopy, env.v, sizeof(qcopy));
+    qcopy[23][0] = 0ULL; qcopy[23][1] = 0ULL;
+    assert(swpac_exec_neon_crypto_direct(qcopy, &d) == 1);
+    assert(qcopy[23][0] == env.v[23][0] && qcopy[23][1] == env.v[23][1]);
+
+    // 2. BCAX v4.16b, v5.16b, v6.16b, v7.16b (0xCE261CA4): v5 ^ (v6 & ~v7)
+    env.v[5][0] = 0x1122334455667788ULL; env.v[5][1] = 0x99AABBCCDDEEFF00ULL;
+    env.v[7][0] = 0x00FF00FF00FF00FFULL; env.v[7][1] = 0xFF00FF00FF00FF00ULL;
+    swpac_emulate(&st, 0xCE261CA4U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_BCAX);
+    assert(env.v[4][0] == (env.v[5][0] ^ (env.v[6][0] & ~env.v[7][0])));
+    assert(env.v[4][1] == (env.v[5][1] ^ (env.v[6][1] & ~env.v[7][1])));
+
+    // 3. RAX1 v8.2d, v9.2d, v10.2d (0xCE6A8D28): v9 ^ rol64(v10, 1)
+    env.v[9][0]  = 0x0000000000000001ULL; env.v[9][1]  = 0xFFFFFFFFFFFFFFFFULL;
+    env.v[10][0] = 0x8000000000000001ULL; env.v[10][1] = 0x4000000000000000ULL;
+    swpac_emulate(&st, 0xCE6A8D28U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_RAX1);
+    assert(env.v[8][0] == (0x0000000000000001ULL ^ 0x0000000000000003ULL));
+    assert(env.v[8][1] == (0xFFFFFFFFFFFFFFFFULL ^ 0x8000000000000000ULL));
+
+    // 4. XAR v11.2d, v12.2d, v13.2d, #19 (0xCE8D4D8B) & #0 (0xCE8D018B)
+    env.v[12][0] = 0xDEADBEEFCAFEBABEULL; env.v[12][1] = 0x0123456789ABCDEFULL;
+    env.v[13][0] = 0x1111111111111111ULL; env.v[13][1] = 0x2222222222222222ULL;
+    swpac_emulate(&st, 0xCE8D4D8BU, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_XAR);
+    assert(env.v[11][0] == swpac_ror64(env.v[12][0] ^ env.v[13][0], 19U));
+    assert(env.v[11][1] == swpac_ror64(env.v[12][1] ^ env.v[13][1], 19U));
+    swpac_emulate(&st, 0xCE8D018BU, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && env.v[11][0] == (env.v[12][0] ^ env.v[13][0]));
+
+    // 5. Full FIPS 180-4 SHA-512("abc") end-to-end proof through emulated SHA512H/H2/SU0/SU1!
+    static const uint64_t kSha512K[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
+    };
+    const uint64_t H0[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+    };
+    uint64_t W[80];
+    memset(W, 0, sizeof(W));
+    W[0]  = 0x6162638000000000ULL; // "abc" + 0x80 pad
+    W[15] = 24ULL;                 // bit length = 24
+    for (unsigned i = 8U; i < 40U; ++i) {
+        env.v[0][0] = W[2U * i - 16U]; env.v[0][1] = W[2U * i - 15U];
+        env.v[1][0] = W[2U * i - 14U]; env.v[1][1] = W[2U * i - 13U];
+        swpac_emulate(&st, 0xCEC08020U, &ccfg, &mops, &res); // sha512su0 v0.2d, v1.2d
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_SHA512SU0);
+        env.v[7][0]  = W[2U * i - 2U]; env.v[7][1]  = W[2U * i - 1U];
+        env.v[31][0] = W[2U * i - 7U]; env.v[31][1] = W[2U * i - 6U];
+        swpac_emulate(&st, 0xCE7F88E0U, &ccfg, &mops, &res); // sha512su1 v0.2d, v7.2d, v31.2d
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_SHA512SU1);
+        W[2U * i]     = env.v[0][0];
+        W[2U * i + 1] = env.v[0][1];
+    }
+    uint64_t ab[2] = { H0[0], H0[1] }, cd[2] = { H0[2], H0[3] };
+    uint64_t ef[2] = { H0[4], H0[5] }, gh[2] = { H0[6], H0[7] };
+    for (unsigned r = 0U; r < 80U; r += 2U) {
+        env.v[27][0] = gh[0] + W[r + 1U] + kSha512K[r + 1U];
+        env.v[27][1] = gh[1] + W[r]      + kSha512K[r];
+        env.v[29][0] = ef[1]; env.v[29][1] = gh[0];
+        env.v[28][0] = cd[1]; env.v[28][1] = ef[0];
+        swpac_emulate(&st, 0xCE7C83BBU, &ccfg, &mops, &res); // sha512h q27, q29, v28.2d
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_SHA512H);
+        uint64_t new_ef[2] = { cd[0] + env.v[27][0], cd[1] + env.v[27][1] };
+        env.v[25][0] = cd[0]; env.v[25][1] = cd[1];
+        env.v[24][0] = ab[0]; env.v[24][1] = ab[1];
+        swpac_emulate(&st, 0xCE78873BU, &ccfg, &mops, &res); // sha512h2 q27, q25, v24.2d
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_SHA512H2);
+        uint64_t new_ab[2] = { env.v[27][0], env.v[27][1] };
+        gh[0] = ef[0]; gh[1] = ef[1];
+        ef[0] = new_ef[0]; ef[1] = new_ef[1];
+        cd[0] = ab[0]; cd[1] = ab[1];
+        ab[0] = new_ab[0]; ab[1] = new_ab[1];
+    }
+    assert((H0[0] + ab[0]) == 0xddaf35a193617abaULL && (H0[1] + ab[1]) == 0xcc417349ae204131ULL);
+    assert((H0[2] + cd[0]) == 0x12e6fa4e89a97ea2ULL && (H0[3] + cd[1]) == 0x0a9eeee64b55d39aULL);
+    assert((H0[4] + ef[0]) == 0x2192992a274fc1a8ULL && (H0[5] + ef[1]) == 0x36ba3c23a3feebbdULL);
+    assert((H0[6] + gh[0]) == 0x454d4423643ce80eULL && (H0[7] + gh[1]) == 0x2a9ac94fa54ca49fULL);
+}
+
 int main(void) {
     test_decoder_exhaustive();
     test_pac_qarma_ldraa_and_fjcvtzs();
@@ -553,6 +683,7 @@ int main(void) {
     test_flagm_and_dit_ssbs();
     test_fcma_pure_integer_ieee754();
     test_fast_path_prefilter_and_throughput();
-    printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS + fast-path)\n");
+    test_sha3_and_sha512_crypto();
+    printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS + SHA3/SHA512 + fast-path)\n");
     return 0;
 }

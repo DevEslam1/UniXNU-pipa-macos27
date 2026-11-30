@@ -21,6 +21,7 @@ extern volatile uint64_t pipa_swpac_ldapr;
 extern volatile uint64_t pipa_swpac_fcma;
 extern volatile uint64_t pipa_swpac_flagm;
 extern volatile uint64_t pipa_swpac_pstate;
+extern volatile uint64_t pipa_swpac_sha3;
 extern volatile uint64_t pipa_swpac_mem_faults;
 extern volatile uint64_t pipa_swpac_fast_hits;
 extern volatile uint32_t pipa_swpac_mode;
@@ -29,11 +30,15 @@ extern volatile uint32_t pipa_swpac_mode;
 // and publishes the `PipaSwPac` IOKit telemetry service.
 void pipa_swpac_probe(void);
 
-// Synchronous UNDEF trap hook invoked from XNU `osfmk/arm64/sleh.c` (`sleh_synchronous`):
-//   arm_saved_state: `arm_saved_state64_t *` (opaque here for pure-C header portability)
-//   esr:             raw `ESR_EL1`
-//   is_el1:          0 for EL0 user trap, 1 for EL1 kernel trap (non-reentrant fast path)
+// Synchronous UNDEF trap hooks invoked from XNU `osfmk/arm64/sleh.c`:
+//   arm_saved_state:  `arm_saved_state64_t *` (opaque here for pure-C header portability)
+//   arm_neon_state:   `arm_neon_saved_state64_t *` from `arm_context_t->ns.ns_64` (may be NULL;
+//                     required for FEAT_SHA3 / FEAT_SHA512 / FEAT_FCMA / FJCVTZS so NEON writes
+//                     persist across `exception_return` `ldp q0..q31` before `eret`!)
+//   esr:              raw `ESR_EL1`
+//   is_el1:           0 for EL0 user trap, 1 for EL1 kernel trap (non-reentrant fast path)
 // Returns 1 if the instruction was emulated (state updated), 0 to fall through to XNU's handler.
+int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1);
 int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int is_el1);
 
 // Optional shared-region / dyld pointer-signing helper for `osfmk/vm/vm_shared_region.c`.

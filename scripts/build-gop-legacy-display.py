@@ -80,6 +80,7 @@ if not _have_full_inputs:
     cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
           '-Wno-c99-designator','-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion',
           '-Wno-deprecated-anon-enum-enum-conversion','-Wno-deprecated-volatile',
+          '-Wno-unknown-warning-option','-Wno-missing-designated-field-initializers','-Wno-unused-but-set-global',
           '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'kits/pipa'),
           '-I',str(ath11k_inc)]
     def _cxx(src,obj):
@@ -224,6 +225,7 @@ if not _have_full_inputs:
         'void pipa_dp_probe(void);\n'
         'void pipa_swpac_patcher_init(void);\n'
         'void pipa_swpac_probe(void);\n'
+        'void pipa_source_storage_probe(void);\n'
         'void pipa_camera_probe(void);\n'
         'void native_wifi_probe(void);\n'
         'void pipa_backlight_probe(void);\n'
@@ -235,6 +237,7 @@ if not _have_full_inputs:
         'void native_legacy_display_probe(void) {}\n'
         'void native_legacy_display_late_probe(void) {\n'
         '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
+        '    pipa_source_storage_probe();\n'
         '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
         '    pipa_usbc_probe(); pipa_fastcharge_probe();\n'
         '    pipa_venus_probe(); pipa_display_probe();\n'

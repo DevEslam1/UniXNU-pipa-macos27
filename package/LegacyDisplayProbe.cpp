@@ -563,6 +563,7 @@ extern void pipa_display_probe(void);
 extern void pipa_dp_probe(void);
 extern void pipa_swpac_patcher_init(void);
 extern void pipa_swpac_probe(void);
+extern void pipa_source_storage_probe(void);
 extern void pipa_camera_probe(void);
 extern void native_wifi_probe(void);
 extern void pipa_backlight_probe(void);
@@ -602,6 +603,7 @@ void native_legacy_display_late_probe(void) {
     pipa_dp_probe();
     pipa_swpac_patcher_init();
     pipa_swpac_probe();
+    pipa_source_storage_probe();
     pipa_camera_probe();
     native_wifi_probe();
     pipa_backlight_probe();

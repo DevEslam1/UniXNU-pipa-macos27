@@ -126,6 +126,15 @@ enum swpac_op {
     SWPAC_OP_MRS_SSBS,
     SWPAC_OP_MSR_SSBS_REG,
     SWPAC_OP_MSR_SSBS_IMM,
+    // ARMv8.2 optional crypto: FEAT_SHA3 & FEAT_SHA512 (absent on SM8250 Kryo 585; used by FairPlayIOKit & corecrypto)
+    SWPAC_OP_EOR3,
+    SWPAC_OP_BCAX,
+    SWPAC_OP_RAX1,
+    SWPAC_OP_XAR,
+    SWPAC_OP_SHA512H,
+    SWPAC_OP_SHA512H2,
+    SWPAC_OP_SHA512SU0,
+    SWPAC_OP_SHA512SU1,
 };
 
 struct swpac_decoded {
@@ -138,7 +147,7 @@ struct swpac_decoded {
     uint8_t zero_mod;   // 1 when modifier is 0 (*Z variants, LDRAA/B)
     uint8_t writeback;  // LDRAA/B W bit (bit 11)
     uint8_t priv_el1;   // 1 for ERETAA/ERETAB (illegal at EL0)
-    uint8_t aux0;       // FCMA: Q (0=64b, 1=128b); LRCPC: size bytes (1/2/4/8); RMIF: shift; MSR_IMM: imm4
+    uint8_t aux0;       // FCMA: Q; LRCPC: size bytes; RMIF: shift; MSR_IMM: imm4; EOR3/BCAX: Ra; XAR: imm6
     uint8_t aux1;       // FCMA: size (1=16b, 2=32b, 3=64b); RMIF: nzcv mask
     uint8_t aux2;       // FCMA: rot (0=0, 1=90, 2=180, 3=270)
     uint8_t aux3;       // FCMA_IDX: element pair index (0..3)
@@ -146,8 +155,8 @@ struct swpac_decoded {
 };
 
 // ---- Fast O(1) Top-Byte Pre-Filter ----
-// Only 16 of 256 top-byte values (`insn >> 24`) can match any emulated ARMv8.3+/v8.4+ instruction.
-// Rejecting the other 240/256 (93.75%) in 3 instructions lets EL0/EL1 trap handlers bail out
+// Only 17 of 256 top-byte values (`insn >> 24`) can match any emulated ARMv8.2+/v8.3+/v8.4+ instruction.
+// Rejecting the other 239/256 (93.36%) in 3 instructions lets EL0/EL1 trap handlers bail out
 // immediately before decoding or copying saved register state.
 static inline int swpac_may_be_emulated(uint32_t insn) {
     static const uint64_t kTop8Mask[4] = {
@@ -157,9 +166,9 @@ static inline int swpac_may_be_emulated(uint32_t insn) {
         (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x78U - 0x40U)),
         /* 0x80..0xBF: 0x9A (PACGA), 0xB8 (LDAPR32), 0xBA (RMIF) */
         (1ULL << (0x9AU - 0x80U)) | (1ULL << (0xB8U - 0x80U)) | (1ULL << (0xBAU - 0x80U)),
-        /* 0xC0..0xFF: 0xD5 (CFINV/DIT/SSBS), 0xD6/0xD7 (PAC br/ret), 0xDA (1-src PAC), 0xF8 (LDRAA/LDAPR64) */
-        (1ULL << (0xD5U - 0xC0U)) | (1ULL << (0xD6U - 0xC0U)) | (1ULL << (0xD7U - 0xC0U))
-            | (1ULL << (0xDAU - 0xC0U)) | (1ULL << (0xF8U - 0xC0U)),
+        /* 0xC0..0xFF: 0xCE (SHA3/SHA512), 0xD5 (CFINV/DIT/SSBS), 0xD6/0xD7 (PAC br/ret), 0xDA (1-src PAC), 0xF8 (LDRAA/LDAPR64) */
+        (1ULL << (0xCEU - 0xC0U)) | (1ULL << (0xD5U - 0xC0U)) | (1ULL << (0xD6U - 0xC0U))
+            | (1ULL << (0xD7U - 0xC0U)) | (1ULL << (0xDAU - 0xC0U)) | (1ULL << (0xF8U - 0xC0U)),
     };
     uint32_t top8 = insn >> 24;
     return (int)((kTop8Mask[top8 >> 6] >> (top8 & 63U)) & 1ULL);
@@ -393,6 +402,42 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
         return d;
     }
 
+    case 0xCEU: {
+        // ARMv8.2 optional crypto: FEAT_SHA3 (EOR3, BCAX, RAX1, XAR) & FEAT_SHA512 (SHA512H/H2/SU0/SU1)
+        if ((insn & 0xFFE08000U) == 0xCE000000U) {
+            d.op   = SWPAC_OP_EOR3;
+            d.rm   = (uint8_t)((insn >> 16) & 31U);
+            d.aux0 = (uint8_t)((insn >> 10) & 31U); // Ra
+            return d;
+        }
+        if ((insn & 0xFFE08000U) == 0xCE200000U) {
+            d.op   = SWPAC_OP_BCAX;
+            d.rm   = (uint8_t)((insn >> 16) & 31U);
+            d.aux0 = (uint8_t)((insn >> 10) & 31U); // Ra
+            return d;
+        }
+        if ((insn & 0xFFE00000U) == 0xCE800000U) {
+            d.op   = SWPAC_OP_XAR;
+            d.rm   = (uint8_t)((insn >> 16) & 31U);
+            d.aux0 = (uint8_t)((insn >> 10) & 63U); // imm6 right-rotate
+            return d;
+        }
+        if ((insn & 0xFFE0F000U) == 0xCE608000U) {
+            uint32_t op2 = (insn >> 10) & 3U;
+            d.rm = (uint8_t)((insn >> 16) & 31U);
+            if (op2 == 3U)      d.op = SWPAC_OP_RAX1;
+            else if (op2 == 0U) d.op = SWPAC_OP_SHA512H;
+            else if (op2 == 1U) d.op = SWPAC_OP_SHA512H2;
+            else                d.op = SWPAC_OP_SHA512SU1;
+            return d;
+        }
+        if ((insn & 0xFFFFFC00U) == 0xCEC08000U) {
+            d.op = SWPAC_OP_SHA512SU0;
+            return d;
+        }
+        return d;
+    }
+
     default:
         return d;
     }
@@ -405,10 +450,15 @@ static inline int swpac_op_is_fast_canonical(enum swpac_op op) {
             (op >= SWPAC_OP_BRAA  && op <= SWPAC_OP_RETAB)) ? 1 : 0;
 }
 
+// Whether `op` is a pure 128-bit NEON integer crypto op (FEAT_SHA3 / FEAT_SHA512 — touches only V0..V31 + PC).
+static inline int swpac_op_is_neon_crypto(enum swpac_op op) {
+    return (op >= SWPAC_OP_EOR3 && op <= SWPAC_OP_SHA512SU1) ? 1 : 0;
+}
+
 // Whether this decoded op is eligible for Tier 2 trap-once rewriting in canonical mode.
 // Includes PAC*/AUT*/XPAC*/BRAA*/BLRAA*/RETAA/B/LDRAA/B + Track A FEAT_LRCPC (LDAPR* -> LDAR*)
 // and PSTATE immediate MSR DIT/SSBS (-> NOP); strictly excludes ERETAA/B, PACGA, FJCVTZS,
-// FCMA, FlagM, and MRS/MSR register forms.
+// FCMA, FlagM, MRS/MSR register forms, and FEAT_SHA3/FEAT_SHA512.
 static inline int swpac_op_patchable(enum swpac_op op) {
     switch (op) {
     case SWPAC_OP_NONE:
@@ -427,6 +477,14 @@ static inline int swpac_op_patchable(enum swpac_op op) {
     case SWPAC_OP_MSR_DIT_REG:
     case SWPAC_OP_MRS_SSBS:
     case SWPAC_OP_MSR_SSBS_REG:
+    case SWPAC_OP_EOR3:
+    case SWPAC_OP_BCAX:
+    case SWPAC_OP_RAX1:
+    case SWPAC_OP_XAR:
+    case SWPAC_OP_SHA512H:
+    case SWPAC_OP_SHA512H2:
+    case SWPAC_OP_SHA512SU0:
+    case SWPAC_OP_SHA512SU1:
         return 0;
     default:
         return 1;
@@ -1009,6 +1067,109 @@ static inline void swpac_exec_fcmla(uint64_t vd[2], const uint64_t vn[2], const 
     vd[1] = q ? out[1] : 0ULL;
 }
 
+// ---- Pure-Integer FEAT_SHA3 (EOR3/BCAX/RAX1/XAR) & FEAT_SHA512 (SHA512H/H2/SU0/SU1) Helpers ----
+static inline uint64_t swpac_ror64(uint64_t x, unsigned n) {
+    n &= 63U;
+    return (n == 0U) ? x : ((x >> n) | (x << (64U - n)));
+}
+
+static inline uint64_t swpac_rol64(uint64_t x, unsigned n) {
+    n &= 63U;
+    return (n == 0U) ? x : ((x << n) | (x >> (64U - n)));
+}
+
+static inline uint64_t swpac_sha512_s0(uint64_t x) {
+    return swpac_ror64(x, 1U) ^ swpac_ror64(x, 8U) ^ (x >> 7);
+}
+static inline uint64_t swpac_sha512_s1(uint64_t x) {
+    return swpac_ror64(x, 19U) ^ swpac_ror64(x, 61U) ^ (x >> 6);
+}
+static inline uint64_t swpac_sha512_S0(uint64_t x) {
+    return swpac_ror64(x, 28U) ^ swpac_ror64(x, 34U) ^ swpac_ror64(x, 39U);
+}
+static inline uint64_t swpac_sha512_S1(uint64_t x) {
+    return swpac_ror64(x, 14U) ^ swpac_ror64(x, 18U) ^ swpac_ror64(x, 41U);
+}
+static inline uint64_t swpac_sha512_ch(uint64_t e, uint64_t f, uint64_t g) {
+    return (e & f) ^ ((~e) & g);
+}
+static inline uint64_t swpac_sha512_maj(uint64_t a, uint64_t b, uint64_t c) {
+    return (a & b) ^ (a & c) ^ (b & c);
+}
+
+// Direct in-place pure-integer execution of FEAT_SHA3 / FEAT_SHA512 directly on saved Q0..Q31 array.
+// Returns 1 on success, 0 if `d->op` is not a NEON crypto op.
+static inline int swpac_exec_neon_crypto_direct(uint64_t q[32][2], const struct swpac_decoded *d) {
+    if (!q || !d) return 0;
+    uint8_t rd = d->rd & 31U;
+    uint8_t rn = d->rn & 31U;
+    uint8_t rm = d->rm & 31U;
+    uint64_t out[2];
+    switch (d->op) {
+    case SWPAC_OP_EOR3: {
+        uint8_t ra = d->aux0 & 31U;
+        out[0] = q[rn][0] ^ q[rm][0] ^ q[ra][0];
+        out[1] = q[rn][1] ^ q[rm][1] ^ q[ra][1];
+        break;
+    }
+    case SWPAC_OP_BCAX: {
+        uint8_t ra = d->aux0 & 31U;
+        out[0] = q[rn][0] ^ (q[rm][0] & ~q[ra][0]);
+        out[1] = q[rn][1] ^ (q[rm][1] & ~q[ra][1]);
+        break;
+    }
+    case SWPAC_OP_RAX1:
+        out[0] = q[rn][0] ^ swpac_rol64(q[rm][0], 1U);
+        out[1] = q[rn][1] ^ swpac_rol64(q[rm][1], 1U);
+        break;
+    case SWPAC_OP_XAR:
+        out[0] = swpac_ror64(q[rn][0] ^ q[rm][0], d->aux0);
+        out[1] = swpac_ror64(q[rn][1] ^ q[rm][1], d->aux0);
+        break;
+    case SWPAC_OP_SHA512H: {
+        uint64_t x0 = q[rd][0], x1 = q[rd][1];
+        uint64_t y0 = q[rn][0], y1 = q[rn][1];
+        uint64_t w0 = q[rm][0], w1 = q[rm][1];
+        uint64_t v1 = x1 + swpac_sha512_S1(w1) + swpac_sha512_ch(w1, y0, y1);
+        uint64_t e1 = v1 + w0;
+        uint64_t v0 = x0 + swpac_sha512_S1(e1) + swpac_sha512_ch(e1, w1, y0);
+        out[0] = v0;
+        out[1] = v1;
+        break;
+    }
+    case SWPAC_OP_SHA512H2: {
+        uint64_t x0 = q[rd][0], x1 = q[rd][1];
+        uint64_t y0 = q[rn][0];
+        uint64_t w0 = q[rm][0], w1 = q[rm][1];
+        uint64_t v1 = x1 + swpac_sha512_S0(w0) + swpac_sha512_maj(w0, w1, y0);
+        uint64_t v0 = x0 + swpac_sha512_S0(v1) + swpac_sha512_maj(v1, w0, w1);
+        out[0] = v0;
+        out[1] = v1;
+        break;
+    }
+    case SWPAC_OP_SHA512SU0: {
+        uint64_t x0 = q[rd][0], x1 = q[rd][1];
+        uint64_t y0 = q[rn][0];
+        out[0] = x0 + swpac_sha512_s0(x1);
+        out[1] = x1 + swpac_sha512_s0(y0);
+        break;
+    }
+    case SWPAC_OP_SHA512SU1: {
+        uint64_t x0 = q[rd][0], x1 = q[rd][1];
+        uint64_t y0 = q[rn][0], y1 = q[rn][1];
+        uint64_t w0 = q[rm][0], w1 = q[rm][1];
+        out[0] = x0 + swpac_sha512_s1(y0) + w0;
+        out[1] = x1 + swpac_sha512_s1(y1) + w1;
+        break;
+    }
+    default:
+        return 0;
+    }
+    q[rd][0] = out[0];
+    q[rd][1] = out[1];
+    return 1;
+}
+
 // ---- Architectural CPU State & Full Emulator ----
 struct swpac_cpu_state {
     uint64_t x[31];     // X0..X30 (X30 = LR)
@@ -1394,6 +1555,87 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
         return;
+
+    case SWPAC_OP_EOR3:
+    case SWPAC_OP_BCAX:
+    case SWPAC_OP_RAX1:
+    case SWPAC_OP_XAR:
+    case SWPAC_OP_SHA512H:
+    case SWPAC_OP_SHA512H2:
+    case SWPAC_OP_SHA512SU0:
+    case SWPAC_OP_SHA512SU1: {
+        if (!mem || !mem->read_vec128 || !mem->write_vec128) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        uint64_t vd[2] = {0ULL, 0ULL}, vn[2] = {0ULL, 0ULL}, vm[2] = {0ULL, 0ULL}, va[2] = {0ULL, 0ULL};
+        uint64_t out[2] = {0ULL, 0ULL};
+        if (mem->read_vec128(mem->ctx, d.rn, vn) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        if (d.op != SWPAC_OP_SHA512SU0 && mem->read_vec128(mem->ctx, d.rm, vm) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        if ((d.op == SWPAC_OP_EOR3 || d.op == SWPAC_OP_BCAX) &&
+            mem->read_vec128(mem->ctx, d.aux0, va) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        if (d.op >= SWPAC_OP_SHA512H && mem->read_vec128(mem->ctx, d.rd, vd) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        switch (d.op) {
+        case SWPAC_OP_EOR3:
+            out[0] = vn[0] ^ vm[0] ^ va[0];
+            out[1] = vn[1] ^ vm[1] ^ va[1];
+            break;
+        case SWPAC_OP_BCAX:
+            out[0] = vn[0] ^ (vm[0] & ~va[0]);
+            out[1] = vn[1] ^ (vm[1] & ~va[1]);
+            break;
+        case SWPAC_OP_RAX1:
+            out[0] = vn[0] ^ swpac_rol64(vm[0], 1U);
+            out[1] = vn[1] ^ swpac_rol64(vm[1], 1U);
+            break;
+        case SWPAC_OP_XAR:
+            out[0] = swpac_ror64(vn[0] ^ vm[0], d.aux0);
+            out[1] = swpac_ror64(vn[1] ^ vm[1], d.aux0);
+            break;
+        case SWPAC_OP_SHA512H: {
+            uint64_t v1 = vd[1] + swpac_sha512_S1(vm[1]) + swpac_sha512_ch(vm[1], vn[0], vn[1]);
+            uint64_t e1 = v1 + vm[0];
+            out[0] = vd[0] + swpac_sha512_S1(e1) + swpac_sha512_ch(e1, vm[1], vn[0]);
+            out[1] = v1;
+            break;
+        }
+        case SWPAC_OP_SHA512H2: {
+            uint64_t v1 = vd[1] + swpac_sha512_S0(vm[0]) + swpac_sha512_maj(vm[0], vm[1], vn[0]);
+            out[0] = vd[0] + swpac_sha512_S0(v1) + swpac_sha512_maj(v1, vm[0], vm[1]);
+            out[1] = v1;
+            break;
+        }
+        case SWPAC_OP_SHA512SU0:
+            out[0] = vd[0] + swpac_sha512_s0(vd[1]);
+            out[1] = vd[1] + swpac_sha512_s0(vn[0]);
+            break;
+        case SWPAC_OP_SHA512SU1:
+            out[0] = vd[0] + swpac_sha512_s1(vn[0]) + vm[0];
+            out[1] = vd[1] + swpac_sha512_s1(vn[1]) + vm[1];
+            break;
+        default:
+            return;
+        }
+        if (mem->write_vec128(mem->ctx, d.rd, out) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
 
     default:
         return;
