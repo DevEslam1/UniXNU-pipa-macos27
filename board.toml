@@ -325,12 +325,13 @@ kernel_args = [
   "timebase-hz=24000000",
   "timebase-user=1",
   "sw-pac=canonical",
-  "sw-pac-rewrite=1",
+  "sw-pac-rewrite=0",
   "cs-lazy=1",
   "boot-payload-release=1",
   "armcpu-edge=1",
   "pmgr=2",
   "native-ufs-root=1",
+  "native-ufs-root-noverify=1",
   "native-ufs-diagnostics=1",
   "sheng-data-persist=2",
   "offline-mobile-graphics-load=1",
@@ -392,10 +393,10 @@ build = "26C5035r"
 gpu_addon = true
 data_seed_tool = "scripts/make-macos-data-seed.py"
 skip_setup = false
-# pipa userdata (sda34, LBA 0x293000..0x1d387fa, 4096 B/LBA) is 106.59 GiB.
-# OS + SystemOS + App + .vroot tables (~17 GiB) + 1 GiB log reserve leave ~88.5 GiB;
-# 84 GiB provides safe clearance without overlapping the root windows.
-data_gib = 84
+# Sized for an 80 GiB `unixnu` multiboot partition (preserving HyperOS on 256 GB UFS)
+# or full 106.59 GiB `userdata`: OS (~10.9 GiB) + SystemOS (~2.4 GiB) + App (~0.05 GiB)
+# + 1 GiB log reserve + 60 GiB Data = ~74.5 GiB <= 80 GiB with safe clearance.
+data_gib = 60
 boot_shims = true
 audio_target = "arm64e-apple-macos27.0"
 wifi_target = "macos27"

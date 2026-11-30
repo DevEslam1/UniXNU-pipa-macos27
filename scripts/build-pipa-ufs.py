@@ -149,6 +149,112 @@ if ARCH == 'arm64e':
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 
+    # Adapt RootLayout.h without mutating drivers/PipaUfs submodule: support `native-ufs-part=<name>`
+    # boot-arg, and by default prefer GPT partition "unixnu" (multiboot preserving HyperOS) with
+    # automatic fallback to "userdata".
+    root_layout_src = source.parent / 'RootLayout.h'
+    if root_layout_src.is_file():
+        rl_text = root_layout_src.read_text()
+        old_gpt = '''  static const char wanted[] = "userdata";
+  bool found = false;
+  for (uint32_t index = 0; index < count; index++) {
+    const uint8_t *entry = gScratch + index * 128;
+    if (!rootEntryUsed (entry)) continue;
+    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
+    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
+      *why = "GPT partition bounds";
+      return false;
+    }
+    for (uint32_t prior = 0; prior < index; ++prior) {
+      const uint8_t *other = gScratch + prior * 128;
+      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {
+        *why = "GPT partition overlap";
+        return false;
+      }
+    }
+    bool match = true;
+    for (unsigned c = 0; c < sizeof (wanted); c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      if (found) {
+        *why = "duplicate userdata partition";
+        return false;
+      }
+      layout->userdataFirst = le64 (entry + 32);
+      layout->userdataLast = le64 (entry + 40);
+      found = true;
+    }
+  }
+  if (!found || layout->userdataLast < layout->userdataFirst) {
+    *why = "no userdata partition";
+    return false;
+  }'''
+        new_gpt = '''  auto matchGptAscii = [] (const uint8_t *entry, const char *name) -> bool {
+    unsigned c = 0;
+    for (; c < 36; ++c) {
+      uint8_t ch = static_cast<uint8_t> (name[c]);
+      if (entry[56 + 2 * c] != ch || entry[57 + 2 * c] != 0) return false;
+      if (ch == 0) return true;
+    }
+    return false;
+  };
+  char overridePart[36] = {};
+  bool hasOverride = PE_parse_boot_argn ("native-ufs-part", overridePart, sizeof (overridePart)) && overridePart[0] != 0;
+  bool foundOverride = false, foundUnixnu = false, foundUserdata = false;
+  uint64_t overrideFirst = 0, overrideLast = 0;
+  uint64_t unixnuFirst = 0, unixnuLast = 0;
+  uint64_t udFirst = 0, udLast = 0;
+  for (uint32_t index = 0; index < count; index++) {
+    const uint8_t *entry = gScratch + index * 128;
+    if (!rootEntryUsed (entry)) continue;
+    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
+    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
+      *why = "GPT partition bounds";
+      return false;
+    }
+    for (uint32_t prior = 0; prior < index; ++prior) {
+      const uint8_t *other = gScratch + prior * 128;
+      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {
+        *why = "GPT partition overlap";
+        return false;
+      }
+    }
+    if (hasOverride && matchGptAscii (entry, overridePart)) {
+      if (foundOverride) { *why = "duplicate root partition"; return false; }
+      overrideFirst = entryFirst; overrideLast = entryLast; foundOverride = true;
+    }
+    if (matchGptAscii (entry, "unixnu")) {
+      if (foundUnixnu) { *why = "duplicate unixnu partition"; return false; }
+      unixnuFirst = entryFirst; unixnuLast = entryLast; foundUnixnu = true;
+    }
+    if (matchGptAscii (entry, "userdata")) {
+      if (foundUserdata) { *why = "duplicate userdata partition"; return false; }
+      udFirst = entryFirst; udLast = entryLast; foundUserdata = true;
+    }
+  }
+  if (hasOverride) {
+    if (!foundOverride) { *why = "no native-ufs-part partition"; return false; }
+    layout->userdataFirst = overrideFirst; layout->userdataLast = overrideLast;
+  } else if (foundUnixnu) {
+    layout->userdataFirst = unixnuFirst; layout->userdataLast = unixnuLast;
+  } else if (foundUserdata) {
+    layout->userdataFirst = udFirst; layout->userdataLast = udLast;
+  } else {
+    *why = "no unixnu or userdata partition";
+    return false;
+  }
+  if (layout->userdataLast < layout->userdataFirst) {
+    *why = "invalid root partition range";
+    return false;
+  }'''
+        if old_gpt not in rl_text:
+            sys.exit('build-pipa-ufs: unexpected RootLayout.h GPT lookup block')
+        (out / 'RootLayout.h').write_text(rl_text.replace(old_gpt, new_gpt, 1))
+
     glue_cpp = out / 'PipaSourceStorageGlue.cpp'
     glue_cpp.write_text(
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
@@ -238,7 +344,7 @@ if ARCH == 'arm64e':
 
     for src, extra, late_stage in (
         (base_cpp, [*osx_flags, '-Wno-error'], True),
-        (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(source.parent), '-Wno-sign-conversion'], True),
+        (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(out), '-I', str(source.parent), '-Wno-sign-conversion'], True),
         (ram_cpp, [*osx_flags, '-I', str(ram_cpp.parent)], True),
         (glue_cpp, [], False),
     ):
