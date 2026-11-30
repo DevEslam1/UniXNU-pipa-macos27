@@ -327,6 +327,7 @@ kernel_args = [
   "sw-pac=canonical",
   "sw-pac-rewrite=0",
   "cs-lazy=1",
+  "arm64_maxoffset=0x7ffe000000",
   "boot-payload-release=1",
   "armcpu-edge=1",
   "pmgr=2",

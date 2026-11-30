@@ -5,3 +5,4 @@
 01-sw-pac-config-and-keys.patch
 02-sw-pac-canonical-pointers.patch
 03-sw-pac-sleh-synchronous.patch
+04-macos-4k-512g-user-va.patch
