@@ -146,11 +146,11 @@ if ARCH == 'arm64e':
     )
     if old_prot in ufs_text:
         ufs_text = ufs_text.replace(old_prot, new_prot, 1)
-    # Under native-ufs-root-noverify=1, NativeUfsBlock::configure(..., false) leaves view == nullptr;
-    # skip vr_verify_block() when no VerifiedRoot view is attached.
+    # Under native-ufs-root-noverify=1, NativeUfsBlock::configure(..., false) leaves verified zeroed
+    # (verified.hashes == nullptr); skip vr_verify_block() when no VerifiedRoot view is configured.
     old_verify = '      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);'
     new_verify = (
-        '      if (!view) { if (boot_progress_poll) boot_progress_poll (); return kIOReturnSuccess; }\n'
+        '      if (!view || !view->hashes) { if (boot_progress_poll) boot_progress_poll (); return kIOReturnSuccess; }\n'
         '      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);'
     )
     if old_verify in ufs_text:
