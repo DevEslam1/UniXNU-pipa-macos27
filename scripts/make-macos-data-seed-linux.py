@@ -28,6 +28,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -340,6 +341,287 @@ def build_fs_tree(skip_setup: bool = True) -> Tuple[FsNode, FsNode, List[FsNode]
     return root, priv, all_nodes, next_ino
 
 
+TEMPLATE_ROOT = "System/Library/Templates/Data"
+TEMPLATE_KEEP = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/")
+TEMPLATE_READONLY = (
+    "Library/Apple",
+    "Library/Application Support/Apple",
+    "Library/Documentation",
+    "Library/WebServer",
+)
+
+
+def _load_lzvn_decoder(liblzfse_a: Path, zig_bin: Path):
+    """Compile (once) and load a tiny ctypes wrapper around liblzfse.a's lzvn_decode()."""
+    so_path = Path("/tmp/unixnu_liblzvn_wrap.so")
+    if not so_path.is_file():
+        c_src = Path("/tmp/unixnu_lzvn_wrap.c")
+        c_src.write_text(
+            "#include <stddef.h>\n"
+            "#include <stdint.h>\n"
+            "#include <string.h>\n"
+            "typedef struct {\n"
+            "    const uint8_t *src;\n"
+            "    const uint8_t *src_end;\n"
+            "    uint8_t *dst;\n"
+            "    uint8_t *dst_begin;\n"
+            "    uint8_t *dst_end;\n"
+            "    uint8_t *dst_current;\n"
+            "    size_t L, M, D;\n"
+            "    int32_t d_prev;\n"
+            "    int end_of_stream;\n"
+            "} lzvn_decoder_state;\n"
+            "extern void lzvn_decode(lzvn_decoder_state *state);\n"
+            "size_t decode_lzvn_raw(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {\n"
+            "    lzvn_decoder_state s;\n"
+            "    memset(&s, 0, sizeof(s));\n"
+            "    s.src = src; s.src_end = src + src_len;\n"
+            "    s.dst = dst; s.dst_begin = dst; s.dst_end = dst + dst_len; s.dst_current = dst;\n"
+            "    lzvn_decode(&s);\n"
+            "    return (size_t)(s.dst - dst);\n"
+            "}\n"
+        )
+        if not liblzfse_a.is_file():
+            raise FileNotFoundError(f"liblzfse.a not found at {liblzfse_a}")
+        if zig_bin.is_file():
+            cmd = [str(zig_bin), "cc", "-shared", "-fPIC", "-O2", str(c_src), str(liblzfse_a), "-o", str(so_path)]
+        else:
+            cmd = ["cc", "-shared", "-fPIC", "-O2", str(c_src), str(liblzfse_a), "-o", str(so_path)]
+        subprocess.run(cmd, check=True)
+    lib = ctypes.CDLL(str(so_path))
+    lib.decode_lzvn_raw.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+    lib.decode_lzvn_raw.restype = ctypes.c_size_t
+
+    def decode_lzvn(comp: bytes, uncomp_len: int) -> bytes:
+        if comp and comp[0] == 0x06:
+            return comp[1 : 1 + uncomp_len]
+        buf = ctypes.create_string_buffer(uncomp_len + 64)
+        n = lib.decode_lzvn_raw(comp, len(comp), buf, uncomp_len)
+        if n != uncomp_len:
+            raise ValueError(f"LZVN decode length mismatch: got {n}, expected {uncomp_len}")
+        return buf.raw[:n]
+
+    return decode_lzvn
+
+
+def _read_template_file(v, ino_id: int, ino, apfs_mod, decode_lzvn) -> bytes:
+    """Read full uncompressed file bytes from an APFS volume inode (handling decmpfs types 3/4/7/8/9)."""
+    hdr = v.xattr_bytes(ino_id, apfs_mod.DECMPFS_XATTR_NAME)
+    if not hdr:
+        return ino.contents()
+    magic, ctype, uncomp = struct.unpack_from("<IIQ", hdr, 0)
+    if magic != apfs_mod.DECMPFS_MAGIC:
+        return ino.contents()
+    if uncomp == 0:
+        return b""
+    if ctype == 9:
+        # Inline uncompressed payload prefixed by 0xcc (1 byte)
+        if len(hdr) == 17 + uncomp and hdr[16] == 0xCC:
+            return hdr[17 : 17 + uncomp]
+        return decode_lzvn(hdr[16:], uncomp)
+    if ctype == 7:
+        return decode_lzvn(hdr[16:], uncomp)
+    if ctype == 8:
+        rsrc = v.xattr_bytes(ino_id, apfs_mod.RSRC_FORK_XATTR_NAME)
+        if not rsrc:
+            raise ValueError(f"inode {ino_id}: decmpfs type 8 missing ResourceFork")
+        first_off = struct.unpack_from("<I", rsrc, 0)[0]
+        nchunks = first_off // 4 - 1
+        offs = struct.unpack_from(f"<{nchunks + 1}I", rsrc, 0)
+        out = bytearray()
+        rem = uncomp
+        for i in range(nchunks):
+            chunk = rsrc[offs[i] : offs[i + 1]]
+            clen = min(65536, rem)
+            out.extend(decode_lzvn(chunk, clen))
+            rem -= clen
+        if len(out) != uncomp:
+            raise ValueError(f"inode {ino_id}: decmpfs type 8 decoded {len(out)} != {uncomp}")
+        return bytes(out)
+    return ino.contents()
+
+
+def build_fs_tree_from_template(
+    template_image: Path,
+    template_offset: Optional[int],
+    apfs_py_dir: Path,
+    liblzfse_a: Path,
+    zig_bin: Path,
+    skip_setup: bool = True,
+) -> Tuple[FsNode, FsNode, List[FsNode], int]:
+    """Build macOS Data tree from /System/Library/Templates/Data inside an OS APFS or SHNGROOT image.
+
+    Matches UniXNU/scripts/make-macos-data-seed.py:
+      - Files under KEEP (private/, Users/, Library/Preferences/, Library/Keychains/) are copied as real
+        uncompressed files preserving uid/gid/mode.
+      - READONLY directories become single symlinks to /System/Library/Templates/Data/<rel>.
+      - All other regular files become symlinks to /System/Library/Templates/Data/<rel>.
+      - Symlinks and directories preserve targets, uid, gid, and mode.
+    """
+    sys.path.insert(0, str(apfs_py_dir))
+    import apfs as apfs_mod  # type: ignore
+
+    decode_lzvn = _load_lzvn_decoder(liblzfse_a, zig_bin)
+
+    # Auto-detect SHNGROOT container (OS window at offset 0x100000) vs raw APFS image (offset 0)
+    with open(template_image, "rb") as f:
+        head = f.read(64)
+    if template_offset is None:
+        if head[:8] == b"SHNGROOT":
+            template_offset = 1048576
+        elif head[32:36] == b"NXSB":
+            template_offset = 0
+        else:
+            raise ValueError(f"{template_image}: neither SHNGROOT nor NXSB; pass --template-offset explicitly")
+
+    img_size = template_image.stat().st_size - template_offset
+
+    class SliceImage:
+        def __init__(self, path, base, size):
+            self.fd = os.open(path, os.O_RDONLY)
+            self.base = base
+            self.size = size
+
+        def read(self, off, n):
+            return os.pread(self.fd, n, self.base + off)
+
+        def close(self):
+            os.close(self.fd)
+
+    orig_open_image = apfs_mod.open_image
+    apfs_mod.open_image = lambda _p: SliceImage(str(template_image), template_offset, img_size)
+    try:
+        c = apfs_mod.Container(str(template_image))
+        try:
+            v = c.volumes()[0]
+            tmpl_hit = v.lookup("/" + TEMPLATE_ROOT)
+            if tmpl_hit is None:
+                raise ValueError(f"/{TEMPLATE_ROOT} not found in {template_image} (vol={v.volname})")
+
+            root = FsNode(ino=APFS_ROOT_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="root", kind="dir", mode=0o755)
+            priv = FsNode(ino=APFS_PRIV_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="private-dir", kind="dir", mode=0o755)
+            by_path: Dict[str, FsNode] = {"": root}
+            all_nodes: List[FsNode] = [root, priv]
+            next_ino = APFS_MIN_USER_INO_NUM
+
+            def ensure_dir(rel: str, mode: int = 0o755, uid: int = 0, gid: int = 0) -> FsNode:
+                nonlocal next_ino
+                if rel in by_path:
+                    return by_path[rel]
+                parent_rel, _, name = rel.rpartition("/")
+                parent = ensure_dir(parent_rel)
+                node = FsNode(ino=next_ino, parent_ino=parent.ino, name=name, kind="dir", mode=mode, uid=uid, gid=gid)
+                next_ino += 1
+                parent.children.append(node)
+                by_path[rel] = node
+                all_nodes.append(node)
+                return node
+
+            def add_node(parent: FsNode, rel: str, node: FsNode) -> FsNode:
+                parent.children.append(node)
+                by_path[rel] = node
+                all_nodes.append(node)
+                return node
+
+            readonly_set = set(TEMPLATE_READONLY)
+
+            def walk(ino_id: int, rel: str, parent_node: FsNode) -> None:
+                nonlocal next_ino
+                for name, child_id, _dtype in v.dir_entries(ino_id):
+                    if name in (".", ".."):
+                        continue
+                    crel = f"{rel}/{name}" if rel else name
+                    ino = v.inode(child_id)
+                    kind = ino.mode & apfs_mod.S_IFMT
+                    perm = ino.mode & 0o7777
+                    uid = ino.owner
+                    gid = ino.group
+
+                    if crel in readonly_set:
+                        node = FsNode(
+                            ino=next_ino, parent_ino=parent_node.ino, name=name,
+                            kind="symlink", mode=0o755, uid=uid, gid=gid,
+                            target="/" + TEMPLATE_ROOT + "/" + crel,
+                        )
+                        next_ino += 1
+                        add_node(parent_node, crel, node)
+                        continue
+
+                    if kind == apfs_mod.S_IFDIR:
+                        dnode = FsNode(
+                            ino=next_ino, parent_ino=parent_node.ino, name=name,
+                            kind="dir", mode=perm, uid=uid, gid=gid,
+                        )
+                        next_ino += 1
+                        add_node(parent_node, crel, dnode)
+                        walk(child_id, crel, dnode)
+                    elif kind == apfs_mod.S_IFLNK:
+                        raw_tgt = v.xattr_bytes(child_id, apfs_mod.SYMLINK_EA_NAME)
+                        if not raw_tgt:
+                            raise ValueError(f"Symlink {crel} missing {apfs_mod.SYMLINK_EA_NAME} xattr")
+                        target = raw_tgt.rstrip(b"\x00").decode("utf-8")
+                        snode = FsNode(
+                            ino=next_ino, parent_ino=parent_node.ino, name=name,
+                            kind="symlink", mode=perm or 0o777, uid=uid, gid=gid, target=target,
+                        )
+                        next_ino += 1
+                        add_node(parent_node, crel, snode)
+                    elif kind == apfs_mod.S_IFREG:
+                        if crel.startswith(TEMPLATE_KEEP):
+                            data = _read_template_file(v, child_id, ino, apfs_mod, decode_lzvn)
+                            fnode = FsNode(
+                                ino=next_ino, parent_ino=parent_node.ino, name=name,
+                                kind="file", mode=perm, uid=uid, gid=gid, data=data,
+                            )
+                            next_ino += 1
+                            add_node(parent_node, crel, fnode)
+                        else:
+                            snode = FsNode(
+                                ino=next_ino, parent_ino=parent_node.ino, name=name,
+                                kind="symlink", mode=0o755, uid=uid, gid=gid,
+                                target="/" + TEMPLATE_ROOT + "/" + crel,
+                            )
+                            next_ino += 1
+                            add_node(parent_node, crel, snode)
+
+            walk(tmpl_hit[0], "", root)
+        finally:
+            c.close()
+    finally:
+        apfs_mod.open_image = orig_open_image
+
+    # Ensure any fallback directories from MACOS_DATA_DIRS exist without clobbering template entries
+    for rel, mode, uid, gid in MACOS_DATA_DIRS:
+        ensure_dir(rel, mode=mode, uid=uid, gid=gid)
+
+    if skip_setup:
+        db_dir = ensure_dir("private/var/db")
+        if "private/var/db/.AppleSetupDone" not in by_path:
+            setup_done = FsNode(
+                ino=next_ino, parent_ino=db_dir.ino, name=".AppleSetupDone", kind="file",
+                mode=0o644, uid=0, gid=0, data=b"",
+            )
+            next_ino += 1
+            db_dir.children.append(setup_done)
+            by_path["private/var/db/.AppleSetupDone"] = setup_done
+            all_nodes.append(setup_done)
+
+        mp_dir = ensure_dir("Library/Managed Preferences")
+        plist_rel = "Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+        if plist_rel not in by_path:
+            plist_bytes = plistlib.dumps({"SkipSetupItems": SETUP_SKIP_ITEMS}, fmt=plistlib.FMT_XML)
+            skip_plist = FsNode(
+                ino=next_ino, parent_ino=mp_dir.ino, name="com.apple.SetupAssistant.managed.plist",
+                kind="file", mode=0o644, uid=0, gid=0, data=plist_bytes,
+            )
+            next_ino += 1
+            mp_dir.children.append(skip_plist)
+            by_path[plist_rel] = skip_plist
+            all_nodes.append(skip_plist)
+
+    return root, priv, all_nodes, next_ino
+
+
 def make_key_hdr(obj_id: int, rec_type: int) -> bytes:
     return struct.pack("<Q", (rec_type << 60) | obj_id)
 
@@ -352,7 +634,7 @@ def make_drec_record(
     key = make_key_hdr(parent_ino, APFS_TYPE_DIR_REC) + struct.pack("<I", h | len(name_bytes)) + name_bytes
     dtype = {"dir": DT_DIR, "file": DT_REG, "symlink": DT_LNK}[child.kind]
     val = struct.pack("<QQH", child.ino, ts_ns, dtype)
-    sort_key = (parent_ino, APFS_TYPE_DIR_REC, h, child.name)
+    sort_key = (parent_ino, APFS_TYPE_DIR_REC, h, child.name.lower())
     return sort_key, key, val
 
 
@@ -526,19 +808,20 @@ def encode_var_btree_node(
     return buf
 
 
-def encode_omap_root_node(entries: List[Tuple[int, int, int]], *, bno: int, xid: int) -> bytearray:
-    """Serialize a fixed-KV OMAP leaf root node mapping (oid, xid) -> (flags=0, size=4096, paddr)."""
+def encode_omap_leaf_node(
+    entries: List[Tuple[int, int, int]], *, bno: int, xid: int, is_root: bool
+) -> bytearray:
+    """Serialize a fixed-KV OMAP leaf node (root or non-root) mapping (oid, xid) -> (flags=0, size=4096, paddr)."""
     buf = bytearray(BLOCK_SIZE)
-    entries = sorted(entries, key=lambda e: (e[0], e[1]))
     n = len(entries)
-    # Matches mkapfs/btree.c:min_table_size(APFS_OBJECT_TYPE_OMAP)
+    info_len = BTREE_INFO_SIZE if is_root else 0
     space = BLOCK_SIZE - BTREE_NODE_HDR_SIZE
-    count = space // (16 + 16 + 4)  # key=16, val=16, kvoff=4 -> 112
+    count = space // (16 + 16 + 4)  # key=16, val=16, kvoff=4 -> 112 (matches mkapfs min_table_size)
     toc_len = count * 4
-    assert n <= count
+    assert n <= count, f"OMAP leaf overflow: {n} > {count}"
 
     key_area_start = BTREE_NODE_HDR_SIZE + toc_len
-    val_area_end = BLOCK_SIZE - BTREE_INFO_SIZE
+    val_area_end = BLOCK_SIZE - info_len
 
     for idx, (oid, oxid, paddr) in enumerate(entries):
         k_off = idx * 16
@@ -552,13 +835,71 @@ def encode_omap_root_node(entries: List[Tuple[int, int, int]], *, bno: int, xid:
     free_len = (val_area_end - key_area_start) - key_len - val_len
     assert free_len >= 0
 
-    btn_flags = APFS_BTNODE_ROOT | APFS_BTNODE_LEAF | APFS_BTNODE_FIXED_KV_SIZE
+    btn_flags = (APFS_BTNODE_ROOT if is_root else 0) | APFS_BTNODE_LEAF | APFS_BTNODE_FIXED_KV_SIZE
     struct.pack_into(
         "<HHIHHHHHHHH",
         buf,
         32,
         btn_flags,
         0,
+        n,
+        0, toc_len,
+        key_len, free_len,
+        APFS_BTOFF_INVALID, 0,
+        APFS_BTOFF_INVALID, 0,
+    )
+    if is_root:
+        struct.pack_into(
+            "<IIIIIIQQ",
+            buf,
+            BLOCK_SIZE - BTREE_INFO_SIZE,
+            APFS_BTREE_PHYSICAL,
+            BLOCK_SIZE,
+            16,
+            16,
+            16,
+            16,
+            n,
+            1,
+        )
+    obj_type = (APFS_OBJECT_TYPE_BTREE if is_root else APFS_OBJECT_TYPE_BTREE_NODE) | APFS_OBJ_PHYSICAL
+    set_obj_header(buf, oid=bno, xid=xid, obj_type=obj_type, subtype=APFS_OBJECT_TYPE_OMAP)
+    return buf
+
+
+def encode_omap_index_root_node(
+    children: List[Tuple[int, int, int]], *, bno: int, xid: int, total_keys: int, total_nodes: int
+) -> bytearray:
+    """Serialize a level-1 fixed-KV OMAP index root mapping (first_oid, first_xid) -> leaf_paddr (8B)."""
+    buf = bytearray(BLOCK_SIZE)
+    n = len(children)
+    space = BLOCK_SIZE - BTREE_NODE_HDR_SIZE
+    count = space // (16 + 8 + 4)  # key=16, val=8, kvoff=4 -> 144 (matches apfsck node_min_table_size)
+    toc_len = count * 4
+    assert n <= count, f"OMAP index root overflow: {n} > {count}"
+
+    key_area_start = BTREE_NODE_HDR_SIZE + toc_len
+    val_area_end = BLOCK_SIZE - BTREE_INFO_SIZE
+
+    for idx, (oid, oxid, leaf_paddr) in enumerate(children):
+        k_off = idx * 16
+        v_off = (idx + 1) * 8
+        struct.pack_into("<QQ", buf, key_area_start + k_off, oid, oxid)
+        struct.pack_into("<Q", buf, val_area_end - v_off, leaf_paddr)
+        struct.pack_into("<HH", buf, BTREE_NODE_HDR_SIZE + idx * 4, k_off, v_off)
+
+    key_len = n * 16
+    val_len = n * 8
+    free_len = (val_area_end - key_area_start) - key_len - val_len
+    assert free_len >= 0
+
+    btn_flags = APFS_BTNODE_ROOT | APFS_BTNODE_FIXED_KV_SIZE
+    struct.pack_into(
+        "<HHIHHHHHHHH",
+        buf,
+        32,
+        btn_flags,
+        1,  # level
         n,
         0, toc_len,
         key_len, free_len,
@@ -575,11 +916,16 @@ def encode_omap_root_node(entries: List[Tuple[int, int, int]], *, bno: int, xid:
         16,
         16,
         16,
-        n,
-        1,
+        total_keys,
+        total_nodes,
     )
     set_obj_header(buf, oid=bno, xid=xid, obj_type=APFS_OBJECT_TYPE_BTREE | APFS_OBJ_PHYSICAL, subtype=APFS_OBJECT_TYPE_OMAP)
     return buf
+
+
+def encode_omap_root_node(entries: List[Tuple[int, int, int]], *, bno: int, xid: int) -> bytearray:
+    """Serialize a 1-level fixed-KV OMAP leaf root node (backwards-compatible wrapper)."""
+    return encode_omap_leaf_node(sorted(entries, key=lambda e: (e[0], e[1])), bno=bno, xid=xid, is_root=True)
 
 
 def split_records_into_leaves(records: List[Tuple[bytes, bytes]]) -> List[List[Tuple[bytes, bytes]]]:
@@ -622,7 +968,16 @@ def write_block(fd: int, bno: int, data: bytes | bytearray) -> None:
         raise IOError(f"Short write at block {bno}")
 
 
-def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, object]:
+def populate_apfs_image(
+    raw_path: Path,
+    skip_setup: bool = True,
+    *,
+    template_from: Optional[Path] = None,
+    template_offset: Optional[int] = None,
+    apfs_py_dir: Path = Path("/run/media/eslam/linux/mac/unixnu-deps/hakios-xnu-kernel/tools/apfs"),
+    liblzfse_a: Path = Path("/run/media/eslam/linux/mac/unixnu-linux-toolchain/lib/liblzfse.a"),
+    zig_bin: Path = Path("/run/media/eslam/Data/unixnu-macos27-rootfs/tools/zig/zig"),
+) -> Dict[str, object]:
     """Populate a freshly `mkapfs`-formatted raw image with macOS Data directories/files/symlinks."""
     ts_ns = time.time_ns()
     fd = os.open(raw_path, os.O_RDWR)
@@ -665,31 +1020,82 @@ def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, ob
         assert sm_main_cab_count == 0, "Expected direct CIB addressing (<= ~600 GiB container)"
         cib0_bno = struct.unpack_from("<Q", sm_buf, sm_main_addr_off)[0]
 
-        # Read CIB 0 -> chunk 0 info (first entry at offset 40)
+        # Read CIB 0 -> chunk 0 and chunk 1 info (entries at offset 40, 32 bytes each)
         cib0 = read_block(fd, cib0_bno)
         c0_xid, c0_addr, c0_blkcnt, c0_free, c0_bmap_bno = struct.unpack_from("<QQIIQ", cib0, 40)
         assert c0_addr == 0 and c0_bmap_bno != 0
         bmap0 = read_block(fd, c0_bmap_bno)
 
-        # Helper to allocate a free physical block inside chunk 0
+        c1_xid, c1_addr, c1_blkcnt, c1_free, c1_bmap_bno = struct.unpack_from("<QQIIQ", cib0, 40 + 32)
+        assert c1_addr == sm_blocks_per_chunk and c1_blkcnt == sm_blocks_per_chunk
+        bmap1 = read_block(fd, c1_bmap_bno) if c1_bmap_bno else bytearray(BLOCK_SIZE)
+        c1_used = 0
+        c0_used = 0
+
+        # Internal pool fields in apfs_spaceman_phys (for allocating chunk 1's bitmap block if needed)
+        sm_ip_block_count = struct.unpack_from("<Q", sm_buf, 0x98)[0]
+        sm_ip_bm_base = struct.unpack_from("<Q", sm_buf, 0xA8)[0]
+        sm_ip_base = struct.unpack_from("<Q", sm_buf, 0xB0)[0]
+
+        def ensure_c1_bmap() -> None:
+            nonlocal c1_bmap_bno
+            if c1_bmap_bno:
+                return
+            ip_bmap = read_block(fd, sm_ip_bm_base)
+            for idx in range(min(sm_ip_block_count, BLOCK_SIZE * 8)):
+                if not (ip_bmap[idx // 8] & (1 << (idx % 8))):
+                    ip_bmap[idx // 8] |= 1 << (idx % 8)
+                    write_block(fd, sm_ip_bm_base, ip_bmap)
+                    c1_bmap_bno = sm_ip_base + idx
+                    return
+            raise RuntimeError("No free block in Spaceman internal pool for chunk 1 bitmap")
+
+        # Helper to allocate contiguous free physical blocks inside chunk 0 or chunk 1
         allocated_phys: List[int] = []
+        alloc_hint_c0 = 0
+        alloc_hint_c1 = 0
+
+        def _alloc_in_chunk(bmap: bytearray, base_addr: int, limit: int, hint: int, count: int) -> Tuple[int, int]:
+            run_start = -1
+            run_len = 0
+            for idx in range(hint, limit):
+                if not (bmap[idx // 8] & (1 << (idx % 8))):
+                    if run_len == 0:
+                        run_start = idx
+                    run_len += 1
+                    if run_len == count:
+                        for b in range(run_start, run_start + count):
+                            bmap[b // 8] |= 1 << (b % 8)
+                            allocated_phys.append(base_addr + b)
+                        return base_addr + run_start, run_start + count
+                else:
+                    run_len = 0
+            return -1, hint
+
+        def alloc_chunk0_blocks(count: int) -> int:
+            nonlocal alloc_hint_c0, alloc_hint_c1, c0_used, c1_used
+            assert count >= 1
+            paddr, new_hint = _alloc_in_chunk(bmap0, 0, c0_blkcnt, alloc_hint_c0, count)
+            if paddr >= 0:
+                alloc_hint_c0 = new_hint
+                c0_used += count
+                return paddr
+            # Overflow into chunk 1 (128 MiB completely free)
+            ensure_c1_bmap()
+            paddr, new_hint = _alloc_in_chunk(bmap1, c1_addr, c1_blkcnt, alloc_hint_c1, count)
+            if paddr >= 0:
+                alloc_hint_c1 = new_hint
+                c1_used += count
+                return paddr
+            raise RuntimeError(f"Chunks 0..1 have no {count} contiguous free blocks left")
 
         def alloc_chunk0_block() -> int:
-            # Scan backwards or from first free bit after internal pool
-            for bno in range(sm_blocks_per_chunk):
-                byte_idx = bno // 8
-                bit_mask = 1 << (bno % 8)
-                if not (bmap0[byte_idx] & bit_mask):
-                    bmap0[byte_idx] |= bit_mask
-                    allocated_phys.append(bno)
-                    return bno
-            raise RuntimeError("Chunk 0 has no free blocks left for seed allocation")
+            return alloc_chunk0_blocks(1)
 
         # 3. Locate Volume Superblock (APSB) via Container OMAP
         main_omap = read_block(fd, main_omap_bno)
         main_omap_root_bno = struct.unpack_from("<Q", main_omap, 0x30)[0]
         main_omap_root = read_block(fd, main_omap_root_bno)
-        # First entry in mkapfs main omap root points to vol_oid -> FIRST_VOL_BNO
         toc_len = struct.unpack_from("<H", main_omap_root, 42)[0]
         k0_off, v0_off = struct.unpack_from("<HH", main_omap_root, BTREE_NODE_HDR_SIZE)
         ok_oid0 = struct.unpack_from("<Q", main_omap_root, BTREE_NODE_HDR_SIZE + toc_len + k0_off)[0]
@@ -714,27 +1120,32 @@ def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, ob
         assert vok_oid0 == cat_root_oid
         cat_root_bno = struct.unpack_from("<Q", vol_omap_root, BLOCK_SIZE - BTREE_INFO_SIZE - vv0_off + 8)[0]
 
-        # 4. Build in-memory macOS Data tree and allocate data blocks for non-empty files
-        root_node, priv_node, all_nodes, next_ino = build_fs_tree(skip_setup=skip_setup)
+        # 4. Build in-memory macOS Data tree and allocate contiguous data blocks for non-empty files
+        if template_from is not None:
+            root_node, priv_node, all_nodes, next_ino = build_fs_tree_from_template(
+                template_from, template_offset, apfs_py_dir, liblzfse_a, zig_bin, skip_setup=skip_setup
+            )
+        else:
+            root_node, priv_node, all_nodes, next_ino = build_fs_tree(skip_setup=skip_setup)
 
         extref_records: List[Tuple[Tuple[int, int, int, str], bytes, bytes]] = []
         file_blocks_alloc = 0
         for node in all_nodes:
             if node.kind == "file" and len(node.data) > 0:
                 blkcnt = round_up(len(node.data), BLOCK_SIZE) // BLOCK_SIZE
-                assert blkcnt == 1, "Current offline seed builder expects small (<4 KiB) seed files"
-                paddr = alloc_chunk0_block()
+                paddr = alloc_chunk0_blocks(blkcnt)
                 node.phys_bno = paddr
                 node.blkcnt = blkcnt
-                block_data = bytearray(BLOCK_SIZE)
-                block_data[:len(node.data)] = node.data
-                write_block(fd, paddr, block_data)
+                padded = bytearray(blkcnt * BLOCK_SIZE)
+                padded[:len(node.data)] = node.data
+                written = os.pwrite(fd, padded, paddr * BLOCK_SIZE)
+                if written != len(padded):
+                    raise IOError(f"Short pwrite for file {node.name} at block {paddr}")
                 extref_records.append(make_phys_extent_record(node))
                 file_blocks_alloc += blkcnt
 
         # 5. Assemble all sorted Catalog B-Tree records
         cat_items: List[Tuple[Tuple[int, int, int, str], bytes, bytes]] = []
-        # Special dentries under APFS_ROOT_DIR_PARENT (ino 1)
         cat_items.append(make_drec_record(APFS_ROOT_DIR_PARENT, root_node, ts_ns))
         cat_items.append(make_drec_record(APFS_ROOT_DIR_PARENT, priv_node, ts_ns))
 
@@ -759,100 +1170,144 @@ def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, ob
 
         cat_items.sort(key=lambda item: item[0])
         cat_records = [(k, v) for _, k, v in cat_items]
-        longest_key = max(len(k) for k, _ in cat_records)
-        longest_val = max(len(v) for _, v in cat_records)
 
-        # 6. Build 2-level (or 1-level if fits) Catalog B-Tree + update Volume OMAP
-        leaves = split_records_into_leaves(cat_records)
-        omap_entries: List[Tuple[int, int, int]] = [(cat_root_oid, MKFS_XID, cat_root_bno)]
-        extra_cat_blocks = 0
+        # Generic multi-level variable-KV B-Tree writer (supports 1, 2, 3+ levels for virtual or physical trees)
+        next_virt_oid = max(1040, cat_root_oid + 16)
 
-        if len(leaves) == 1:
-            root_block = encode_var_btree_node(
-                leaves[0],
-                oid=cat_root_oid,
-                xid=MKFS_XID,
-                subtype=APFS_OBJECT_TYPE_FSTREE,
-                is_root=True,
-                is_leaf=True,
-                level=0,
-                storage_flag=APFS_OBJ_VIRTUAL,
-                bt_flags=APFS_BTREE_KV_NONALIGNED,
-                total_keys=len(cat_records),
-                total_nodes=1,
-                longest_key=longest_key,
-                longest_val=longest_val,
-            )
-            write_block(fd, cat_root_bno, root_block)
-        else:
-            # Allocate virtual OIDs for leaf nodes safely above mkapfs's reserved OIDs (< nx_next_oid)
-            next_leaf_oid = max(1040, cat_root_oid + 16)
-            index_records: List[Tuple[bytes, bytes]] = []
-            for leaf_recs in leaves:
-                leaf_oid = next_leaf_oid
-                next_leaf_oid += 1
-                if leaf_oid >= nx_next_oid:
-                    nx_next_oid = leaf_oid + 16
-                leaf_paddr = alloc_chunk0_block()
-                extra_cat_blocks += 1
-                leaf_block = encode_var_btree_node(
-                    leaf_recs,
-                    oid=leaf_oid,
-                    xid=MKFS_XID,
-                    subtype=APFS_OBJECT_TYPE_FSTREE,
-                    is_root=False,
-                    is_leaf=True,
-                    level=0,
-                    storage_flag=APFS_OBJ_VIRTUAL,
+        def alloc_virt_oid() -> int:
+            nonlocal next_virt_oid, nx_next_oid
+            oid = next_virt_oid
+            next_virt_oid += 1
+            if oid >= nx_next_oid:
+                nx_next_oid = oid + 16
+            return oid
+
+        def write_var_btree(
+            records: List[Tuple[bytes, bytes]],
+            *,
+            root_oid: int,
+            root_bno: int,
+            subtype: int,
+            is_virtual: bool,
+            bt_flags: int,
+            omap_out: Optional[List[Tuple[int, int, int]]] = None,
+        ) -> Tuple[int, int, int]:
+            storage_flag = APFS_OBJ_VIRTUAL if is_virtual else APFS_OBJ_PHYSICAL
+            longest_key = max((len(k) for k, _ in records), default=0)
+            longest_val = max((len(v) for _, v in records), default=0)
+            if not records:
+                blk = encode_var_btree_node(
+                    [],
+                    oid=root_oid, xid=MKFS_XID, subtype=subtype,
+                    is_root=True, is_leaf=True, level=0,
+                    storage_flag=storage_flag, bt_flags=bt_flags,
+                    total_keys=0, total_nodes=1, longest_key=0, longest_val=0,
                 )
-                write_block(fd, leaf_paddr, leaf_block)
-                omap_entries.append((leaf_oid, MKFS_XID, leaf_paddr))
-                # Index record key = first key of leaf; value = virtual leaf_oid (8 bytes)
-                index_records.append((leaf_recs[0][0], struct.pack("<Q", leaf_oid)))
+                write_block(fd, root_bno, blk)
+                return 0, 1, 0
 
-            root_block = encode_var_btree_node(
-                index_records,
-                oid=cat_root_oid,
-                xid=MKFS_XID,
-                subtype=APFS_OBJECT_TYPE_FSTREE,
-                is_root=True,
-                is_leaf=False,
-                level=1,
-                storage_flag=APFS_OBJ_VIRTUAL,
-                bt_flags=APFS_BTREE_KV_NONALIGNED,
-                total_keys=len(cat_records),
-                total_nodes=1 + len(leaves),
-                longest_key=longest_key,
-                longest_val=longest_val,
+            groups = split_records_into_leaves(records)
+            if len(groups) == 1:
+                blk = encode_var_btree_node(
+                    groups[0],
+                    oid=root_oid, xid=MKFS_XID, subtype=subtype,
+                    is_root=True, is_leaf=True, level=0,
+                    storage_flag=storage_flag, bt_flags=bt_flags,
+                    total_keys=len(records), total_nodes=1,
+                    longest_key=longest_key, longest_val=longest_val,
+                )
+                write_block(fd, root_bno, blk)
+                return 0, 1, 0
+
+            extra_blocks = 0
+            total_nodes = 0
+            level = 0
+            cur_groups = groups
+            while len(cur_groups) > 1:
+                next_level_records: List[Tuple[bytes, bytes]] = []
+                for grp in cur_groups:
+                    paddr = alloc_chunk0_block()
+                    extra_blocks += 1
+                    total_nodes += 1
+                    node_oid = alloc_virt_oid() if is_virtual else paddr
+                    blk = encode_var_btree_node(
+                        grp,
+                        oid=node_oid, xid=MKFS_XID, subtype=subtype,
+                        is_root=False, is_leaf=(level == 0), level=level,
+                        storage_flag=storage_flag,
+                    )
+                    write_block(fd, paddr, blk)
+                    if is_virtual and omap_out is not None:
+                        omap_out.append((node_oid, MKFS_XID, paddr))
+                    next_level_records.append((grp[0][0], struct.pack("<Q", node_oid)))
+                level += 1
+                cur_groups = split_records_into_leaves(next_level_records)
+
+            # Final single group becomes the root node at `level`
+            total_nodes += 1
+            root_blk = encode_var_btree_node(
+                cur_groups[0],
+                oid=root_oid, xid=MKFS_XID, subtype=subtype,
+                is_root=True, is_leaf=False, level=level,
+                storage_flag=storage_flag, bt_flags=bt_flags,
+                total_keys=len(records), total_nodes=total_nodes,
+                longest_key=longest_key, longest_val=longest_val,
             )
-            write_block(fd, cat_root_bno, root_block)
+            write_block(fd, root_bno, root_blk)
+            return extra_blocks, len(groups), level
 
-        vol_omap_root_new = encode_omap_root_node(omap_entries, bno=vol_omap_root_bno, xid=MKFS_XID)
-        write_block(fd, vol_omap_root_bno, vol_omap_root_new)
+        # 6. Build Catalog B-Tree (1, 2, or 3+ levels) + Volume OMAP B-Tree (1 or 2 levels)
+        omap_entries: List[Tuple[int, int, int]] = [(cat_root_oid, MKFS_XID, cat_root_bno)]
+        extra_cat_blocks, cat_leaf_count, cat_depth = write_var_btree(
+            cat_records,
+            root_oid=cat_root_oid,
+            root_bno=cat_root_bno,
+            subtype=APFS_OBJECT_TYPE_FSTREE,
+            is_virtual=True,
+            bt_flags=APFS_BTREE_KV_NONALIGNED,
+            omap_out=omap_entries,
+        )
 
-        # 7. Update ExtentRef B-Tree root (physical, leaf)
+        omap_entries.sort(key=lambda e: (e[0], e[1]))
+        extra_omap_blocks = 0
+        if len(omap_entries) <= 111:
+            vol_omap_root_new = encode_omap_leaf_node(omap_entries, bno=vol_omap_root_bno, xid=MKFS_XID, is_root=True)
+            write_block(fd, vol_omap_root_bno, vol_omap_root_new)
+        else:
+            # 2-level physical OMAP B-Tree (up to 142 * 108 = 15,336 virtual nodes)
+            leaf_cap = 108
+            omap_index_children: List[Tuple[int, int, int]] = []
+            for start in range(0, len(omap_entries), leaf_cap):
+                chunk = omap_entries[start : start + leaf_cap]
+                leaf_paddr = alloc_chunk0_block()
+                extra_omap_blocks += 1
+                leaf_blk = encode_omap_leaf_node(chunk, bno=leaf_paddr, xid=MKFS_XID, is_root=False)
+                write_block(fd, leaf_paddr, leaf_blk)
+                omap_index_children.append((chunk[0][0], chunk[0][1], leaf_paddr))
+            root_blk = encode_omap_index_root_node(
+                omap_index_children,
+                bno=vol_omap_root_bno,
+                xid=MKFS_XID,
+                total_keys=len(omap_entries),
+                total_nodes=1 + len(omap_index_children),
+            )
+            write_block(fd, vol_omap_root_bno, root_blk)
+
+        # 7. Update ExtentRef B-Tree (1 or 2+ levels, physical)
         extref_records.sort(key=lambda item: item[0])
         ext_kv = [(k, v) for _, k, v in extref_records]
-        extref_block = encode_var_btree_node(
+        extra_extref_blocks, _, _ = write_var_btree(
             ext_kv,
-            oid=extref_root_bno,
-            xid=MKFS_XID,
+            root_oid=extref_root_bno,
+            root_bno=extref_root_bno,
             subtype=APFS_OBJECT_TYPE_BLOCKREFTREE,
-            is_root=True,
-            is_leaf=True,
-            level=0,
-            storage_flag=APFS_OBJ_PHYSICAL,
+            is_virtual=False,
             bt_flags=APFS_BTREE_PHYSICAL | APFS_BTREE_KV_NONALIGNED,
-            total_keys=len(ext_kv),
-            total_nodes=1,
-            longest_key=max((len(k) for k, _ in ext_kv), default=0),
-            longest_val=max((len(v) for _, v in ext_kv), default=0),
         )
-        write_block(fd, extref_root_bno, extref_block)
 
         # 8. Update Volume Superblock (APSB) counters & checksum
         total_extra = len(allocated_phys)
-        assert total_extra == file_blocks_alloc + extra_cat_blocks
+        assert total_extra == file_blocks_alloc + extra_cat_blocks + extra_omap_blocks + extra_extref_blocks
         struct.pack_into("<Q", vsb, 0x58, orig_fs_alloc + total_extra)  # apfs_fs_alloc_count
         struct.pack_into("<Q", vsb, 0xB0, next_ino)                     # apfs_next_obj_id
         struct.pack_into("<Q", vsb, 0xB8, num_files)                    # apfs_num_files
@@ -861,9 +1316,13 @@ def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, ob
         vsb[0:8] = fletcher64_bytes(bytes(vsb[8:]))
         write_block(fd, vol_bno, vsb)
 
-        # 9. Update Chunk 0 allocation bitmap, CIB 0 free count, and Spaceman free count
+        # 9. Update Chunk 0 (and Chunk 1 if used) allocation bitmaps, CIB 0 free counts, and Spaceman free count
+        assert c0_used + c1_used == total_extra
         write_block(fd, c0_bmap_bno, bmap0)
-        struct.pack_into("<I", cib0, 40 + 20, c0_free - total_extra)
+        struct.pack_into("<I", cib0, 40 + 20, c0_free - c0_used)
+        if c1_used > 0:
+            write_block(fd, c1_bmap_bno, bmap1)
+            struct.pack_into("<IIQ", cib0, 40 + 32 + 16, c1_blkcnt, c1_free - c1_used, c1_bmap_bno)
         cib0[0:8] = fletcher64_bytes(bytes(cib0[8:]))
         write_block(fd, cib0_bno, cib0)
 
@@ -889,7 +1348,10 @@ def populate_apfs_image(raw_path: Path, skip_setup: bool = True) -> Dict[str, ob
             "files": num_files,
             "symlinks": num_symlinks,
             "catalog_records": len(cat_records),
-            "catalog_leaves": len(leaves),
+            "catalog_leaves": cat_leaf_count,
+            "catalog_depth": cat_depth,
+            "omap_entries": len(omap_entries),
+            "file_blocks": file_blocks_alloc,
             "allocated_extra_blocks": total_extra,
             "next_obj_id": next_ino,
         }
@@ -926,7 +1388,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--unixnu-dir", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-deps/UniXNU"),
                     help="Path to UniXNU checkout (for packed_ramdisk.py and runtime.py)")
     ap.add_argument("--sparse-tmp-dir", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-work"),
-                    help="ext4 directory supporting sparse files for temporary raw APFS creation (<1 MiB real disk usage)")
+                    help="ext4 directory supporting sparse files for temporary raw APFS creation")
+    ap.add_argument("--template-from", type=Path, default=None,
+                    help="macOS OS APFS image or SHNGROOT userdata-root.img containing /System/Library/Templates/Data")
+    ap.add_argument("--template-offset", type=int, default=None,
+                    help="Byte offset of OS APFS container inside --template-from (auto-detected for SHNGROOT/NXSB)")
+    ap.add_argument("--apfs-py-dir", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-deps/hakios-xnu-kernel/tools/apfs"),
+                    help="Directory containing apfs.py reader")
+    ap.add_argument("--liblzfse", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-linux-toolchain/lib/liblzfse.a"),
+                    help="Path to liblzfse.a for LZVN decmpfs decompression")
+    ap.add_argument("--zig", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/tools/zig/zig"),
+                    help="Path to zig binary for compiling tiny liblzvn_wrap.so")
     args = ap.parse_args(argv)
 
     out_path = _guard_output_path(args.output)
@@ -970,7 +1442,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
         # Step 2: Populate macOS Data directory hierarchy, symlinks, and skip-setup files
-        pop_info = populate_apfs_image(raw_img, skip_setup=not args.no_skip_setup)
+        pop_info = populate_apfs_image(
+            raw_img,
+            skip_setup=not args.no_skip_setup,
+            template_from=args.template_from,
+            template_offset=args.template_offset,
+            apfs_py_dir=args.apfs_py_dir,
+            liblzfse_a=args.liblzfse,
+            zig_bin=args.zig,
+        )
 
         # Step 3: Verify raw APFS image with apfsck
         ck1 = subprocess.run([str(apfsck_bin), str(raw_img)], capture_output=True, text=True)
