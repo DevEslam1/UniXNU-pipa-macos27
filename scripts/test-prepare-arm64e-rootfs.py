@@ -102,9 +102,9 @@ class TestPrepareArm64eRootfs(unittest.TestCase):
             ])
         )
 
-        # 3. MH_FILESET kernelcache with __TEXT_EXEC
+        # 3. MH_FILESET kernelcache with __TEXT_EXEC (pacia, msr ssbs #1, eretaa -> ERET, fjcvtzs -> fallback)
         fs_bytes, _ = TREW.build_fileset(
-            TREW.pack_words([0xDAC10000, 0xD503413F, 0xD69F0BFF])  # pacia, msr ssbs #1, eretaa (fallback)
+            TREW.pack_words([0xDAC10000, 0xD503413F, 0xD69F0BFF, 0x1E7E0020])
         )
         (root / "System/Library/KernelCollections/BootKernelExtensions.kc").write_bytes(fs_bytes)
 
@@ -140,11 +140,11 @@ class TestPrepareArm64eRootfs(unittest.TestCase):
             self.assertEqual(t["files_error"], 0)
             self.assertEqual(t["files_modified"], 0)
             self.assertEqual(t["files_would_modify"], 5)  # .symbols has 0 rewrites
-            self.assertEqual(t["rewritten_pac_total"], 6)      # autda, retaa, retab, pacia, xpacd, retaa
+            self.assertEqual(t["rewritten_pac_total"], 7)      # autda, retaa, retab, pacia, eretaa, xpacd, retaa
             self.assertEqual(t["rewritten_ldapr_total"], 4)    # ldapr64, ldaprb, ldapr32, ldaprh
             self.assertEqual(t["rewritten_pstate_total"], 2)   # msr dit #1, msr ssbs #1
-            self.assertEqual(t["rewritten_total"], 12)
-            self.assertEqual(t["fallback_total"], 3)           # cfinv, eretaa, fcadd
+            self.assertEqual(t["rewritten_total"], 13)
+            self.assertEqual(t["fallback_total"], 3)           # cfinv, fjcvtzs, fcadd
             self.assertEqual(t["hint_nop_native_total"], 1)    # paciasp
 
             # 2. Rewrite to --output-dir with --verify -j 4 + --manifest
@@ -167,11 +167,11 @@ class TestPrepareArm64eRootfs(unittest.TestCase):
                 text=True,
             )
             self.assertIn("VERIFIED:", p.stdout)
-            self.assertIn("pac=6, ldapr=4, pstate=2", p.stdout)
+            self.assertIn("pac=7, ldapr=4, pstate=2", p.stdout)
 
             manifest = json.loads(manifest_file.read_text())
             self.assertEqual(manifest["totals"]["files_modified"], 5)
-            self.assertEqual(manifest["totals"]["rewritten_total"], 12)
+            self.assertEqual(manifest["totals"]["rewritten_total"], 13)
             rr = manifest["resign_recipe"]
             self.assertEqual(rr["modified_signed_macho_count"], 2)
             self.assertEqual(rr["modified_shared_cache_count"], 2)
@@ -205,7 +205,7 @@ class TestPrepareArm64eRootfs(unittest.TestCase):
             m = PIPE.prepare_rootfs(rootfs, in_place=True, verify=True, jobs=2)
             self.assertEqual(m["totals"]["files_error"], 0)
             self.assertEqual(m["totals"]["files_modified"], 5)
-            self.assertEqual(m["totals"]["rewritten_total"], 12)
+            self.assertEqual(m["totals"]["rewritten_total"], 13)
             # Symlink and non-Mach-O file remain untouched
             self.assertTrue((rootfs / "usr/bin/demo_link").is_symlink())
             self.assertEqual((rootfs / "etc/hosts").read_text(), "127.0.0.1 localhost\n")
