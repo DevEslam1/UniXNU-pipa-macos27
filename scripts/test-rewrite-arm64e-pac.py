@@ -553,6 +553,54 @@ class TestMachOContainerRewriting(unittest.TestCase):
         self.assertEqual(out_words[2], 0xD65F0BFF)  # protected by LC_DATA_IN_CODE
         self.assertEqual(out_words[3], enc_ldr_pre(-16, 31, 1))
 
+    def test_ro_prelink_text_kats_never_corrupted(self):
+        # Regression test for real macOS 27.3 corecrypto PBKDF_SHA2 KAT (-75) bug:
+        # MH_FILESET outer __PRELINK_TEXT,__text has maxprot=initprot=1 (RO) even though its section
+        # flags carry 0x80000400 (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS).
+        # The exact Mi Pad 6 PBKDF_SHA2 KAT word 0xF8B346B0 (matches LDRAB) MUST NEVER be modified!
+        ro_kat_words = [0xF8B346B0, 0xF8ABC6F8, 0xF83A9497, 0xD65F0BFF]
+        exec_words = [0xD65F0FFF, 0x9AC13231]
+        # Build Mach-O with 2 segments:
+        #   seg 0: __PRELINK_TEXT (maxprot=1, initprot=1 -> RO!) with __text flags=0x80000400
+        #   seg 1: __TEXT_EXEC (maxprot=5, initprot=5 -> RX!) with __text flags=0x80000400
+        ro_payload = pack_words(ro_kat_words)
+        rx_payload = pack_words(exec_words)
+        buf = bytearray(0x300)
+        struct.pack_into("<8I", buf, 0, MOD.MH_MAGIC_64, MOD.CPU_TYPE_ARM64, MOD.CPU_SUBTYPE_ARM64E, 0xC, 2, 304, 0, 0)
+        # Segment 0: RO __PRELINK_TEXT @ 0x200
+        struct.pack_into(
+            "<II16sQQQQIIII", buf, 32,
+            MOD.LC_SEGMENT_64, 152, b"__PRELINK_TEXT".ljust(16, b"\x00"),
+            0xFFFFFE000700C000, len(ro_payload), 0x200, len(ro_payload), 1, 1, 1, 0,
+        )
+        struct.pack_into(
+            "<16s16sQQIIIIIIII", buf, 32 + 72,
+            b"__text".ljust(16, b"\x00"), b"__PRELINK_TEXT".ljust(16, b"\x00"),
+            0xFFFFFE000700C000, len(ro_payload), 0x200, 4, 0, 0, 0x80000400, 0, 0, 0,
+        )
+        # Segment 1: RX __TEXT_EXEC @ 0x280
+        struct.pack_into(
+            "<II16sQQQQIIII", buf, 32 + 152,
+            MOD.LC_SEGMENT_64, 152, b"__TEXT_EXEC".ljust(16, b"\x00"),
+            0xFFFFFE0008B40000, len(rx_payload), 0x280, len(rx_payload), 5, 5, 1, 0,
+        )
+        struct.pack_into(
+            "<16s16sQQIIIIIIII", buf, 32 + 152 + 72,
+            b"__text".ljust(16, b"\x00"), b"__TEXT_EXEC".ljust(16, b"\x00"),
+            0xFFFFFE0008B40000, len(rx_payload), 0x280, 4, 0, 0, 0x80000400, 0, 0, 0,
+        )
+        buf[0x200 : 0x200 + len(ro_payload)] = ro_payload
+        buf[0x280 : 0x280 + len(rx_payload)] = rx_payload
+
+        out_bytes, rep = MOD.rewrite_macho_bytes(bytes(buf), verify=True)
+        self.assertTrue(rep["verified"])
+        self.assertEqual(rep["sections_scanned"], 1)
+        self.assertEqual(rep["rewritten_total"], 2)
+        # RO __PRELINK_TEXT KAT bytes MUST be 100% untouched!
+        self.assertEqual(out_bytes[0x200 : 0x200 + len(ro_payload)], ro_payload)
+        # RX __TEXT_EXEC PAC instructions MUST be rewritten!
+        self.assertEqual(list(struct.unpack_from("<2I", out_bytes, 0x280)), [MOD.ARM64_RET, 0xCA010231])
+
     def test_cli_dry_run_stats_verify_and_json(self):
         words = [
             0xD503233F,                   # paciasp (hint)

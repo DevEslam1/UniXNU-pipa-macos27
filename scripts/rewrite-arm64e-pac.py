@@ -531,8 +531,14 @@ def _parse_macho64_image(
             vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, _segflags = struct.unpack_from(
                 "<QQQQIIII", data, cursor + 24
             )
-            seg_exec = bool((initprot & VM_PROT_EXECUTE) or (maxprot & VM_PROT_EXECUTE) or (segname in EXEC_SEGMENTS))
-            if nsects == 0 and segname in ("__TEXT_EXEC", "__PLK_TEXT_EXEC") and filesize >= 4:
+            # Strictly require VM_PROT_EXECUTE on linked images (filetype != MH_OBJECT=1).
+            # In MH_FILESET kernelcaches, outer __PRELINK_TEXT,__text has maxprot=initprot=1 (RO!)
+            # even when legacy section flags carry S_ATTR_PURE_INSTRUCTIONS — it holds kext Mach-O
+            # headers, strings, and read-only FIPS KAT vectors and MUST NEVER be rewritten!
+            seg_exec = bool((initprot & VM_PROT_EXECUTE) or (maxprot & VM_PROT_EXECUTE))
+            if filetype == 1 and maxprot == 0 and initprot == 0:
+                seg_exec = segname in EXEC_SEGMENTS
+            if seg_exec and nsects == 0 and segname in ("__TEXT_EXEC", "__PLK_TEXT_EXEC") and filesize >= 4:
                 abs_off = base_off + fileoff
                 if abs_off + filesize <= base_end:
                     sections.append({
@@ -558,7 +564,7 @@ def _parse_macho64_image(
                     continue
                 is_instr = bool(s_flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
                 is_named_exec = (s_segname, sectname) in EXEC_SECTIONS
-                if is_named_exec or (seg_exec and is_instr):
+                if seg_exec and (is_named_exec or is_instr):
                     abs_off = base_off + s_offset
                     if abs_off + s_size <= base_end:
                         sections.append({
@@ -645,7 +651,7 @@ def _parse_fileset_child(
             _vmaddr, _vmsize, _fileoff, _filesize, maxprot, initprot, nsects, _sf = struct.unpack_from(
                 "<QQQQIIII", data, cursor + 24
             )
-            seg_exec = bool((initprot & VM_PROT_EXECUTE) or (maxprot & VM_PROT_EXECUTE) or (segname in EXEC_SEGMENTS))
+            seg_exec = bool((initprot & VM_PROT_EXECUTE) or (maxprot & VM_PROT_EXECUTE))
             sec_cursor = cursor + 72
             for _s in range(nsects):
                 if sec_cursor + 80 > cursor + cmdsize:
@@ -660,7 +666,7 @@ def _parse_fileset_child(
                 if stype in (S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL) or s_size < 4 or s_offset == 0:
                     continue
                 is_instr = bool(s_flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
-                if ((s_segname, sectname) in EXEC_SECTIONS or (seg_exec and is_instr)):
+                if seg_exec and ((s_segname, sectname) in EXEC_SECTIONS or is_instr):
                     abs_off = container_offset + s_offset
                     if abs_off + s_size <= container_offset + container_size:
                         sections.append({
@@ -949,10 +955,13 @@ def rewrite_macho_bytes(
         eligible_slices += 1
 
         dic_abs = list(sl["data_in_code"])
-        all_sections = list(sl["sections"])
+        # Scan child fileset sections BEFORE any outer aggregate segment (e.g. outer __TEXT_EXEC nsects==0)
+        # so per-kext stats accurately reflect each child and already-covered ranges are not double-counted.
+        child_sections = []
         for child in sl.get("children", []):
             dic_abs.extend(child["data_in_code"])
-            all_sections.extend(child["sections"])
+            child_sections.extend(child["sections"])
+        all_sections = child_sections + list(sl["sections"])
         dic_abs = merge_intervals(dic_abs)
 
         for sec in all_sections:
