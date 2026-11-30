@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure C11/C++17 kernel user-client bridge ABI and state machine for Direct Adreno 650 Metal
+// (`PipaHakiosMetal`) on Xiaomi Pad 6 (pipa, SM8250).
+//
+// Attribution:
+//   - Wire selector conventions (msm DRM 0x09/0x40..0x4b, IOSurface 0x7e, userptr 0x7d / 0x7b,
+//     scanout 0x7f) informed by HakiOS `drivers/iokit/BoardGPU.cpp` (APSL-2.0) and
+//     `components/metal/plugin/include/hakios-metal/gpu.hpp` (MIT); implemented cleanly from
+//     scratch for UniXNU-pipa.
+//   - Adreno 650 hardware parameters verified against Mesa `freedreno_devices.py` (MIT),
+//     `package/GpuProbe.cpp` L1031-1038, `package/A650Gmu.h`, and `package/GpuPowerBoard.h`.
+//
+// Opt-in gating:
+//   - `pipa-metal=turnip` (default) keeps Mesa Turnip / AdrenoMetal active.
+//   - `pipa-metal=hakios` enables the PipaHakiosMetalBridge IOUserClient service.
+#ifndef PIPA_HAKIOS_METAL_BRIDGE_BOARD_H
+#define PIPA_HAKIOS_METAL_BRIDGE_BOARD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// 1. Backend Selection (`pipa-metal=turnip` default; `pipa-metal=hakios` opt-in)
+// ============================================================================
+enum hmb_metal_backend {
+    HMB_BACKEND_TURNIP = 0,  // default until real-hardware testing completes
+    HMB_BACKEND_HAKIOS = 1,  // opt-in via `pipa-metal=hakios`
+};
+
+static inline int hmb_streq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static inline enum hmb_metal_backend hmb_resolve_backend(const char *boot_arg_val) {
+    if (hmb_streq(boot_arg_val, "hakios")) return HMB_BACKEND_HAKIOS;
+    return HMB_BACKEND_TURNIP;
+}
+
+// ============================================================================
+// 2. Adreno 650 Verified Parameters & Bridge Limits
+// ============================================================================
+#define HMB_A650_CHIP_ID                0x06050002u  // DTS qcom,chipid & A650Gmu.h:21
+#define HMB_A650_GPU_ID                 650u         // Mesa freedreno_devices.py:520
+#define HMB_A650_GMEM_SIZE              0x00120000u  // 1152 KiB (freedreno_devices.py:524)
+#define HMB_A650_GMEM_BASE              0x00000000ULL
+#define HMB_A650_MAX_FREQ_HZ            670000000u   // A650Gmu.h:80,88
+#define HMB_A650_HIGHEST_BANK_BIT       16u          // freedreno_devices.py:534 & GpuProbe.cpp:1038
+#define HMB_A650_UBWC_SWIZZLE           6u           // GpuProbe.cpp:1038 (L2+L3)
+#define HMB_A650_MACROTILE_MODE         1u           // GpuProbe.cpp:1038 (8-channel)
+#define HMB_A650_VA_START               0x20000000ULL
+#define HMB_A650_VA_SIZE                0x60000000ULL
+
+#define HMB_PAGE_SIZE                   4096ULL
+#define HMB_MAX_BO_BYTES                (256ULL << 20)  // 256 MiB per BO
+#define HMB_MAX_BOS                     256u            // per-client table slots
+#define HMB_MAX_QUEUES                  16u
+#define HMB_MAX_SUBMIT_BOS              128u
+#define HMB_MAX_SUBMIT_CMDS             128u
+#define HMB_MAX_IB_WORDS                0x000fffffu     // 20-bit CP_INDIRECT_BUFFER IB_SIZE
+
+// ============================================================================
+// 3. IOUserClient Selectors & Wire ABI Structures
+// ============================================================================
+enum hmb_selector {
+    HMB_SEL_GEM_CLOSE           = 0x09u,  // DRM_IOCTL_GEM_CLOSE
+    HMB_SEL_GET_PARAM           = 0x40u,  // DRM_MSM_GET_PARAM
+    HMB_SEL_SET_PARAM           = 0x41u,  // DRM_MSM_SET_PARAM
+    HMB_SEL_GEM_NEW             = 0x42u,  // DRM_MSM_GEM_NEW
+    HMB_SEL_GEM_INFO            = 0x43u,  // DRM_MSM_GEM_INFO
+    HMB_SEL_GEM_CPU_PREP        = 0x44u,  // DRM_MSM_GEM_CPU_PREP
+    HMB_SEL_GEM_CPU_FINI        = 0x45u,  // DRM_MSM_GEM_CPU_FINI
+    HMB_SEL_GEM_SUBMIT          = 0x46u,  // DRM_MSM_GEM_SUBMIT
+    HMB_SEL_WAIT_FENCE          = 0x47u,  // DRM_MSM_WAIT_FENCE
+    HMB_SEL_GEM_MADVISE         = 0x48u,  // DRM_MSM_GEM_MADVISE
+    HMB_SEL_SUBMITQUEUE_NEW     = 0x4au,  // DRM_MSM_SUBMITQUEUE_NEW
+    HMB_SEL_SUBMITQUEUE_CLOSE   = 0x4bu,  // DRM_MSM_SUBMITQUEUE_CLOSE
+    HMB_SEL_USERPTR_COMPAT      = 0x7bu,  // BoardGPU.cpp kHakiosUserMemory compat alias -> userptr import
+    HMB_SEL_USERPTR_IMPORT      = 0x7du,  // PipaHakiosMetal userptr import (pins caller pages as GPU BO)
+    HMB_SEL_IOSURFACE_IMPORT    = 0x7eu,  // IOSurface import by ID (supports HMB_SURFACE_DESCRIBE)
+    HMB_SEL_PRESENT_SCANOUT     = 0x7fu,  // Zero-copy PipaDisplay scanout hook (pipa_display_present_phys)
+};
+
+enum hmb_msm_param_id {
+    HMB_PARAM_GPU_ID            = 1u,
+    HMB_PARAM_GMEM_SIZE         = 2u,
+    HMB_PARAM_CHIP_ID           = 3u,
+    HMB_PARAM_MAX_FREQ          = 4u,
+    HMB_PARAM_TIMESTAMP         = 5u,
+    HMB_PARAM_GMEM_BASE         = 6u,
+    HMB_PARAM_PRIORITIES        = 7u,
+    HMB_PARAM_PP_PGTABLE        = 8u,
+    HMB_PARAM_FAULTS            = 9u,
+    HMB_PARAM_SUSPENDS          = 10u,
+    HMB_PARAM_HIGHEST_BANK_BIT  = 0x10u,
+    HMB_PARAM_RAYTRACING        = 0x11u,
+    HMB_PARAM_UBWC_SWIZZLE      = 0x12u,
+    HMB_PARAM_MACROTILE_MODE    = 0x13u,
+};
+
+#define HMB_INFO_GET_OFFSET             0u
+#define HMB_INFO_GET_IOVA               1u
+#define HMB_INFO_GET_FLAGS              5u
+
+#define HMB_BO_GPU_READONLY             0x00000002u
+#define HMB_BO_WC                       0x00020000u
+#define HMB_BO_FLAG_IOSURFACE           0x10000000u
+#define HMB_BO_FLAG_USERPTR             0x20000000u
+#define HMB_BO_FLAG_CACHED              0x40000000u
+
+#define HMB_PREP_NOSYNC                 0x04u
+#define HMB_SUBMIT_CMD_BUF              1u
+#define HMB_SUBMIT_BO_READ              0x0001u
+#define HMB_SUBMIT_BO_WRITE             0x0002u
+#define HMB_SURFACE_DESCRIBE            0xffffffffu
+
+typedef struct hmb_timespec {
+    int64_t seconds;
+    int64_t nanoseconds;
+} hmb_timespec_t;
+
+typedef struct hmb_param_req {
+    uint32_t pipe;
+    uint32_t param;
+    uint64_t value;
+    uint32_t len;
+    uint32_t pad;
+} hmb_param_req_t;
+
+typedef struct hmb_gem_new_req {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t handle;
+} hmb_gem_new_req_t;
+
+typedef struct hmb_gem_info_req {
+    uint32_t handle;
+    uint32_t info;
+    uint64_t value;
+    uint32_t len;
+    uint32_t pad;
+} hmb_gem_info_req_t;
+
+typedef struct hmb_gem_cpu_prep_req {
+    uint32_t handle;
+    uint32_t op;
+    hmb_timespec_t timeout;
+} hmb_gem_cpu_prep_req_t;
+
+typedef struct hmb_submit_bo {
+    uint32_t flags;
+    uint32_t handle;
+    uint64_t presumed;
+} hmb_submit_bo_t;
+
+typedef struct hmb_submit_cmd {
+    uint32_t type;
+    uint32_t submit_idx;
+    uint32_t submit_offset;
+    uint32_t size;
+    uint32_t pad;
+    uint32_t nr_relocs;
+    uint64_t relocs;
+} hmb_submit_cmd_t;
+
+typedef struct hmb_gem_submit_req {
+    uint32_t flags;
+    uint32_t fence;
+    uint32_t nr_bos;
+    uint32_t nr_cmds;
+    uint64_t bos;
+    uint64_t cmds;
+    int32_t  fence_fd;
+    uint32_t queueid;
+    uint64_t in_syncobjs;
+    uint64_t out_syncobjs;
+    uint32_t nr_in_syncobjs;
+    uint32_t nr_out_syncobjs;
+    uint32_t syncobj_stride;
+    uint32_t pad;
+} hmb_gem_submit_req_t;
+
+typedef struct hmb_wait_fence_req {
+    uint32_t fence;
+    uint32_t flags;
+    hmb_timespec_t timeout;
+    uint32_t queueid;
+    uint32_t pad;
+} hmb_wait_fence_req_t;
+
+typedef struct hmb_submitqueue_req {
+    uint32_t flags;
+    uint32_t prio;
+    uint32_t id;
+} hmb_submitqueue_req_t;
+
+typedef struct hmb_gem_close_req {
+    uint32_t handle;
+    uint32_t pad;
+} hmb_gem_close_req_t;
+
+// Selector 0x7e: IOSurface import (40 bytes, matches hakios_surface in BoardGPU.cpp & gpu.hpp)
+typedef struct hmb_surface_req {
+    uint32_t surface;       // in: IOSurface ID
+    uint32_t handle;        // in: HMB_SURFACE_DESCRIBE (0xffffffff) or 0; out: BO handle
+    uint64_t size;          // out: page-aligned bytes
+    uint32_t offset;        // out: byte offset to first pixel
+    uint32_t row_bytes;     // out: row stride (64-byte aligned)
+    uint32_t width;         // out: pixels
+    uint32_t height;        // out: pixels
+    uint32_t pixel_format;  // out: FourCC ('BGRA', 'RGBA', etc.)
+    uint32_t planes;        // out: plane count
+} hmb_surface_req_t;
+
+// Selector 0x7d (and 0x7b compat): userptr import (24 bytes, matches hakios_user_memory)
+typedef struct hmb_userptr_req {
+    uint64_t address;       // in: 4 KiB-aligned caller VA
+    uint64_t size;          // in: 4 KiB-multiple bytes (<= 256 MiB)
+    uint32_t handle;        // out: BO handle
+    uint32_t flags;         // in: HMB_BO_GPU_READONLY or 0
+} hmb_userptr_req_t;
+
+// Selector 0x7f: Zero-copy PipaDisplay scanout present (32 bytes)
+typedef struct hmb_present_req {
+    uint32_t handle;        // in: imported IOSurface/BO handle (0 = use explicit fb_pa)
+    uint32_t width;         // in: pixels (0 = inherit from imported IOSurface)
+    uint32_t height;        // in: pixels (0 = inherit from imported IOSurface)
+    uint32_t stride;        // in: row bytes (0 = inherit from imported IOSurface)
+    uint64_t fb_pa;         // in/out: < 4 GiB physical address or 32-bit SMMU IOVA
+    uint32_t flags;         // in: reserved (0)
+    int32_t  status;        // out: 0 or negative errno from pipa_display_present_phys()
+} hmb_present_req_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(hmb_param_req_t) == 24, "hmb_param_req_t size");
+_Static_assert(sizeof(hmb_gem_new_req_t) == 16, "hmb_gem_new_req_t size");
+_Static_assert(sizeof(hmb_gem_info_req_t) == 24, "hmb_gem_info_req_t size");
+_Static_assert(sizeof(hmb_submit_bo_t) == 16, "hmb_submit_bo_t size");
+_Static_assert(sizeof(hmb_submit_cmd_t) == 32, "hmb_submit_cmd_t size");
+_Static_assert(sizeof(hmb_gem_submit_req_t) == 72, "hmb_gem_submit_req_t size");
+_Static_assert(sizeof(hmb_wait_fence_req_t) == 32, "hmb_wait_fence_req_t size");
+_Static_assert(sizeof(hmb_surface_req_t) == 40, "hmb_surface_req_t size");
+_Static_assert(sizeof(hmb_userptr_req_t) == 24, "hmb_userptr_req_t size");
+_Static_assert(sizeof(hmb_present_req_t) == 32, "hmb_present_req_t size");
+#endif
+
+// ============================================================================
+// 4. Platform Callbacks & Host-Testable Client State Machine
+// ============================================================================
+typedef struct hmb_surface_desc {
+    uint64_t size;
+    uint64_t phys_addr;     // physical address or 32-bit SMMU scanout IOVA (0 if > 4 GiB / unpinned)
+    uint32_t offset;
+    uint32_t row_bytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t planes;
+    void    *backing_token; // opaque kernel IOMemoryDescriptor / IOSurface handle
+} hmb_surface_desc_t;
+
+typedef struct hmb_ops {
+    void *ctx;
+    int      (*alloc_bo)(void *ctx, uint64_t size, uint32_t flags, uint64_t *phys_out, void **backing_out);
+    int      (*lookup_iosurface)(void *ctx, uint32_t surface_id, hmb_surface_desc_t *desc_out);
+    int      (*pin_userptr)(void *ctx, uint64_t user_addr, uint64_t size, uint32_t flags,
+                            uint64_t *phys_out, void **backing_out);
+    void     (*release_bo)(void *ctx, void *backing, uint32_t flags);
+    void     (*flush_cache)(void *ctx, void *backing, uint64_t phys_addr, uint64_t size);
+    int      (*submit_ibs)(void *ctx, const uint64_t *iova_list, const uint32_t *word_counts,
+                           uint32_t cmd_count, uint32_t *fence_out);
+    int      (*wait_fence)(void *ctx, uint32_t fence, uint64_t timeout_ns);
+    uint64_t (*read_timestamp)(void *ctx);
+    uint64_t (*read_faults)(void *ctx);
+    int      (*copy_from_user)(void *ctx, uint64_t user_ptr, void *dst, size_t len);
+    // Optional zero-copy display hook (weak-imported `pipa_display_present_phys()` in kernel)
+    int      (*present_phys)(void *ctx, uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride);
+} hmb_ops_t;
+
+typedef struct hmb_bo_entry {
+    uint32_t handle;
+    uint32_t flags;
+    uint32_t surface_id;
+    uint32_t import_refs;
+    uint32_t last_fence;
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_bytes;
+    uint32_t offset;
+    uint32_t pixel_format;
+    uint32_t planes;
+    uint64_t size;
+    uint64_t iova;
+    uint64_t phys_addr;
+    uint64_t user_addr;
+    void    *backing;
+    uint8_t  in_use;
+} hmb_bo_entry_t;
+
+typedef struct hmb_client {
+    hmb_bo_entry_t bos[HMB_MAX_BOS];
+    uint32_t queue_ids[HMB_MAX_QUEUES];
+    uint32_t next_handle;
+    uint32_t next_queue;
+    uint32_t last_fence;
+    uint64_t next_va;
+    uint32_t live_bos;
+    uint32_t iosurface_imports;
+    uint32_t userptr_imports;
+    uint32_t submissions;
+    uint32_t cache_flushes;
+    uint32_t scanout_presents;
+    uint8_t  open;
+} hmb_client_t;
+
+static inline void hmb_client_init(hmb_client_t *c) {
+    __builtin_memset(c, 0, sizeof(*c));
+    c->next_handle = 1u;
+    c->next_queue = 1u;
+    c->next_va = HMB_A650_VA_START;
+    c->open = 1u;
+}
+
+static inline hmb_bo_entry_t *hmb_find_bo(hmb_client_t *c, uint32_t handle) {
+    if (!c || handle == 0u) return NULL;
+    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+        if (c->bos[i].in_use && c->bos[i].handle == handle) return &c->bos[i];
+    }
+    return NULL;
+}
+
+static inline hmb_bo_entry_t *hmb_find_surface_bo(hmb_client_t *c, uint32_t surface_id) {
+    if (!c || surface_id == 0u) return NULL;
+    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+        if (c->bos[i].in_use && (c->bos[i].flags & HMB_BO_FLAG_IOSURFACE) &&
+            c->bos[i].surface_id == surface_id) {
+            return &c->bos[i];
+        }
+    }
+    return NULL;
+}
+
+static inline hmb_bo_entry_t *hmb_alloc_slot(hmb_client_t *c) {
+    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+        if (!c->bos[i].in_use) return &c->bos[i];
+    }
+    return NULL;
+}
+
+static inline int hmb_alloc_iova(hmb_client_t *c, uint64_t size, uint64_t *iova_out) {
+    uint64_t aligned = (size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
+    if (aligned == 0ULL || aligned > HMB_MAX_BO_BYTES) return -22;
+    uint64_t va_end = HMB_A650_VA_START + HMB_A650_VA_SIZE;
+    if (c->next_va + aligned > va_end || c->next_va + aligned < c->next_va) return -12;
+    *iova_out = c->next_va;
+    c->next_va += aligned + HMB_PAGE_SIZE;  // 1-page guard between allocations
+    return 0;
+}
+
+static inline uint64_t hmb_timeout_ns(const hmb_timespec_t *ts) {
+    if (!ts || ts->seconds < 0 || ts->nanoseconds < 0) return 0ULL;
+    if (ts->seconds > 60) return 60000000000ULL;
+    return (uint64_t)ts->seconds * 1000000000ULL + (uint64_t)ts->nanoseconds;
+}
+
+static inline void hmb_client_close(hmb_client_t *c, const hmb_ops_t *ops) {
+    if (!c || !c->open) return;
+    if (c->last_fence != 0u && ops && ops->wait_fence) {
+        (void)ops->wait_fence(ops->ctx, c->last_fence, 2000000000ULL);
+    }
+    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+        if (c->bos[i].in_use) {
+            if (ops && ops->release_bo) ops->release_bo(ops->ctx, c->bos[i].backing, c->bos[i].flags);
+            __builtin_memset(&c->bos[i], 0, sizeof(c->bos[i]));
+        }
+    }
+    c->live_bos = 0u;
+    c->open = 0u;
+}
+
+// Handle selector 0x7e: IOSurface describe / import with per-client handle deduplication.
+static inline int hmb_handle_iosurface_import(hmb_client_t *c, const hmb_ops_t *ops,
+                                              hmb_surface_req_t *req) {
+    if (!c || !ops || !ops->lookup_iosurface || !req || req->surface == 0u) return -22;
+    int describe_only = (req->handle == HMB_SURFACE_DESCRIBE);
+
+    if (!describe_only) {
+        hmb_bo_entry_t *existing = hmb_find_surface_bo(c, req->surface);
+        if (existing) {
+            existing->import_refs++;
+            req->handle       = existing->handle;
+            req->size         = existing->size;
+            req->offset       = existing->offset;
+            req->row_bytes    = existing->row_bytes;
+            req->width        = existing->width;
+            req->height       = existing->height;
+            req->pixel_format = existing->pixel_format;
+            req->planes       = existing->planes;
+            return 0;
+        }
+    }
+
+    hmb_surface_desc_t desc;
+    __builtin_memset(&desc, 0, sizeof(desc));
+    int rc = ops->lookup_iosurface(ops->ctx, req->surface, &desc);
+    if (rc != 0) return rc;
+
+    if (desc.size == 0ULL || (desc.size & (HMB_PAGE_SIZE - 1ULL)) != 0ULL ||
+        desc.size > HMB_MAX_BO_BYTES || desc.width == 0u || desc.height == 0u ||
+        desc.row_bytes == 0u || (desc.row_bytes & 63u) != 0u ||
+        (uint64_t)desc.offset + (uint64_t)desc.row_bytes * (uint64_t)desc.height > desc.size) {
+        if (!describe_only && ops->release_bo && desc.backing_token) {
+            ops->release_bo(ops->ctx, desc.backing_token, HMB_BO_FLAG_IOSURFACE);
+        }
+        return -22;
+    }
+
+    req->size         = desc.size;
+    req->offset       = desc.offset;
+    req->row_bytes    = desc.row_bytes;
+    req->width        = desc.width;
+    req->height       = desc.height;
+    req->pixel_format = desc.pixel_format;
+    req->planes       = desc.planes ? desc.planes : 1u;
+
+    if (describe_only) {
+        if (ops->release_bo && desc.backing_token) {
+            ops->release_bo(ops->ctx, desc.backing_token, HMB_BO_FLAG_IOSURFACE);
+        }
+        req->handle = 0u;
+        return 0;
+    }
+
+    hmb_bo_entry_t *slot = hmb_alloc_slot(c);
+    uint64_t iova = 0ULL;
+    if (!slot || hmb_alloc_iova(c, desc.size, &iova) != 0) {
+        if (ops->release_bo && desc.backing_token) {
+            ops->release_bo(ops->ctx, desc.backing_token, HMB_BO_FLAG_IOSURFACE);
+        }
+        return -12;
+    }
+
+    __builtin_memset(slot, 0, sizeof(*slot));
+    slot->in_use       = 1u;
+    slot->handle       = c->next_handle++;
+    slot->flags        = HMB_BO_FLAG_IOSURFACE | HMB_BO_FLAG_CACHED;
+    slot->surface_id   = req->surface;
+    slot->import_refs  = 1u;
+    slot->width        = desc.width;
+    slot->height       = desc.height;
+    slot->row_bytes    = desc.row_bytes;
+    slot->offset       = desc.offset;
+    slot->pixel_format = desc.pixel_format;
+    slot->planes       = req->planes;
+    slot->size         = desc.size;
+    slot->iova         = iova;
+    slot->phys_addr    = desc.phys_addr;
+    slot->backing      = desc.backing_token;
+    c->live_bos++;
+    c->iosurface_imports++;
+    req->handle = slot->handle;
+    return 0;
+}
+
+// Handle selector 0x7d (and 0x7b compat): userptr import pinning caller's page-aligned VA range.
+static inline int hmb_handle_userptr_import(hmb_client_t *c, const hmb_ops_t *ops,
+                                            hmb_userptr_req_t *req) {
+    if (!c || !ops || !ops->pin_userptr || !req) return -22;
+    if (req->address == 0ULL || req->size == 0ULL) return -22;
+    if ((req->address & (HMB_PAGE_SIZE - 1ULL)) != 0ULL) return -22;
+    if ((req->size & (HMB_PAGE_SIZE - 1ULL)) != 0ULL) return -22;
+    if (req->size > HMB_MAX_BO_BYTES) return -22;
+    if (req->address + req->size < req->address) return -22;  // wraparound guard
+    if ((req->flags & ~HMB_BO_GPU_READONLY) != 0u) return -22;
+
+    hmb_bo_entry_t *slot = hmb_alloc_slot(c);
+    if (!slot) return -12;
+    uint64_t iova = 0ULL;
+    int rc = hmb_alloc_iova(c, req->size, &iova);
+    if (rc != 0) return rc;
+
+    uint64_t phys = 0ULL;
+    void *backing = NULL;
+    rc = ops->pin_userptr(ops->ctx, req->address, req->size, req->flags, &phys, &backing);
+    if (rc != 0) return rc;
+
+    __builtin_memset(slot, 0, sizeof(*slot));
+    slot->in_use    = 1u;
+    slot->handle    = c->next_handle++;
+    slot->flags     = (req->flags & HMB_BO_GPU_READONLY) | HMB_BO_FLAG_USERPTR | HMB_BO_FLAG_CACHED;
+    slot->import_refs = 1u;
+    slot->size      = req->size;
+    slot->iova      = iova;
+    slot->phys_addr = phys;
+    slot->user_addr = req->address;
+    slot->backing   = backing;
+    c->live_bos++;
+    c->userptr_imports++;
+    req->handle = slot->handle;
+    return 0;
+}
+
+// Handle selector 0x7f: zero-copy PipaDisplay scanout hook (`pipa_display_present_phys`).
+static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *ops,
+                                             hmb_present_req_t *req) {
+    if (!c || !ops || !req || req->flags != 0u) return -22;
+    if (!ops->present_phys) {
+        req->status = -38;  // ENOSYS (PipaDisplay not linked/active)
+        return -38;
+    }
+
+    uint64_t pa = req->fb_pa;
+    uint32_t w  = req->width;
+    uint32_t h  = req->height;
+    uint32_t st = req->stride;
+
+    if (req->handle != 0u) {
+        hmb_bo_entry_t *bo = hmb_find_bo(c, req->handle);
+        if (!bo) return -2;  // ENOENT
+        // Ensure GPU finished rendering into this surface before DPU scanout flips to it:
+        if (bo->last_fence != 0u && ops->wait_fence) {
+            int wrc = ops->wait_fence(ops->ctx, bo->last_fence, 1000000000ULL);
+            if (wrc != 0) {
+                req->status = wrc;
+                return wrc;
+            }
+        }
+        if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
+            ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
+            c->cache_flushes++;
+        }
+        if (pa == 0ULL) pa = bo->phys_addr + bo->offset;
+        if (w == 0u)    w  = bo->width;
+        if (h == 0u)    h  = bo->height;
+        if (st == 0u)   st = bo->row_bytes;
+    }
+
+    if (pa == 0ULL || (pa & 15ULL) != 0ULL || w == 0u || h == 0u || st < w * 4u) return -22;
+    if (pa > 0xffffffffULL) {
+        req->status = -75;  // EOVERFLOW (> 32-bit DPU SSPP_SRC0_ADDR; needs SMMU CB4 IOVA)
+        return -75;
+    }
+
+    int rc = ops->present_phys(ops->ctx, pa, w, h, st);
+    req->fb_pa  = pa;
+    req->width  = w;
+    req->height = h;
+    req->stride = st;
+    req->status = rc;
+    if (rc == 0) c->scanout_presents++;
+    return rc;
+}
+
+// Unified IOUserClient externalMethod dispatcher (100% pure C11, host-testable).
+static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
+                                      uint32_t selector, void *io_buf, size_t io_size) {
+    if (!c || !c->open || !ops || !io_buf) return -22;
+
+    switch (selector) {
+    case HMB_SEL_GET_PARAM: {
+        if (io_size < sizeof(hmb_param_req_t)) return -22;
+        hmb_param_req_t *r = (hmb_param_req_t *)io_buf;
+        switch (r->param) {
+        case HMB_PARAM_GPU_ID:           r->value = HMB_A650_GPU_ID; break;
+        case HMB_PARAM_GMEM_SIZE:        r->value = HMB_A650_GMEM_SIZE; break;
+        case HMB_PARAM_CHIP_ID:          r->value = HMB_A650_CHIP_ID; break;
+        case HMB_PARAM_MAX_FREQ:         r->value = HMB_A650_MAX_FREQ_HZ; break;
+        case HMB_PARAM_TIMESTAMP:        r->value = ops->read_timestamp ? ops->read_timestamp(ops->ctx) : 0ULL; break;
+        case HMB_PARAM_GMEM_BASE:        r->value = HMB_A650_GMEM_BASE; break;
+        case HMB_PARAM_PRIORITIES:       r->value = 1ULL; break;
+        case HMB_PARAM_PP_PGTABLE:       r->value = 0ULL; break;
+        case HMB_PARAM_FAULTS:           r->value = ops->read_faults ? ops->read_faults(ops->ctx) : 0ULL; break;
+        case HMB_PARAM_SUSPENDS:         r->value = 0ULL; break;
+        case HMB_PARAM_HIGHEST_BANK_BIT: r->value = HMB_A650_HIGHEST_BANK_BIT; break;
+        case HMB_PARAM_RAYTRACING:       r->value = 0ULL; break;
+        case HMB_PARAM_UBWC_SWIZZLE:     r->value = HMB_A650_UBWC_SWIZZLE; break;
+        case HMB_PARAM_MACROTILE_MODE:   r->value = HMB_A650_MACROTILE_MODE; break;
+        default: return -22;
+        }
+        return 0;
+    }
+
+    case HMB_SEL_SET_PARAM:
+    case HMB_SEL_GEM_CPU_FINI:
+    case HMB_SEL_GEM_MADVISE:
+        return 0;
+
+    case HMB_SEL_GEM_NEW: {
+        if (io_size < sizeof(hmb_gem_new_req_t) || !ops->alloc_bo) return -22;
+        hmb_gem_new_req_t *r = (hmb_gem_new_req_t *)io_buf;
+        uint64_t sz = (r->size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
+        if (sz == 0ULL || sz > HMB_MAX_BO_BYTES) return -22;
+        hmb_bo_entry_t *slot = hmb_alloc_slot(c);
+        if (!slot) return -12;
+        uint64_t iova = 0ULL, phys = 0ULL;
+        void *backing = NULL;
+        int rc = hmb_alloc_iova(c, sz, &iova);
+        if (rc != 0) return rc;
+        rc = ops->alloc_bo(ops->ctx, sz, r->flags, &phys, &backing);
+        if (rc != 0) return rc;
+        __builtin_memset(slot, 0, sizeof(*slot));
+        slot->in_use      = 1u;
+        slot->handle      = c->next_handle++;
+        slot->flags       = r->flags | HMB_BO_WC;
+        slot->import_refs = 1u;
+        slot->size        = sz;
+        slot->iova        = iova;
+        slot->phys_addr   = phys;
+        slot->backing     = backing;
+        c->live_bos++;
+        r->handle = slot->handle;
+        return 0;
+    }
+
+    case HMB_SEL_GEM_INFO: {
+        if (io_size < sizeof(hmb_gem_info_req_t)) return -22;
+        hmb_gem_info_req_t *r = (hmb_gem_info_req_t *)io_buf;
+        hmb_bo_entry_t *bo = hmb_find_bo(c, r->handle);
+        if (!bo) return -2;
+        if (r->info == HMB_INFO_GET_IOVA)        r->value = bo->iova;
+        else if (r->info == HMB_INFO_GET_OFFSET) r->value = (uint64_t)bo->handle << 12;
+        else if (r->info == HMB_INFO_GET_FLAGS)  r->value = bo->flags;
+        else return -22;
+        return 0;
+    }
+
+    case HMB_SEL_GEM_CPU_PREP: {
+        if (io_size < sizeof(hmb_gem_cpu_prep_req_t)) return -22;
+        hmb_gem_cpu_prep_req_t *r = (hmb_gem_cpu_prep_req_t *)io_buf;
+        hmb_bo_entry_t *bo = hmb_find_bo(c, r->handle);
+        if (!bo) return -2;
+        uint32_t fence = bo->last_fence ? bo->last_fence : c->last_fence;
+        if (fence == 0u || !ops->wait_fence) return 0;
+        uint64_t ns = (r->op & HMB_PREP_NOSYNC) ? 0ULL : hmb_timeout_ns(&r->timeout);
+        return ops->wait_fence(ops->ctx, fence, ns);
+    }
+
+    case HMB_SEL_GEM_SUBMIT: {
+        if (io_size < sizeof(hmb_gem_submit_req_t) || !ops->submit_ibs || !ops->copy_from_user) return -22;
+        hmb_gem_submit_req_t *r = (hmb_gem_submit_req_t *)io_buf;
+        if (r->nr_bos == 0u || r->nr_bos > HMB_MAX_SUBMIT_BOS ||
+            r->nr_cmds == 0u || r->nr_cmds > HMB_MAX_SUBMIT_CMDS) {
+            return -22;
+        }
+        hmb_submit_bo_t bos[HMB_MAX_SUBMIT_BOS];
+        hmb_submit_cmd_t cmds[HMB_MAX_SUBMIT_CMDS];
+        if (ops->copy_from_user(ops->ctx, r->bos, bos, (size_t)r->nr_bos * sizeof(bos[0])) != 0 ||
+            ops->copy_from_user(ops->ctx, r->cmds, cmds, (size_t)r->nr_cmds * sizeof(cmds[0])) != 0) {
+            return -14;  // EFAULT
+        }
+
+        // Validate every referenced BO and clean caches for imported IOSurface / userptr BOs:
+        hmb_bo_entry_t *resolved[HMB_MAX_SUBMIT_BOS];
+        for (uint32_t i = 0u; i < r->nr_bos; ++i) {
+            hmb_bo_entry_t *bo = hmb_find_bo(c, bos[i].handle);
+            if (!bo) return -2;
+            resolved[i] = bo;
+            if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
+                ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
+                c->cache_flushes++;
+            }
+        }
+
+        uint64_t ib_iovas[HMB_MAX_SUBMIT_CMDS];
+        uint32_t ib_words[HMB_MAX_SUBMIT_CMDS];
+        uint32_t n_ibs = 0u;
+        for (uint32_t i = 0u; i < r->nr_cmds; ++i) {
+            if (cmds[i].type != HMB_SUBMIT_CMD_BUF) continue;
+            if (cmds[i].submit_idx >= r->nr_bos || cmds[i].nr_relocs != 0u ||
+                (cmds[i].submit_offset & 3u) != 0u || (cmds[i].size & 3u) != 0u || cmds[i].size == 0u) {
+                return -22;
+            }
+            hmb_bo_entry_t *bo = resolved[cmds[i].submit_idx];
+            if ((uint64_t)cmds[i].submit_offset + (uint64_t)cmds[i].size > bo->size) return -22;
+            uint32_t words = cmds[i].size / 4u;
+            if (words > HMB_MAX_IB_WORDS) return -22;
+            ib_iovas[n_ibs] = bo->iova + cmds[i].submit_offset;
+            ib_words[n_ibs] = words;
+            n_ibs++;
+        }
+        if (n_ibs == 0u) return -22;
+
+        uint32_t fence = 0u;
+        int rc = ops->submit_ibs(ops->ctx, ib_iovas, ib_words, n_ibs, &fence);
+        if (rc != 0 || fence == 0u) return (rc != 0) ? rc : -5;
+
+        r->fence = fence;
+        c->last_fence = fence;
+        c->submissions++;
+        for (uint32_t i = 0u; i < r->nr_bos; ++i) {
+            resolved[i]->last_fence = fence;
+        }
+        return 0;
+    }
+
+    case HMB_SEL_WAIT_FENCE: {
+        if (io_size < sizeof(hmb_wait_fence_req_t)) return -22;
+        hmb_wait_fence_req_t *r = (hmb_wait_fence_req_t *)io_buf;
+        // Refuse future unissued fences (matches BoardGPU.cpp:1887 safety check):
+        if (r->fence == 0u || (int32_t)(r->fence - c->last_fence) > 0) return -22;
+        if (!ops->wait_fence) return 0;
+        return ops->wait_fence(ops->ctx, r->fence, hmb_timeout_ns(&r->timeout));
+    }
+
+    case HMB_SEL_SUBMITQUEUE_NEW: {
+        if (io_size < sizeof(hmb_submitqueue_req_t)) return -22;
+        hmb_submitqueue_req_t *r = (hmb_submitqueue_req_t *)io_buf;
+        for (uint32_t i = 0u; i < HMB_MAX_QUEUES; ++i) {
+            if (c->queue_ids[i] == 0u) {
+                c->queue_ids[i] = c->next_queue++;
+                r->id = c->queue_ids[i];
+                return 0;
+            }
+        }
+        return -12;
+    }
+
+    case HMB_SEL_SUBMITQUEUE_CLOSE: {
+        if (io_size < sizeof(uint32_t)) return -22;
+        uint32_t id = *(const uint32_t *)io_buf;
+        for (uint32_t i = 0u; i < HMB_MAX_QUEUES; ++i) {
+            if (c->queue_ids[i] == id && id != 0u) {
+                c->queue_ids[i] = 0u;
+                return 0;
+            }
+        }
+        return -2;
+    }
+
+    case HMB_SEL_GEM_CLOSE: {
+        if (io_size < sizeof(hmb_gem_close_req_t)) return -22;
+        hmb_gem_close_req_t *r = (hmb_gem_close_req_t *)io_buf;
+        hmb_bo_entry_t *bo = hmb_find_bo(c, r->handle);
+        if (!bo) return -2;
+        if (bo->import_refs > 1u) {
+            bo->import_refs--;
+            return 0;
+        }
+        if (ops->release_bo) ops->release_bo(ops->ctx, bo->backing, bo->flags);
+        __builtin_memset(bo, 0, sizeof(*bo));
+        if (c->live_bos > 0u) c->live_bos--;
+        return 0;
+    }
+
+    case HMB_SEL_IOSURFACE_IMPORT: {
+        if (io_size < sizeof(hmb_surface_req_t)) return -22;
+        return hmb_handle_iosurface_import(c, ops, (hmb_surface_req_t *)io_buf);
+    }
+
+    case HMB_SEL_USERPTR_IMPORT:
+    case HMB_SEL_USERPTR_COMPAT: {
+        if (io_size < sizeof(hmb_userptr_req_t)) return -22;
+        return hmb_handle_userptr_import(c, ops, (hmb_userptr_req_t *)io_buf);
+    }
+
+    case HMB_SEL_PRESENT_SCANOUT: {
+        if (io_size < sizeof(hmb_present_req_t)) return -22;
+        return hmb_handle_present_scanout(c, ops, (hmb_present_req_t *)io_buf);
+    }
+
+    default:
+        return -38;  // ENOSYS
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // PIPA_HAKIOS_METAL_BRIDGE_BOARD_H

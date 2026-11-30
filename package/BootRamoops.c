@@ -650,6 +650,7 @@ extern char native_dp_row[160] __attribute__((weak_import));
 extern char native_swpac_patcher_row[160] __attribute__((weak_import));
 extern char pipa_swpac_row[160] __attribute__((weak_import));
 extern char pipa_camera_row[160] __attribute__((weak_import));
+extern char native_hakios_metal_row[160] __attribute__((weak_import));
 static void log_row_on_change(const char *prefix, const char *src, char *last, unsigned cap) {
   if (!src || !src[0]) return;
   int diff = 0;
@@ -668,7 +669,7 @@ static void log_row_on_change(const char *prefix, const char *src, char *last, u
 static void batch2_bt_audio_status(void) {
   static char last_wcd[128], last_sens[128], last_sleep[128];
   static char last_usbc[160], last_fc[160], last_kbd[4][120], last_pen[4][120], last_venus[4][120];
-  static char last_display[160], last_dp[160], last_swpac_rw[160], last_swpac[160], last_camera[160];
+  static char last_display[160], last_dp[160], last_swpac_rw[160], last_swpac[160], last_camera[160], last_hakios_metal[160];
   if (&pipa_wcd9380_row) log_row_on_change("wcd9380: ", pipa_wcd9380_row, last_wcd, sizeof last_wcd);
   if (&pipa_sensors_row) log_row_on_change("sensors: ", pipa_sensors_row, last_sens, sizeof last_sens);
   if (&pipa_sleep_row) log_row_on_change("sleep: ", pipa_sleep_row, last_sleep, sizeof last_sleep);
@@ -688,6 +689,7 @@ static void batch2_bt_audio_status(void) {
   if (&native_swpac_patcher_row) log_row_on_change("swpac-rw: ", native_swpac_patcher_row, last_swpac_rw, sizeof last_swpac_rw);
   if (&pipa_swpac_row) log_row_on_change("", pipa_swpac_row, last_swpac, sizeof last_swpac);
   if (&pipa_camera_row) log_row_on_change("camera: ", pipa_camera_row, last_camera, sizeof last_camera);
+  if (&native_hakios_metal_row) log_row_on_change("hakios-metal: ", native_hakios_metal_row, last_hakios_metal, sizeof last_hakios_metal);
 }
 // The scripted touches (Gestures.c, pipa-gesture=<seconds>): one row per step in a ring of eight, each printed once, and the
 // error at which the script gave up. A step's row carries the HID reports it caused (the event reached the event driver) and the

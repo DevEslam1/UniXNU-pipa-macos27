@@ -103,6 +103,28 @@ int main(void) {
     chunk[66] ^= 0x01u;
     CHECK(aw_acf_find_reg_dde(acf, sizeof acf, 2u, AW_ACF_PROFILE_MUSIC, &out) == -6);
 
-    puts("PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8)");
+    // 6. Verify HakiOS-informed CoreAudio 48 dB linear-dB volume curve and PCM silence/peak speaker guard.
+    CHECK(AUD_HAL_TRANSPORT_BUILTIN == 0x626c746eu && AUD_HAL_TIMESTAMP_PERIOD == 16384u);
+    CHECK(aud_hal_milli_scalar_to_db_tenths(0u) == AUD_HAL_VOLUME_MIN_DB_TENTH);
+    CHECK(aud_hal_milli_scalar_to_db_tenths(500u) == -240);
+    CHECK(aud_hal_milli_scalar_to_db_tenths(1000u) == 0);
+    CHECK(aud_hal_milli_scalar_to_db_tenths(1500u) == 0);
+    CHECK(aw_db_tenths_to_vol_reg(AUD_HAL_VOLUME_MIN_DB_TENTH, AW_VOL_SAFE_CAP_STEPS) == aw_atten_steps_to_reg(AW_VOL_MUTE_STEPS));
+    CHECK(aw_db_tenths_to_vol_reg(0, AW_VOL_SAFE_CAP_STEPS) == aw_atten_steps_to_reg(AW_VOL_SAFE_CAP_STEPS)); // -12 dB cap respected!
+    CHECK(aw_db_tenths_to_vol_reg(-60, AW_VOL_SAFE_CAP_STEPS) == aw_atten_steps_to_reg(AW_VOL_SAFE_CAP_STEPS + 48u));
+
+    struct aud_pcm_guard_state guard;
+    aud_pcm_guard_init(&guard);
+    CHECK(guard.auto_muted == 1u && guard.peak_abs == 0u);
+    int16_t loud_pcm[8] = { 0, 4, -8, 1200, -32768, 500, 0, 0 };
+    CHECK(aud_pcm_guard_observe(&guard, loud_pcm, 4u, 2u) == 1);
+    CHECK(guard.auto_muted == 0u && guard.peak_abs == 32768u && guard.sound_frames == 4u);
+    int16_t quiet_pcm[16] = { 0, 1, -2, 8, -8, 0, 3, -4, 0, 0, 5, -5, 1, -1, 0, 0 };
+    for (unsigned i = 0; i < (AUD_SILENCE_MUTE_FRAMES / 8u); ++i) {
+        CHECK(aud_pcm_guard_observe(&guard, quiet_pcm, 8u, 2u) == 0);
+    }
+    CHECK(guard.auto_muted == 1u && guard.silent_streak_frames >= AUD_SILENCE_MUTE_FRAMES);
+
+    puts("PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8, 48dB HAL & silence guard)");
     return 0;
 }

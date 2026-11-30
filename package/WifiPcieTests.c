@@ -268,6 +268,57 @@ int main(void) {
     p_ep = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, 0x100000000ULL, WPB_WIFI_DMA_WINDOW_BYTES);
     CHECK(!p_ep.error && p_ep.reuse && p_ep.slot == 8u);
 
-    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass)");
+    // 11. Verify Darwin IOKit Wi-Fi registry & IONetworkStack helpers (BoardWLAN + MiniIONetworkStack ABI).
+    char prefix[WPB_WLAN_PREFIX_MAX];
+    uint32_t unit = 999u;
+    CHECK(wpb_wlan_parse_ifname("en0", prefix, sizeof prefix, &unit) == 0 && strcmp(prefix, "en") == 0 && unit == 0u);
+    CHECK(wpb_wlan_parse_ifname("en10", prefix, sizeof prefix, &unit) == 0 && strcmp(prefix, "en") == 0 && unit == 10u);
+    CHECK(wpb_wlan_parse_ifname("awdl0", prefix, sizeof prefix, &unit) == 0 && strcmp(prefix, "awdl") == 0 && unit == 0u);
+    CHECK(wpb_wlan_parse_ifname("", prefix, sizeof prefix, &unit) < 0);
+    CHECK(wpb_wlan_parse_ifname("en", prefix, sizeof prefix, &unit) < 0);
+    CHECK(wpb_wlan_parse_ifname("0", prefix, sizeof prefix, &unit) < 0);
+    CHECK(wpb_wlan_parse_ifname("en0x", prefix, sizeof prefix, &unit) < 0);
+    CHECK(wpb_wlan_parse_ifname("toolongprefix0", prefix, sizeof prefix, &unit) < 0);
+
+    static const uint8_t mac_zero[6]  = { 0, 0, 0, 0, 0, 0 };
+    static const uint8_t mac_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    static const uint8_t mac_mcast[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0x01 };
+    static const uint8_t mac_good[6]  = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    CHECK(!wpb_wlan_mac_valid(mac_zero));
+    CHECK(!wpb_wlan_mac_valid(mac_bcast));
+    CHECK(!wpb_wlan_mac_valid(mac_mcast));
+    CHECK(wpb_wlan_mac_valid(mac_good));
+
+    uint8_t fb0[6], fb1[6];
+    wpb_wlan_derive_fallback_mac(0ULL, fb0);
+    wpb_wlan_derive_fallback_mac(0x1101ULL, fb1);
+    CHECK(wpb_wlan_mac_valid(fb0) && (fb0[0] & 0x03u) == 0x02u);
+    CHECK(wpb_wlan_mac_valid(fb1) && (fb1[0] & 0x03u) == 0x02u);
+    CHECK(memcmp(fb0, fb1, 6u) != 0);
+
+    struct wpb_wlan_iface_desc desc;
+    CHECK(wpb_wlan_build_iface_desc("en0", mac_mcast, 1, &desc) < 0);
+    CHECK(wpb_wlan_build_iface_desc("en", mac_good, 1, &desc) < 0);
+    CHECK(wpb_wlan_build_iface_desc("en10", mac_good, 1, &desc) == 0);
+    CHECK(strcmp(desc.ifname, "en10") == 0 && strcmp(desc.prefix, "en") == 0 && desc.unit == 10u);
+    CHECK(desc.if_type == WPB_IFT_ETHER && desc.builtin == 1 && desc.primary == 1);
+    CHECK(strcmp(desc.role, WPB_REG_VAL_ROLE_INFRA) == 0 && memcmp(desc.mac, mac_good, 6u) == 0);
+
+    // IONetworkStack & single-shot primary WLAN state machine (guards duplicate re-attach).
+    struct wpb_netstack_state ns;
+    wpb_netstack_init(&ns);
+    CHECK(wpb_netstack_open(&ns) < 0); // cannot open before register
+    CHECK(wpb_netstack_register(&ns) == 1 && ns.stack_registered == 1u);
+    CHECK(wpb_netstack_register(&ns) == 0); // idempotent
+    CHECK(wpb_netstack_open(&ns) == 0 && wpb_netstack_open(&ns) == 0 && ns.stack_open_count == 2u);
+    CHECK(wpb_netstack_handle_name_req(&ns) == -1 && ns.stack_name_refused == 1u);
+    CHECK(wpb_netstack_publish_wlan(&ns, "en0", mac_good, 1) == 1);
+    CHECK(ns.wlan_published == 1u && ns.dt_local_mac_set == 1u && ns.primary_iface.unit == 0u);
+    // Re-attach must be ignored so primary interface stays unique.
+    CHECK(wpb_netstack_publish_wlan(&ns, "en1", fb1, 0) == 0);
+    CHECK(ns.wlan_reattach_ignored == 1u && strcmp(ns.primary_iface.ifname, "en0") == 0);
+    CHECK(wpb_netstack_wlan_uc_refuse(&ns) == -1 && ns.wlan_uc_refused == 1u);
+
+    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)");
     return 0;
 }

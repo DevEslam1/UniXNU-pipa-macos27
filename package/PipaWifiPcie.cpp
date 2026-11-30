@@ -11,13 +11,24 @@
 //   5  hand off to PipaAth11kWifi (nw_wifi_set_platform / nw_wifi_start / worker stepping loop & MSI delivery)
 //
 // Hardware constants and pure helpers live in WifiPcieBoard.h (host-tested by WifiPcieTests.c).
+//
+// Darwin IOKit Wi-Fi registry & IONetworkStack publication patterns are cleanly implemented from Darwin daemon ABI
+// expectations documented in hakios-xnu-kernel (https://github.com/oosexgang/hakios-xnu-kernel, NOTICE.md, APSL-2.0:
+// drivers/iokit/BoardWLAN.cpp & drivers/iokit/MiniIONetworkStack.cpp) and ios-sapphire patches 0157/0158.
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -48,6 +59,172 @@ volatile uint32_t native_wifi_stage_req;
 volatile uint32_t native_wifi_stage_done;
 volatile int native_wifi_error;
 volatile uint32_t native_wifi_msi_count;
+volatile uint32_t native_wifi_netstack_ready;
+volatile uint32_t native_wifi_wlan_published;
+}
+
+// ============================================================================================================================
+// Darwin IOKit Registry Stand-Ins for configd InterfaceNamer, wifid, SystemConfiguration, and MobileGestalt
+// ============================================================================================================================
+// By default we use Pipa-prefixed IOKit classes so linking against kernelcaches that already include IONetworkingFamily or
+// IO80211Family causes zero symbol collisions. Define PIPA_WIFI_PROVIDE_MINI_IONET_CLASSES in stripped kernels lacking those
+// kexts to expose the exact Darwin class hierarchy (IONetworkStack, IO80211Controller : IOEthernetController : IONetworkController,
+// IONetworkInterface).
+#ifdef PIPA_WIFI_PROVIDE_MINI_IONET_CLASSES
+class IONetworkStack : public IOService {
+    OSDeclareDefaultStructors(IONetworkStack)
+public:
+    bool start(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(IONetworkStack, IOService)
+
+class IONetworkStackUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(IONetworkStackUserClient)
+public:
+    bool start(IOService *provider) override;
+    IOReturn clientClose(void) override;
+    IOReturn setProperties(OSObject *properties) override;
+};
+OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient)
+
+class IONetworkController : public IOService {
+    OSDeclareDefaultStructors(IONetworkController)
+};
+OSDefineMetaClassAndStructors(IONetworkController, IOService)
+
+class IOEthernetController : public IONetworkController {
+    OSDeclareDefaultStructors(IOEthernetController)
+};
+OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController)
+
+class IO80211Controller : public IOEthernetController {
+    OSDeclareDefaultStructors(IO80211Controller)
+};
+OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController)
+
+class IONetworkInterface : public IOService {
+    OSDeclareDefaultStructors(IONetworkInterface)
+};
+OSDefineMetaClassAndStructors(IONetworkInterface, IOService)
+
+using PipaNetStackBase = IONetworkStack;
+using PipaNetStackUCBase = IONetworkStackUserClient;
+using PipaWlanCtrlClass = IO80211Controller;
+using PipaWlanIfaceBase = IONetworkInterface;
+#else
+class PipaNetworkStack : public IOService {
+    OSDeclareDefaultStructors(PipaNetworkStack)
+public:
+    bool start(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(PipaNetworkStack, IOService)
+
+class PipaNetworkStackUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(PipaNetworkStackUserClient)
+public:
+    bool start(IOService *provider) override;
+    IOReturn clientClose(void) override;
+    IOReturn setProperties(OSObject *properties) override;
+};
+OSDefineMetaClassAndStructors(PipaNetworkStackUserClient, IOUserClient)
+
+class PipaWLANController : public IOService {
+    OSDeclareDefaultStructors(PipaWLANController)
+};
+OSDefineMetaClassAndStructors(PipaWLANController, IOService)
+
+using PipaNetStackBase = PipaNetworkStack;
+using PipaNetStackUCBase = PipaNetworkStackUserClient;
+using PipaWlanCtrlClass = PipaWLANController;
+using PipaWlanIfaceBase = IOService;
+#endif
+
+class PipaWLANInterface : public PipaWlanIfaceBase {
+    OSDeclareDefaultStructors(PipaWLANInterface)
+public:
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+};
+OSDefineMetaClassAndStructors(PipaWLANInterface, PipaWlanIfaceBase)
+
+namespace {
+
+wpb_netstack_state gNetStack;
+
+bool serviceMetaClassPresent(const char *className) {
+    const OSSymbol *sym = OSSymbol::withCString(className);
+    if (!sym) return false;
+    bool exists = (OSMetaClass::getMetaClassWithName(sym) != nullptr);
+    sym->release();
+    return exists;
+}
+
+IOService *publishChildService(IOService *service, IOService *provider, const char *name) {
+    if (!service || !provider || !service->attach(provider)) {
+        OSSafeReleaseNULL(service);
+        return nullptr;
+    }
+    service->setName(name);
+    if (!service->start(provider)) {
+        service->detach(provider);
+        service->release();
+        return nullptr;
+    }
+    service->registerService();
+    return service;
+}
+
+} // namespace
+
+bool PipaNetStackBase::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+#ifdef PIPA_WIFI_PROVIDE_MINI_IONET_CLASSES
+    setProperty(kIOUserClientClassKey, WPB_REG_NETSTACK_UC_CLASS);
+#else
+    setProperty(kIOUserClientClassKey, "PipaNetworkStackUserClient");
+#endif
+    setName(WPB_REG_NETSTACK_CLASS);
+    registerService();
+    return true;
+}
+
+bool PipaNetStackUCBase::start(IOService *provider) {
+    if (!IOUserClient::start(provider)) return false;
+    (void)wpb_netstack_open(&gNetStack);
+    if (gNetStack.stack_open_count <= 8u) {
+        IOLog("PipaWifiPcie: %s opened (%u); registry busy=%u\n",
+              WPB_REG_NETSTACK_CLASS, gNetStack.stack_open_count,
+              static_cast<unsigned>(IOService::getServiceRoot()->getBusyState()));
+    }
+    return true;
+}
+
+IOReturn PipaNetStackUCBase::clientClose(void) {
+    if (!isInactive()) terminate();
+    return kIOReturnSuccess;
+}
+
+IOReturn PipaNetStackUCBase::setProperties(OSObject *properties) {
+    (void)properties;
+    (void)wpb_netstack_handle_name_req(&gNetStack);
+    if (gNetStack.stack_name_refused <= 4u) {
+        IOLog("PipaWifiPcie: %s naming request refused (BSD interface already named)\n", WPB_REG_NETSTACK_CLASS);
+    }
+    return kIOReturnUnsupported;
+}
+
+IOReturn PipaWLANInterface::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                          OSDictionary *properties, IOUserClient **handler) {
+    (void)owningTask;
+    (void)securityID;
+    (void)properties;
+    (void)handler;
+    (void)wpb_netstack_wlan_uc_refuse(&gNetStack);
+    if (gNetStack.wlan_uc_refused <= 8u) {
+        IOLog("PipaWifiPcie: PipaWLANInterface newUserClient(type=%u) -> kIOReturnUnsupported (IOCTL fallback)\n",
+              static_cast<unsigned>(type));
+    }
+    return kIOReturnUnsupported;
 }
 
 namespace {
@@ -478,8 +655,9 @@ void formatRows(unsigned phyPolls, const char *status) {
              gWifi.smmuSlotRc, gWifi.smmuSlotEp, gWifi.smmuBank,
              static_cast<unsigned long long>(gWifi.msiTargetPhys));
     snprintf(native_wifi_rows[5], sizeof native_wifi_rows[5],
-             "ath11k ready=%d msi_irqs=%u diag=%d",
-             gWifi.ready ? 1 : 0, native_wifi_msi_count, gWifi.diagnostics ? 1 : 0);
+             "ath11k ready=%d msi_irqs=%u netstack=%u wlan=%u diag=%d",
+             gWifi.ready ? 1 : 0, native_wifi_msi_count,
+             native_wifi_netstack_ready, native_wifi_wlan_published, gWifi.diagnostics ? 1 : 0);
 }
 
 void wifiThread(void *, wait_result_t) {
@@ -599,6 +777,12 @@ void wifiThread(void *, wait_result_t) {
         return;
     }
     native_wifi_stage_done = WPB_STAGE_ATH11K_HANDOFF;
+    // Publish IONetworkStack + IO80211Controller/IONetworkInterface registry entries so configd InterfaceNamer,
+    // wifid, SystemConfiguration, and MobileGestalt find en0 without 5-minute / 5-second timeouts.
+    pipa_wifi_publish_netstack();
+    uint8_t fallbackMac[WPB_WLAN_MAC_LEN];
+    wpb_wlan_derive_fallback_mac(gWifi.dmaPhys ^ (static_cast<uint64_t>(gWifi.ep.device_id) << 16), fallbackMac);
+    (void)pipa_wifi_publish_wlan_registry("en0", fallbackMac);
     formatRows(phyPolls, "stage5-ath11k-running");
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
@@ -613,7 +797,120 @@ void wifiThread(void *, wait_result_t) {
 
 } // namespace
 
+extern "C" void pipa_wifi_publish_netstack(void) {
+    if (native_wifi_netstack_ready) return;
+#ifndef PIPA_WIFI_PROVIDE_MINI_IONET_CLASSES
+    // If Apple's IONetworkingFamily already registered IONetworkStack, avoid attaching a duplicate resource node.
+    if (serviceMetaClassPresent(WPB_REG_NETSTACK_CLASS)) {
+        OSDictionary *match = IOService::nameMatching(WPB_REG_NETSTACK_CLASS);
+        IOService *existing = match ? IOService::copyMatchingService(match) : nullptr;
+        OSSafeReleaseNULL(match);
+        if (existing) {
+            existing->release();
+            (void)wpb_netstack_register(&gNetStack);
+            native_wifi_netstack_ready = 1u;
+            return;
+        }
+    }
+#endif
+    IOService *resources = IOService::getResourceService();
+    PipaNetStackBase *stack = OSTypeAlloc(PipaNetStackBase);
+    if (!resources || !stack || !stack->init() || !stack->attach(resources)) {
+        OSSafeReleaseNULL(stack);
+        IOLog("PipaWifiPcie: failed to create %s stand-in\n", WPB_REG_NETSTACK_CLASS);
+        return;
+    }
+    if (!stack->start(resources)) {
+        stack->detach(resources);
+        stack->release();
+        return;
+    }
+    stack->release();
+    (void)wpb_netstack_register(&gNetStack);
+    native_wifi_netstack_ready = 1u;
+    IOLog("PipaWifiPcie: published IOService:/IOResources/%s stand-in for configd InterfaceNamer\n",
+          WPB_REG_NETSTACK_CLASS);
+}
+
+extern "C" int pipa_wifi_publish_wlan_registry(const char *ifname, const uint8_t mac[6]) {
+    if (!ifname || !mac) return -1;
+    if (native_wifi_wlan_published) {
+        (void)wpb_netstack_publish_wlan(&gNetStack, ifname, mac, 0);
+        return 0;
+    }
+
+    wpb_wlan_iface_desc desc;
+    int rc = wpb_wlan_build_iface_desc(ifname, mac, 1, &desc);
+    if (rc != 0) return rc;
+
+    IOService *platform = IOService::getPlatform();
+    OSDictionary *match = IOService::nameMatching(WPB_REG_DT_WLAN_NODE);
+    IOService *dtWlan = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+
+    PipaWlanCtrlClass *ctrl = OSTypeAlloc(PipaWlanCtrlClass);
+    PipaWLANInterface *iface = OSTypeAlloc(PipaWLANInterface);
+    if (!platform || !ctrl || !iface || !ctrl->init() || !iface->init()) {
+        OSSafeReleaseNULL(ctrl);
+        OSSafeReleaseNULL(iface);
+        OSSafeReleaseNULL(dtWlan);
+        return -10;
+    }
+
+    if (OSData *macData = OSData::withBytes(desc.mac, WPB_WLAN_MAC_LEN)) {
+        ctrl->setProperty(WPB_REG_KEY_IO_MAC_ADDR, macData);
+        if (dtWlan) {
+            // Publish local-mac-address on DT "wlan" node so MobileGestalt/lsd avoids 5 s per-bundle stalls.
+            dtWlan->setProperty(WPB_REG_KEY_DT_LOCAL_MAC, macData);
+        }
+        macData->release();
+    }
+    ctrl->setProperty(WPB_REG_KEY_IO_BUILTIN, true);
+
+    IOService *parent = dtWlan ? dtWlan : platform;
+    PipaWlanCtrlClass *publishedCtrl = static_cast<PipaWlanCtrlClass *>(
+        publishChildService(ctrl, parent, "PipaWLANController"));
+    bool hasDtWlan = (dtWlan != nullptr);
+    OSSafeReleaseNULL(dtWlan);
+    if (!publishedCtrl) {
+        iface->release();
+        return -11;
+    }
+
+    iface->setProperty(WPB_REG_KEY_IO_IF_NAME, desc.ifname);
+    iface->setProperty(WPB_REG_KEY_BSD_NAME, desc.ifname);
+    iface->setProperty(WPB_REG_KEY_IO_IF_PREFIX, desc.prefix);
+    if (OSNumber *ifType = OSNumber::withNumber(static_cast<unsigned long long>(desc.if_type), 32)) {
+        iface->setProperty(WPB_REG_KEY_IO_IF_TYPE, ifType);
+        ifType->release();
+    }
+    if (OSNumber *ifUnit = OSNumber::withNumber(static_cast<unsigned long long>(desc.unit), 32)) {
+        iface->setProperty(WPB_REG_KEY_IO_IF_UNIT, ifUnit);
+        ifUnit->release();
+    }
+    iface->setProperty(WPB_REG_KEY_IO_BUILTIN, desc.builtin != 0);
+    iface->setProperty(WPB_REG_KEY_IO_PRIMARY_IF, desc.primary != 0);
+    iface->setProperty(WPB_REG_KEY_IO80211_ROLE, desc.role);
+
+    if (!publishChildService(iface, publishedCtrl, "PipaWLAN")) {
+        publishedCtrl->release();
+        return -12;
+    }
+    iface->release();
+    publishedCtrl->release();
+
+    (void)wpb_netstack_publish_wlan(&gNetStack, desc.ifname, desc.mac, hasDtWlan ? 1 : 0);
+    native_wifi_wlan_published = 1u;
+    IOLog("PipaWifiPcie: published WLAN registry for %s (unit=%u dt_wlan=%u)\n",
+          desc.ifname, desc.unit, hasDtWlan ? 1u : 0u);
+    return 1;
+}
+
 extern "C" void native_wifi_probe(void) {
+    unsigned netstack = 0;
+    if (PE_parse_boot_argn("pipa-netstack", &netstack, sizeof netstack) && netstack == 1u) {
+        pipa_wifi_publish_netstack();
+    }
     unsigned stage = 0;
     if (!PE_parse_boot_argn("pipa-wifi", &stage, sizeof stage) || stage < WPB_STAGE_SNAPSHOT || native_wifi_stage_req)
         return;

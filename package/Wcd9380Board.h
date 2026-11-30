@@ -210,6 +210,37 @@ enum wcd_usbc_audio_mode {
     WCD_USBC_AUDIO_HEADSET_FLIPPED = 2,
 };
 
+// Darwin 26/27 VirtualAudio.plugin `"Codec"` 4-microphone data-source contract ('MCCs' = 4).
+// Informed by oosexgang/hakios-xnu-kernel (components/audio/audio_plugin.c; APSL-2.0, clean-room BSD-2-Clause-Patent).
+// Maps directly onto Xiaomi Pad 6's 4 physical WCD9380 analog microphones (AMIC1..4, MICBIAS1..4 @ 2750 mV).
+#define WCD_HAL_CODEC_MAX_IN_CH         4u
+#define WCD_HAL_FOURCC_MCCS             0x4D434373u // 'MCCs' custom MaxInputChannelCount property
+#define WCD_HAL_MIC_IMIC                0x696D6963u // 'imic' internal bottom mic -> MICBIAS1 (bit 0)
+#define WCD_HAL_MIC_SMIC                0x736D6963u // 'smic' back/secondary mic  -> MICBIAS2 (bit 1)
+#define WCD_HAL_MIC_FMIC                0x666D6963u // 'fmic' front mic           -> MICBIAS3 (bit 2)
+#define WCD_HAL_MIC_LMIC                0x6C6D6963u // 'lmic' second bottom mic   -> MICBIAS4 (bit 3)
+
+static inline uint32_t wcd_mic_fourcc_to_bias_bit(uint32_t fourcc) {
+    switch (fourcc) {
+    case WCD_HAL_MIC_IMIC: return (1u << 0);
+    case WCD_HAL_MIC_SMIC: return (1u << 1);
+    case WCD_HAL_MIC_FMIC: return (1u << 2);
+    case WCD_HAL_MIC_LMIC: return (1u << 3);
+    default:               return 0u;
+    }
+}
+
+// Convert a list of Darwin CoreAudio microphone data-source FourCCs (up to 4) into a WCD9380 MICBIAS1..4 mask.
+static inline uint32_t wcd_mic_sources_to_bias_mask(const uint32_t *fourccs, size_t count) {
+    if (!fourccs || count == 0u) return 0u;
+    uint32_t mask = 0u;
+    if (count > WCD_HAL_CODEC_MAX_IN_CH) count = WCD_HAL_CODEC_MAX_IN_CH;
+    for (size_t i = 0; i < count; ++i) {
+        mask |= wcd_mic_fourcc_to_bias_bit(fourccs[i]);
+    }
+    return mask;
+}
+
 struct wcd_sdw_dev_id {
     uint8_t  version;
     uint16_t mfg_id;

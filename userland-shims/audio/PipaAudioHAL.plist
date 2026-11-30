@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- CoreAudio AudioServerPlugIn bundle descriptor for Xiaomi Pad 6 (pipa: AW88261 + WCD9380). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.unixnu.pipa.audio</string>
+	<key>CFBundleName</key>
+	<string>PipaAudioHAL</string>
+	<key>CFBundleExecutable</key>
+	<string>PipaAudioHAL</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+		<string>MacOSX</string>
+	</array>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>9A6D4E21-3C8F-4B9E-8F1A-7E2D5C0B41A8</string>
+		</array>
+	</dict>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>9A6D4E21-3C8F-4B9E-8F1A-7E2D5C0B41A8</key>
+		<string>PipaAudioHAL_Create</string>
+	</dict>
+</dict>
+</plist>

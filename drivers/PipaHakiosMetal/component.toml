@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MIT OR BSD-2-Clause-Patent
+# UniXNU component manifest for PipaHakiosMetal (Direct Adreno 650 Metal backend, opt-in via pipa-metal=hakios).
+
+[component]
+id = "PipaHakiosMetal"
+kind = "driver"
+function = "Direct Adreno 650 (a6xx_gen3) Metal PM4/GMEM/UBWC/IOSurface/userptr backend ported from hakios-metal"
+scope = "gpu"
+path = "drivers/PipaHakiosMetal"
+base_component = "Adreno650"
+hardware = ["Qualcomm Adreno 650 (a6xx_gen3, chip_id 0x06050002)", "SM8250 kgsl-3d0@0x03d00000"]
+os_abi = ["HakiosGPU IOUserClient (selectors 0x09, 0x40..0x4b, 0x7b, 0x7d, 0x7e, 0x7f)", "pipa-metal=hakios"]
+board_dependencies = [
+  "package/GpuPowerBoard.h & package/A650Gmu.c (SM8250 GPUCC, CX/GX GDSC, GMU cold start, SMMU)",
+  "package/PipaHakiosMetalBridge.cpp (IOUserClient bridge gated behind opt-in pipa-metal=hakios)",
+  "package/PipaDisplay.cpp (optional weak-imported pipa_display_present_phys() zero-copy scanout)",
+]
+dependencies = ["Adreno650"]
+source_files = [
+  "LICENSE",
+  "README.md",
+  "A650MetalBoard.h",
+  "PipaHakiosMetal.h",
+  "PipaHakiosMetal.c",
+  "PipaHakiosMetalTests.c",
+]
+runtime_identifiers = ["HakiosGPU", "PipaHakiosMetal", "pipa_hakios_metal_probe", "pipa_display_present_phys"]
+build_stage = "embedded"
+build = ["scripts/build-hakios-metal.py"]
+outputs = ["build/pipa-hakios-metal/libPipaHakiosMetal.a"]
+
+[adreno650]
+chip_id = "0x06050002"
+gpu_id = 650
+a6xx_gen = 3
+gpu_reg_base = "0x03d00000"
+gpu_reg_size = "0x00040000"
+gmu_base = "0x03d6a000"
+rscc_base = "0x03de0000"
+smmu_base = "0x03da0000"
+gpucc_base = "0x03d90000"
+irq_spi = 300
+gmem_size = "0x00120000"
+gmem_base = "0x00000000"
+uche_trap_base = "0x0001fffffffff000"
+va_start = "0x20000000"
+va_size = "0x60000000"
+num_ccu = 3
+num_sp_cores = 3
+tile_align_w = 96
+tile_align_h = 16
+tile_max_w = 1024
+tile_max_h = 1024
+num_vsc_pipes = 32
+cs_shared_mem_size = 32768
+wave_granularity = 2
+fibers_per_sp = 4096
+threadsize_base = 64
+max_waves = 16
+reg_size_vec4 = 64
+instr_cache_size = 127
+has_lpac = false
+highest_bank_bit = 16
+ubwc_swizzle = 6
+macrotile_mode = 1
+ubwc_version = 4
+max_freq_hz = 670000000
+default_backend = "turnip"
+opt_in_boot_arg = "pipa-metal=hakios"

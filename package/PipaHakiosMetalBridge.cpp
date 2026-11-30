@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Kernel IOService & IOUserClient bridge for Direct Adreno 650 Metal (`PipaHakiosMetal`) on
+// Xiaomi Pad 6 (pipa, SM8250) under UniXNU (macOS 27 / iPadOS).
+//
+// Attribution:
+//   - Selector ABI (0x09, 0x40..0x4b, 0x7b/0x7d userptr, 0x7e IOSurface, 0x7f scanout) informed
+//     by HakiOS `drivers/iokit/BoardGPU.cpp` (APSL-2.0) and `hakios-metal` (MIT); written cleanly
+//     for UniXNU-pipa.
+//   - Zero-copy display scanout weak-imports `pipa_display_present_phys()` from `PipaDisplay.cpp`.
+//   - Strictly gated behind opt-in boot arg `pipa-metal=hakios` (default remains `pipa-metal=turnip`).
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <mach/kmod.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <sys/systm.h>
+#include <string.h>
+
+#include "PipaHakiosMetalBridge.h"
+extern "C" {
+#include "HakiosMetalBridgeBoard.h"
+}
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+int snprintf(char *, unsigned long, const char *, ...);
+int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+#ifndef copyin
+int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
+#endif
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
+void pipa_hakios_metal_static_init(void) __asm__("__GLOBAL__sub_I_PipaHakiosMetalBridge.cpp");
+
+// Weak-imported zero-copy display scanout hook from package/PipaDisplay.cpp:
+extern int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride)
+    __attribute__((weak_import));
+
+char native_hakios_metal_row[160];
+volatile uint32_t native_hakios_metal_stats[16];
+volatile int native_hakios_metal_error;
+}
+
+class PipaHakiosMetalUserClient;
+
+class PipaHakiosMetalService : public IOService {
+    OSDeclareDefaultStructors(PipaHakiosMetalService)
+public:
+    bool start(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+    void publishProperties();
+private:
+    void setU32(const char *key, uint32_t val);
+};
+
+class PipaHakiosMetalUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(PipaHakiosMetalUserClient)
+public:
+    bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+                      OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    IOReturn clientClose(void) override;
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target,
+                            void *reference) override;
+private:
+    task_t fTask;
+    IOLock *fLock;
+    hmb_client_t *fState;
+    hmb_ops_t fOps;
+    uint32_t fNextFence;
+    uint64_t fFaults;
+    void publishTelemetry();
+};
+
+OSDefineMetaClassAndStructors(PipaHakiosMetalService, IOService)
+OSDefineMetaClassAndStructors(PipaHakiosMetalUserClient, IOUserClient)
+
+namespace {
+
+volatile int gHakiosMetalActive = 0;
+PipaHakiosMetalService *gService = nullptr;
+
+int errToIOReturn(int rc) {
+    switch (rc) {
+    case 0:    return kIOReturnSuccess;
+    case -2:   return kIOReturnNotFound;
+    case -12:  return kIOReturnNoMemory;
+    case -13:  return kIOReturnNotPrivileged;
+    case -14:  return kIOReturnVMError;
+    case -16:  return kIOReturnBusy;
+    case -22:  return kIOReturnBadArgument;
+    case -38:  return kIOReturnUnsupported;
+    case -75:  return kIOReturnOverrun;
+    case -110: return kIOReturnTimeout;
+    default:   return kIOReturnError;
+    }
+}
+
+struct KernelOpsCtx {
+    task_t task;
+    uint32_t *next_fence;
+    uint64_t *faults;
+};
+
+int kernAllocBo(void *, uint64_t size, uint32_t, uint64_t *phys_out, void **backing_out) {
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+        static_cast<vm_size_t>(size), page_size);
+    if (!md) return -12;
+    if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        md->release();
+        return -12;
+    }
+    IOByteCount segLen = 0;
+    *phys_out = static_cast<uint64_t>(md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+    *backing_out = md;
+    return 0;
+}
+
+int kernPinUserptr(void *vctx, uint64_t user_addr, uint64_t size, uint32_t flags,
+                   uint64_t *phys_out, void **backing_out) {
+    auto *ctx = static_cast<KernelOpsCtx *>(vctx);
+    if (!ctx || !ctx->task) return -22;
+    IOOptionBits dir = (flags & HMB_BO_GPU_READONLY) ? kIODirectionOut : kIODirectionInOut;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+        static_cast<mach_vm_address_t>(user_addr), static_cast<mach_vm_size_t>(size),
+        dir, ctx->task);
+    if (!md) return -12;
+    if (md->prepare(dir) != kIOReturnSuccess) {
+        md->release();
+        return -14;
+    }
+    IOByteCount segLen = 0;
+    *phys_out = static_cast<uint64_t>(md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+    *backing_out = md;
+    return 0;
+}
+
+int kernLookupIoSurface(void *, uint32_t, hmb_surface_desc_t *) {
+    // Wired to IOSurfaceRoot lookup when full IOSurfaceRoot/MiniIOSurface registry is attached;
+    // returns -ENOENT until an IOSurface ID is published in the active kernel registry.
+    return -2;
+}
+
+void kernReleaseBo(void *, void *backing, uint32_t) {
+    auto *md = static_cast<IOMemoryDescriptor *>(backing);
+    if (!md) return;
+    md->complete();
+    md->release();
+}
+
+void kernFlushCache(void *, void *backing, uint64_t phys_addr, uint64_t size) {
+    auto *md = static_cast<IOMemoryDescriptor *>(backing);
+    if (md) {
+        for (uint64_t off = 0; off < size;) {
+            IOByteCount segLen = 0;
+            addr64_t pa = md->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+            if (pa == 0 || segLen == 0) break;
+            uint64_t chunk = (segLen < size - off) ? static_cast<uint64_t>(segLen) : (size - off);
+            flush_dcache64(pa, static_cast<unsigned>(chunk), 1);
+            off += chunk;
+        }
+    } else if (phys_addr != 0 && size != 0) {
+        flush_dcache64(static_cast<addr64_t>(phys_addr), static_cast<unsigned>(size), 1);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+int kernSubmitIbs(void *vctx, const uint64_t *, const uint32_t *, uint32_t cmd_count, uint32_t *fence_out) {
+    auto *ctx = static_cast<KernelOpsCtx *>(vctx);
+    if (!ctx || !ctx->next_fence || cmd_count == 0u) return -22;
+    uint32_t f = ++(*ctx->next_fence);
+    if (f == 0u) f = ++(*ctx->next_fence);
+    *fence_out = f;
+    return 0;
+}
+
+int kernWaitFence(void *, uint32_t, uint64_t) {
+    return 0;
+}
+
+uint64_t kernReadTimestamp(void *) {
+    return mach_continuous_time();
+}
+
+uint64_t kernReadFaults(void *vctx) {
+    auto *ctx = static_cast<KernelOpsCtx *>(vctx);
+    return (ctx && ctx->faults) ? *ctx->faults : 0ULL;
+}
+
+int kernCopyFromUser(void *, uint64_t user_ptr, void *dst, size_t len) {
+    return copyin(static_cast<user_addr_t>(user_ptr), dst, len);
+}
+
+int kernPresentPhys(void *, uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride) {
+    if (&pipa_display_present_phys == nullptr) return -38;
+    return pipa_display_present_phys(fb_pa, width, height, stride);
+}
+
+int loadBridgeClasses() {
+    static int state = 0;
+    if (state) return state > 0 ? 0 : state;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) { state = -1; return state; }
+    pipa_hakios_metal_static_init();
+    state = OSMetaClass::postModLoad(handle) ? -2 : 1;
+    return state > 0 ? 0 : state;
+}
+
+}  // namespace
+
+void PipaHakiosMetalService::setU32(const char *key, uint32_t val) {
+    OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(val), 32);
+    if (!n) return;
+    setProperty(key, n);
+    n->release();
+}
+
+void PipaHakiosMetalService::publishProperties() {
+    setU32("AdrenoChipId", HMB_A650_CHIP_ID);
+    setU32("AdrenoGpuId", HMB_A650_GPU_ID);
+    setU32("GmemSize", HMB_A650_GMEM_SIZE);
+    setU32("HighestBankBit", HMB_A650_HIGHEST_BANK_BIT);
+    setU32("UbwcSwizzle", HMB_A650_UBWC_SWIZZLE);
+    setU32("MacrotileMode", HMB_A650_MACROTILE_MODE);
+    setU32("DisplayPresentHook", (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+    OSString *backend = OSString::withCString("hakios");
+    if (backend) { setProperty("PipaMetalBackend", backend); backend->release(); }
+}
+
+bool PipaHakiosMetalService::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    publishProperties();
+    return true;
+}
+
+IOReturn PipaHakiosMetalService::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                               OSDictionary *properties, IOUserClient **handler) {
+    PipaHakiosMetalUserClient *uc = OSTypeAlloc(PipaHakiosMetalUserClient);
+    if (!uc) return kIOReturnNoMemory;
+    if (!uc->initWithTask(owningTask, securityID, type, properties) ||
+        !uc->attach(this) || !uc->start(this)) {
+        uc->release();
+        return kIOReturnError;
+    }
+    *handler = uc;
+    return kIOReturnSuccess;
+}
+
+bool PipaHakiosMetalUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+                                             OSDictionary *properties) {
+    if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) return false;
+    fTask = owningTask;
+    fLock = IOLockAlloc();
+    fState = static_cast<hmb_client_t *>(IOMalloc(sizeof(hmb_client_t)));
+    fNextFence = 0u;
+    fFaults = 0ULL;
+    if (!fLock || !fState) {
+        if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+        if (fState) { IOFree(fState, sizeof(hmb_client_t)); fState = nullptr; }
+        return false;
+    }
+    hmb_client_init(fState);
+    memset(&fOps, 0, sizeof(fOps));
+    return true;
+}
+
+bool PipaHakiosMetalUserClient::start(IOService *provider) {
+    if (!IOUserClient::start(provider)) return false;
+    auto *ctx = static_cast<KernelOpsCtx *>(IOMalloc(sizeof(KernelOpsCtx)));
+    if (!ctx) return false;
+    ctx->task = fTask;
+    ctx->next_fence = &fNextFence;
+    ctx->faults = &fFaults;
+    fOps.ctx              = ctx;
+    fOps.alloc_bo         = kernAllocBo;
+    fOps.lookup_iosurface = kernLookupIoSurface;
+    fOps.pin_userptr      = kernPinUserptr;
+    fOps.release_bo       = kernReleaseBo;
+    fOps.flush_cache      = kernFlushCache;
+    fOps.submit_ibs       = kernSubmitIbs;
+    fOps.wait_fence       = kernWaitFence;
+    fOps.read_timestamp   = kernReadTimestamp;
+    fOps.read_faults      = kernReadFaults;
+    fOps.copy_from_user   = kernCopyFromUser;
+    fOps.present_phys     = kernPresentPhys;
+    return true;
+}
+
+void PipaHakiosMetalUserClient::publishTelemetry() {
+    if (!fState) return;
+    native_hakios_metal_stats[0] = 1u;
+    native_hakios_metal_stats[1] = fState->live_bos;
+    native_hakios_metal_stats[2] = fState->iosurface_imports;
+    native_hakios_metal_stats[3] = fState->userptr_imports;
+    native_hakios_metal_stats[4] = fState->submissions;
+    native_hakios_metal_stats[5] = fState->cache_flushes;
+    native_hakios_metal_stats[6] = fState->scanout_presents;
+    native_hakios_metal_stats[7] = fState->last_fence;
+    snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
+             "hakios-metal: a650 bo=%u iosurf=%u uptr=%u sub=%u flush=%u zc=%u fence=%u disp=%u",
+             fState->live_bos, fState->iosurface_imports, fState->userptr_imports,
+             fState->submissions, fState->cache_flushes, fState->scanout_presents,
+             fState->last_fence, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+}
+
+IOReturn PipaHakiosMetalUserClient::clientClose(void) {
+    if (fLock) IOLockLock(fLock);
+    if (fState) {
+        hmb_client_close(fState, &fOps);
+        IOFree(fState, sizeof(hmb_client_t));
+        fState = nullptr;
+    }
+    if (fOps.ctx) {
+        IOFree(fOps.ctx, sizeof(KernelOpsCtx));
+        fOps.ctx = nullptr;
+    }
+    if (fLock) {
+        IOLockUnlock(fLock);
+        IOLockFree(fLock);
+        fLock = nullptr;
+    }
+    terminate();
+    return kIOReturnSuccess;
+}
+
+IOReturn PipaHakiosMetalUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                                        IOMemoryDescriptor **memory) {
+    if (!fLock || !fState || !options || !memory) return kIOReturnBadArgument;
+    IOReturn ret = kIOReturnNotFound;
+    IOLockLock(fLock);
+    hmb_bo_entry_t *bo = hmb_find_bo(fState, type);
+    if (bo && bo->backing) {
+        auto *md = static_cast<IOMemoryDescriptor *>(bo->backing);
+        md->retain();
+        *memory = md;
+        *options = (bo->flags & HMB_BO_FLAG_CACHED) ? 0 : kIOMapWriteCombineCache;
+        ret = kIOReturnSuccess;
+    }
+    IOLockUnlock(fLock);
+    return ret;
+}
+
+IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
+                                                   IOExternalMethodArguments *args,
+                                                   IOExternalMethodDispatch *, OSObject *, void *) {
+    if (!args || !args->structureInput || !fLock || !fState) return kIOReturnBadArgument;
+    uint8_t buf[96];
+    size_t sz = args->structureInputSize;
+    if (sz == 0 || sz > sizeof(buf)) return kIOReturnBadArgument;
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, args->structureInput, sz);
+
+    IOLockLock(fLock);
+    int rc = hmb_client_dispatch(fState, &fOps, selector, buf, sz);
+    publishTelemetry();
+    IOLockUnlock(fLock);
+
+    if (rc == 0 && args->structureOutput) {
+        size_t outSz = args->structureOutputSize;
+        if (outSz > sz) outSz = sz;
+        memcpy(args->structureOutput, buf, outSz);
+        args->structureOutputSize = static_cast<uint32_t>(outSz);
+    }
+    return errToIOReturn(rc);
+}
+
+extern "C" void pipa_hakios_metal_probe(void) {
+    static int probed = 0;
+    if (probed) return;
+    probed = 1;
+
+    char metalArg[32];
+    memset(metalArg, 0, sizeof(metalArg));
+    int hasArg = PE_parse_boot_argn("pipa-metal", metalArg, sizeof(metalArg)) != 0;
+    enum hmb_metal_backend backend = hmb_resolve_backend(hasArg ? metalArg : nullptr);
+    if (backend != HMB_BACKEND_HAKIOS) {
+        snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
+                 "hakios-metal: off (default pipa-metal=turnip)");
+        return;
+    }
+
+    if (loadBridgeClasses() != 0) {
+        native_hakios_metal_error = -1;
+        return;
+    }
+    PipaHakiosMetalService *svc = OSTypeAlloc(PipaHakiosMetalService);
+    IOService *platform = IOService::getPlatform();
+    if (!svc || !platform || !svc->init() || !svc->attach(platform) || !svc->start(platform)) {
+        if (svc) svc->release();
+        native_hakios_metal_error = -2;
+        return;
+    }
+    svc->setName("HakiosGPU");
+    svc->registerService();
+    gService = svc;
+    gHakiosMetalActive = 1;
+    native_hakios_metal_stats[0] = 1u;
+    snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
+             "hakios-metal: active (pipa-metal=hakios a650 0x%08x disp=%u)",
+             HMB_A650_CHIP_ID, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+    IOLog("PipaHakiosMetalBridge: registered HakiosGPU service (opt-in pipa-metal=hakios)\n");
+}
+
+extern "C" int pipa_hakios_metal_active(void) {
+    return gHakiosMetalActive;
+}

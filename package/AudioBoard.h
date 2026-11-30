@@ -231,11 +231,64 @@ static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
 #define AUD_I2C_400K_CLK_DIV    2u
 #define AUD_I2C_400K_SCL_CNT    ((5u << 20) | (11u << 10) | 22u)
 
-// CoreAudio default stream format for PipaAudioEngine.
-#define AUD_DEFAULT_RATE_HZ     48000u
-#define AUD_DEFAULT_CHANNELS    2u
-#define AUD_QUAD_CHANNELS       4u
-#define AUD_DEFAULT_BIT_DEPTH   16u
+// CoreAudio default stream format & Darwin 26/27 VirtualAudio HAL descriptors for PipaAudioEngine.
+// Darwin VirtualAudio.plugin UID/volume/silence-guard patterns informed by oosexgang/hakios-xnu-kernel
+// (components/audio/audio_plugin.c & drivers/board/audio.c; APSL-2.0, clean-room BSD-2-Clause-Patent impl).
+#define AUD_DEFAULT_RATE_HZ         48000u
+#define AUD_DEFAULT_CHANNELS        2u
+#define AUD_QUAD_CHANNELS           4u
+#define AUD_DEFAULT_BIT_DEPTH       16u
+#define AUD_HAL_TIMESTAMP_PERIOD    16384u
+#define AUD_HAL_TRANSPORT_BUILTIN   0x626c746eu     // 'bltn' kAudioDeviceTransportTypeBuiltIn
+#define AUD_HAL_VOLUME_RANGE_DB     48u             // 48 dB linear-dB CoreAudio scale (16 steps x 3 dB)
+#define AUD_HAL_VOLUME_MIN_DB_TENTH (-480)          // -48.0 dB in tenths of dB
+#define AUD_HAL_VOLUME_MAX_DB_TENTH 0               // 0.0 dB relative to safe hardware cap
+#define AUD_SILENCE_SAMPLE_THRESH   8               // |sample| <= 8 (16-bit PCM) treated as silence
+#define AUD_SILENCE_MUTE_FRAMES     (AUD_DEFAULT_RATE_HZ / 2u) // 500 ms continuous silence before auto-mute guard
+
+struct aud_pcm_guard_state {
+    uint64_t total_frames;
+    uint64_t sound_frames;
+    uint64_t silent_streak_frames;
+    uint32_t peak_abs;          // 0..32768 peak sample magnitude in current burst
+    uint8_t  auto_muted;        // 1 when speaker protection guard muted idle silence
+};
+
+static inline void aud_pcm_guard_init(struct aud_pcm_guard_state *g) {
+    if (!g) return;
+    g->total_frames         = 0ULL;
+    g->sound_frames         = 0ULL;
+    g->silent_streak_frames = 0ULL;
+    g->peak_abs             = 0u;
+    g->auto_muted           = 1u;
+}
+
+// Inspect a 16-bit PCM buffer for non-silent audio, tracking peak magnitude and idle-silence auto-mute.
+// Returns 1 if active sound was detected (amps should be unmuted), 0 if silent (auto_muted set after 500 ms).
+static inline int aud_pcm_guard_observe(struct aud_pcm_guard_state *g, const int16_t *samples,
+                                        size_t frames, unsigned channels) {
+    if (!g || !samples || frames == 0u || channels == 0u) return 0;
+    size_t count = frames * (size_t)channels;
+    uint32_t local_peak = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        int32_t s = (int32_t)samples[i];
+        uint32_t mag = (s < 0) ? (uint32_t)(-s) : (uint32_t)s;
+        if (mag > local_peak) local_peak = mag;
+    }
+    g->total_frames += (uint64_t)frames;
+    if (local_peak > g->peak_abs) g->peak_abs = local_peak;
+    if (local_peak > AUD_SILENCE_SAMPLE_THRESH) {
+        g->sound_frames += (uint64_t)frames;
+        g->silent_streak_frames = 0ULL;
+        g->auto_muted = 0u;
+        return 1;
+    }
+    g->silent_streak_frames += (uint64_t)frames;
+    if (g->silent_streak_frames >= AUD_SILENCE_MUTE_FRAMES) {
+        g->auto_muted = 1u;
+    }
+    return 0;
+}
 
 struct aw_acf_dde_summary {
     uint16_t dev_index;
@@ -293,6 +346,30 @@ static inline uint16_t aw_percent_to_vol_reg(unsigned percent, uint32_t min_atte
     uint32_t span = max_atten - min_atten_steps;
     uint32_t atten = min_atten_steps + ((100u - percent) * span + 50u) / 100u;
     return aw_atten_steps_to_reg(atten);
+}
+
+// Convert CoreAudio linear-dB volume in tenths of dB ([-480..0], <= -480 = mute) to AW88261 SYSCTRL2[9:0]
+// attenuation register while strictly respecting `min_atten_steps` (e.g. AW_VOL_SAFE_CAP_STEPS = -12.0 dB).
+static inline uint16_t aw_db_tenths_to_vol_reg(int32_t db_tenths, uint32_t min_atten_steps) {
+    if (db_tenths <= AUD_HAL_VOLUME_MIN_DB_TENTH) {
+        return aw_atten_steps_to_reg(AW_VOL_MUTE_STEPS);
+    }
+    if (db_tenths > AUD_HAL_VOLUME_MAX_DB_TENTH) {
+        db_tenths = AUD_HAL_VOLUME_MAX_DB_TENTH;
+    }
+    // Each dB = 8 eighth-dB steps -> (-db_tenths * 8 + 5) / 10
+    uint32_t rel_steps = ((uint32_t)(-db_tenths) * 8u + 5u) / 10u;
+    uint32_t total = min_atten_steps + rel_steps;
+    if (total > AW_VOL_MUTE_STEPS) total = AW_VOL_MUTE_STEPS;
+    return aw_atten_steps_to_reg(total);
+}
+
+// Convert CoreAudio milli-scalar (0..1000; 0 = silence, 1000 = 0 dB) to tenths of dB over the 48 dB curve.
+static inline int32_t aud_hal_milli_scalar_to_db_tenths(uint32_t milli_scalar) {
+    if (milli_scalar == 0u) return AUD_HAL_VOLUME_MIN_DB_TENTH;
+    if (milli_scalar >= 1000u) return AUD_HAL_VOLUME_MAX_DB_TENTH;
+    int32_t drop = (int32_t)(((1000u - milli_scalar) * (AUD_HAL_VOLUME_RANGE_DB * 10u) + 500u) / 1000u);
+    return -drop;
 }
 
 // Reflected CRC-8 (polynomial 0x8C, init 0x00) used by Awinic ACF v1.0.0 DDE chunks.

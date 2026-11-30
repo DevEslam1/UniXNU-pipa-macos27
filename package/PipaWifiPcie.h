@@ -26,9 +26,21 @@ extern volatile uint32_t native_wifi_stage_req;
 extern volatile uint32_t native_wifi_stage_done;
 extern volatile int native_wifi_error;
 extern volatile uint32_t native_wifi_msi_count;
+extern volatile uint32_t native_wifi_netstack_ready;
+extern volatile uint32_t native_wifi_wlan_published;
 
-// Entry point invoked from board late boot (e.g. LegacyDisplayProbe.cpp or platform init) when `pipa-wifi=<1..5>` is set.
+// Entry point invoked from board late boot (e.g. LegacyDisplayProbe.cpp or platform init) when `pipa-wifi=<1..5>`
+// or `pipa-netstack=1` is set.
 void native_wifi_probe(void);
+
+// Publish IOService:/IOResources/IONetworkStack stand-in (if not already present) so configd's InterfaceNamer
+// marks Plugin:InterfaceNamer="*QUIET*" immediately instead of stalling 5 minutes on "*TIMEOUT*".
+void pipa_wifi_publish_netstack(void);
+
+// Publish Darwin IO80211Controller / IONetworkInterface registry entries + DT "wlan" local-mac-address once
+// for wifid, SystemConfiguration (SCNetworkInterfaceCopyAll), and MobileGestalt/lsd.
+// Returns 1 on initial publish, 0 if already published, negative on invalid arguments or IOKit failure.
+int pipa_wifi_publish_wlan_registry(const char *ifname, const uint8_t mac[6]);
 
 // Returns the populated Ath12kWifi/PipaAth11kWifi board & platform callback tables once Stage 4 completes (NULL before).
 const struct nw_board *pipa_wifi_board(void);

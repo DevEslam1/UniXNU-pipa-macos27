@@ -207,6 +207,7 @@ def check_native_battery(device_root, errors, notes):
         ('PipaSwPacPatcher', 'SwPacPatcherBoard.h', 'SwPacPatcherTests.c', 'pipa_swpac_patcher_init();'),
         ('PipaSwPac', 'SwPacBoard.h', 'SwPacTests.c', 'pipa_swpac_probe();'),
         ('PipaCamera', 'CameraBoard.h', 'CameraTests.c', 'pipa_camera_probe();'),
+        ('PipaHakiosMetalBridge', 'HakiosMetalBridgeBoard.h', 'HakiosMetalBridgeTests.c', 'pipa_hakios_metal_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):
@@ -219,7 +220,7 @@ def check_native_battery(device_root, errors, notes):
     if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
     ramoops_text = ramoops_c.read_text()
-    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows', 'pipa_camera_row', 'ramoops-quiet', 'pipa-perf'):
+    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows', 'pipa_camera_row', 'native_hakios_metal_row', 'ramoops-quiet', 'pipa-perf'):
         if sym not in ramoops_text:
             errors.append(f'BootRamoops.c missing {sym}')
     wd_c = pkg / 'BootWatchdogPolicy.c'
@@ -230,8 +231,33 @@ def check_native_battery(device_root, errors, notes):
         for sym in ('trim-daemons', 'pipa-perf', 'pipa_build_disabled_plist', 'com.apple.metadata.mds', 'com.apple.siriactionsd'):
             if sym not in wd_text:
                 errors.append(f'BootWatchdogPolicy.c missing {sym}')
-    if not (pkg / 'PerfPolicyTests.c').is_file():
-        errors.append('missing package/PerfPolicyTests.c')
+    for tst in ('PerfPolicyTests.c', 'SepShimTests.c', 'UserlandShimsTests.c'):
+        if not (pkg / tst).is_file():
+            errors.append(f'missing package/{tst}')
+    for shim_rel in (
+        'userland-shims/README.md',
+        'userland-shims/sep/pipa_sep_shim.h',
+        'userland-shims/sep/pipa_sep_shim.c',
+        'userland-shims/sep/keychain_roundtrip.c',
+        'userland-shims/sep/keychain_roundtrip.entitlements',
+        'userland-shims/sep/README.md',
+        'userland-shims/brightness/pipa_brightness_core.h',
+        'userland-shims/brightness/pipa_brightness_shim.c',
+        'userland-shims/statusbar/pipa_statusbar_core.h',
+        'userland-shims/statusbar/pipa_statusbar_shim.c',
+        'userland-shims/audio/pipa_audio_hal_core.h',
+        'userland-shims/audio/pipa_audio_hal.c',
+        'userland-shims/audio/PipaAudioHAL.plist',
+        'drivers/PipaHakiosMetal/LICENSE',
+        'drivers/PipaHakiosMetal/README.md',
+        'drivers/PipaHakiosMetal/component.toml',
+        'drivers/PipaHakiosMetal/A650MetalBoard.h',
+        'drivers/PipaHakiosMetal/PipaHakiosMetal.h',
+        'drivers/PipaHakiosMetal/PipaHakiosMetal.c',
+        'drivers/PipaHakiosMetal/PipaHakiosMetalTests.c',
+    ):
+        if not (device_root / shim_rel).is_file():
+            errors.append(f'missing {shim_rel}')
     for script_name in (
         'rewrite-arm64e-pac.py',
         'test-rewrite-arm64e-pac.py',
@@ -240,6 +266,7 @@ def check_native_battery(device_root, errors, notes):
         'setup-multiboot.py',
         'test-multiboot.py',
         'extract-venus-firmware.py',
+        'build-hakios-metal.py',
     ):
         if not (device_root / 'scripts' / script_name).is_file():
             errors.append(f'missing scripts/{script_name}')

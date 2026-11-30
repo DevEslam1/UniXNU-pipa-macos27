@@ -18,6 +18,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -39,6 +40,7 @@ volatile uint32_t pipa_wcd9380_swr2_ver;
 volatile uint32_t pipa_wcd9380_variant;
 volatile uint32_t pipa_wcd9380_micbias_mask;
 volatile uint32_t pipa_wcd9380_usbc_audio_mode;
+volatile uint32_t pipa_wcd9380_capture_active;
 volatile int pipa_wcd9380_error;
 
 namespace {
@@ -236,8 +238,11 @@ bool PipaWcd9380::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     setName("PipaWcd9380");
     setProperty("compatible", "qcom,wcd9380-codec");
+    setProperty("AudioDeviceUID", "Codec");
     setProperty("SoundWireSlaveID", "sdw20217010d00");
     setProperty("MicBiasMV", static_cast<uint64_t>(WCD_PIPA_MICB_MV), 32);
+    setProperty("MaxInputChannelCount", static_cast<uint64_t>(WCD_HAL_CODEC_MAX_IN_CH), 32);
+    setProperty("CustomMaxInPropFourCC", static_cast<uint64_t>(WCD_HAL_FOURCC_MCCS), 32);
     publishTelemetry();
     registerService();
     return true;
@@ -255,11 +260,15 @@ void PipaWcd9380::publishTelemetry(void) {
     setProperty("CodecVariant", static_cast<uint64_t>(pipa_wcd9380_variant), 32);
     setProperty("MicBiasMask", static_cast<uint64_t>(gWcd.micbiasMask), 32);
     setProperty("USBCAnalogAudioMode", static_cast<uint64_t>(gWcd.usbAudioMode), 32);
+    setProperty("CaptureActive", pipa_wcd9380_capture_active != 0u);
 }
 
 IOReturn PipaWcd9380::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     if (!dict) return kIOReturnBadArgument;
+    if (OSBoolean *cap = OSDynamicCast(OSBoolean, dict->getObject("capture-active"))) {
+        pipa_wcd9380_capture_active = cap->isTrue() ? 1u : 0u;
+    }
     if (OSNumber *mb = OSDynamicCast(OSNumber, dict->getObject("micbias-mask"))) {
         if (pipa_wcd9380_set_micbias(mb->unsigned32BitValue())) return kIOReturnIOError;
     }
@@ -280,6 +289,12 @@ extern "C" int pipa_wcd9380_set_micbias(uint32_t mask) {
     IOLockUnlock(gWcd.lock);
     if (!rc && gService) gService->publishTelemetry();
     return rc;
+}
+
+extern "C" int pipa_wcd9380_select_mic_sources(const uint32_t *fourccs, size_t count) {
+    uint32_t mask = wcd_mic_sources_to_bias_mask(fourccs, count);
+    pipa_wcd9380_capture_active = (mask != 0u) ? 1u : 0u;
+    return pipa_wcd9380_set_micbias(mask);
 }
 
 extern "C" int pipa_wcd9380_notify_usb_audio(enum wcd_usbc_audio_mode mode) {

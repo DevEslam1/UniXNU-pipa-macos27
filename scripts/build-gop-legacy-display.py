@@ -90,7 +90,8 @@ if not _have_full_inputs:
     objs=[]
     src_hashes={}
     for name in ('PipaWifiPcie','PipaBacklight','PipaBluetooth','PipaAudio','PipaWcd9380',
-                 'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera'):
+                 'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
+                 'PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
@@ -226,6 +227,7 @@ if not _have_full_inputs:
         'void pipa_swpac_patcher_init(void);\n'
         'void pipa_swpac_probe(void);\n'
         'void pipa_source_storage_probe(void);\n'
+        'void pipa_hakios_metal_probe(void);\n'
         'void pipa_camera_probe(void);\n'
         'void native_wifi_probe(void);\n'
         'void pipa_backlight_probe(void);\n'
@@ -238,6 +240,7 @@ if not _have_full_inputs:
         'void native_legacy_display_late_probe(void) {\n'
         '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
         '    pipa_source_storage_probe();\n'
+        '    pipa_hakios_metal_probe();\n'
         '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
         '    pipa_usbc_probe(); pipa_fastcharge_probe();\n'
         '    pipa_venus_probe(); pipa_display_probe();\n'
@@ -571,6 +574,10 @@ run([str(swpac_source) if str(arg)==str(source) else str(swpac_obj) if str(arg)=
 camera_source=ROOT/'kits/pipa/PipaCamera.cpp';camera_obj=touch_dir/'PipaCamera.o'
 run([str(camera_source) if str(arg)==str(source) else str(camera_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+# Opt-in Direct Adreno 650 Metal bridge (pipa-metal=hakios; inert under default pipa-metal=turnip).
+hakios_metal_source=ROOT/'kits/pipa/PipaHakiosMetalBridge.cpp';hakios_metal_obj=touch_dir/'PipaHakiosMetalBridge.o'
+run([str(hakios_metal_source) if str(arg)==str(source) else str(hakios_metal_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
 battery_source=ROOT/'kits/pipa/NativeBattery.cpp';battery_obj=OUT/'NativeBattery.o';battery_late=OUT/'NativeBattery.late.o'
@@ -675,7 +682,7 @@ def c_compile(c_source,c_obj):
         elif not value.startswith('-W'):out.append(value)
         j+=1
     run(out+['-Wall','-Wextra','-Werror']+touch_includes,cwd=c_record['directory'])
-touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj,swpac_obj,camera_obj]
+touch_objs=[probe_obj,gpu_obj,mdss_obj,flip_obj,wifi_obj,backlight_obj,bt_obj,audio_obj,wcd_obj,sensors_obj,kbd_obj,pen_obj,venus_obj,swpac_patcher_obj,swpac_obj,camera_obj,hakios_metal_obj]
 # Buttons.c (pipa-buttons=1, the power and volume keys over SPMI for the HID input) and Gestures.c (pipa-gesture=<seconds>, the
 # scripted touches into the finger set the HID input reports) go the same way.
 for c_source in (ROOT/'drivers/QcomGeniSpi/GeniSpi.c',ROOT/'drivers/PipaNovatekTouch/NvtProtocol.c',firmware_c,ROOT/'kits/pipa/Buttons.c',
@@ -727,6 +734,7 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          swpac_patcher_source,ROOT/'kits/pipa/PipaSwPacPatcher.h',ROOT/'kits/pipa/SwPacPatcherBoard.h',
          swpac_source,ROOT/'kits/pipa/PipaSwPac.h',ROOT/'kits/pipa/SwPacBoard.h',
          camera_source,ROOT/'kits/pipa/PipaCamera.h',ROOT/'kits/pipa/CameraBoard.h',
+         hakios_metal_source,ROOT/'kits/pipa/PipaHakiosMetalBridge.h',ROOT/'kits/pipa/HakiosMetalBridgeBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

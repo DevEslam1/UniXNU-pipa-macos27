@@ -860,6 +860,201 @@ static inline int wpb_stage4_bar_msi_sid(const struct wpb_io *io, uint64_t msi_t
     return 0;
 }
 
+// ============================================================================================================================
+// 10. Darwin IOKit Wi-Fi Registry & IONetworkStack Helpers (wifid, SystemConfiguration, configd InterfaceNamer, MobileGestalt)
+// ============================================================================================================================
+// Clean BSD-2-Clause-Patent implementation informed by Darwin daemon ABI / IOKit property requirements documented in:
+//   - hakios-xnu-kernel (https://github.com/oosexgang/hakios-xnu-kernel, NOTICE.md, APSL-2.0):
+//     drivers/iokit/BoardWLAN.cpp & drivers/iokit/MiniIONetworkStack.cpp
+//   - ios-sapphire patches 0157/0158 (MobileGestalt / lsd "wlan" local-mac-address 5 s/bundle stall avoidance)
+//
+// Summary of Darwin userland expectations:
+//   1. configd's InterfaceNamer opens IOService:/IOResources/IONetworkStack before publishing Plugin:InterfaceNamer="*QUIET*"
+//      (otherwise SCNetworkInterfaceCopyAll(), wifid, and SpringBoard block for a 5-minute "*TIMEOUT*").
+//   2. wifid matches a service with IO80211InterfaceRole="Infrastructure" and IOInterfaceName="en0"; returning
+//      kIOReturnUnsupported from newUserClient triggers IO80211.framework's socket IOCTL fallback path.
+//   3. SystemConfiguration (SCNetworkInterfaceCopyAll) identifies en0 as built-in primary Wi-Fi when an IONetworkInterface
+//      child carries IOInterfaceName, BSD Name, IOInterfaceNamePrefix="en", IOInterfaceType=6 (IFT_ETHER), IOInterfaceUnit,
+//      IOBuiltin=true, IOPrimaryInterface=true under an IO80211Controller carrying IOMACAddress and IOBuiltin=true.
+//   4. MobileGestalt checks "local-mac-address" on the device-tree "wlan" node first; publishing it eliminates per-bundle
+//      5-second timeouts during LaunchServices database rebuilds.
+
+#define WPB_IFT_ETHER               6u
+#define WPB_WLAN_MAC_LEN            6u
+#define WPB_WLAN_IFNAME_MAX         16u
+#define WPB_WLAN_PREFIX_MAX         8u
+
+#define WPB_REG_DT_WLAN_NODE        "wlan"
+#define WPB_REG_KEY_DT_LOCAL_MAC    "local-mac-address"
+#define WPB_REG_KEY_IO_MAC_ADDR     "IOMACAddress"
+#define WPB_REG_KEY_IO_BUILTIN      "IOBuiltin"
+#define WPB_REG_KEY_IO_PRIMARY_IF   "IOPrimaryInterface"
+#define WPB_REG_KEY_IO_IF_NAME      "IOInterfaceName"
+#define WPB_REG_KEY_BSD_NAME        "BSD Name"
+#define WPB_REG_KEY_IO_IF_PREFIX    "IOInterfaceNamePrefix"
+#define WPB_REG_KEY_IO_IF_TYPE      "IOInterfaceType"
+#define WPB_REG_KEY_IO_IF_UNIT      "IOInterfaceUnit"
+#define WPB_REG_KEY_IO80211_ROLE    "IO80211InterfaceRole"
+#define WPB_REG_VAL_ROLE_INFRA      "Infrastructure"
+#define WPB_REG_NETSTACK_CLASS      "IONetworkStack"
+#define WPB_REG_NETSTACK_UC_CLASS   "IONetworkStackUserClient"
+#define WPB_REG_WLAN_CTRL_CLASS     "IO80211Controller"
+#define WPB_REG_WLAN_IFACE_CLASS    "IONetworkInterface"
+
+struct wpb_wlan_iface_desc {
+    char ifname[WPB_WLAN_IFNAME_MAX];
+    char prefix[WPB_WLAN_PREFIX_MAX];
+    uint32_t unit;
+    uint32_t if_type;
+    uint8_t mac[WPB_WLAN_MAC_LEN];
+    int builtin;
+    int primary;
+    const char *role;
+};
+
+struct wpb_netstack_state {
+    uint32_t stack_registered;
+    uint32_t stack_open_count;
+    uint32_t stack_name_refused;
+    uint32_t wlan_published;
+    uint32_t wlan_reattach_ignored;
+    uint32_t wlan_uc_refused;
+    uint32_t dt_local_mac_set;
+    struct wpb_wlan_iface_desc primary_iface;
+};
+
+// Parse a BSD interface name such as "en0" or "en10" into alphabetic prefix + multi-digit decimal unit.
+// Returns 0 on success, negative error code on malformed names.
+static inline int wpb_wlan_parse_ifname(const char *ifname, char *prefix_out, size_t prefix_cap, uint32_t *unit_out) {
+    if (!ifname || !prefix_out || !unit_out || prefix_cap < 2u) return -1;
+    size_t i = 0u;
+    while (ifname[i] && ((ifname[i] >= 'a' && ifname[i] <= 'z') || (ifname[i] >= 'A' && ifname[i] <= 'Z'))) {
+        if (i + 1u >= prefix_cap) return -2;
+        prefix_out[i] = ifname[i];
+        ++i;
+    }
+    if (i == 0u || !ifname[i]) return -3;
+    prefix_out[i] = '\0';
+
+    uint64_t unit = 0ULL;
+    size_t digits = 0u;
+    while (ifname[i]) {
+        if (ifname[i] < '0' || ifname[i] > '9') return -4;
+        unit = unit * 10ULL + (uint64_t)(ifname[i] - '0');
+        if (unit > 0xffffffffULL) return -5;
+        ++digits;
+        ++i;
+    }
+    if (digits == 0u || i >= WPB_WLAN_IFNAME_MAX) return -6;
+    *unit_out = (uint32_t)unit;
+    return 0;
+}
+
+// Validate a 6-byte unicast non-zero, non-broadcast Ethernet/802.11 MAC address.
+static inline int wpb_wlan_mac_valid(const uint8_t mac[WPB_WLAN_MAC_LEN]) {
+    if (!mac) return 0;
+    if (mac[0] & 0x01u) return 0; // multicast/broadcast bit must be clear
+    uint8_t or_all = 0u;
+    uint8_t and_all = 0xffu;
+    for (unsigned i = 0; i < WPB_WLAN_MAC_LEN; ++i) {
+        or_all |= mac[i];
+        and_all &= mac[i];
+    }
+    return (or_all != 0u) && (and_all != 0xffu);
+}
+
+// Derive a deterministic locally-administered unicast MAC (02:xx:xx:xx:xx:xx) for early boot before wlan_mac.bin is read.
+static inline void wpb_wlan_derive_fallback_mac(uint64_t seed, uint8_t mac_out[WPB_WLAN_MAC_LEN]) {
+    if (!mac_out) return;
+    // Mix seed with splitmix64 finalizer so even seed=0 yields a valid non-zero unicast locally-administered MAC.
+    uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    mac_out[0] = (uint8_t)(((z & 0xffu) | 0x02u) & ~0x01u); // locally-administered, unicast
+    mac_out[1] = (uint8_t)((z >> 8) & 0xffu);
+    mac_out[2] = (uint8_t)((z >> 16) & 0xffu);
+    mac_out[3] = (uint8_t)((z >> 24) & 0xffu);
+    mac_out[4] = (uint8_t)((z >> 32) & 0xffu);
+    mac_out[5] = (uint8_t)((z >> 40) & 0xffu);
+    if (!wpb_wlan_mac_valid(mac_out)) {
+        mac_out[0] = 0x02u;
+        mac_out[5] = 0x01u;
+    }
+}
+
+// Build a validated Darwin IO80211Controller / IONetworkInterface descriptor.
+static inline int wpb_wlan_build_iface_desc(const char *ifname, const uint8_t mac[WPB_WLAN_MAC_LEN],
+                                            int primary, struct wpb_wlan_iface_desc *out) {
+    if (!ifname || !mac || !out) return -1;
+    __builtin_memset(out, 0, sizeof *out);
+    if (!wpb_wlan_mac_valid(mac)) return -2;
+    if (wpb_wlan_parse_ifname(ifname, out->prefix, sizeof out->prefix, &out->unit) != 0) return -3;
+    size_t len = 0u;
+    while (ifname[len] && len + 1u < sizeof out->ifname) {
+        out->ifname[len] = ifname[len];
+        ++len;
+    }
+    if (ifname[len] != '\0') return -4;
+    out->ifname[len] = '\0';
+    for (unsigned i = 0; i < WPB_WLAN_MAC_LEN; ++i) out->mac[i] = mac[i];
+    out->if_type = WPB_IFT_ETHER;
+    out->builtin = 1;
+    out->primary = primary ? 1 : 0;
+    out->role = WPB_REG_VAL_ROLE_INFRA;
+    return 0;
+}
+
+static inline void wpb_netstack_init(struct wpb_netstack_state *st) {
+    if (st) __builtin_memset(st, 0, sizeof *st);
+}
+
+// Register IOService:/IOResources/IONetworkStack once (idempotent). Returns 1 if newly registered, 0 if already registered, <0 on error.
+static inline int wpb_netstack_register(struct wpb_netstack_state *st) {
+    if (!st) return -1;
+    if (st->stack_registered) return 0;
+    st->stack_registered = 1u;
+    return 1;
+}
+
+// Record a client open on IONetworkStackUserClient (e.g. configd InterfaceNamer).
+static inline int wpb_netstack_open(struct wpb_netstack_state *st) {
+    if (!st || !st->stack_registered) return -1;
+    st->stack_open_count++;
+    return 0;
+}
+
+// Refuse an interface-naming setProperties request on IONetworkStackUserClient (BSD interface already named).
+// Returns -1 (maps to kIOReturnUnsupported).
+static inline int wpb_netstack_handle_name_req(struct wpb_netstack_state *st) {
+    if (st) st->stack_name_refused++;
+    return -1;
+}
+
+// Publish the primary Wi-Fi IOKit registry entry once; duplicate re-attaches are ignored so only one primary interface exists.
+// Returns 1 on initial publish, 0 on duplicate re-attach (ignored), negative on invalid input.
+static inline int wpb_netstack_publish_wlan(struct wpb_netstack_state *st, const char *ifname,
+                                            const uint8_t mac[WPB_WLAN_MAC_LEN], int has_dt_wlan_node) {
+    if (!st) return -1;
+    if (st->wlan_published) {
+        st->wlan_reattach_ignored++;
+        return 0;
+    }
+    struct wpb_wlan_iface_desc desc;
+    int rc = wpb_wlan_build_iface_desc(ifname, mac, 1, &desc);
+    if (rc != 0) return rc;
+    st->primary_iface = desc;
+    st->wlan_published = 1u;
+    st->dt_local_mac_set = has_dt_wlan_node ? 1u : 0u;
+    return 1;
+}
+
+// Record IO80211.framework newUserClient refusal (maps to kIOReturnUnsupported -> IOCTL fallback).
+static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
+    if (st) st->wlan_uc_refused++;
+    return -1;
+}
+
 #ifdef __cplusplus
 }
 #endif

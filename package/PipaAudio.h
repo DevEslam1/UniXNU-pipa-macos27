@@ -17,7 +17,10 @@ extern volatile uint32_t pipa_audio_stage_done;
 extern volatile uint32_t pipa_audio_amps_probed;
 extern volatile uint32_t pipa_audio_amps_active;
 extern volatile uint32_t pipa_audio_volume_pct;
+extern volatile int32_t  pipa_audio_volume_db_tenths;
 extern volatile uint32_t pipa_audio_muted;
+extern volatile uint32_t pipa_audio_silence_automute;
+extern volatile uint32_t pipa_audio_peak_sample;
 extern volatile int pipa_audio_error;
 
 // Weak-linked optional AW88261 ACF tuning blob (staged from .cache/firmware/audio/aw882xx_acf.bin).
@@ -27,9 +30,13 @@ extern const uint32_t pipa_audio_acf_size __attribute__((weak_import));
 // Staged entry point invoked from LegacyDisplayProbe.cpp's late probe (boot arg: pipa-audio=<0..5>).
 void pipa_audio_probe(void);
 
-// Runtime master volume (0..100%) and mute controls across all active AW88261 speaker amplifiers.
+// Runtime master volume (0..100% or -480..0 tenths of dB) and mute controls across all active AW88261 amps.
 int pipa_audio_set_volume_percent(unsigned percent);
+int pipa_audio_set_volume_db_tenths(int32_t db_tenths);
 int pipa_audio_set_mute(int muted);
+
+// Observe outgoing 16-bit PCM frames for silence auto-mute protection & peak telemetry.
+int pipa_audio_observe_pcm16(const int16_t *samples, size_t frames, unsigned channels);
 
 #ifdef __cplusplus
 }

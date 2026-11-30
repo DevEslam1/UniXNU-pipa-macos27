@@ -70,6 +70,18 @@ int main(void) {
     CHECK(wcd_match_mbhc_button_mv(400u) == 3);
     CHECK(wcd_match_mbhc_button_mv(600u) == -1);
 
-    puts("PASS: pipa WCD9380 board (SWR1/SWR2 v1.5.1, LPI GPIO5 func2, sdw20217010d00, MICBIAS 2750mV, MBHC)");
+    // 6. Verify Darwin 26/27 VirtualAudio 'Codec' 4-mic ('MCCs'=4) FourCC-to-MICBIAS1..4 mapping.
+    CHECK(WCD_HAL_CODEC_MAX_IN_CH == 4u && WCD_HAL_FOURCC_MCCS == 0x4D434373u);
+    CHECK(wcd_mic_fourcc_to_bias_bit(WCD_HAL_MIC_IMIC) == 0x1u);
+    CHECK(wcd_mic_fourcc_to_bias_bit(WCD_HAL_MIC_SMIC) == 0x2u);
+    CHECK(wcd_mic_fourcc_to_bias_bit(WCD_HAL_MIC_FMIC) == 0x4u);
+    CHECK(wcd_mic_fourcc_to_bias_bit(WCD_HAL_MIC_LMIC) == 0x8u);
+    CHECK(wcd_mic_fourcc_to_bias_bit(0x3F3F3F3Fu) == 0u);
+    const uint32_t all4[4] = { WCD_HAL_MIC_IMIC, WCD_HAL_MIC_SMIC, WCD_HAL_MIC_FMIC, WCD_HAL_MIC_LMIC };
+    CHECK(wcd_mic_sources_to_bias_mask(all4, 4u) == 0x0Fu);
+    CHECK(wcd_mic_sources_to_bias_mask(all4, 1u) == 0x01u);
+    CHECK(wcd_mic_sources_to_bias_mask(NULL, 4u) == 0u);
+
+    puts("PASS: pipa WCD9380 board (SWR1/SWR2 v1.5.1, LPI GPIO5 func2, sdw20217010d00, MICBIAS 2750mV, MBHC, 4-mic HAL)");
     return 0;
 }

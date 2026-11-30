@@ -19,6 +19,7 @@ extern volatile uint32_t pipa_wcd9380_swr2_ver;
 extern volatile uint32_t pipa_wcd9380_variant;
 extern volatile uint32_t pipa_wcd9380_micbias_mask;
 extern volatile uint32_t pipa_wcd9380_usbc_audio_mode;
+extern volatile uint32_t pipa_wcd9380_capture_active;
 extern volatile int pipa_wcd9380_error;
 
 // Staged entry point invoked from LegacyDisplayProbe.cpp's late probe (boot arg: pipa-wcd9380=<0..4>).
@@ -29,6 +30,9 @@ int pipa_wcd9380_notify_usb_audio(enum wcd_usbc_audio_mode mode);
 
 // Enable/disable internal analog microphone bias rails (bitmask bits 0..3 -> MICBIAS1..4 at 2750 mV).
 int pipa_wcd9380_set_micbias(uint32_t mask);
+
+// Select active Darwin CoreAudio 'Codec' microphone sources ('imic'/'smic'/'fmic'/'lmic') and update MICBIAS rails.
+int pipa_wcd9380_select_mic_sources(const uint32_t *fourccs, size_t count);
 
 #ifdef __cplusplus
 }

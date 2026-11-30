@@ -239,4 +239,23 @@ python3 scripts/extract-venus-firmware.py --check
 
 ## License
 
+## HakiOS-Informed Shims & Opt-In Direct Adreno 650 Metal
+
+- **Phase 1A — Wi-Fi / `IONetworkStack` & Userland SEP/KeyStore Shim:**
+  - `package/PipaWifiPcie.{h,cpp}` + `package/WifiPcieBoard.h`: Darwin `IONetworkStack` (`configd`/`InterfaceNamer` `*QUIET*`) and `IO80211Controller` (`wifid`/`SystemConfiguration`) hardening (opt-in `pipa-netstack=1`, default-safe class names).
+  - `userland-shims/sep/`: `AppleKeyStore` userland shim (`pipa_sep_shim.{h,c}`, `keychain_roundtrip.c`, `package/SepShimTests.c`) implementing all 20 Darwin AKS selectors (`0x00..0x73`), DER state/config encoding, and lock-state gating.
+- **Phase 1B — Audio HAL Hardening & Userland Shims (`brightness`, `statusbar`, `audio`):**
+  - `package/PipaAudio.{h,cpp}` & `package/PipaWcd9380.{h,cpp}`: Darwin 26/27 VirtualAudio descriptors (`Speaker`/`Hawking`/`Codec`), 48 dB linear-dB volume mapping with `-12.0 dB` safe cap + 500 ms PCM silence guard, and WCD9380 4-mic `'MCCs'` mapping (`MICBIAS1..4` @ `2750 mV`).
+  - `userland-shims/{brightness,statusbar,audio}/` + `package/UserlandShimsTests.c`: CoreBrightness/BLS watchdog guard (`PipaBacklight`), `NativeBattery` statusbar telemetry & `StatusKitUI` policy, and CoreAudio `AudioServerPlugIn` HAL (`PipaAudioHAL.plist`).
+- **Phase 2 — Opt-In Direct Adreno 650 Metal (`pipa-metal=hakios`):**
+  - Default remains **`pipa-metal=turnip`** (Mesa Turnip / `AdrenoMetal`); pass `pipa-metal=hakios` to opt in.
+  - `drivers/PipaHakiosMetal/` (`A650MetalBoard.h`, `PipaHakiosMetal.{h,c}`, `scripts/build-hakios-metal.py --check`): Adreno 650 (`a6xx_gen3`, `0x06050002`, 1152 KiB GMEM, 3 CCUs, `96x16` tile align, `has_lpac=0`, UBWC 4.0, 12 Mesa `a650` magic regs) PM4/GMEM/UBWC runtime.
+  - `package/PipaHakiosMetalBridge.{h,cpp}`: kernel `IOUserClient` bridge implementing selectors `0x7e` (IOSurface import), `0x7d`/`0x7b` (userptr import), and `0x7f` (zero-copy `PipaDisplay` scanout via weak-imported `pipa_display_present_phys()`).
+
+### Third-Party Attributions & Licenses
+
+- Core board files: **BSD-2-Clause-Patent** (see [LICENSE](LICENSE)).
+- HakiOS Darwin IOKit/daemon ABI conventions & `hakios-metal` architecture: informed by `oosexgang/hakios-xnu-kernel` (`NOTICE.md`; **MIT** for `components/metal/plugin`, **APSL-2.0** for `drivers/iokit` & `components/{audio,brightness,statusbar,sep}`).
+- Adreno 650 (`a6xx_gen3`) hardware constants & magic registers: verified against Mesa Freedreno (`freedreno_devices.py` `a650`, `a6xx.xml`; **MIT**, see [drivers/PipaHakiosMetal/LICENSE](drivers/PipaHakiosMetal/LICENSE)).
+
 BSD-2-Clause-Patent. See [LICENSE](LICENSE).

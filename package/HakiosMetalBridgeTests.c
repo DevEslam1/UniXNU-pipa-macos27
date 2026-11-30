@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host-compilable C11 unit tests for package/HakiosMetalBridgeBoard.h:
+// Verifies opt-in `pipa-metal=hakios` gating (default `turnip`), Adreno 650 GET_PARAM responses,
+// GEM alloc/info/close lifecycle, selector 0x7e (IOSurface describe/import/dedup), selector 0x7d
+// (and 0x7b compat) userptr import + alignment/overflow guards + cache flush on submit,
+// GEM_SUBMIT + WAIT_FENCE safety, and selector 0x7f zero-copy PipaDisplay scanout hook.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "HakiosMetalBridgeBoard.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+typedef struct mock_bridge {
+    uint64_t next_phys;
+    uint32_t next_fence;
+    uint32_t completed_fence;
+    uint32_t allocs;
+    uint32_t releases;
+    uint32_t flushes;
+    uint32_t submits;
+    uint32_t waits;
+    uint32_t presents;
+    uint64_t last_present_pa;
+    uint32_t last_present_w;
+    uint32_t last_present_h;
+    uint32_t last_present_stride;
+    uint64_t last_ib_iova;
+    uint32_t last_ib_words;
+    uint64_t faults;
+    uint64_t ts;
+    int      fail_wait;
+    uint64_t surf_phys;
+    uint32_t surf_w;
+    uint32_t surf_h;
+    uint32_t surf_stride;
+} mock_bridge_t;
+
+static int m_alloc_bo(void *vctx, uint64_t size, uint32_t flags, uint64_t *phys_out, void **backing_out) {
+    (void)flags;
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    *phys_out = m->next_phys;
+    m->next_phys += size;
+    *backing_out = (void *)(uintptr_t)(0x1000u + ++m->allocs);
+    return 0;
+}
+
+static int m_lookup_iosurface(void *vctx, uint32_t surface_id, hmb_surface_desc_t *desc) {
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    if (surface_id == 42u) {
+        desc->width        = m->surf_w;
+        desc->height       = m->surf_h;
+        desc->row_bytes    = m->surf_stride;
+        desc->offset       = 0u;
+        desc->size         = ((uint64_t)m->surf_stride * m->surf_h + 4095ULL) & ~4095ULL;
+        desc->phys_addr    = m->surf_phys;
+        desc->pixel_format = 0x42475241u;  // 'BGRA'
+        desc->planes       = 1u;
+        desc->backing_token = (void *)(uintptr_t)0x5042u;
+        return 0;
+    }
+    if (surface_id == 99u) {
+        // Deliberately unaligned row_bytes (not 64B multiple) to test validation:
+        desc->width = 64u; desc->height = 64u; desc->row_bytes = 260u;
+        desc->size = 20480ULL; desc->phys_addr = 0x90000000ULL; desc->planes = 1u;
+        desc->backing_token = (void *)(uintptr_t)0x5099u;
+        return 0;
+    }
+    return -2;
+}
+
+static int m_pin_userptr(void *vctx, uint64_t user_addr, uint64_t size, uint32_t flags,
+                         uint64_t *phys_out, void **backing_out) {
+    (void)user_addr; (void)flags;
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    *phys_out = m->next_phys;
+    m->next_phys += size;
+    *backing_out = (void *)(uintptr_t)(0x2000u + ++m->allocs);
+    return 0;
+}
+
+static void m_release_bo(void *vctx, void *backing, uint32_t flags) {
+    (void)backing; (void)flags;
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    m->releases++;
+}
+
+static void m_flush_cache(void *vctx, void *backing, uint64_t phys_addr, uint64_t size) {
+    (void)backing; (void)phys_addr; (void)size;
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    m->flushes++;
+}
+
+static int m_submit_ibs(void *vctx, const uint64_t *iovas, const uint32_t *words,
+                        uint32_t count, uint32_t *fence_out) {
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    m->submits++;
+    m->last_ib_iova  = iovas[count - 1u];
+    m->last_ib_words = words[count - 1u];
+    *fence_out = ++m->next_fence;
+    return 0;
+}
+
+static int m_wait_fence(void *vctx, uint32_t fence, uint64_t timeout_ns) {
+    (void)timeout_ns;
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    m->waits++;
+    if (m->fail_wait) return -110;
+    if (fence > m->completed_fence) m->completed_fence = fence;
+    return 0;
+}
+
+static uint64_t m_read_ts(void *vctx)     { return ((mock_bridge_t *)vctx)->ts; }
+static uint64_t m_read_faults(void *vctx) { return ((mock_bridge_t *)vctx)->faults; }
+
+static int m_copy_from_user(void *vctx, uint64_t user_ptr, void *dst, size_t len) {
+    (void)vctx;
+    if (user_ptr == 0ULL) return -14;
+    memcpy(dst, (const void *)(uintptr_t)user_ptr, len);
+    return 0;
+}
+
+static int m_present_phys(void *vctx, uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride) {
+    mock_bridge_t *m = (mock_bridge_t *)vctx;
+    m->presents++;
+    m->last_present_pa = fb_pa;
+    m->last_present_w = w;
+    m->last_present_h = h;
+    m->last_present_stride = stride;
+    return 0;
+}
+
+static void test_backend_gating(void) {
+    // Strictly opt-in: default MUST remain pipa-metal=turnip!
+    CHECK(hmb_resolve_backend(NULL) == HMB_BACKEND_TURNIP);
+    CHECK(hmb_resolve_backend("") == HMB_BACKEND_TURNIP);
+    CHECK(hmb_resolve_backend("turnip") == HMB_BACKEND_TURNIP);
+    CHECK(hmb_resolve_backend("auto") == HMB_BACKEND_TURNIP);
+    CHECK(hmb_resolve_backend("hakios2") == HMB_BACKEND_TURNIP);
+    CHECK(hmb_resolve_backend("hakios") == HMB_BACKEND_HAKIOS);
+}
+
+static void test_params_and_gem_lifecycle(void) {
+    mock_bridge_t m;
+    memset(&m, 0, sizeof(m));
+    m.next_phys = 0x90000000ULL;
+    m.ts = 19200000ULL;
+    m.faults = 2ULL;
+
+    hmb_ops_t ops = {
+        &m, m_alloc_bo, m_lookup_iosurface, m_pin_userptr, m_release_bo,
+        m_flush_cache, m_submit_ibs, m_wait_fence, m_read_ts, m_read_faults,
+        m_copy_from_user, m_present_phys
+    };
+    hmb_client_t c;
+    hmb_client_init(&c);
+
+    // 1. GET_PARAM (0x40) verifies exact Adreno 650 hardware facts:
+    hmb_param_req_t p;
+    memset(&p, 0, sizeof(p));
+    p.param = HMB_PARAM_CHIP_ID;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 0x06050002ULL);
+    p.param = HMB_PARAM_GPU_ID;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 650ULL);
+    p.param = HMB_PARAM_GMEM_SIZE;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 0x120000ULL);
+    p.param = HMB_PARAM_MAX_FREQ;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 670000000ULL);
+    p.param = HMB_PARAM_HIGHEST_BANK_BIT;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 16ULL);
+    p.param = HMB_PARAM_UBWC_SWIZZLE;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 6ULL);
+    p.param = HMB_PARAM_MACROTILE_MODE;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 1ULL);
+    p.param = HMB_PARAM_FAULTS;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 2ULL);
+    p.param = HMB_PARAM_TIMESTAMP;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GET_PARAM, &p, sizeof(p)) == 0 && p.value == 19200000ULL);
+
+    // 2. GEM_NEW (0x42) + GEM_INFO (0x43) + GEM_CLOSE (0x09):
+    hmb_gem_new_req_t gn = { 8192ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &gn, sizeof(gn)) == 0);
+    CHECK(gn.handle == 1u && c.live_bos == 1u);
+
+    hmb_gem_info_req_t gi = { gn.handle, HMB_INFO_GET_IOVA, 0ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_INFO, &gi, sizeof(gi)) == 0);
+    CHECK(gi.value == HMB_A650_VA_START);
+
+    hmb_gem_close_req_t gc = { gn.handle, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &gc, sizeof(gc)) == 0);
+    CHECK(c.live_bos == 0u && m.releases == 1u);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &gc, sizeof(gc)) == -2);
+
+    hmb_client_close(&c, &ops);
+}
+
+static void test_iosurface_userptr_submit_and_scanout(void) {
+    mock_bridge_t m;
+    memset(&m, 0, sizeof(m));
+    m.next_phys   = 0x94000000ULL;
+    m.surf_phys   = 0x9e000000ULL;
+    m.surf_w      = 1800u;
+    m.surf_h      = 2880u;
+    m.surf_stride = 7424u;  // 64B-aligned Pad 6 compositor surface stride
+
+    hmb_ops_t ops = {
+        &m, m_alloc_bo, m_lookup_iosurface, m_pin_userptr, m_release_bo,
+        m_flush_cache, m_submit_ibs, m_wait_fence, m_read_ts, m_read_faults,
+        m_copy_from_user, m_present_phys
+    };
+    hmb_client_t c;
+    hmb_client_init(&c);
+
+    // 1. Selector 0x7e: describe-only mode (HMB_SURFACE_DESCRIBE) does NOT allocate a BO handle:
+    hmb_surface_req_t sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.surface = 42u;
+    sr.handle  = HMB_SURFACE_DESCRIBE;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_IOSURFACE_IMPORT, &sr, sizeof(sr)) == 0);
+    CHECK(sr.handle == 0u && sr.width == 1800u && sr.height == 2880u && sr.row_bytes == 7424u);
+    CHECK(c.live_bos == 0u);
+
+    // 2. Selector 0x7e: import IOSurface 42 + deduplicate on second import:
+    memset(&sr, 0, sizeof(sr));
+    sr.surface = 42u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_IOSURFACE_IMPORT, &sr, sizeof(sr)) == 0);
+    uint32_t surf_handle = sr.handle;
+    CHECK(surf_handle != 0u && c.live_bos == 1u && c.iosurface_imports == 1u);
+
+    hmb_surface_req_t sr_dup;
+    memset(&sr_dup, 0, sizeof(sr_dup));
+    sr_dup.surface = 42u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_IOSURFACE_IMPORT, &sr_dup, sizeof(sr_dup)) == 0);
+    CHECK(sr_dup.handle == surf_handle && c.live_bos == 1u);  // deduplicated!
+
+    // Reject unknown surface and unaligned stride surface (id=99):
+    hmb_surface_req_t sr_bad;
+    memset(&sr_bad, 0, sizeof(sr_bad));
+    sr_bad.surface = 777u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_IOSURFACE_IMPORT, &sr_bad, sizeof(sr_bad)) == -2);
+    sr_bad.surface = 99u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_IOSURFACE_IMPORT, &sr_bad, sizeof(sr_bad)) == -22);
+
+    // 3. Selector 0x7d: userptr import + strict validation + 0x7b compat alias:
+    hmb_userptr_req_t ur = { 0x10000100ULL, 4096ULL, 0u, 0u };  // unaligned VA
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &ur, sizeof(ur)) == -22);
+    ur.address = 0x10000000ULL; ur.size = 100ULL;               // unaligned size
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &ur, sizeof(ur)) == -22);
+    ur.address = 0xfffffffffffff000ULL; ur.size = 8192ULL;      // wraparound overflow
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &ur, sizeof(ur)) == -22);
+    ur.address = 0x10000000ULL; ur.size = (512ULL << 20);       // > 256 MiB max
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &ur, sizeof(ur)) == -22);
+
+    // Valid selector 0x7d userptr import (read-only vertex/uniform buffer):
+    ur.address = 0x10000000ULL; ur.size = 16384ULL; ur.flags = HMB_BO_GPU_READONLY; ur.handle = 0u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &ur, sizeof(ur)) == 0);
+    uint32_t uptr_handle = ur.handle;
+    CHECK(uptr_handle != 0u && c.userptr_imports == 1u);
+
+    // Compat alias selector 0x7b also works:
+    hmb_userptr_req_t ur2 = { 0x20000000ULL, 4096ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_COMPAT, &ur2, sizeof(ur2)) == 0);
+    CHECK(ur2.handle != 0u && c.userptr_imports == 2u);
+
+    // 4. Allocate IB BO & submit command buffer referencing IOSurface + userptr:
+    //    Verify both cached imported BOs trigger cache flushes before submit!
+    hmb_gem_new_req_t ib_bo = { 4096ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &ib_bo, sizeof(ib_bo)) == 0);
+
+    hmb_submit_bo_t sbos[3] = {
+        { HMB_SUBMIT_BO_READ,  ib_bo.handle, 0ULL },
+        { HMB_SUBMIT_BO_READ,  uptr_handle,  0ULL },
+        { HMB_SUBMIT_BO_WRITE, surf_handle,  0ULL },
+    };
+    hmb_submit_cmd_t scmd = { HMB_SUBMIT_CMD_BUF, 0u, 0u, 256u, 0u, 0u, 0ULL };
+    hmb_gem_submit_req_t sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.nr_bos = 3u;
+    sub.nr_cmds = 1u;
+    sub.bos  = (uint64_t)(uintptr_t)sbos;
+    sub.cmds = (uint64_t)(uintptr_t)&scmd;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_SUBMIT, &sub, sizeof(sub)) == 0);
+    CHECK(sub.fence == 1u && m.submits == 1u && m.last_ib_words == 64u);
+    CHECK(m.flushes == 2u && c.cache_flushes == 2u);  // uptr + iosurface both flushed!
+
+    // Future unissued fence MUST be refused:
+    hmb_wait_fence_req_t wf = { 99u, 0u, { 1, 0 }, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_WAIT_FENCE, &wf, sizeof(wf)) == -22);
+    wf.fence = sub.fence;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_WAIT_FENCE, &wf, sizeof(wf)) == 0);
+
+    // 5. Selector 0x7f: zero-copy PipaDisplay scanout hook waits for surface fence, flushes, & flips!
+    uint32_t waits_before = m.waits;
+    hmb_present_req_t pr;
+    memset(&pr, 0, sizeof(pr));
+    pr.handle = surf_handle;  // inherits PA 0x9e000000, 1800x2880, stride 7424
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == 0);
+    CHECK(m.waits == waits_before + 1u);
+    CHECK(m.presents == 1u && c.scanout_presents == 1u);
+    CHECK(m.last_present_pa == 0x9e000000ULL && m.last_present_w == 1800u &&
+          m.last_present_h == 2880u && m.last_present_stride == 7424u);
+
+    // Reject explicit PA >= 4 GiB (-75 EOVERFLOW) and missing display hook (-38 ENOSYS):
+    memset(&pr, 0, sizeof(pr));
+    pr.fb_pa = 0x100080000ULL; pr.width = 1800u; pr.height = 2880u; pr.stride = 7424u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -75);
+
+    ops.present_phys = NULL;
+    memset(&pr, 0, sizeof(pr));
+    pr.handle = surf_handle;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -38);
+
+    // Dedup refcount check: first GEM_CLOSE decrements import_refs (2 -> 1), second releases:
+    uint32_t rel_before = m.releases;
+    hmb_gem_close_req_t gc = { surf_handle, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &gc, sizeof(gc)) == 0);
+    CHECK(m.releases == rel_before);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &gc, sizeof(gc)) == 0);
+    CHECK(m.releases == rel_before + 1u);
+
+    hmb_client_close(&c, &ops);
+    CHECK(c.live_bos == 0u && c.open == 0u);
+}
+
+int main(void) {
+    test_backend_gating();
+    test_params_and_gem_lifecycle();
+    test_iosurface_userptr_submit_and_scanout();
+    puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x7e IOSurface, 0x7d/0x7b userptr, 0x7f zero-copy scanout)");
+    return 0;
+}

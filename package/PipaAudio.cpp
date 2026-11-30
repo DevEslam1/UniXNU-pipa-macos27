@@ -43,7 +43,10 @@ volatile uint32_t pipa_audio_stage_done;
 volatile uint32_t pipa_audio_amps_probed;
 volatile uint32_t pipa_audio_amps_active;
 volatile uint32_t pipa_audio_volume_pct = 50u;
+volatile int32_t  pipa_audio_volume_db_tenths = -240;
 volatile uint32_t pipa_audio_muted = 1u;
+volatile uint32_t pipa_audio_silence_automute = 1u;
+volatile uint32_t pipa_audio_peak_sample;
 volatile int pipa_audio_error;
 
 namespace {
@@ -74,7 +77,10 @@ struct AudioState {
     bool hwReady = false;
     bool streaming = false;
     unsigned volumePct = 50u;
+    int32_t volumeDbTenths = -240;
+    bool useDbCurve = false;
     bool muted = true;
+    struct aud_pcm_guard_state pcmGuard = { 0ULL, 0ULL, 0ULL, 0u, 1u };
     uint32_t fwRev1 = 0;
     uint32_t fwRev3 = 0;
     uint32_t lpassMask = 0;
@@ -308,15 +314,20 @@ int configureAmpLocked(unsigned idx) {
 }
 
 int applyGainAndMuteAllLocked(void) {
-    uint16_t volReg = aw_percent_to_vol_reg(gAud.volumePct, AW_VOL_SAFE_CAP_STEPS);
+    uint16_t volReg = gAud.useDbCurve
+        ? aw_db_tenths_to_vol_reg(gAud.volumeDbTenths, AW_VOL_SAFE_CAP_STEPS)
+        : aw_percent_to_vol_reg(gAud.volumePct, AW_VOL_SAFE_CAP_STEPS);
     int lastErr = 0;
     uint32_t activeCount = 0u;
+    bool silentMute = gAud.streaming && (gAud.pcmGuard.auto_muted != 0u);
+    bool effMuted = gAud.muted || silentMute ||
+                    (gAud.useDbCurve ? (gAud.volumeDbTenths <= AUD_HAL_VOLUME_MIN_DB_TENTH) : (gAud.volumePct == 0u));
     for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
         if (!gAud.amps[i].configured) continue;
         int rc = awWriteReg16Locked(kPipaAmps[i], AW_REG_SYSCTRL2, volReg);
         if (rc) lastErr = rc;
         uint16_t ctrl = gAud.amps[i].sysCtrl;
-        if (gAud.muted || gAud.volumePct == 0u) {
+        if (effMuted) {
             ctrl = static_cast<uint16_t>(ctrl | AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD);
         } else {
             ctrl = static_cast<uint16_t>((ctrl & ~(AW_SYSCTRL_HMUTE | AW_SYSCTRL_PWDN | AW_SYSCTRL_AMPPD)) | AW_SYSCTRL_I2SEN);
@@ -327,7 +338,10 @@ int applyGainAndMuteAllLocked(void) {
     }
     pipa_audio_amps_active = activeCount;
     pipa_audio_volume_pct = gAud.volumePct;
+    pipa_audio_volume_db_tenths = gAud.volumeDbTenths;
     pipa_audio_muted = gAud.muted ? 1u : 0u;
+    pipa_audio_silence_automute = gAud.pcmGuard.auto_muted;
+    pipa_audio_peak_sample = gAud.pcmGuard.peak_abs;
     return lastErr;
 }
 
@@ -499,6 +513,12 @@ bool PipaAudioDevice::start(IOService *provider) {
     setName("PipaAudioDevice");
     setProperty("compatible", "xiaomi,pipa-audio");
     setProperty("DeviceName", "Xiaomi Pad 6 Internal Speakers (4x AW88261)");
+    setProperty("AudioDeviceUID", "Speaker");
+    setProperty("CompanionUID", "Hawking");
+    setProperty("TransportType", static_cast<uint64_t>(AUD_HAL_TRANSPORT_BUILTIN), 32);
+    setProperty("VolumeRangeDB", static_cast<uint64_t>(AUD_HAL_VOLUME_RANGE_DB), 32);
+    setProperty("ZeroTimestampPeriod", static_cast<uint64_t>(AUD_HAL_TIMESTAMP_PERIOD), 32);
+    setProperty("MaxOutputChannelCount", static_cast<uint64_t>(AUD_QUAD_CHANNELS), 32);
     setProperty("Codec", "qcom,wcd9380-codec");
     setProperty("ADSPFirmware", "qcom/sm8250/xiaomi/pipa/adsp.mbn");
     publishTelemetry();
@@ -521,7 +541,11 @@ void PipaAudioDevice::publishTelemetry(void) {
     setProperty("AmpsProbed", static_cast<uint64_t>(pipa_audio_amps_probed), 32);
     setProperty("AmpsActive", static_cast<uint64_t>(pipa_audio_amps_active), 32);
     setProperty("VolumePercent", static_cast<uint64_t>(gAud.volumePct), 32);
+    setProperty("VolumeDbTenths", static_cast<uint64_t>(static_cast<uint32_t>(gAud.volumeDbTenths)), 32);
     setProperty("Muted", gAud.muted);
+    setProperty("SilenceAutoMute", gAud.pcmGuard.auto_muted != 0u);
+    setProperty("PeakSample", static_cast<uint64_t>(gAud.pcmGuard.peak_abs), 32);
+    setProperty("SoundFrames", gAud.pcmGuard.sound_frames, 64);
     setProperty("LPASSWindows", static_cast<uint64_t>(gAud.lpassMask), 32);
 }
 
@@ -534,6 +558,11 @@ IOReturn PipaAudioDevice::setProperties(OSObject *properties) {
     if (OSNumber *volObj = OSDynamicCast(OSNumber, dict->getObject("volume-percent"))) {
         if (pipa_audio_set_volume_percent(volObj->unsigned32BitValue())) return kIOReturnIOError;
     }
+    if (OSNumber *dbObj = OSDynamicCast(OSNumber, dict->getObject("volume-db-tenths"))) {
+        if (pipa_audio_set_volume_db_tenths(static_cast<int32_t>(dbObj->unsigned32BitValue()))) {
+            return kIOReturnIOError;
+        }
+    }
     publishTelemetry();
     return kIOReturnSuccess;
 }
@@ -543,8 +572,27 @@ extern "C" int pipa_audio_set_volume_percent(unsigned percent) {
     if (!gAud.lock || !gAud.hwReady) return -31;
     IOLockLock(gAud.lock);
     gAud.volumePct = (percent > 100u) ? 100u : percent;
+    gAud.volumeDbTenths = aud_hal_milli_scalar_to_db_tenths(gAud.volumePct * 10u);
+    gAud.useDbCurve = false;
     int rc = applyGainAndMuteAllLocked();
     updateRow("vol");
+    IOLockUnlock(gAud.lock);
+    return rc;
+}
+
+extern "C" int pipa_audio_set_volume_db_tenths(int32_t db_tenths) {
+    if (!gAud.lock || !gAud.hwReady) return -31;
+    IOLockLock(gAud.lock);
+    if (db_tenths < AUD_HAL_VOLUME_MIN_DB_TENTH) db_tenths = AUD_HAL_VOLUME_MIN_DB_TENTH;
+    if (db_tenths > AUD_HAL_VOLUME_MAX_DB_TENTH) db_tenths = AUD_HAL_VOLUME_MAX_DB_TENTH;
+    gAud.volumeDbTenths = db_tenths;
+    gAud.volumePct = (db_tenths <= AUD_HAL_VOLUME_MIN_DB_TENTH)
+        ? 0u
+        : static_cast<unsigned>((db_tenths - AUD_HAL_VOLUME_MIN_DB_TENTH) * 100 /
+                                (AUD_HAL_VOLUME_MAX_DB_TENTH - AUD_HAL_VOLUME_MIN_DB_TENTH));
+    gAud.useDbCurve = true;
+    int rc = applyGainAndMuteAllLocked();
+    updateRow("vol-db");
     IOLockUnlock(gAud.lock);
     return rc;
 }
@@ -557,6 +605,21 @@ extern "C" int pipa_audio_set_mute(int muted) {
     updateRow(muted ? "mute" : "unmute");
     IOLockUnlock(gAud.lock);
     return rc;
+}
+
+extern "C" int pipa_audio_observe_pcm16(const int16_t *samples, size_t frames, unsigned channels) {
+    if (!gAud.lock || !gAud.hwReady) return -31;
+    IOLockLock(gAud.lock);
+    uint8_t prevAutoMute = gAud.pcmGuard.auto_muted;
+    int hasSound = aud_pcm_guard_observe(&gAud.pcmGuard, samples, frames, channels);
+    pipa_audio_peak_sample = gAud.pcmGuard.peak_abs;
+    pipa_audio_silence_automute = gAud.pcmGuard.auto_muted;
+    int rc = 0;
+    if (gAud.pcmGuard.auto_muted != prevAutoMute) {
+        rc = applyGainAndMuteAllLocked();
+    }
+    IOLockUnlock(gAud.lock);
+    return rc ? rc : hasSound;
 }
 
 extern "C" void pipa_audio_probe(void) {
