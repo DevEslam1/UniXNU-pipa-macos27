@@ -83,8 +83,8 @@ if not _have_full_inputs:
           '-Wno-unknown-warning-option','-Wno-missing-designated-field-initializers','-Wno-unused-but-set-global',
           '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(ROOT/'kits/pipa'),
           '-I',str(ath11k_inc)]
-    def _cxx(src,obj):
-        c=[str(src) if x==placeholder else str(obj) if x=='__PIPA_OBJ__' else x for x in cmd]
+    def _cxx(src,obj,extra=()):
+        c=[str(src) if x==placeholder else str(obj) if x=='__PIPA_OBJ__' else x for x in cmd]+list(extra)
         run(c,cwd=r['directory'])
     fp_dir=OUT/'first-pass';fp_dir.mkdir(exist_ok=True)
     objs=[]
@@ -105,38 +105,337 @@ if not _have_full_inputs:
         require(_text_bytes(o)==_text_bytes(lo),f'{name}: text changed during late init staging')
         objs.append(lo)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
+    # macOS 27.3 (26C5035r / arm64e) live GopFramebuffer display path:
+    # When building against XNU_TARGET_OS_OSX with the 26C5035r kernelcache and
+    # NATIVE_LEGACY_MACOS-capable GopFramebuffer sources, extract the exact
+    # IOMobileFramebufferLegacy / IOAVFamily / IOSurface symbols from
+    # kernelcache.decompressed, verify the 483-slot vtable & 9 pure virtual slots,
+    # compile NativeLegacyDisplay (-DNATIVE_LEGACY_MACOS=1) + NativeGOPPresenter +
+    # LegacyDisplayProbe, and emit arm64e bti-c trampoline bindings.
+    _is_macos27='XNU_TARGET_OS_OSX' in ' '.join(r['arguments'])
+    _kc_candidates=[]
+    if os.environ.get('PIPA_MACOS_KERNELCACHE'):
+        _kc_candidates.append(Path(os.environ['PIPA_MACOS_KERNELCACHE']))
+    if len(ROOT.parents)>=4:
+        _kc_candidates.append(ROOT.parents[3]/'ipsw/26C5035r/kernelcache.decompressed')
+    _kc_path=next((p for p in _kc_candidates if p.is_file()),None)
+    _gop_candidates=[ROOT/'drivers/GopFramebuffer']
+    if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
+        _gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
+    if os.environ.get('UNIXNU_CORE'):
+        _gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
+    _gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
+    _gop_dir=next((p for p in _gop_candidates
+                   if (p/'NativeLegacyDisplay.cpp').is_file()
+                   and 'NATIVE_LEGACY_MACOS' in (p/'NativeLegacyDisplay.cpp').read_text(errors='ignore')),None)
+    _use_macos27_display=bool(_is_macos27 and _kc_path and _gop_dir)
+    if _use_macos27_display:
+        kc_data=_kc_path.read_bytes()
+        def _fileset_entries(blob):
+            nc=struct.unpack_from('<I',blob,16)[0];at=32;ents={}
+            for _ in range(nc):
+                c,sz=struct.unpack_from('<II',blob,at)
+                if c==0x80000035:
+                    vm,fo,so=struct.unpack_from('<QQI',blob,at+8)
+                    eid=blob[at+so:blob.index(b'\0',at+so)].decode()
+                    ents[eid]=(vm,fo)
+                at+=sz
+            return ents
+        def _segs(blob):
+            nc=struct.unpack_from('<I',blob,16)[0];at=32;out=[]
+            for _ in range(nc):
+                c,sz=struct.unpack_from('<II',blob,at)
+                if c==0x19:out.append(struct.unpack_from('<QQQQ',blob,at+24))
+                at+=sz
+            return out
+        kc_segs=_segs(kc_data)
+        def _kc_read(va,n):
+            for vm,vs,fo,fs in kc_segs:
+                if vm<=va and va+n<=vm+min(vs,fs):return kc_data[fo+va-vm:fo+va-vm+n]
+            raise SystemExit(f'26C5035r kernelcache: {va:#x} not file-backed')
+        kc_ents=_fileset_entries(kc_data)
+        def _entry_syms(eid):
+            _,foff=kc_ents[eid];nc=struct.unpack_from('<I',kc_data,foff+16)[0];p=foff+32;out={}
+            for _ in range(nc):
+                c,sz=struct.unpack_from('<II',kc_data,p)
+                if c==0x2:
+                    sy,cnt,sto,_=struct.unpack_from('<4I',kc_data,p+8)
+                    for idx in range(cnt):
+                        ix,kind,sec,desc,va=struct.unpack_from('<IBBHQ',kc_data,sy+idx*16)
+                        if va:
+                            nm=kc_data[sto+ix:kc_data.index(b'\0',sto+ix)].decode('ascii','ignore')
+                            out[nm]=va
+                p+=sz
+            return out
+        # Compute fileset collection_slide (0xf000000000 for 0xfffffe00... -> 0xfffffff0...)
+        if board_kernel.exists():
+            km_ents=_fileset_entries(board_kernel.read_bytes())
+            slide=km_ents[FAMILY][0]-kc_ents[FAMILY][0]
+            for eid in ('com.apple.iokit.IOAVFamily','com.apple.iokit.IOSurface'):
+                require(km_ents[eid][0]-kc_ents[eid][0]==slide,f'26C5035r slide mismatch for {eid}')
+        else:
+            slide=0x000000f000000000
+        mfg_syms=_entry_syms(FAMILY)
+        ioav_syms=_entry_syms('com.apple.iokit.IOAVFamily')
+        surf_syms=_entry_syms('com.apple.iokit.IOSurface')
+        ztv_va=mfg_syms['__ZTV25IOMobileFramebufferLegacy']
+        # Decode 483 vtable slots (arm64e chained pointers in __DATA_CONST use low 32b offset from kbase 0xfffffe0007004000)
+        kc_kbase=min(vm for vm,vs,fo,fs in kc_segs if vm>=0xfffffe0000000000 and fs>0)
+        slot_vas=[]
+        for si in range(484):
+            raw_w=struct.unpack('<Q',_kc_read(ztv_va+16+si*8,8))[0]
+            if si==483:
+                require(raw_w==0,'26C5035r IOMobileFramebufferLegacy vtable must terminate at slot 483')
+                break
+            if raw_w==0:
+                slot_vas.append(0)
+            elif (raw_w>>63)&1:
+                slot_vas.append(kc_kbase+(raw_w&0xffffffff))
+            else:
+                slot_vas.append(raw_w|0xfffffe0000000000 if raw_w<0xffff000000000000 else raw_w)
+        require(len(slot_vas)==483,'26C5035r IOMobileFramebufferLegacy must have 483 vtable slots')
+        # Locate ___cxa_pure_virtual from the 9 known pure virtual slots and assert exact set
+        pure_26=[318,320,361,362,428,429,462,463,470]
+        pure_target=slot_vas[318]
+        observed_pure=[i for i,v in enumerate(slot_vas) if v==pure_target]
+        require(observed_pure==pure_26,f'26C5035r pure virtual slot mismatch: {observed_pure} != {pure_26}')
+        # Generate OriginalLegacyFramebufferABI.h for macOS 27.3 (26C5035r)
+        macos_abi='''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated statically from macOS 27.3 (26C5035r) IOMobileGraphicsFamily.
+#pragma once
+#include <IOKit/IOService.h>
+#include <libkern/libkern.h>
+#define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_LEAVES(LEAF)
+static constexpr unsigned kLegacyCurrentSwap=8192,kLegacyVsyncClients=8312,
+    kLegacySwapInfoTime=8880,kLegacySwapInfoHeld=9107;
+static constexpr unsigned kRequestRect0=17,kRequestRect1=81,kRequestSwapInfoA=1072,
+    kRequestDropReasons=1136,kRequestMasks=1144,kRequestOptions=1156,kRequestDims=1168,
+    kRequestSwapInfoB=1188,kRequestSurfaces=3336;
+static constexpr unsigned kNotifyAsyncReference=24,kNotifyMask=88,kNotifyLastTime=96;
+struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest { uint32_t a,b,c,d; uint8_t e,pad[15]; };
+class IOMobileFramebufferLegacy : public IOService {
+ OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+ unsigned char originalPrivate[0x23a0-sizeof(IOService)];
+public:
+ void installBootDimensions(uint32_t width,uint32_t height) {
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+8624)=width;
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+8628)=height;
+ }
+ const OriginalLegacySwapRequest *pendingSwapRequest() const {
+  const OriginalLegacySwapRequest *request=nullptr;
+  memcpy(&request,reinterpret_cast<const unsigned char *>(this)+8200,sizeof(request));return request;
+ }
+ static const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) {
+  if(!request)return nullptr;
+  const OriginalLegacySwapRequest *next=nullptr;
+  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+4040,sizeof(next));return next;
+ }
+ bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {
+  auto self=reinterpret_cast<unsigned char *>(this);
+  auto bytes=reinterpret_cast<const unsigned char *>(request);
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+8192,8);memcpy(&head,self+8200,8);memcpy(&tail,self+8208,8);
+  if(!request || current || head!=request)return false;
+  memcpy(&next,bytes+4040,8);memcpy(&previous,bytes+4048,8);
+  if(previous!=self+8200)return false;
+  if(next) {
+   const void *link=self+8200;
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+4048,&link,8);
+  } else if(tail!=bytes+4040)return false;
+  memcpy(self+8192,&request,8);
+  if(next) {memcpy(self+8200,&next,8);}
+  else {const void *empty=nullptr,*emptyTail=self+8200;memcpy(self+8200,&empty,8);memcpy(self+8208,&emptyTail,8);}
+  return true;
+ }
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+ IOReturn setProperties(OSObject *) override;
+ void systemWillShutdown(IOOptionBits) override;
+ IOService *probe(IOService *,SInt32 *) override;
+ bool start(IOService *) override;
+ void stop(IOService *) override;
+ IOWorkLoop *getWorkLoop() const override;
+ IOReturn newUserClient(task_t,void *,UInt32,IOUserClient **) override;
+ IOReturn setPowerState(unsigned long,IOService *) override;
+'''
+        named_slots={
+            289:' virtual IOReturn setDisplayDevice(uint32_t);\n',
+            290:' virtual bool isMainDisplay();\n',
+            291:' virtual IOReturn setDigitalOutMode(uint32_t,uint32_t);\n',
+            294:' virtual IOReturn getDotPitch(uint32_t *);\n',
+            307:' virtual IOReturn setGammaTable(void *);\n',
+            312:' virtual IOReturn setColorRemapMode(uint32_t);\n',
+            313:' virtual IOReturn getColorRemapMode(uint32_t *);\n',
+            318:' virtual IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0;\n',
+            320:' virtual IOReturn supportedFrameInfo(uint32_t,uint32_t *,char *,uint32_t *)=0;\n',
+            343:' virtual IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t);\n',
+            361:' virtual IOReturn factoryPortal(void *,task_t)=0;\n',
+            362:' virtual IOReturn executeFactoryConfigurations()=0;\n',
+            365:' virtual void getDisplayDimensions(uint32_t *,uint32_t *);\n',
+            409:' virtual bool startHardware();\n',
+            411:' virtual void kickSwapQueue();\n',
+            416:' virtual void completeCurrentSwap();\n',
+            417:' virtual bool validateSwap(const OriginalLegacySwapRequest *);\n',
+            423:' virtual bool getRefreshAttributes(uint64_t *,bool);\n',
+            428:' virtual IOReturn setFrameInfoNotificationState(void *,bool)=0;\n',
+            429:' virtual IOReturn doSwapInfoNotify(void *,const void *)=0;\n',
+            461:' virtual bool finfoSupportIOSharedQueue();\n',
+            462:' virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n',
+            463:' virtual IOReturn notifyCrcReady(uint32_t)=0;\n',
+            470:' virtual bool cancelSwapsAfterTimeout()=0;\n',
+            479:' virtual bool applyStateRequest(const OriginalLegacyStateRequest *,bool);\n',
+        }
+        for si in range(272,483):
+            if si in named_slots:macos_abi+=named_slots[si]
+            else:macos_abi+=f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{si}();\n'
+        macos_abi+='};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x23a0,"Actual 26C5035r original instance extent");\n'
+        (OUT/'OriginalLegacyFramebufferABI.h').write_text(macos_abi)
+        # Compile NativeLegacyDisplay.cpp (-DNATIVE_LEGACY_MACOS=1)
+        nld_src=_gop_dir/'NativeLegacyDisplay.cpp'
+        nld_o=fp_dir/'NativeLegacyDisplay.o';nld_lo=fp_dir/'NativeLegacyDisplay.late.o'
+        _cxx(nld_src,nld_o,extra=('-DNATIVE_LEGACY_MACOS=1','-I',str(OUT),'-I',str(_gop_dir)))
+        run([objcopy,'--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp',nld_o,nld_lo])
+        require(_text_bytes(nld_o)==_text_bytes(nld_lo),'NativeLegacyDisplay: text changed during late init staging')
+        objs.append(nld_lo)
+        # Parse NativeLegacyDisplay.o symbols & 483-slot vtable relocations
+        nld_raw=nld_o.read_bytes();nld_img=_macho_any(nld_raw)
+        st=next(p for c,p,_ in nld_img['commands'] if c==2)
+        sy,scnt,strs,_=struct.unpack_from('<4I',nld_raw,st+8)
+        nld_syms=[]
+        for idx in range(scnt):
+            ix,kind,sec,_,va=struct.unpack_from('<IBBHQ',nld_raw,sy+idx*16)
+            nld_syms.append((nld_raw[strs+ix:nld_raw.index(b'\0',strs+ix)].decode(),va,kind))
+        nld_vtable=next(va for nm,va,_ in nld_syms if nm=='__ZTV19NativeLegacyDisplay')
+        nld_relocs={}
+        for seg in nld_img['segments']:
+            for sec in seg['sections']:
+                if sec['va']<=nld_vtable<sec['va']+sec['size']:
+                    ro,rc=struct.unpack_from('<2I',nld_raw,sec['command_offset']+56)
+                    for idx in range(rc):
+                        off,bits=struct.unpack_from('<2I',nld_raw,ro+idx*8)
+                        rtype=bits>>28
+                        if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                            nld_relocs[sec['va']+off]=nld_syms[bits&0xffffff][0]
+        compiled_483=[nld_relocs.get(nld_vtable+16+i*8) for i in range(483)]
+        require(all(compiled_483) and (nld_vtable+16+483*8) not in nld_relocs,
+                f'Expected exact 483-slot NativeLegacyDisplay vtable (missing={[i for i,x in enumerate(compiled_483) if not x][:8]})')
+        # Bind every undefined IOMobileFramebufferLegacy symbol + IOAVFamily + IOSurface helpers
+        b26={
+            '__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass':mfg_syms['__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass'],
+            '__ZN25IOMobileFramebufferLegacyD2Ev':mfg_syms['__ZN25IOMobileFramebufferLegacyD2Ev'],
+            '__ZN25IOMobileFramebufferLegacy10gMetaClassE':mfg_syms['__ZN25IOMobileFramebufferLegacy10gMetaClassE'],
+            '__ZTV25IOMobileFramebufferLegacy':ztv_va,
+            '_native_legacy_swap_info_dispatch':mfg_syms['__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE'],
+            '_native_legacy_hotplug_notify':mfg_syms['__ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy'],
+            '_native_legacy_vsync_notify':mfg_syms['__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy'],
+            '_native_legacy_set_refresh_properties':mfg_syms['__ZN25IOMobileFramebufferLegacy27setDisplayRefreshPropertiesEv'],
+            '_native_legacy_ioav_timing':ioav_syms['__ZN22IOAVVideoTimingElement8withDataEPK19IOAVVideoTimingData16IOAVStandardType23IOAVVideoTimingStandard'],
+            '_native_legacy_ioav_timing_colors':ioav_syms['__ZN22IOAVVideoTimingElement16setColorElementsEP7OSArray'],
+            '_native_legacy_ioav_color':ioav_syms['__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet'],
+            '_native_legacy_surface_descriptor':surf_syms['__ZNK9IOSurface19getMemoryDescriptorEv'],
+            '_native_legacy_surface_width':surf_syms['__ZNK9IOSurface8getWidthEv'],
+            '_native_legacy_surface_height':surf_syms['__ZNK9IOSurface9getHeightEv'],
+            '_native_legacy_surface_stride':surf_syms['__ZNK9IOSurface14getBytesPerRowEv'],
+            '_native_legacy_surface_allocation':surf_syms['__ZNK9IOSurface12getAllocSizeEv'],
+            '_native_legacy_surface_format':surf_syms['__ZNK9IOSurface14getPixelFormatEv'],
+            '_native_legacy_surface_planes':surf_syms['__ZNK9IOSurface13getPlaneCountEv'],
+        }
+        for si,nm in enumerate(compiled_483):
+            if '25IOMobileFramebufferLegacy' in nm:
+                require(si not in pure_26,f'Pure virtual slot {si} left unbound: {nm}')
+                b26[nm]=slot_vas[si]
+        undef_legacy={nm for nm,_,k in nld_syms if k==1 and '25IOMobileFramebufferLegacy' in nm}
+        missing_legacy=undef_legacy-set(b26)
+        require(not missing_legacy,f'Unbound IOMobileFramebufferLegacy symbols: {sorted(missing_legacy)}')
+        # Emit arm64e bti-c trampoline stubs (original-bindings.S) and fixed addresses (original-addresses.S)
+        data_syms={'__ZN25IOMobileFramebufferLegacy10gMetaClassE','__ZTV25IOMobileFramebufferLegacy'}
+        asm_text='.text\n.p2align 2\n'
+        asm_addr=''
+        for nm,va in sorted(b26.items()):
+            if nm in data_syms:
+                asm_addr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+            else:
+                asm_addr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                asm_text+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+        bind_s=fp_dir/'original-bindings.S';addr_s=fp_dir/'original-addresses.S'
+        bind_s.write_text(asm_text);addr_s.write_text(asm_addr)
+        clang_bin=r['arguments'][0]
+        target_flag=next((a for a in r['arguments'] if a.startswith('--target=')),'--target=arm64e-apple-ios27.0')
+        for s_in,o_out in ((bind_s,fp_dir/'original-bindings.o'),(addr_s,fp_dir/'original-addresses.o')):
+            run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+            objs.append(o_out)
+        # Compile NativeGOPPresenter.cpp (late-init) and LegacyDisplayProbe.cpp
+        gop_src=_gop_dir/'NativeGOPPresenter.cpp'
+        gop_o=fp_dir/'NativeGOPPresenter.o';gop_lo=fp_dir/'NativeGOPPresenter.late.o'
+        _cxx(gop_src,gop_o,extra=('-I',str(_gop_dir)))
+        run([objcopy,'--remove-section=__DATA,__mod_init_func',
+             '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',gop_o,gop_lo])
+        require(_text_bytes(gop_o)==_text_bytes(gop_lo),'NativeGOPPresenter: text changed during late init staging')
+        objs.append(gop_lo)
+        probe_src=ROOT/'kits/pipa/LegacyDisplayProbe.cpp'
+        probe_o=fp_dir/'LegacyDisplayProbe.o'
+        _cxx(probe_src,probe_o)
+        objs.append(probe_o)
+        src_hashes[str(probe_src.relative_to(ROOT))]=sha(probe_src)
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
-    # PipaVenus.cpp, PipaWifiPcie.cpp, and PipaSwPac.cpp when full display/touch/firmware
-    # archives are not linked (Mach-O static kernel links require every weak_import to resolve).
+    # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
+    # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
     weak_c=fp_dir/'FirstPassWeakDefaults.c'
-    weak_c.write_text(
-        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-        '#include <stddef.h>\n'
-        '#include <stdint.h>\n'
-        '#define W __attribute__((weak))\n'
-        '#define F\n'
-        'W volatile uint32_t native_legacy_stage = 0;\n'
-        'W volatile uint32_t native_legacy_gop_width = 0;\n'
-        'W volatile uint32_t native_legacy_gop_height = 0;\n'
-        'W volatile uint32_t native_legacy_swap_validation_calls = 0;\n'
-        'W volatile uint32_t native_legacy_transfer_calls = 0;\n'
-        'W volatile uint32_t native_legacy_retirement_calls = 0;\n'
-        'W volatile uint32_t native_legacy_client_calls = 0;\n'
-        'W volatile int native_legacy_unit_scale_status = 0;\n'
-        'W volatile uint32_t native_legacy_unit_scale_calls = 0;\n'
-        'W volatile uint32_t native_legacy_chosen_scale = 0;\n'
-        'W volatile uint32_t native_legacy_chosen_rotation = 0;\n'
-        'W volatile uint64_t native_legacy_gop_physical = 0;\n'
-        'W volatile uint64_t native_legacy_gop_bytes = 0;\n'
-        'W volatile uint64_t native_legacy_gop_virtual = 0;\n'
-        'W volatile uint32_t native_legacy_gpu_fallbacks = 0;\n'
-        'W volatile uint32_t native_legacy_gpu_last_status = 0;\n'
-        'W volatile uint64_t native_legacy_early_retires = 0;\n'
-        'W volatile uint64_t native_legacy_early_failures = 0;\n'
-        'F unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'F unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'F unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'F int native_legacy_vsync_kick(void) { return 0; }\n'
+    weak_lines=[
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n',
+        '#include <stddef.h>\n',
+        '#include <stdint.h>\n',
+        '#define W __attribute__((weak))\n',
+        '#define F\n',
+    ]
+    if not _use_macos27_display:
+        weak_lines.append(
+            'W volatile uint32_t native_legacy_stage = 0;\n'
+            'W volatile uint32_t native_legacy_gop_width = 0;\n'
+            'W volatile uint32_t native_legacy_gop_height = 0;\n'
+            'W volatile uint32_t native_legacy_swap_validation_calls = 0;\n'
+            'W volatile uint32_t native_legacy_transfer_calls = 0;\n'
+            'W volatile uint32_t native_legacy_retirement_calls = 0;\n'
+            'W volatile uint32_t native_legacy_client_calls = 0;\n'
+            'W volatile int native_legacy_unit_scale_status = 0;\n'
+            'W volatile uint32_t native_legacy_unit_scale_calls = 0;\n'
+            'W volatile uint32_t native_legacy_chosen_scale = 0;\n'
+            'W volatile uint32_t native_legacy_chosen_rotation = 0;\n'
+            'W volatile uint64_t native_legacy_gop_physical = 0;\n'
+            'W volatile uint64_t native_legacy_gop_bytes = 0;\n'
+            'W volatile uint64_t native_legacy_gop_virtual = 0;\n'
+            'W volatile uint32_t native_legacy_gpu_fallbacks = 0;\n'
+            'W volatile uint32_t native_legacy_gpu_last_status = 0;\n'
+            'W volatile uint64_t native_legacy_early_retires = 0;\n'
+            'W volatile uint64_t native_legacy_early_failures = 0;\n'
+            'F unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+            'F unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+            'F unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+            'F int native_legacy_vsync_kick(void) { return 0; }\n'
+            'F int native_gop_handoff_call(uint32_t op, void *t, const void *in, size_t inSz, void *out, size_t outSz) {\n'
+            '    (void)op; (void)t; (void)in; (void)inSz; (void)out; (void)outSz; return -536870201;\n'
+            '}\n'
+            'F void *native_gop_handoff_memory(void) { return 0; }\n'
+        )
+    else:
+        weak_lines.append(
+            'W void native_keystore_probe(void) {}\n'
+            'W void native_hid_input_probe(void) {}\n'
+            'W void native_touch_probe(void) {}\n'
+            'W void native_buttons_probe(void) {}\n'
+            'W void native_gestures_probe(void) {}\n'
+            'W void pipa_keyboard_probe(void) {}\n'
+            'W void pipa_pen_charger_probe(void) {}\n'
+            'W void native_gpu_probe(void) {}\n'
+            'W void native_mdss_probe(void) {}\n'
+            'W void native_flip_probe(void) {}\n'
+            'W void native_mdss_surface_offered(void *m) { (void)m; }\n'
+            'W void native_flip_frame_offered(void) {}\n'
+        )
+    weak_lines.append(
         'W volatile unsigned native_touch_stage_req = 0;\n'
         'W char native_touch_rows[4][120];\n'
         'W char native_touch_trace[8][120];\n'
@@ -184,10 +483,6 @@ if not _have_full_inputs:
         'F _Bool ml_static_mfree_prepare(uintptr_t a, uintptr_t b) { (void)a; (void)b; return 0; }\n'
         '#endif\n'
         'F int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return -1; }\n'
-        'F int native_gop_handoff_call(uint32_t op, void *t, const void *in, size_t inSz, void *out, size_t outSz) {\n'
-        '    (void)op; (void)t; (void)in; (void)inSz; (void)out; (void)outSz; return -536870201;\n'
-        '}\n'
-        'F void *native_gop_handoff_memory(void) { return 0; }\n'
         'struct lx_platform; struct nw_board;\n'
         'F int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
         'F void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
@@ -198,6 +493,7 @@ if not _have_full_inputs:
         'F unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
         'F void nw_wifi_stop(void) {}\n'
     )
+    weak_c.write_text(''.join(weak_lines))
     c_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
     c_cmd=[];ca=c_rec['arguments'];cj=0;weak_o=fp_dir/'FirstPassWeakDefaults.o'
     while cj<len(ca):
@@ -212,55 +508,59 @@ if not _have_full_inputs:
     c_cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter']
     run(c_cmd,cwd=c_rec['directory'])
     objs.append(weak_o)
-    stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
-    stub_cpp.write_text(
-        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-        'extern "C" {\n'
-        'void native_battery_probe(void);\n'
-        'void pipa_thermal_probe(void);\n'
-        'void pipa_usb_host_probe(void);\n'
-        'void pipa_usbc_probe(void);\n'
-        'void pipa_fastcharge_probe(void);\n'
-        'void pipa_venus_probe(void);\n'
-        'void pipa_display_probe(void);\n'
-        'void pipa_dp_probe(void);\n'
-        'void pipa_swpac_patcher_init(void);\n'
-        'void pipa_swpac_probe(void);\n'
-        'void pipa_source_storage_probe(void);\n'
-        'void pipa_hakios_metal_probe(void);\n'
-        'void pipa_camera_probe(void);\n'
-        'void native_wifi_probe(void);\n'
-        'void pipa_backlight_probe(void);\n'
-        'void pipa_bt_probe(void);\n'
-        'void pipa_audio_probe(void);\n'
-        'void pipa_wcd9380_probe(void);\n'
-        'void pipa_sensors_probe(void);\n'
-        'void pipa_sleep_probe(void);\n'
-        'void native_legacy_display_probe(void) {}\n'
-        'void native_legacy_display_late_probe(void) {\n'
-        '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
-        '    pipa_source_storage_probe();\n'
-        '    pipa_hakios_metal_probe();\n'
-        '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
-        '    pipa_usbc_probe(); pipa_fastcharge_probe();\n'
-        '    pipa_venus_probe(); pipa_display_probe();\n'
-        '    pipa_dp_probe(); pipa_camera_probe(); native_wifi_probe();\n'
-        '    pipa_backlight_probe(); pipa_bt_probe(); pipa_audio_probe();\n'
-        '    pipa_wcd9380_probe(); pipa_sensors_probe(); pipa_sleep_probe();\n'
-        '}\n'
-        '}\n'
-    )
-    stub_o=fp_dir/'FirstPassLegacyDisplayStub.o';_cxx(stub_cpp,stub_o);objs.append(stub_o)
+    if not _use_macos27_display:
+        stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
+        stub_cpp.write_text(
+            '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            'extern "C" {\n'
+            'void native_battery_probe(void);\n'
+            'void pipa_thermal_probe(void);\n'
+            'void pipa_usb_host_probe(void);\n'
+            'void pipa_usbc_probe(void);\n'
+            'void pipa_fastcharge_probe(void);\n'
+            'void pipa_venus_probe(void);\n'
+            'void pipa_display_probe(void);\n'
+            'void pipa_dp_probe(void);\n'
+            'void pipa_swpac_patcher_init(void);\n'
+            'void pipa_swpac_probe(void);\n'
+            'void pipa_source_storage_probe(void);\n'
+            'void pipa_hakios_metal_probe(void);\n'
+            'void pipa_camera_probe(void);\n'
+            'void native_wifi_probe(void);\n'
+            'void pipa_backlight_probe(void);\n'
+            'void pipa_bt_probe(void);\n'
+            'void pipa_audio_probe(void);\n'
+            'void pipa_wcd9380_probe(void);\n'
+            'void pipa_sensors_probe(void);\n'
+            'void pipa_sleep_probe(void);\n'
+            'void native_legacy_display_probe(void) {}\n'
+            'void native_legacy_display_late_probe(void) {\n'
+            '    pipa_swpac_patcher_init(); pipa_swpac_probe();\n'
+            '    pipa_source_storage_probe();\n'
+            '    pipa_hakios_metal_probe();\n'
+            '    native_battery_probe(); pipa_thermal_probe(); pipa_usb_host_probe();\n'
+            '    pipa_usbc_probe(); pipa_fastcharge_probe();\n'
+            '    pipa_venus_probe(); pipa_display_probe();\n'
+            '    pipa_dp_probe(); pipa_camera_probe(); native_wifi_probe();\n'
+            '    pipa_backlight_probe(); pipa_bt_probe(); pipa_audio_probe();\n'
+            '    pipa_wcd9380_probe(); pipa_sensors_probe(); pipa_sleep_probe();\n'
+            '}\n'
+            '}\n'
+        )
+        stub_o=fp_dir/'FirstPassLegacyDisplayStub.o';_cxx(stub_cpp,stub_o);objs.append(stub_o)
     archive=OUT/'libNativeLegacyDisplay.late.a';archive.unlink(missing_ok=True)
     run(['xcrun','ar','rcs',archive,*objs])
     (OUT/'build-report.json').write_text(json.dumps({
-        'mode':'first-pass-ci',
+        'mode':'macos-27.3-gop-display' if _use_macos27_display else 'first-pass-ci',
         'archive_sha256':sha(archive),
         'source_sha256':src_hashes,
         'original_code_modified':False,
         'runtime_qualified':False,
     },indent=2)+'\n')
-    print(f'First-pass display/board archive built ({len(objs)} objects, 17 pipa drivers + SW-PAC compiled -Werror -> {archive})')
+    if _use_macos27_display:
+        print(f'macOS 27.3 (26C5035r) GopFramebuffer display + board archive built ({len(objs)} objects, 483-slot NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe -> {archive})')
+    else:
+        print(f'First-pass display/board archive built ({len(objs)} objects, 17 pipa drivers + SW-PAC compiled -Werror -> {archive})')
     raise SystemExit(0)
 require(reference_candidate.exists() and reference_observation.exists() and board_kernel.exists(),
         f'Missing the display reference ({reference_tree}) or this board\'s kernel ({board_kernel})')
@@ -315,6 +615,7 @@ header='''// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
 struct OriginalLegacySwapRequest;
+struct OriginalLegacyStateRequest { uint32_t a,b,c,d; uint8_t e,pad[15]; };
 class IOMobileFramebufferLegacy : public IOService {
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[0x18a0-sizeof(IOService)];
