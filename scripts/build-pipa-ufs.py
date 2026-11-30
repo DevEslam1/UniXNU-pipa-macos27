@@ -155,6 +155,23 @@ if ARCH == 'arm64e':
     )
     if old_verify in ufs_text:
         ufs_text = ufs_text.replace(old_verify, new_verify, 1)
+    # Also populate gStoreGeometry under native-ufs-root-noverify=1 so NativeRamBlock's
+    # persistent Data store (sheng-data-persist=2) opens inside the 80 GiB unixnu partition.
+    old_unverified = (
+        '  if (!IOService::start (provider)) {\n'
+        '    rootDiagnosticFailure ("root IOService start failed");\n'
+        '    IOFree (layout, sizeof (RootLayout));\n'
+        '    return false;\n'
+        '  }\n'
+        '  for (uint32_t index = 0; index < layout->windows; index++) {'
+    )
+    new_unverified = (
+        '  gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,\n'
+        '                     layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };\n'
+        + old_unverified
+    )
+    if old_unverified in ufs_text:
+        ufs_text = ufs_text.replace(old_unverified, new_unverified, 1)
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 
