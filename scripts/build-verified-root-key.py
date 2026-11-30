@@ -48,6 +48,8 @@ anchor_c.write_text(
     '#include "verified_root.h"\n'
     'struct NativeVerifiedBlockPolicy { const uint8_t *manifest; uint64_t manifestBytes; };\n'
     f'const uint8_t verified_root_key[{VR_KEY_BYTES}] = {{' + ','.join(str(b) for b in key_bytes) + '};\n'
+    'const uint8_t verified_root_manifest[1] = {0};\n'
+    'const uint64_t verified_root_manifest_bytes = 0;\n'
     'const struct NativeVerifiedBlockPolicy verified_root_policies[1] = {{ 0, 0 }};\n'
     'const uint64_t verified_root_policy_count = 0;\n'
     'volatile uint32_t native_verified_root_status = 0;\n'

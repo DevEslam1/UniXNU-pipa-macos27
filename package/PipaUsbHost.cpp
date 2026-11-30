@@ -383,7 +383,8 @@ bool publishXhciHostNub() {
 
     PipaUsbHostNub *nub = OSTypeAlloc(PipaUsbHostNub);
     IODeviceMemory *xhciMem = IODeviceMemory::withRange(USBH_XHCI_WINDOW_BASE, USBH_XHCI_WINDOW_SIZE);
-    OSArray *ranges = xhciMem ? OSArray::withObjects(reinterpret_cast<const OSObject **>(&xhciMem), 1) : nullptr;
+    const OSObject *xhciObj = xhciMem;
+    OSArray *ranges = xhciMem ? OSArray::withObjects(&xhciObj, 1) : nullptr;
     uint32_t busNum = 0;
     uint32_t intid = USBH_IRQ_DWC3_INTID;
     OSData *busProp = OSData::withBytes(&busNum, sizeof(busNum));

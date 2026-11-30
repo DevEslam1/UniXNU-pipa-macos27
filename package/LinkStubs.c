@@ -22,8 +22,21 @@ __attribute__((weak)) void native_buttons_set_sink(void (*sink)(void *, unsigned
 // UniXNU-tb128fu's BootLog.c writes into NativeUfs's export region. pipa has no UFS write path yet: -4 is BootLog.c's answer
 // when there is no export region.
 typedef unsigned int u32;
+/* Stack allocation alignment shift (32 KiB = 1 << 15) for 4 KiB native kernels;
+ * bound by XnuPrelink 24A446/26C5035r fixtures for AMFI _CEElementIterate stack check. */
+const int unixnu_kernel_stack_shift = 15;
+
+/* Optional macOS 27.3 exit-trace hook (macos-droidvm-k27-parity.patch). */
+void native_exit_trace(int pid, const char *name, int status);
+void native_exit_trace(int pid, const char *name, int status)
+{
+  (void)pid;
+  (void)name;
+  (void)status;
+}
+
 int boot_log_export_put(u32 generation, u32 total, u32 offset, const void *data, u32 size);
-__attribute__((weak)) int boot_log_export_put(u32 generation, u32 total, u32 offset, const void *data, u32 size)
+int boot_log_export_put(u32 generation, u32 total, u32 offset, const void *data, u32 size)
 {
   (void)generation;
   (void)total;

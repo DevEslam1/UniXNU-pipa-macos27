@@ -140,7 +140,10 @@ def kernel_symbols(kernel):
     for line in subprocess.run([nm, '-n', kernel], capture_output=True, text=True, check=True).stdout.splitlines():
         parts = line.split()
         if len(parts) == 3:
-            table.setdefault(int(parts[0], 16), parts[2])
+            try:
+                table.setdefault(int(parts[0], 16), parts[2])
+            except ValueError:
+                pass
     return table
 
 
@@ -209,7 +212,7 @@ def assemble_c(source, va, workdir, symbols):
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
     script = workdir / 'panic.ld'
     script.write_text('SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
-    size = shutil.which('llvm-size') or '/opt/homebrew/opt/llvm/bin/llvm-size'
+    size = shutil.which('llvm-size') or shutil.which('size') or '/opt/homebrew/opt/llvm/bin/llvm-size'
     sizes = subprocess.run([size, '--format=berkeley', obj], capture_output=True, text=True, check=True).stdout.splitlines()[-1].split()
     if int(sizes[1]) or int(sizes[2]):
         # The code runs from the kernel's read-only text: a global would fault on its first store.
@@ -217,7 +220,7 @@ def assemble_c(source, va, workdir, symbols):
     subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o', elf], check=True)
     # Only .text: a plain binary dump would start at the ELF headers kept in front of it.
     subprocess.run([objcopy, '-O', 'binary', '-j', '.text', elf, binary], check=True)
-    readelf = shutil.which('llvm-readelf') or '/opt/homebrew/opt/llvm/bin/llvm-readelf'
+    readelf = shutil.which('llvm-readelf') or shutil.which('readelf') or '/opt/homebrew/opt/llvm/bin/llvm-readelf'
     load = None
     for line in subprocess.run([readelf, '-S', elf], capture_output=True, text=True, check=True).stdout.splitlines():
         parts = line.replace('[', ' ').replace(']', ' ').split()

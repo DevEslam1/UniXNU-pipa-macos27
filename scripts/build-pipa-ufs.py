@@ -180,8 +180,13 @@ if ARCH == 'arm64e':
         '}\n'
     )
 
-    llvm_bin = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
-    objcopy = llvm_bin / 'llvm-objcopy'
+    objcopy_str = shutil.which('llvm-objcopy')
+    if objcopy_str:
+        objcopy = Path(objcopy_str)
+    elif os.environ.get('UNIXNU_TOOLCHAIN') and (Path(os.environ['UNIXNU_TOOLCHAIN']) / 'bin/llvm-objcopy').is_file():
+        objcopy = Path(os.environ['UNIXNU_TOOLCHAIN']) / 'bin/llvm-objcopy'
+    else:
+        objcopy = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-objcopy'
 
     ram_cpp = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
     if not ram_cpp.is_file():

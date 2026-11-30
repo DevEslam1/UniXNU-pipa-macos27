@@ -596,7 +596,7 @@ static void battery_status(void) {
 }
 // USB Host (PipaUsbHost.cpp, pipa-usb=<0..5>) and Thermal/EPSS governor (PipaThermal.cpp, pipa-thermal=<0..2>).
 extern char native_usb_row[160] __attribute__((weak_import));
-extern volatile uint32_t native_usb_stage_done __attribute__((weak_import));
+extern volatile u32 native_usb_stage_done __attribute__((weak_import));
 extern volatile int native_usb_error __attribute__((weak_import));
 static void usb_status(void) {
   static char last[160];

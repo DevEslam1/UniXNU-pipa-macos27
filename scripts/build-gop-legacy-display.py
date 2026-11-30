@@ -58,7 +58,13 @@ if not _have_full_inputs:
         d=path.read_bytes();info=_macho_any(d)
         sec=next(s for g in info['segments'] for s in g['sections'] if s['name']=='__text')
         return d[sec['fileoff']:sec['fileoff']+sec['size']]
-    llvm=Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin'
+    def _llvm_tool(name):
+        found=shutil.which(name)
+        if found:return Path(found)
+        tc=os.environ.get('UNIXNU_TOOLCHAIN')
+        if tc and (Path(tc)/'bin'/name).is_file():return Path(tc)/'bin'/name
+        return Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin'/name
+    objcopy=_llvm_tool('llvm-objcopy')
     r=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     cmd=[];args=r['arguments'];i=0;placeholder='__PIPA_SRC__'
     while i<len(args):
@@ -92,7 +98,7 @@ if not _have_full_inputs:
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
         _cxx(src,o)
-        run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
+        run([objcopy,'--remove-section=__DATA,__mod_init_func',
              f'--globalize-symbol=__GLOBAL__sub_I_{name}.cpp',o,lo])
         require(_text_bytes(o)==_text_bytes(lo),f'{name}: text changed during late init staging')
         objs.append(lo)
@@ -103,8 +109,10 @@ if not _have_full_inputs:
     weak_c=fp_dir/'FirstPassWeakDefaults.c'
     weak_c.write_text(
         '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#include <stddef.h>\n'
         '#include <stdint.h>\n'
         '#define W __attribute__((weak))\n'
+        '#define F\n'
         'W volatile uint32_t native_legacy_stage = 0;\n'
         'W volatile uint32_t native_legacy_gop_width = 0;\n'
         'W volatile uint32_t native_legacy_gop_height = 0;\n'
@@ -123,10 +131,10 @@ if not _have_full_inputs:
         'W volatile uint32_t native_legacy_gpu_last_status = 0;\n'
         'W volatile uint64_t native_legacy_early_retires = 0;\n'
         'W volatile uint64_t native_legacy_early_failures = 0;\n'
-        'W unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'W unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'W unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
-        'W int native_legacy_vsync_kick(void) { return 0; }\n'
+        'F unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'F unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'F unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
+        'F int native_legacy_vsync_kick(void) { return 0; }\n'
         'W volatile unsigned native_touch_stage_req = 0;\n'
         'W char native_touch_rows[4][120];\n'
         'W char native_touch_trace[8][120];\n'
@@ -161,17 +169,32 @@ if not _have_full_inputs:
         '    native_gpu_addon3_stage = 0, native_gpu_addon3_status = 0;\n'
         'W const uint8_t native_venus_firmware[1] = {0};\n'
         'W const uint32_t native_venus_firmware_size = 0;\n'
+        'W const uint8_t pipa_audio_acf_fw[1] = {0};\n'
+        'W const uint32_t pipa_audio_acf_size = 0;\n'
+        'W const uint8_t pipa_bt_nvm_fw[1] = {0};\n'
+        'W const uint32_t pipa_bt_nvm_size = 0;\n'
+        'W const uint8_t pipa_bt_rampatch_fw[1] = {0};\n'
+        'W const uint32_t pipa_bt_rampatch_size = 0;\n'
         'W uint64_t native_pac_keys[11];\n'
         'W volatile uint32_t armcpu_spi_ipi_base = 0;\n'
+        'W void (*arm64_platform_sleep_hook)(int) = 0;\n'
+        '#ifndef XNU_TARGET_OS_OSX\n'
+        'F _Bool ml_static_mfree_prepare(uintptr_t a, uintptr_t b) { (void)a; (void)b; return 0; }\n'
+        '#endif\n'
+        'F int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return -1; }\n'
+        'F int native_gop_handoff_call(uint32_t op, void *t, const void *in, size_t inSz, void *out, size_t outSz) {\n'
+        '    (void)op; (void)t; (void)in; (void)inSz; (void)out; (void)outSz; return -536870201;\n'
+        '}\n'
+        'F void *native_gop_handoff_memory(void) { return 0; }\n'
         'struct lx_platform; struct nw_board;\n'
-        'W int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
-        'W void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
-        'W int nw_wifi_step(void) { return 0; }\n'
-        'W void nw_wifi_irq_mode(int d) { (void)d; }\n'
-        'W void nw_wifi_irq_pending(uint32_t v) { (void)v; }\n'
-        'W void nw_wifi_poll(void) {}\n'
-        'W unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
-        'W void nw_wifi_stop(void) {}\n'
+        'F int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
+        'F void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
+        'F int nw_wifi_step(void) { return 0; }\n'
+        'F void nw_wifi_irq_mode(int d) { (void)d; }\n'
+        'F void nw_wifi_irq_pending(uint32_t v) { (void)v; }\n'
+        'F void nw_wifi_poll(void) {}\n'
+        'F unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
+        'F void nw_wifi_stop(void) {}\n'
     )
     c_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
     c_cmd=[];ca=c_rec['arguments'];cj=0;weak_o=fp_dir/'FirstPassWeakDefaults.o'
