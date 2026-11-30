@@ -376,7 +376,7 @@ text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
 title = "Initialize macOS Data and boot"
 confirm = "Erase macOS Data and initialize it from this installation seed?"
 confirm_titles = ["Initialize Data and boot"]
-confirm_args = ["sheng-data-reset=1"]
+confirm_args = ["data-reset=1 sheng-data-reset=1"]
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # T6050 chip ID for Mac17,11 (from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml).
