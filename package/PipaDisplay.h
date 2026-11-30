@@ -7,7 +7,8 @@
 //                           2 = enable GCC/DISPCC/MDSS_GDSC + probe DPU SDE 6.0 & Dual-DSI IDs;
 //                           3 = configure 7nm Dual-DSI PHYs, VESA DSC v1.1 PPS, and target Hz mode;
 //                           4 = activate Dual-DSI video + INTF1/2 timing & publish `PipaDisplay` IOService.
-//   pipa-display-hz=<hz>    60, 90, 120 (default), or 144 Hz.
+//   pipa-display-hz=<hz>    60, 90, 120 (performance preset / default), or 144 Hz.
+//   pipa-perf=<0|1>         0 = default; 1 = opt-in performance preset (selects 120 Hz if hz omitted).
 #ifndef PIPA_DISPLAY_H
 #define PIPA_DISPLAY_H
 
@@ -25,6 +26,11 @@ int pipa_display_set_refresh_hz(uint32_t hz);
 
 // Returns current active refresh rate in Hz (0 if not initialized).
 uint32_t pipa_display_get_refresh_hz(void);
+
+// Zero-copy scanout present: programs DPU SDE 6.0 SSPP VIG0/VIG1 source address & stride and
+// triggers a CTL0 video-mode flush with no CPU copy-blit. `fb_pa` must be 16-byte aligned and
+// < 4 GiB (either low physical address or 32-bit SMMU-translated IOVA). Returns 0 on success.
+int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride);
 
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_display_row[160];

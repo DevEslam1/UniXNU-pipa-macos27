@@ -62,6 +62,7 @@ volatile uint64_t pipa_swpac_fcma;
 volatile uint64_t pipa_swpac_flagm;
 volatile uint64_t pipa_swpac_pstate;
 volatile uint64_t pipa_swpac_mem_faults;
+volatile uint64_t pipa_swpac_fast_hits;
 volatile uint32_t pipa_swpac_mode = SWPAC_MODE_CANONICAL;
 
 namespace {
@@ -266,6 +267,23 @@ int trapWriteVec128(void *ctx, uint8_t vreg, const uint64_t inQ[2]) {
     return writeLiveVec128(vreg, inQ);
 }
 
+inline uint64_t incRelaxed(volatile uint64_t *ctr) {
+    return __atomic_fetch_add(ctr, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+}
+
+inline uint64_t readSsGprXzr(const swpac_xnu_ss64 *ss, uint8_t reg) {
+    if (reg < 29U) return ss->x[reg];
+    if (reg == 29U) return ss->fp;
+    if (reg == 30U) return ss->lr;
+    return 0ULL;
+}
+
+inline void writeSsGprXzr(swpac_xnu_ss64 *ss, uint8_t reg, uint64_t val) {
+    if (reg < 29U) ss->x[reg] = val;
+    else if (reg == 29U) ss->fp = val;
+    else if (reg == 30U) ss->lr = val;
+}
+
 } // namespace
 
 OSDefineMetaClassAndStructors(PipaSwPac, IOService)
@@ -295,6 +313,7 @@ void PipaSwPac::publishTelemetry(void) {
     setProperty("FlagMEmulated", static_cast<uint64_t>(pipa_swpac_flagm), 64);
     setProperty("PstateEmulated", static_cast<uint64_t>(pipa_swpac_pstate), 64);
     setProperty("MemoryFaults", static_cast<uint64_t>(pipa_swpac_mem_faults), 64);
+    setProperty("FastPathHits", static_cast<uint64_t>(pipa_swpac_fast_hits), 64);
     setProperty("Tier2Available", (&pipa_swpac_try_patch != nullptr) ? 1ULL : 0ULL, 32);
 }
 
@@ -305,15 +324,58 @@ extern "C" uint64_t pipa_swpac_sign_user_ptr(uint64_t ptr, uint32_t key_id, uint
 }
 
 extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int is_el1) {
-    if (!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED) return 0;
+    if (__builtin_expect(!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED, 0)) return 0;
 
     uint32_t ec = static_cast<uint32_t>((esr >> SWPAC_ESR_EC_SHIFT) & SWPAC_ESR_EC_MASK);
-    if (ec != SWPAC_ESR_EC_UNCATEGORIZED && ec != SWPAC_ESR_EC_PAC_FAIL) return 0;
+    if (__builtin_expect(ec != SWPAC_ESR_EC_UNCATEGORIZED && ec != SWPAC_ESR_EC_PAC_FAIL, 0)) return 0;
 
     swpac_xnu_ss64 *ss = static_cast<swpac_xnu_ss64 *>(arm_saved_state);
     uint64_t pc = ss->pc;
     uint32_t insn = 0U;
-    if (safeRead32(pc, is_el1, &insn) != 0) return 0;
+    if (__builtin_expect(safeRead32(pc, is_el1, &insn) != 0, 0)) return 0;
+
+    // Fast O(1) top-byte pre-filter: bail out immediately for non-emulated UNDEF opcodes.
+    if (__builtin_expect(!swpac_may_be_emulated(insn), 0)) return 0;
+
+    struct swpac_decoded d = swpac_decode(insn);
+    if (__builtin_expect(d.op == SWPAC_OP_NONE || (d.priv_el1 && !is_el1), 0)) return 0;
+
+    // Zero-copy canonical fast path for pure GPR/PC FEAT_PAuth ops (PAC*/AUT*/XPAC*/BRAA*/BLRAA*/RETAA/B):
+    // updates only the 1-2 touched registers directly in `ss` without a 272-byte stack copy or barriers.
+    if (__builtin_expect(gCfg.mode == SWPAC_MODE_CANONICAL && swpac_op_is_fast_canonical(d.op), 1)) {
+        uint8_t vb = gCfg.va_bits;
+        if (d.op >= SWPAC_OP_PACIA && d.op <= SWPAC_OP_XPACD) {
+            if (d.rd < 31U) {
+                uint64_t ptr = readSsGprXzr(ss, d.rd);
+                writeSsGprXzr(ss, d.rd, swpac_strip_ptr(ptr, d.is_data, vb));
+            }
+            ss->pc = pc + 4ULL;
+        } else if (d.op == SWPAC_OP_RETAA || d.op == SWPAC_OP_RETAB) {
+            ss->pc = swpac_strip_ptr(ss->lr, 0U, vb);
+        } else if (d.op >= SWPAC_OP_BRAA && d.op <= SWPAC_OP_BRABZ) {
+            uint64_t target = readSsGprXzr(ss, d.rn);
+            ss->pc = swpac_strip_ptr(target, 0U, vb);
+        } else {
+            uint64_t target = readSsGprXzr(ss, d.rn);
+            ss->lr = pc + 4ULL;
+            ss->pc = swpac_strip_ptr(target, 0U, vb);
+        }
+
+        incRelaxed(&pipa_swpac_fast_hits);
+        uint64_t total = is_el1
+            ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
+            : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
+
+        if (&pipa_swpac_try_patch != nullptr) {
+            if (pipa_swpac_try_patch(pc, insn, is_el1, 1) == 0) {
+                incRelaxed(&pipa_swpac_patched);
+            }
+        }
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+            updateRow();
+        }
+        return 1;
+    }
 
     struct swpac_cpu_state st;
     for (unsigned i = 0; i < 29U; ++i) st.x[i] = ss->x[i];
@@ -328,11 +390,11 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     TrapMemCtx mctx = { is_el1 };
     struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128 };
     struct swpac_exec_result res;
-    swpac_emulate(&st, insn, &gCfg, &mops, &res);
+    swpac_emulate_decoded(&st, &d, &gCfg, &mops, &res);
 
     if (res.status == SWPAC_RES_UNHANDLED) return 0;
     if (res.status == SWPAC_RES_MEM_FAULT || res.status == SWPAC_RES_FP_FAULT) {
-        __sync_fetch_and_add(&pipa_swpac_mem_faults, 1ULL);
+        incRelaxed(&pipa_swpac_mem_faults);
         return 0;
     }
 
@@ -343,33 +405,34 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     ss->pc   = st.pc;
     ss->cpsr = st.cpsr;
 
-    if (is_el1) __sync_fetch_and_add(&pipa_swpac_el1_traps, 1ULL);
-    else        __sync_fetch_and_add(&pipa_swpac_el0_traps, 1ULL);
+    uint64_t total = is_el1
+        ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
+        : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
 
     switch (res.op) {
     case SWPAC_OP_LDRAA:
     case SWPAC_OP_LDRAB:
-        __sync_fetch_and_add(&pipa_swpac_ldraa, 1ULL);
+        incRelaxed(&pipa_swpac_ldraa);
         break;
     case SWPAC_OP_FJCVTZS:
-        __sync_fetch_and_add(&pipa_swpac_fjcvtzs, 1ULL);
+        incRelaxed(&pipa_swpac_fjcvtzs);
         break;
     case SWPAC_OP_LDAPRB:
     case SWPAC_OP_LDAPRH:
     case SWPAC_OP_LDAPR32:
     case SWPAC_OP_LDAPR64:
-        __sync_fetch_and_add(&pipa_swpac_ldapr, 1ULL);
+        incRelaxed(&pipa_swpac_ldapr);
         break;
     case SWPAC_OP_FCADD:
     case SWPAC_OP_FCMLA_VEC:
     case SWPAC_OP_FCMLA_IDX:
-        __sync_fetch_and_add(&pipa_swpac_fcma, 1ULL);
+        incRelaxed(&pipa_swpac_fcma);
         break;
     case SWPAC_OP_CFINV:
     case SWPAC_OP_RMIF:
     case SWPAC_OP_SETF8:
     case SWPAC_OP_SETF16:
-        __sync_fetch_and_add(&pipa_swpac_flagm, 1ULL);
+        incRelaxed(&pipa_swpac_flagm);
         break;
     case SWPAC_OP_MRS_DIT:
     case SWPAC_OP_MSR_DIT_REG:
@@ -377,7 +440,7 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     case SWPAC_OP_MRS_SSBS:
     case SWPAC_OP_MSR_SSBS_REG:
     case SWPAC_OP_MSR_SSBS_IMM:
-        __sync_fetch_and_add(&pipa_swpac_pstate, 1ULL);
+        incRelaxed(&pipa_swpac_pstate);
         break;
     default:
         break;
@@ -386,12 +449,11 @@ extern "C" int pipa_swpac_handle_sleh(void *arm_saved_state, uint64_t esr, int i
     if (res.can_tier2_patch && &pipa_swpac_try_patch != nullptr) {
         int canonicalMode = (gCfg.mode == SWPAC_MODE_CANONICAL) ? 1 : 0;
         if (pipa_swpac_try_patch(pc, insn, is_el1, canonicalMode) == 0) {
-            __sync_fetch_and_add(&pipa_swpac_patched, 1ULL);
+            incRelaxed(&pipa_swpac_patched);
         }
     }
 
-    uint64_t total = pipa_swpac_el0_traps + pipa_swpac_el1_traps;
-    if (total <= 16ULL || (total & 0xFFULL) == 0ULL) {
+    if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
         updateRow();
     }
     return 1;

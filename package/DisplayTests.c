@@ -38,6 +38,14 @@ typedef struct mock_disp {
     uint32_t intf_en[2];
     uint32_t intf_vsync_period[2];
     uint32_t intf_frame_count[2];
+    uint32_t vig_src_size[2];
+    uint32_t vig_src_xy[2];
+    uint32_t vig_src0_addr[2];
+    uint32_t vig_src_ystride0[2];
+    uint32_t ctl0_flush;
+    uint32_t ctl0_flush_count;
+    uint32_t dpu_write_log[16];
+    uint32_t dpu_write_log_n;
     uint32_t dcs_tx_count;
     uint8_t  last_b3;
     uint8_t  last_b2;
@@ -113,10 +121,23 @@ static void mock_wr32(void *vctx, int blk, uint32_t off, uint32_t val) {
     }
     m->mdss_touched = 1u;
     if (blk == DISP_BLK_DPU) {
+        if (m->dpu_write_log_n < 16u) m->dpu_write_log[m->dpu_write_log_n++] = off;
         if (off == DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN) m->intf_en[0] = val;
         if (off == DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN) m->intf_en[1] = val;
         if (off == DISP_DPU_INTF1_OFF + DISP_INTF_VSYNC_PERIOD_F0)  m->intf_vsync_period[0] = val;
         if (off == DISP_DPU_INTF2_OFF + DISP_INTF_VSYNC_PERIOD_F0)  m->intf_vsync_period[1] = val;
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_SIZE)          m->vig_src_size[0] = val;
+        if (off == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_SIZE)          m->vig_src_size[1] = val;
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_XY)            m->vig_src_xy[0] = val;
+        if (off == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_XY)            m->vig_src_xy[1] = val;
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC0_ADDR)         m->vig_src0_addr[0] = val;
+        if (off == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC0_ADDR)         m->vig_src0_addr[1] = val;
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_YSTRIDE0)      m->vig_src_ystride0[0] = val;
+        if (off == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_YSTRIDE0)      m->vig_src_ystride0[1] = val;
+        if (off == DISP_DPU_CTL0_OFF + DISP_DPU_CTL_FLUSH) {
+            m->ctl0_flush = val;
+            m->ctl0_flush_count++;
+        }
         return;
     }
     if (blk == DISP_BLK_DSI0 || blk == DISP_BLK_DSI1) {
@@ -291,10 +312,94 @@ static void test_serror_gate_and_stages(void) {
 
     // 4. Runtime DFPS switch to 60 Hz (VFP porch extension -> 3148, DCS 0xb3=0x40, 0xb2=0x91)!
     CHECK(pipa_disp_apply_mode(&ops, &st, 60u) == 0);
-    CHECK(st.active_hz == 60u && st.active_vfp == 3148u);
+    CHECK(st.active_hz == 60u && st.active_vfp == 3148u && st.perf_preset_120hz == 0u);
     CHECK(m.last_b3 == 0x40u && m.last_b2 == 0x91u);
     CHECK(m.intf_vsync_period[0] == 6244u * 448u);
     CHECK(m.intf_vsync_period[1] == 6244u * 448u);
+}
+
+static void test_zero_copy_scanout_and_120hz_preset(void) {
+    // 1. Verify exact hardware SSPP/CTL offsets (FlipProbe.cpp L84-88 / dpu_6_0_sm8250.h):
+    CHECK(DISP_DPU_VIG0_OFF == 0x04000u);
+    CHECK(DISP_DPU_VIG1_OFF == 0x06000u);
+    CHECK(DISP_SSPP_SRC_SIZE == 0x000u);
+    CHECK(DISP_SSPP_SRC_XY == 0x008u);
+    CHECK(DISP_SSPP_SRC0_ADDR == 0x014u);
+    CHECK(DISP_SSPP_SRC_YSTRIDE0 == 0x024u);
+    CHECK(DISP_DPU_CTL0_OFF == 0x01000u);
+    CHECK(DISP_DPU_CTL_FLUSH == 0x018u);
+    CHECK(DISP_CTL_FLUSH_DUAL_VIG == 0x3u);
+    CHECK(DISP_PERF_PRESET_HZ == 120u);
+
+    // 2. Verify boot-arg resolution for `pipa-display-hz=120` & opt-in `pipa-perf=1`:
+    CHECK(pipa_disp_resolve_target_hz(120u, 1, 0) == 120u);
+    CHECK(pipa_disp_resolve_target_hz(60u, 1, 1) == 60u);   // explicit hz overrides perf preset
+    CHECK(pipa_disp_resolve_target_hz(144u, 1, 0) == 144u);
+    CHECK(pipa_disp_resolve_target_hz(75u, 1, 0) == 120u);  // unsupported rate falls back to 120 Hz
+    CHECK(pipa_disp_resolve_target_hz(0u, 0, 1) == 120u);   // pipa-perf=1 picks 120 Hz preset
+    CHECK(pipa_disp_resolve_target_hz(0u, 0, 0) == 120u);
+
+    // 3. SError guard: present MUST refuse and NOT touch DPU when clocks_safe == 0:
+    mock_disp_t m;
+    memset(&m, 0, sizeof(m));
+    m.mdss_hw_ver = 0x60000000u;
+    m.dpu_hw_ver  = 0x60000000u;
+    pipa_disp_ops_t ops = { mock_rd32, mock_wr32, NULL, mock_send_dcs, mock_read_maker, &m };
+    pipa_disp_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000000ULL, 1800u, 2880u, 7200u) == -13);
+    CHECK(m.mdss_touched == 0u && m.ctl0_flush_count == 0u);
+
+    // 4. Bring up stage 4 with 120 Hz performance preset (`pipa-display-hz=120`):
+    CHECK(pipa_disp_run_stage(4u, DISP_PERF_PRESET_HZ, &ops, &st) == 0);
+    CHECK(st.active_hz == 120u && st.active_vfp == 26u && st.perf_preset_120hz == 1u);
+    CHECK(m.intf_vsync_period[0] == 3122u * 448u);
+    CHECK(m.intf_vsync_period[1] == 3122u * 448u);
+    CHECK(m.last_b3 == 0x40u && m.last_b2 == 0x91u);
+
+    // Verify switching away and re-applying 120 Hz perf preset works:
+    CHECK(pipa_disp_apply_mode(&ops, &st, 144u) == 0);
+    CHECK(st.active_hz == 144u && st.perf_preset_120hz == 0u);
+    CHECK(pipa_disp_apply_perf_preset(&ops, &st) == 0);
+    CHECK(st.active_hz == 120u && st.perf_preset_120hz == 1u);
+
+    // 5. Validation checks on zero-copy scanout parameters:
+    CHECK(pipa_disp_present_phys(&ops, &st, 0ULL, 1800u, 2880u, 7200u) == -22);          // null PA
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000004ULL, 1800u, 2880u, 7200u) == -22); // unaligned PA
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x100080000ULL, 1800u, 2880u, 7424u) == -75);// > 4 GiB without SMMU IOVA
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000000ULL, 1799u, 2880u, 7200u) == -22); // odd width
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000000ULL, 1800u, 2880u, 7184u) == -22); // stride < width*4
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000000ULL, 1800u, 2880u, 7204u) == -22); // stride not 16B aligned
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9c000000ULL, 1800u, 2880u, 0x10000u) == -22); // stride > 16-bit reg
+    CHECK(m.ctl0_flush_count == 0u);
+
+    // 6. Native 1800x2880 zero-copy present (64B-aligned compositor surface, stride 7424):
+    //    Verify exact write order (VIG0 stride/addr, VIG1 stride/addr, CTL0 flush=0x3) & SRC_SIZE/XY untouched!
+    m.dpu_write_log_n = 0u;
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x9e000000ULL, 1800u, 2880u, 7424u) == 0);
+    CHECK(m.dpu_write_log_n == 5u);
+    CHECK(m.dpu_write_log[0] == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_YSTRIDE0);
+    CHECK(m.dpu_write_log[1] == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC0_ADDR);
+    CHECK(m.dpu_write_log[2] == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_YSTRIDE0);
+    CHECK(m.dpu_write_log[3] == DISP_DPU_VIG1_OFF + DISP_SSPP_SRC0_ADDR);
+    CHECK(m.dpu_write_log[4] == DISP_DPU_CTL0_OFF + DISP_DPU_CTL_FLUSH);
+    CHECK(m.vig_src0_addr[0] == 0x9e000000u && m.vig_src0_addr[1] == 0x9e000000u);
+    CHECK(m.vig_src_ystride0[0] == 7424u && m.vig_src_ystride0[1] == 7424u);
+    CHECK(m.vig_src_size[0] == 0u && m.vig_src_size[1] == 0u);  // untouched for native full-panel scanout
+    CHECK(m.ctl0_flush == DISP_CTL_FLUSH_DUAL_VIG && m.ctl0_flush_count == 1u);
+    CHECK(st.scanout_fb_pa == 0x9e000000ULL && st.scanout_stride == 7424u && st.scanout_flushes == 1u);
+
+    // 7. Sub-panel geometry present (1280x720, stride 5120): programs half-pipe SRC_SIZE & SRC_XY + CTL0 flush:
+    m.dpu_write_log_n = 0u;
+    CHECK(pipa_disp_present_phys(&ops, &st, 0x88000000ULL, 1280u, 720u, 5120u) == 0);
+    CHECK(m.vig_src_size[0] == ((719u << 16) | 639u));
+    CHECK(m.vig_src_size[1] == ((719u << 16) | 639u));
+    CHECK(m.vig_src_xy[0] == 0u && m.vig_src_xy[1] == 640u);
+    CHECK(m.vig_src0_addr[0] == 0x88000000u && m.vig_src0_addr[1] == 0x88000000u);
+    CHECK(m.vig_src_ystride0[0] == 5120u && m.vig_src_ystride0[1] == 5120u);
+    CHECK(m.ctl0_flush == DISP_CTL_FLUSH_DUAL_VIG && m.ctl0_flush_count == 2u);
+    CHECK(st.scanout_width == 1280u && st.scanout_height == 720u && st.scanout_flushes == 2u);
 }
 
 int main(void) {
@@ -302,6 +407,7 @@ int main(void) {
     test_modes_dfps_and_dsc_pps();
     test_dsi_packets_ecc_and_crc();
     test_serror_gate_and_stages();
-    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, DSC v1.1 PPS, Dual-DSI, SError guard)\n");
+    test_zero_copy_scanout_and_120hz_preset();
+    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 120 Hz preset, zero-copy SSPP/CTL scanout, DSC v1.1 PPS, Dual-DSI, SError guard)\n");
     return 0;
 }

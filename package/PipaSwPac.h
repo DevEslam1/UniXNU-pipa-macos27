@@ -22,6 +22,7 @@ extern volatile uint64_t pipa_swpac_fcma;
 extern volatile uint64_t pipa_swpac_flagm;
 extern volatile uint64_t pipa_swpac_pstate;
 extern volatile uint64_t pipa_swpac_mem_faults;
+extern volatile uint64_t pipa_swpac_fast_hits;
 extern volatile uint32_t pipa_swpac_mode;
 
 // Late board probe entry point (`LegacyDisplayProbe.cpp`): parses `sw-pac=canonical|qarma|off`

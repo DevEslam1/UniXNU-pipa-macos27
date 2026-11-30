@@ -71,6 +71,10 @@ void PipaDisplayService::publish(const pipa_disp_state_t &st) {
     setU32("GpioPowerMask", st.gpio_power_mask);
     setU32("Intf1FrameCount", st.intf1_frame_count);
     setU32("Intf2FrameCount", st.intf2_frame_count);
+    setU32("PerfPreset120Hz", st.perf_preset_120hz);
+    setU32("ScanoutFbPaLo", static_cast<uint32_t>(st.scanout_fb_pa & 0xffffffffULL));
+    setU32("ScanoutStride", st.scanout_stride);
+    setU32("ScanoutFlushes", st.scanout_flushes);
 }
 
 namespace {
@@ -182,18 +186,21 @@ void publishStats(const pipa_disp_state_t &st) {
     native_display_stats[15]  = st.intf2_frame_count;
 
     snprintf(native_display_row, sizeof(native_display_row),
-             "disp: stg=%u err=%d safe=%u gdsc=%08x dpu=%08x dsi=%08x/%08x %ux%u@%uHz vfp=%u dsc=%u gp=%02x fc=%u",
+             "disp: stg=%u err=%d safe=%u gdsc=%08x dpu=%08x %ux%u@%uHz vfp=%u dsc=%u gp=%02x fc=%u zc=%u@%08x",
              st.stage_done, st.last_error, st.clocks_safe, st.mdss_gdsc,
-             st.dpu_hw_ver, st.dsi0_ver, st.dsi1_ver,
-             DISP_PANEL_WIDTH, DISP_PANEL_HEIGHT, st.active_hz,
-             st.active_vfp, st.dsc_enabled, st.gpio_power_mask, st.intf1_frame_count);
+             st.dpu_hw_ver, DISP_PANEL_WIDTH, DISP_PANEL_HEIGHT, st.active_hz,
+             st.active_vfp, st.dsc_enabled, st.gpio_power_mask, st.intf1_frame_count,
+             st.scanout_flushes, static_cast<uint32_t>(st.scanout_fb_pa & 0xffffffffULL));
 }
 
 void displayWorker(void *, wait_result_t) {
     uint32_t stage = 0u;
-    uint32_t hz = 120u;
+    uint32_t hz_arg = DISP_PERF_PRESET_HZ;
+    uint32_t perf = 0u;
     PE_parse_boot_argn("pipa-display", &stage, sizeof(stage));
-    PE_parse_boot_argn("pipa-display-hz", &hz, sizeof(hz));
+    int has_hz = PE_parse_boot_argn("pipa-display-hz", &hz_arg, sizeof(hz_arg)) != 0;
+    PE_parse_boot_argn("pipa-perf", &perf, sizeof(perf));
+    uint32_t hz = pipa_disp_resolve_target_hz(hz_arg, has_hz, perf != 0u);
     if (stage == 0u) return;
     if (stage > 4u) stage = 4u;
 
@@ -257,4 +264,21 @@ extern "C" int pipa_display_set_refresh_hz(uint32_t hz) {
 
 extern "C" uint32_t pipa_display_get_refresh_hz(void) {
     return gDisp.state.active_hz;
+}
+
+extern "C" int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride) {
+    if (!gDisp.started) return -19;
+    if (!gDisp.state.clocks_safe || !gDisp.mdss_mapped) return -13;
+    __asm__ volatile("dsb sy" ::: "memory");
+    pipa_disp_ops_t ops = {};
+    ops.rd32   = dispRd32;
+    ops.wr32   = dispWr32;
+    ops.udelay = dispUdelay;
+    ops.ctx    = &gDisp;
+    int rc = pipa_disp_present_phys(&ops, &gDisp.state, fb_pa, width, height, stride);
+    if (rc == 0) {
+        publishStats(gDisp.state);
+        if (gDisp.service) gDisp.service->publish(gDisp.state);
+    }
+    return rc;
 }

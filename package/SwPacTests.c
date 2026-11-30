@@ -422,12 +422,137 @@ static void test_fcma_pure_integer_ieee754(void) {
     assert((uint16_t)((env.v[5][0] >> 16) & 0xFFFFULL) == swpac_f64_to_f16(dbl_bits(-1.5)));
 }
 
+static void test_fast_path_prefilter_and_throughput(void) {
+    // 1. Verify exact 16/256 top-byte bitmap coverage and zero false negatives.
+    unsigned active_top8 = 0U;
+    for (uint32_t b = 0U; b < 256U; ++b) {
+        int hit = swpac_may_be_emulated(b << 24);
+        active_top8 += (unsigned)(hit ? 1U : 0U);
+        if (!hit) {
+            // Spot-check multiple low-24-bit patterns to confirm rejected top bytes never decode.
+            assert(swpac_decode((b << 24) | 0x000000U).op == SWPAC_OP_NONE);
+            assert(swpac_decode((b << 24) | 0xC10000U).op == SWPAC_OP_NONE);
+            assert(swpac_decode((b << 24) | 0x5F0BFFU).op == SWPAC_OP_NONE);
+            assert(swpac_decode((b << 24) | 0xBFC000U).op == SWPAC_OP_NONE);
+        }
+    }
+    assert(active_top8 == 16U);
+
+    // Every emulated instruction family must pass swpac_may_be_emulated() == 1.
+    const uint32_t all_valid[] = {
+        enc_1src(0U, 31U, 1U), enc_1src(7U, 31U, 2U), enc_1src(8U, 31U, 3U), enc_1src(17U, 31U, 4U),
+        enc_pacga(3U, 4U, 5U),
+        0xD65F0BFFU, 0xD65F0FFFU, 0xD69F0BFFU, 0xD69F0FFFU,
+        enc_braaz(0xD61F081FU, 16U), enc_braaz(0xD63F0C1FU, 17U),
+        enc_braa(0xD71F0800U, 16U, 17U), enc_braa(0xD73F0C00U, 30U, 30U),
+        enc_ldraa(0U, 0, 0U, 31U, 1U), enc_ldraa(1U, -8, 1U, 16U, 2U),
+        enc_fjcvtzs(0U, 1U),
+        enc_ldapr(0U, 1U, 2U), enc_ldapr(1U, 1U, 2U), enc_ldapr(2U, 1U, 2U), enc_ldapr(3U, 1U, 2U),
+        0xD500401FU, enc_rmif(1U, 4U, 0xFU), enc_setf(0U, 1U), enc_setf(1U, 1U),
+        0xD53B42A0U, 0xD51B42A0U, 0xD503415FU, 0xD53B42C0U, 0xD51B42C0U, 0xD503413FU,
+        enc_fcadd(0U, 2U, 0U, 2U, 1U, 0U), enc_fcadd(1U, 3U, 1U, 2U, 1U, 0U),
+        enc_fcmla_vec(0U, 1U, 2U, 2U, 1U, 0U), enc_fcmla_vec(1U, 3U, 3U, 2U, 1U, 0U),
+        enc_fcmla_idx(0U, 1U, 0U, 0U, 2U, 1U, 0U), enc_fcmla_idx(1U, 2U, 1U, 1U, 20U, 4U, 3U),
+    };
+    for (unsigned i = 0U; i < sizeof(all_valid) / sizeof(all_valid[0]); ++i) {
+        assert(swpac_may_be_emulated(all_valid[i]) == 1);
+        assert(swpac_decode(all_valid[i]).op != SWPAC_OP_NONE);
+    }
+
+    // 2. Verify swpac_op_is_fast_canonical() classification and bit-exact equivalence vs swpac_emulate().
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_PACIA) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_XPACD) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_BRAA) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_BLRABZ) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_RETAA) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_RETAB) == 1);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_PACGA) == 0);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_ERETAA) == 0);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_LDRAA) == 0);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_LDAPR64) == 0);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_FCADD) == 0);
+    assert(swpac_op_is_fast_canonical(SWPAC_OP_FJCVTZS) == 0);
+
+    const uint32_t fast_insns[] = {
+        enc_1src(0U, 31U, 1U),   // PACIA X1, SP
+        enc_1src(2U, 31U, 2U),   // PACDA X2, SP (preserves TBI byte)
+        enc_1src(4U, 31U, 1U),   // AUTIA X1, SP
+        enc_1src(10U, 31U, 2U),  // PACDZA X2
+        enc_1src(16U, 31U, 1U),  // XPACI X1
+        enc_1src(17U, 31U, 31U), // XPACD XZR (no-op on XZR)
+        0xD65F0BFFU,             // RETAA
+        0xD65F0FFFU,             // RETAB
+        enc_braaz(0xD61F081FU, 3U),
+        enc_braa(0xD71F0C00U, 3U, 4U),
+        enc_braaz(0xD63F081FU, 3U),
+        enc_braa(0xD73F0800U, 30U, 30U), // BLRAA X30, X30
+    };
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    for (unsigned i = 0U; i < sizeof(fast_insns) / sizeof(fast_insns[0]); ++i) {
+        struct swpac_cpu_state st_fast, st_full;
+        memset(&st_fast, 0, sizeof(st_fast));
+        st_fast.x[1]  = 0x1234000104008000ULL;
+        st_fast.x[2]  = 0xA57F000104009000ULL;
+        st_fast.x[3]  = 0x770000010400A000ULL;
+        st_fast.x[4]  = 0x000000016FDFF000ULL;
+        st_fast.x[30] = 0xAB80FFF007001234ULL;
+        st_fast.sp    = 0x000000016FDFF100ULL;
+        st_fast.pc    = 0x0000000100004000ULL;
+        st_full = st_fast;
+
+        struct swpac_decoded d = swpac_decode(fast_insns[i]);
+        assert(swpac_op_is_fast_canonical(d.op) == 1);
+        assert(swpac_emulate_canonical_fast(&st_fast, &d, 48U) == 1);
+
+        struct swpac_exec_result res;
+        swpac_emulate(&st_full, fast_insns[i], &ccfg, NULL, &res);
+        assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U);
+        assert(memcmp(&st_fast, &st_full, sizeof(st_fast)) == 0);
+    }
+
+    // 3. Hot-path dispatch throughput & relaxed atomic counter verification (200k hot + 200k non-PAC).
+    const uint32_t non_pac[8] = {
+        0xD503201FU, // NOP
+        0xD65F03C0U, // RET
+        0xF9400020U, // LDR X0, [X1]
+        0x910003FDU, // MOV X29, SP
+        0xA9BF7BFDU, // STP X29, X30, [SP, #-16]!
+        0x8B010000U, // ADD X0, X0, X1
+        0x94000010U, // BL +0x40
+        0xAA1F03E0U, // MOV X0, XZR
+    };
+    volatile uint64_t fast_ctr = 0ULL;
+    volatile uint64_t reject_ctr = 0ULL;
+    struct swpac_cpu_state st;
+    memset(&st, 0, sizeof(st));
+    for (uint32_t iter = 0U; iter < 200000U; ++iter) {
+        uint32_t insn = fast_insns[iter % (sizeof(fast_insns) / sizeof(fast_insns[0]))];
+        st.x[1]  = 0x1234000104008000ULL;
+        st.x[2]  = 0xA57F000104009000ULL;
+        st.x[3]  = 0x770000010400A000ULL;
+        st.x[30] = 0xAB80FFF007001234ULL;
+        st.pc    = 0x100000ULL;
+        assert(swpac_may_be_emulated(insn) == 1);
+        struct swpac_decoded d = swpac_decode(insn);
+        assert(swpac_emulate_canonical_fast(&st, &d, 48U) == 1);
+        __atomic_fetch_add(&fast_ctr, 1ULL, __ATOMIC_RELAXED);
+
+        uint32_t np = non_pac[iter & 7U];
+        if (!swpac_may_be_emulated(np) || swpac_decode(np).op == SWPAC_OP_NONE) {
+            __atomic_fetch_add(&reject_ctr, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    assert(__atomic_load_n(&fast_ctr, __ATOMIC_RELAXED) == 200000ULL);
+    assert(__atomic_load_n(&reject_ctr, __ATOMIC_RELAXED) == 200000ULL);
+}
+
 int main(void) {
     test_decoder_exhaustive();
     test_pac_qarma_ldraa_and_fjcvtzs();
     test_lrcpc_acquire_loads();
     test_flagm_and_dit_ssbs();
     test_fcma_pure_integer_ieee754();
-    printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS)\n");
+    test_fast_path_prefilter_and_throughput();
+    printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS + fast-path)\n");
     return 0;
 }

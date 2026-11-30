@@ -219,9 +219,19 @@ def check_native_battery(device_root, errors, notes):
     if 'pipa_pen_handle_touch_frame' not in (pkg / 'TouchProbe.cpp').read_text():
         errors.append('TouchProbe.cpp missing pipa_pen_handle_touch_frame stylus hook')
     ramoops_text = ramoops_c.read_text()
-    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows', 'pipa_camera_row'):
+    for sym in ('pipa_swpac_row', 'native_swpac_patcher_row', 'native_display_row', 'native_dp_row', 'native_venus_rows', 'pipa_camera_row', 'ramoops-quiet', 'pipa-perf'):
         if sym not in ramoops_text:
-            errors.append(f'BootRamoops.c missing {sym} telemetry row')
+            errors.append(f'BootRamoops.c missing {sym}')
+    wd_c = pkg / 'BootWatchdogPolicy.c'
+    if not wd_c.is_file():
+        errors.append('missing package/BootWatchdogPolicy.c')
+    else:
+        wd_text = wd_c.read_text()
+        for sym in ('trim-daemons', 'pipa-perf', 'pipa_build_disabled_plist', 'com.apple.metadata.mds', 'com.apple.siriactionsd'):
+            if sym not in wd_text:
+                errors.append(f'BootWatchdogPolicy.c missing {sym}')
+    if not (pkg / 'PerfPolicyTests.c').is_file():
+        errors.append('missing package/PerfPolicyTests.c')
     for script_name in (
         'rewrite-arm64e-pac.py',
         'test-rewrite-arm64e-pac.py',

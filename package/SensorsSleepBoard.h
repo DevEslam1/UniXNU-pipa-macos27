@@ -120,6 +120,19 @@
 #define SM8250_CPU_COUNT            8u
 #define SM8250_SILVER_CPU_MAX       3u              // CPUs 0..3 = Kryo 585 Silver, 4..7 = Gold/Prime
 
+// Low-latency PSCI idle governor tuning (`pipa-sleep-perf=1` / `pipa-perf=1`, strictly opt-in; default 0).
+// Cluster sleep (`0x4100C244`) carries 3264 us entry + 6562 us exit latency (~9.8 ms total > 120 Hz 8.33 ms frame).
+// Under interactive load, the perf governor selects fast shallow CPU sleep (`0x40000004`, 531/1061 us exit)
+// and reserves deep cluster sleep (`0x4100C244`) for sustained long idle windows (>= 50 ms for 4+ consecutive entries).
+enum psci_idle_profile {
+    PSCI_IDLE_PROFILE_BALANCED = 0, // Default DTS thresholds (3934 / 4488 / 9987 us)
+    PSCI_IDLE_PROFILE_PERF     = 1, // Low-latency interactive governor (`pipa-sleep-perf=1`)
+};
+
+#define SM8250_PERF_CLUSTER_MIN_RES_US      50000u  // 50 ms min idle window before cluster PC (0x4100c244)
+#define SM8250_PERF_INTERACTIVE_THRESH_US   16667u  // <= 16.67 ms (60 Hz frame) EWMA idle = interactive load
+#define SM8250_PERF_DEEP_IDLE_STREAK        4u      // Consecutive long idle windows required before cluster PC
+
 // Power-management telemetry blocks (ref_linux/sm8250.dtsi L5065-5112).
 #define SLEEP_PDC_BASE              0x0b220000ULL
 #define SLEEP_PDC_SIZE              0x10000ULL
@@ -141,6 +154,15 @@ struct psci_idle_decision {
     uint32_t min_residency_us;
     uint8_t  is_powerdown;
     uint8_t  is_cluster;
+};
+
+struct psci_idle_gov_state {
+    uint32_t avg_idle_us;        // EWMA of recent expected idle durations (alpha = 1/4)
+    uint32_t long_idle_streak;   // Consecutive idle windows >= SM8250_PERF_CLUSTER_MIN_RES_US
+    uint32_t wfi_picks;          // Telemetry: 0x00000000 WFI standby selections
+    uint32_t shallow_picks;      // Telemetry: 0x40000004 shallow CPU PC selections
+    uint32_t cluster_picks;      // Telemetry: 0x4100C244 deep cluster PC selections
+    uint32_t cluster_suppressed; // Telemetry: times perf governor kept shallow 0x40000004 instead of 0x4100C244
 };
 
 struct sleep_rpmh_stat {
@@ -262,6 +284,73 @@ static inline void psci_select_sm8250_idle(unsigned cpu_id, uint32_t expected_id
         out->min_residency_us = min_res;
         out->is_powerdown     = 1u;
         out->is_cluster       = 0u;
+    }
+}
+
+static inline void psci_gov_init(struct psci_idle_gov_state *gov) {
+    if (!gov) return;
+    gov->avg_idle_us        = 0u;
+    gov->long_idle_streak   = 0u;
+    gov->wfi_picks          = 0u;
+    gov->shallow_picks      = 0u;
+    gov->cluster_picks      = 0u;
+    gov->cluster_suppressed = 0u;
+}
+
+// Update per-CPU idle history EWMA (alpha = 1/4) and sustained long-idle streak (overflow-safe).
+static inline void psci_gov_record_idle(struct psci_idle_gov_state *gov, uint32_t idle_us) {
+    if (!gov) return;
+    if (gov->avg_idle_us == 0u) {
+        gov->avg_idle_us = idle_us;
+    } else {
+        uint64_t next = ((uint64_t)gov->avg_idle_us * 3ULL + (uint64_t)idle_us) >> 2;
+        gov->avg_idle_us = (next > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)next;
+    }
+    if (idle_us >= SM8250_PERF_CLUSTER_MIN_RES_US) {
+        if (gov->long_idle_streak < 0xFFFFu) gov->long_idle_streak++;
+    } else {
+        gov->long_idle_streak = 0u;
+    }
+}
+
+// Governor-aware SM8250 PSCI idle selector:
+//   - PSCI_IDLE_PROFILE_BALANCED (default): identical to DTS `psci_select_sm8250_idle()`.
+//   - PSCI_IDLE_PROFILE_PERF (`pipa-sleep-perf=1`): keeps interactive bursts in fast shallow CPU PC
+//     (`0x40000004`, 531/1061 us exit) and gates deep cluster PC (`0x4100C244`, 6562 us exit) behind
+//     `>= 50 ms` idle windows + sustained quiet history (`avg >= 16.67 ms`, `streak >= 4`, `!interactive_hint`).
+static inline void psci_gov_select_sm8250_idle(unsigned cpu_id, uint32_t expected_idle_us,
+                                               int allow_powerdown, int allow_cluster,
+                                               enum psci_idle_profile profile, int interactive_hint,
+                                               struct psci_idle_gov_state *gov,
+                                               struct psci_idle_decision *out) {
+    if (!out) return;
+    if (gov) {
+        psci_gov_record_idle(gov, expected_idle_us);
+    }
+
+    int effective_cluster = allow_cluster;
+    int suppressed = 0;
+    if (profile == PSCI_IDLE_PROFILE_PERF && allow_powerdown && allow_cluster) {
+        int cluster_ready = (!interactive_hint) && (expected_idle_us >= SM8250_PERF_CLUSTER_MIN_RES_US);
+        if (cluster_ready && gov) {
+            cluster_ready = (gov->avg_idle_us >= SM8250_PERF_INTERACTIVE_THRESH_US) &&
+                            (gov->long_idle_streak >= SM8250_PERF_DEEP_IDLE_STREAK);
+        }
+        if (!cluster_ready) {
+            effective_cluster = 0;
+            if (expected_idle_us >= SM8250_CLUSTER_MIN_RES_US) {
+                suppressed = 1;
+            }
+        }
+    }
+
+    psci_select_sm8250_idle(cpu_id, expected_idle_us, allow_powerdown, effective_cluster, out);
+
+    if (gov) {
+        if (suppressed) gov->cluster_suppressed++;
+        if (out->is_cluster) gov->cluster_picks++;
+        else if (out->is_powerdown) gov->shallow_picks++;
+        else gov->wfi_picks++;
     }
 }
 

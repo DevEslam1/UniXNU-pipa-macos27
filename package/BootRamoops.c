@@ -30,7 +30,9 @@ typedef unsigned char u8;
 #define ZONE_HEAD  12UL
 #define ZONE_DATA  (ZONE_SIZE - ZONE_HEAD)
 #define EARLY_SIZE 8192U
-#define PASS_MS    100U
+#define PASS_MS       100U
+#define PASS_MS_QUIET 2000U
+#define SAVE_HOLD_MS  3000U
 
 // The restart (uefi-pipa RamoopsLogLib.c): the version 5 SPMI arbiter of the pipa device tree (qcom,spmi@c440000, EE 0) and the
 // PM8150 PON at SID 0 peripheral 0x08.
@@ -112,6 +114,7 @@ static char last_byte = '\n';                   // the zone's last byte written,
 static u32 user_faults;
 static volatile u32 *ps_hold, *imem;            // the restart's registers, mapped by boot_progress_start
 static u32 restart_after, panic_restart_after = 10, restart_crashes;
+static u32 ramoops_quiet;                       // opt-in (default 0): ramoops-quiet=1 or pipa-perf=1
 static volatile u32 ui_crashes;                 // SpringBoard and backboardd exits by a crash signal
 // Written by the panic screen (patch-xnu-entry-probe.py resolves the symbol), 256 bytes, the first panic's message.
 char boot_progress_panic_text[256];
@@ -1319,28 +1322,39 @@ extern volatile u32 native_buttons_mask __attribute__((weak_import));
 #define SAVE_KEYS 0xcu
 #define SAVE_PASSES 30u   // 3 s
 
+static u32 ramoops_pass_ms(u32 quiet) {return quiet ? PASS_MS_QUIET : PASS_MS;}
+static u32 ramoops_save_passes(u32 pass_ms) {
+  u32 n = (SAVE_HOLD_MS + pass_ms - 1U) / pass_ms;
+  return n ? n : 1U;
+}
+
 static void writer(void *argument, int result) {
   (void)argument; (void)result;
   const u64 start = ticks(), limit = ticks_per_second() * restart_after;
+  const u32 quiet = ramoops_quiet;
+  const u32 pass_ms = ramoops_pass_ms(quiet);
+  const u32 save_passes = ramoops_save_passes(pass_ms);
   for (u32 pass = 1;; ++pass) {
     messages();
     panic_text(0);
-    if (pass % 100 == 0) {display_status(); cpu_status(); touch_status(); gpu_stack_status(); framebuffer_status(); process_status(0); ddr_status(); ufs_status();}
-    if (pass == 2000) process_status(1);   // the UI's stacks 200 s after the zone was mapped
-    // Two corner crops every 50 s: a round can end on a panic before the 200 s mark (2026-10-24's unaligned_store round did), and
-    // the crops of a round that turned the pages are the ones worth reading.
-    if (pass % 500 == 0) framebuffer_crops();
-    if (pass % 10 == 0) client_text_status();
-    if (pass % 5 == 0) touch_strokes();
-    buttons_status();
-    battery_status();
-    usb_status();
-    thermal_status();
-    batch2_bt_audio_status();
-    gesture_status();
-    gpu_status(pass % 100 == 0);
-    mdss_status(pass % 100 == 0);
-    flip_status();
+    if (!quiet) {
+      if (pass % 100 == 0) {display_status(); cpu_status(); touch_status(); gpu_stack_status(); framebuffer_status(); process_status(0); ddr_status(); ufs_status();}
+      if (pass == 2000) process_status(1);   // the UI's stacks 200 s after the zone was mapped
+      // Two corner crops every 50 s: a round can end on a panic before the 200 s mark (2026-10-24's unaligned_store round did), and
+      // the crops of a round that turned the pages are the ones worth reading.
+      if (pass % 500 == 0) framebuffer_crops();
+      if (pass % 10 == 0) client_text_status();
+      if (pass % 5 == 0) touch_strokes();
+      buttons_status();
+      battery_status();
+      usb_status();
+      thermal_status();
+      batch2_bt_audio_status();
+      gesture_status();
+      gpu_status(pass % 100 == 0);
+      mdss_status(pass % 100 == 0);
+      flip_status();
+    }
     // The refresh tick's watchdog (NativeLegacyDisplay.cpp): a tick that stopped while the render server waits for it never comes back
     // by itself (the family arms it from kickSwapQueue, and a client waiting for a tick submits no swap), so ask every pass. While
     // ticks arrive this reads two words; when it arms one again the display rows' re= count shows it.
@@ -1361,7 +1375,7 @@ static void writer(void *argument, int result) {
     // a hard reset, which clears this zone.
     static u32 keys_held;
     if (&native_buttons_mask && (native_buttons_mask & SAVE_KEYS) == SAVE_KEYS) {
-      if (++keys_held == SAVE_PASSES) {
+      if (++keys_held == save_passes) {
         line("restart into fastboot: ", "volume up and volume down held 3 s");
         messages();
         display_status();
@@ -1383,7 +1397,7 @@ static void writer(void *argument, int result) {
       line("restart into fastboot: ", text);
       restart_into_fastboot();
     }
-    IOSleep(PASS_MS);
+    IOSleep(pass_ms);
   }
 }
 
@@ -1419,6 +1433,11 @@ void boot_progress_start(void) {
   PE_parse_boot_argn("pipa-restart-after", &restart_after, sizeof restart_after);
   PE_parse_boot_argn("pipa-panic-restart-after", &panic_restart_after, sizeof panic_restart_after);
   PE_parse_boot_argn("pipa-restart-crashes", &restart_crashes, sizeof restart_crashes);
+  u32 quiet_arg = 0, perf_arg = 0;
+  PE_parse_boot_argn("ramoops-quiet", &quiet_arg, sizeof quiet_arg);
+  PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof perf_arg);
+  ramoops_quiet = (quiet_arg == 1U || perf_arg == 1U) ? 1U : 0U;
+  if (ramoops_quiet) line("ramoops: ", "quiet mode active (2000 ms flush, periodic telemetry suppressed, crash/panic dumps preserved)");
   u32 pon = prepare_warm_fastboot();
   ps_hold = (volatile u32 *)ml_io_map(PS_HOLD, 0x1000);
   volatile u8 *imem_page = (volatile u8 *)ml_io_map(IMEM_RESTART_REASON & ~0xFFFUL, 0x1000);

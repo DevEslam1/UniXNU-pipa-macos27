@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8250 TSENS v2 thermal sensor monitor and safe EPSS dynamic CPUFreq governor for Xiaomi Pad 6 (pipa).
 // Boot arguments:
-//   pipa-thermal=<0|1|2>   0 = disabled;
-//                          1 = read-only TSENS0 (16 sensors) + TSENS1 (9 sensors) + EPSS/LMh monitor (default);
-//                          2 = active thermal-capped EPSS frequency scaling across all 3 CPU domains
-//                              (Silver 0x18591000, Gold 0x18592000, Prime 0x18593000) so the tablet cannot
-//                              overheat stuck at top clocks after BootRamoops.c's `pipa-cpufreq=1`.
+//   pipa-thermal=<0|1|2>      0 = disabled;
+//                             1 = read-only TSENS0 (16 sensors) + TSENS1 (9 sensors) + EPSS/LMh monitor (default);
+//                             2 = active thermal-capped EPSS frequency scaling across all 3 CPU domains
+//                                 (Silver 0x18591000, Gold 0x18592000, Prime 0x18593000) so the tablet cannot
+//                                 overheat stuck at top clocks after BootRamoops.c's `pipa-cpufreq=1`.
+//   pipa-thermal-perf=<0|1>   0 = Balanced 65/75/85/95 C curve (default, strictly opt-in);
+//                             1 = Turbo EPSS profile (full 3.19 GHz Prime / 2.42 GHz Gold < 75 C,
+//                                 smooth multi-step ramp 75..92 C, hard safety clamp >= 95 C).
+//   pipa-perf=<0|1>           0 = default; 1 = opt-in global perf preset (activates Turbo unless overridden).
 //
 // Hardware constants and pure policy live in ThermalBoard.h (host-tested by ThermalTests.c).
 // Publishes an IOService (`PipaThermal`) in IORegistry with live temperatures, active tier, and EPSS MHz.
@@ -59,6 +63,7 @@ void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
                                           const struct thm_governor_state &gov,
                                           unsigned mode) {
     setU32("ThermalMode", static_cast<int64_t>(mode));
+    setU32("ThermalProfile", static_cast<int64_t>(gov.profile));
     setU32("ThermalTier", static_cast<int64_t>(gov.tier));
     setU32("ValidSensors", snap.valid_count);
     setU32("CpuMaxMilliC", snap.max_cpu_mc);
@@ -86,6 +91,7 @@ volatile uint32_t *gEpss[THM_EPSS_DOMAINS] = {nullptr, nullptr, nullptr};
 struct thm_epss_lut gLuts[THM_EPSS_DOMAINS];
 struct thm_governor_state gGov;
 unsigned gMode = 1u;
+enum thm_profile gProfile = THM_PROFILE_BALANCED;
 PipaThermalService *gService = nullptr;
 
 static inline void dsbBarrier() {
@@ -217,7 +223,7 @@ void thermalThread(void *, wait_result_t) {
             if (gEpss[d]) domState[d] = gEpss[d][THM_EPSS_REG_DOMAIN_STATE / 4u];
         }
 
-        thm_governor_step(&gGov, &snap, gLuts, domState);
+        thm_governor_step_profile(&gGov, &snap, gLuts, domState, gProfile);
         applyEpssTargets(gGov);
 
         native_thermal_stats[0] = static_cast<int32_t>(gGov.tier);
@@ -234,10 +240,11 @@ void thermalThread(void *, wait_result_t) {
         native_thermal_stats[11] = (gGov.lmh_throttled[0] ? 1 : 0) |
                                    (gGov.lmh_throttled[1] ? 2 : 0) |
                                    (gGov.lmh_throttled[2] ? 4 : 0);
+        native_thermal_stats[12] = static_cast<int32_t>(gProfile);
 
         snprintf(native_thermal_row, sizeof(native_thermal_row),
-                 "m%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x",
-                 gMode, static_cast<unsigned>(gGov.tier),
+                 "m%u p%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x",
+                 gMode, static_cast<unsigned>(gProfile), static_cast<unsigned>(gGov.tier),
                  snap.max_cpu_mc / 1000, (snap.max_cpu_mc >= 0 ? snap.max_cpu_mc : -snap.max_cpu_mc) % 1000 / 100,
                  snap.max_gpu_mc / 1000, (snap.max_gpu_mc >= 0 ? snap.max_gpu_mc : -snap.max_gpu_mc) % 1000 / 100,
                  snap.max_soc_mc / 1000, (snap.max_soc_mc >= 0 ? snap.max_soc_mc : -snap.max_soc_mc) % 1000 / 100,
@@ -253,8 +260,10 @@ void thermalThread(void *, wait_result_t) {
         }
         if (gService) gService->publishTelemetry(snap, gGov, gMode);
 
-        // Poll at 250 ms when Warm or above (matches sm8250.dtsi polling-delay-passive = <250>), 1000 ms when Nominal.
-        IOSleep(gGov.tier >= THM_TIER_WARM ? THM_DTS_POLL_PASSIVE_MS : 1000u);
+        // Poll at 250 ms when Warm or above (or approaching 75 C in Turbo), 1000 ms when cool Nominal.
+        bool fastPoll = (gGov.tier >= THM_TIER_WARM) ||
+                        (gProfile == THM_PROFILE_TURBO && snap.max_soc_mc >= 70000);
+        IOSleep(fastPoll ? THM_DTS_POLL_PASSIVE_MS : 1000u);
     }
 }
 
@@ -264,12 +273,20 @@ extern "C" void pipa_thermal_probe(void) {
     static int started = 0;
     if (started) return;
 
-    unsigned mode = 1u;  // default: safe read-only TSENS + EPSS monitor
-    if (PE_parse_boot_argn("pipa-thermal", &mode, sizeof(mode))) gMode = mode;
+    unsigned modeArg = 1u;
+    unsigned perfArg = 0u;
+    unsigned globalPerf = 0u;
+    int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
+    int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;
+    PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof(globalPerf));
+
+    thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
     if (gMode == 0u || gMode > 2u) return;
     started = 1;
 
-    IOLog("PipaThermal: probe mode %u\n", gMode);
+    IOLog("PipaThermal: probe mode %u profile %u (%s)\n",
+          gMode, static_cast<unsigned>(gProfile),
+          gProfile == THM_PROFILE_TURBO ? "turbo" : "balanced");
     if (!mapHardware()) {
         native_thermal_error = -1;
         IOLog("PipaThermal: TSENS/EPSS MMIO map failed\n");

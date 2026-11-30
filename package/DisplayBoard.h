@@ -100,7 +100,7 @@ extern "C" {
 #define DISP_DPU_HW_VERSION             0x00000u  // SDE 6.0 = 0x60000000 (MdssProbe.cpp L20)
 #define DISP_DPU_SDE_6_0_MAJOR          0x06u
 
-// DPU subblocks (dpu_6_0_sm8250.h)
+// DPU subblocks (dpu_6_0_sm8250.h; SSPP/CTL offsets verified on Pad 6 in MdssProbe.cpp L21-24 & FlipProbe.cpp L35-37,83-88)
 #define DISP_DPU_CTL0_OFF               0x01000u  // L42
 #define DISP_DPU_CTL1_OFF               0x01200u  // L47
 #define DISP_DPU_CTL_LAYER0             0x000u
@@ -108,8 +108,22 @@ extern "C" {
 #define DISP_DPU_CTL_FLUSH              0x018u
 #define DISP_DPU_CTL_INTF_ACTIVE        0x0f4u
 
-#define DISP_DPU_VIG0_OFF               0x04000u  // L76
+#define DISP_CTL_FLUSH_VIG0             (1u << 0)  // dpu_hw_ctl_update_pending_flush_sspp (FlipProbe.cpp L88)
+#define DISP_CTL_FLUSH_VIG1             (1u << 1)
+#define DISP_CTL_FLUSH_DUAL_VIG         (DISP_CTL_FLUSH_VIG0 | DISP_CTL_FLUSH_VIG1)
+
+#define DISP_DPU_VIG0_OFF               0x04000u  // L76 (left 900-px half, x=0)
+#define DISP_DPU_VIG1_OFF               0x06000u  // L82 (right 900-px half, x=900; FlipProbe.cpp L84)
 #define DISP_DPU_DMA0_OFF               0x24000u  // L108
+
+// DPU SSPP source-surface registers (upstream dpu_hw_sspp.c; verified on Pad 6 in MdssProbe.cpp L22 & FlipProbe.cpp L35)
+#define DISP_SSPP_SRC_SIZE              0x000u  // (height - 1) << 16 | (width - 1)
+#define DISP_SSPP_SRC_XY                0x008u  // y << 16 | x
+#define DISP_SSPP_SRC0_ADDR             0x014u  // 32-bit physical / SMMU-translated IOVA base address
+#define DISP_SSPP_SRC_YSTRIDE0          0x024u  // plane-0 byte stride in bits [15:0] (e.g. 7200 or 7424)
+#define DISP_SSPP_ADDR_ALIGN            16u     // 16-byte DMA alignment for BGRA8888 scanout surfaces
+#define DISP_SSPP_MAX_STRIDE            0xffffu
+#define DISP_PERF_PRESET_HZ             120u    // 120 Hz performance preset (`pipa-display-hz=120`)
 #define DISP_DPU_LM0_OFF                0x44000u  // L144
 #define DISP_DPU_LM1_OFF                0x45000u  // L152
 #define DISP_DPU_INTF0_OFF              0x6a000u  // L295 (DP0)
@@ -363,6 +377,19 @@ static inline const pipa_disp_mode_t *pipa_disp_select_mode(uint32_t hz) {
     return &pipa_disp_modes[2];  // default 120 Hz
 }
 
+// Resolve boot refresh rate from optional `pipa-display-hz=<hz>` and opt-in `pipa-perf=1` preset.
+// Explicit `pipa-display-hz` always wins (validated to 60/90/120/144 Hz); `pipa-perf=1` selects the
+// 120 Hz performance preset (`DISP_PERF_PRESET_HZ`) when no explicit rate was requested.
+static inline uint32_t pipa_disp_resolve_target_hz(uint32_t boot_hz_arg, int has_hz_arg, int perf_preset) {
+    if (has_hz_arg) {
+        return pipa_disp_select_mode(boot_hz_arg)->refresh_hz;
+    }
+    if (perf_preset) {
+        return DISP_PERF_PRESET_HZ;
+    }
+    return DISP_PERF_PRESET_HZ;
+}
+
 static inline uint32_t pipa_disp_mode_htotal(const pipa_disp_mode_t *m) {
     return (uint32_t)m->hactive + m->hfp + m->hsw + m->hbp;
 }
@@ -596,9 +623,15 @@ typedef struct pipa_disp_state {
     uint32_t intf1_timing_en;
     uint32_t active_hz;
     uint32_t active_vfp;
+    uint64_t scanout_fb_pa;
+    uint32_t scanout_width;
+    uint32_t scanout_height;
+    uint32_t scanout_stride;
+    uint32_t scanout_flushes;
     uint8_t  panel_maker;
     uint8_t  clocks_safe;
     uint8_t  dsc_enabled;
+    uint8_t  perf_preset_120hz;
     uint8_t  gpio_power_mask;  // bit0=dvdd_ldo, bit1=dvdd_buck, bit2=enp, bit3=enn, bit4=rst, bit5=hwen
 } pipa_disp_state_t;
 
@@ -695,9 +728,59 @@ static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_sta
         }
     }
 
-    st->active_hz   = m->refresh_hz;
-    st->active_vfp  = m->vfp;
-    st->dsc_enabled = 1u;
+    st->active_hz         = m->refresh_hz;
+    st->active_vfp        = m->vfp;
+    st->dsc_enabled       = 1u;
+    st->perf_preset_120hz = (m->refresh_hz == DISP_PERF_PRESET_HZ) ? 1u : 0u;
+    return 0;
+}
+
+// Apply the 120 Hz performance preset (`pipa-display-hz=120`) directly.
+static inline int pipa_disp_apply_perf_preset(const pipa_disp_ops_t *ops, pipa_disp_state_t *st) {
+    return pipa_disp_apply_mode(ops, st, DISP_PERF_PRESET_HZ);
+}
+
+// Zero-copy scanout present: directly programs DPU SDE 6.0 dual-pipe SSPP (VIG0 + VIG1)
+// source address & stride and triggers a video-mode CTL0 flush (bits 0..1) without any CPU
+// copy-blit. Matches real-hardware-verified write sequence in package/FlipProbe.cpp L35-37:
+//   VIG0+0x24 SRC_YSTRIDE0, VIG0+0x14 SRC0_ADDR, VIG1+0x24, VIG1+0x14, CTL0+0x18 CTL_FLUSH=0x3.
+// For native 1800x2880 full-panel buffers, SRC_SIZE/SRC_XY are left untouched (safe on Pad 6);
+// for smaller even-width surfaces, each half-pipe SRC_SIZE and SRC_XY are also programmed.
+// Note: SSPP_SRC0_ADDR is a 32-bit hardware register, so `fb_pa` must be < 4 GiB (either a
+// low physical address or a 32-bit SMMU CB4 translated IOVA); returns -75 (-EOVERFLOW) otherwise.
+static inline int pipa_disp_present_phys(const pipa_disp_ops_t *ops, pipa_disp_state_t *st,
+                                         uint64_t fb_pa, uint32_t width, uint32_t height,
+                                         uint32_t stride) {
+    if (!ops || !ops->wr32 || !st) return -22;       // EINVAL
+    if (!st->clocks_safe) return -13;                // EACCES (SError clock gate closed)
+    if (fb_pa == 0ULL || (fb_pa & (DISP_SSPP_ADDR_ALIGN - 1u)) != 0ULL) return -22;
+    if (fb_pa > 0xffffffffULL) return -75;           // EOVERFLOW (> 32-bit SRC0_ADDR; needs SMMU IOVA)
+    if (width == 0u || width > DISP_PANEL_WIDTH || (width & 1u) != 0u) return -22;
+    if (height == 0u || height > DISP_PANEL_HEIGHT) return -22;
+    if (stride < width * 4u || (stride & (DISP_SSPP_ADDR_ALIGN - 1u)) != 0u ||
+        stride > DISP_SSPP_MAX_STRIDE) return -22;
+
+    if (width != DISP_PANEL_WIDTH || height != DISP_PANEL_HEIGHT) {
+        uint32_t half_w = width / 2u;
+        uint32_t src_size = ((height - 1u) << 16) | (half_w - 1u);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_SIZE, src_size);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_XY, 0u);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_SIZE, src_size);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_XY, half_w);
+    }
+
+    uint32_t addr32 = (uint32_t)fb_pa;
+    ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_YSTRIDE0, stride);
+    ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC0_ADDR, addr32);
+    ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG1_OFF + DISP_SSPP_SRC_YSTRIDE0, stride);
+    ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG1_OFF + DISP_SSPP_SRC0_ADDR, addr32);
+    ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_CTL0_OFF + DISP_DPU_CTL_FLUSH, DISP_CTL_FLUSH_DUAL_VIG);
+
+    st->scanout_fb_pa   = fb_pa;
+    st->scanout_width   = width;
+    st->scanout_height  = height;
+    st->scanout_stride  = stride;
+    st->scanout_flushes++;
     return 0;
 }
 

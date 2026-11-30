@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Explicit temporary bring-up policy for an unavailable watchdog backend.
+// Explicit bring-up & opt-in performance launchd policy for Xiaomi Pad 6 (pipa).
 // Runs after writable scratch Data mounts, before the unchanged launchd exec.
+#ifndef PIPA_PERF_POLICY_HOST_TEST
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -8,110 +9,285 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+#else
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#endif
 
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
  "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
-// Bring-up isolation: hardware stacks show identityservicesd, contextstored and locationd in a
-// cycle of synchronous XPC waits. A disabled job makes its Mach service lookups fail instead of hang.
-// sheng-disable-jobs=<label>[,<label>...] (restricted label characters, bounded length). TB128FU: '_' is allowed too
-// (com.apple.iomfb_fdr_loader); it is plain text in the plist key. Before that, such a label failed the policy and init stopped
-// before launchd (tb128fu-020).
-static const char policy_tail[]="</dict></plist>\n";
-static char policy[768],jobs[200];
-volatile int sheng_watchdog_policy_status=-1;
+static const char policy_watchdogd[] = "com.apple.watchdogd";
+static const char policy_tail[] = "</dict></plist>\n";
+
+// Non-essential Apple background daemons that cannot function on non-Apple hardware
+// (Spotlight indexing, iCloud sync, telemetry/analytics, Siri, ML photo/media analysis)
+// and burn RAM/CPU/UFS. Strictly opt-in via `trim-daemons=1` or `pipa-perf=1` (default 0).
+static const char *const pipa_trimmed_daemons[] = {
+ "com.apple.metadata.mds",
+ "com.apple.mds_stores",
+ "com.apple.cloudd",
+ "com.apple.bird",
+ "com.apple.analyticsd",
+ "com.apple.diagnosticd",
+ "com.apple.spindump",
+ "com.apple.suggestd",
+ "com.apple.triald",
+ "com.apple.photoanalysisd",
+ "com.apple.mediaanalysisd",
+ "com.apple.assistantd",
+ "com.apple.siriactionsd",
+};
+
+#define PIPA_RAMOOPS_PASS_MS_DEFAULT 100U
+#define PIPA_RAMOOPS_PASS_MS_QUIET   2000U
+#define PIPA_RAMOOPS_SAVE_HOLD_MS    3000U
+
+typedef struct {
+ unsigned int quiet;
+ unsigned int pass_ms;
+ unsigned int save_passes;
+ unsigned int suppress_periodic_telemetry;
+ unsigned int preserve_crash_dumps;
+} pipa_ramoops_policy_t;
+
+void pipa_ramoops_compute_policy(unsigned int ramoops_quiet_arg,
+                                 unsigned int pipa_perf_arg,
+                                 pipa_ramoops_policy_t *out);
+void pipa_ramoops_compute_policy(unsigned int ramoops_quiet_arg,
+                                 unsigned int pipa_perf_arg,
+                                 pipa_ramoops_policy_t *out) {
+ if (!out) return;
+ unsigned int quiet = (ramoops_quiet_arg == 1U || pipa_perf_arg == 1U) ? 1U : 0U;
+ unsigned int pass_ms = quiet ? PIPA_RAMOOPS_PASS_MS_QUIET : PIPA_RAMOOPS_PASS_MS_DEFAULT;
+ unsigned int save_passes = (PIPA_RAMOOPS_SAVE_HOLD_MS + pass_ms - 1U) / pass_ms;
+ out->quiet = quiet;
+ out->pass_ms = pass_ms;
+ out->save_passes = save_passes ? save_passes : 1U;
+ out->suppress_periodic_telemetry = quiet;
+ out->preserve_crash_dumps = 1U;
+}
+
+size_t pipa_trimmed_daemon_count(void);
+size_t pipa_trimmed_daemon_count(void) {
+ return sizeof(pipa_trimmed_daemons) / sizeof(pipa_trimmed_daemons[0]);
+}
+
+const char *pipa_trimmed_daemon_label(size_t index);
+const char *pipa_trimmed_daemon_label(size_t index) {
+ if (index >= pipa_trimmed_daemon_count()) return NULL;
+ return pipa_trimmed_daemons[index];
+}
+
+static int pipa_plist_append(char *out, size_t out_cap, size_t *pos, const char *src, size_t len) {
+ if (*pos + len + 1U > out_cap) return EINVAL;
+ memcpy(out + *pos, src, len);
+ *pos += len;
+ out[*pos] = '\0';
+ return 0;
+}
+
+static int pipa_plist_has_key(const char *buf, size_t buf_len, const char *label, size_t label_len) {
+ // Search for exact "<key><label></key>" inside the already-emitted XML prefix.
+ const char *p = buf;
+ const char *end = buf + buf_len;
+ while (p + 5U + label_len + 6U <= end) {
+  if (p[0] == '<' && memcmp(p, "<key>", 5U) == 0) {
+   const char *k = p + 5U;
+   if ((size_t)(end - k) >= label_len + 6U &&
+       memcmp(k, label, label_len) == 0 &&
+       memcmp(k + label_len, "</key>", 6U) == 0) {
+    return 1;
+   }
+  }
+  ++p;
+ }
+ return 0;
+}
+
+static int pipa_plist_add_job(char *out, size_t out_cap, size_t *pos, const char *label, size_t label_len) {
+ if (label_len == 0U) return 0;
+ if (pipa_plist_has_key(out, *pos, label, label_len)) return 0;
+ int err = pipa_plist_append(out, out_cap, pos, "<key>", 5U);
+ if (err) return err;
+ err = pipa_plist_append(out, out_cap, pos, label, label_len);
+ if (err) return err;
+ return pipa_plist_append(out, out_cap, pos, "</key><true/>", 13U);
+}
+
+int pipa_build_disabled_plist(char *out, size_t out_cap,
+                              int disable_watchdogd,
+                              const char *extra_jobs,
+                              int trim_daemons,
+                              size_t *out_len);
+int pipa_build_disabled_plist(char *out, size_t out_cap,
+                              int disable_watchdogd,
+                              const char *extra_jobs,
+                              int trim_daemons,
+                              size_t *out_len) {
+ if (!out || out_cap == 0U || !out_len) return EINVAL;
+ out[0] = '\0';
+ *out_len = 0U;
+
+ const char *jobs = extra_jobs ? extra_jobs : "";
+ for (const char *c = jobs; *c; ++c) {
+  if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+        (*c >= '0' && *c <= '9') || *c == '.' || *c == '-' ||
+        *c == '_' || *c == ',')) {
+   return EINVAL;
+  }
+ }
+
+ int wd = (disable_watchdogd == 1) ? 1 : 0;
+ int trim = (trim_daemons == 1) ? 1 : 0;
+ if (!wd && !trim && !jobs[0]) return 0;
+
+ size_t pos = 0U;
+ int err = pipa_plist_append(out, out_cap, &pos, policy_head, sizeof(policy_head) - 1U);
+ if (err) return err;
+ if (wd) {
+  err = pipa_plist_add_job(out, out_cap, &pos, policy_watchdogd, sizeof(policy_watchdogd) - 1U);
+  if (err) return err;
+ }
+ for (const char *c = jobs; *c;) {
+  const char *e = c;
+  while (*e && *e != ',') ++e;
+  if (e > c) {
+   err = pipa_plist_add_job(out, out_cap, &pos, c, (size_t)(e - c));
+   if (err) return err;
+  }
+  c = *e ? e + 1 : e;
+ }
+ if (trim) {
+  for (size_t i = 0U; i < pipa_trimmed_daemon_count(); ++i) {
+   const char *lbl = pipa_trimmed_daemons[i];
+   err = pipa_plist_add_job(out, out_cap, &pos, lbl, strlen(lbl));
+   if (err) return err;
+  }
+ }
+ err = pipa_plist_append(out, out_cap, &pos, policy_tail, sizeof(policy_tail) - 1U);
+ if (err) return err;
+ *out_len = pos;
+ return 0;
+}
+
+#ifndef PIPA_PERF_POLICY_HOST_TEST
+static char policy[2048], jobs_arg[256];
+volatile int sheng_watchdog_policy_status = -1;
 
 // sheng-setup=1 or sheng-data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
 // iPadOS writes them again when Setup finishes, so later boots do not show it. Absent files are fine.
-static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
- static const char *const files[]={
+static int sheng_boot_setup_reset(proc_t p, uint64_t scratch) {
+ static const char *const files[] = {
   "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
   "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist"};
- for(unsigned i=0;i<sizeof(files)/sizeof(files[0]);++i) {
-  int32_t result=0;
-  int error=copyout(files[i],scratch,strlen(files[i])+1);
-  if(error)return error;
-  struct unlink_args rm={.path=scratch};
-  error=unlink(p,&rm,&result);
-  if(error && error!=ENOENT)return error;
+ for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+  int32_t result = 0;
+  int error = copyout(files[i], scratch, strlen(files[i]) + 1);
+  if (error) return error;
+  struct unlink_args rm = {.path = scratch};
+  error = unlink(p, &rm, &result);
+  if (error && error != ENOENT) return error;
  }
  return 0;
 }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
- proc_t p=process;
- int enabled=0,error=0,fd=-1;int32_t result=0;
- PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
- if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
- if(enabled!=1)enabled=0;
- for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c=='_'||*c==','))return EINVAL;
- int setup=0,reset=0;
- PE_parse_boot_argn("sheng-setup",&setup,sizeof(setup));
- PE_parse_boot_argn("sheng-data-reset",&reset,sizeof(reset));   // 2 = erase Data and show the Hello page; 1 = erase Data, Setup stays skipped
- if(reset==2)setup=1;
- if(setup==1 && (error=sheng_boot_setup_reset(p,scratch))) {
-  sheng_watchdog_policy_status=error;
-  printf("sheng setup flags reset failed: %d\n",error);
+ proc_t p = process;
+ int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
+ int32_t result = 0;
+ PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
+ PE_parse_boot_argn("trim-daemons", &trim_arg, sizeof(trim_arg));
+ PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof(perf_arg));
+ if (!PE_parse_boot_argn("sheng-disable-jobs", jobs_arg, sizeof(jobs_arg))) jobs_arg[0] = 0;
+ jobs_arg[sizeof(jobs_arg) - 1] = 0;
+ int trim = (trim_arg == 1 || perf_arg == 1) ? 1 : 0;
+
+ int setup = 0, reset = 0;
+ PE_parse_boot_argn("sheng-setup", &setup, sizeof(setup));
+ PE_parse_boot_argn("sheng-data-reset", &reset, sizeof(reset)); // 2 = erase Data and show the Hello page; 1 = erase Data, Setup stays skipped
+ if (reset == 2) setup = 1;
+ if (setup == 1 && (error = sheng_boot_setup_reset(p, scratch))) {
+  sheng_watchdog_policy_status = error;
+  printf("sheng setup flags reset failed: %d\n", error);
   return error;
  }
- if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
- if(!enabled && !jobs[0])return 0;
- policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
- if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
- for(const char *c=jobs;*c;) {
-  const char *e=c;while(*e && *e!=',')++e;
-  if(e>c) {
-   if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
-   size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
-   memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
-   if(strlcat(policy,"</key><true/>",sizeof(policy))>=sizeof(policy))return EINVAL;
-  }
-  c=*e?e+1:e;
+ if (setup == 1) printf("sheng setup flags reset: Hello page on this boot\n");
+
+ size_t policy_len = 0;
+ error = pipa_build_disabled_plist(policy, sizeof(policy), enabled, jobs_arg, trim, &policy_len);
+ if (error) {
+  sheng_watchdog_policy_status = error;
+  return error;
  }
- strlcat(policy,policy_tail,sizeof(policy));
- const char *directory="/private/var/db/com.apple.xpc.launchd";
- const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
- if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
- struct mkdir_args md={.path=scratch,.mode=0755};
- error=mkdir(p,&md,&result);
- if(error && error!=EEXIST)goto done;
- if((error=copyout(path,scratch,strlen(path)+1)))goto done;
+ if (policy_len == 0) return 0;
+
+ const char *directory = "/private/var/db/com.apple.xpc.launchd";
+ const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ if ((error = copyout(directory, scratch, strlen(directory) + 1))) goto done;
+ struct mkdir_args md = {.path = scratch, .mode = 0755};
+ error = mkdir(p, &md, &result);
+ if (error && error != EEXIST) goto done;
+ if ((error = copyout(path, scratch, strlen(path) + 1))) goto done;
  // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
  // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
- struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
- if((error=open(p,&op,&result)))goto done;
- fd=result;
- if((error=copyout(policy,scratch+0x200,strlen(policy))))goto done;
- struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=strlen(policy)};
- user_ssize_t written=0;
- if((error=write(p,&wr,&written)))goto done;
- if(written!=(user_ssize_t)(strlen(policy))){error=EIO;goto done;}
- struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
- if((error=fchown(p,&owner,&result)))goto done;
- struct fchmod_args mode={.fd=fd,.mode=0644};
- if((error=fchmod(p,&mode,&result)))goto done;
- struct fsync_args sync={.fd=fd};
- if((error=fsync(p,&sync,&result)))goto done;
+ struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+ if ((error = open(p, &op, &result))) goto done;
+ fd = result;
+ // Write in <=512-byte chunks through scratch+0x200 so the cache-mount environment slots at +0x400/+0x500/+0x600 stay untouched.
+ for (size_t off = 0; off < policy_len;) {
+  size_t chunk = policy_len - off;
+  if (chunk > 512U) chunk = 512U;
+  if ((error = copyout(policy + off, scratch + 0x200, chunk))) goto done;
+  struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = chunk};
+  user_ssize_t written = 0;
+  if ((error = write(p, &wr, &written))) goto done;
+  if (written != (user_ssize_t)chunk) {
+   error = EIO;
+   goto done;
+  }
+  off += chunk;
+ }
+ struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+ if ((error = fchown(p, &owner, &result))) goto done;
+ struct fchmod_args mode = {.fd = fd, .mode = 0644};
+ if ((error = fchmod(p, &mode, &result))) goto done;
+ struct fsync_args sync = {.fd = fd};
+ if ((error = fsync(p, &sync, &result))) goto done;
  // Preserve the cache-mount environment slots at +0x400, +0x500, +0x600.
- struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
- if((error=sys_fstat64(p,&sa,&result)) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
- if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)(strlen(policy)))error=EINVAL;
- done:
- if(fd>=0){struct close_args cl={.fd=fd};int e=sys_close(p,&cl,&result);if(!error)error=e;}
+ struct fstat64_args sa = {.fd = fd, .ub = scratch + 0x800};
+ struct stat64 st = {0};
+ if ((error = sys_fstat64(p, &sa, &result)) || (error = copyin(sa.ub, &st, sizeof(st)))) goto done;
+ if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
+     (st.st_mode & 0777) != 0644 || st.st_size != (off_t)policy_len) {
+  error = EINVAL;
+ }
+done:
+ if (fd >= 0) {
+  struct close_args cl = {.fd = fd};
+  int e = sys_close(p, &cl, &result);
+  if (!error) error = e;
+ }
  // A real empty migration marker selects the qualified modern override loader.
- if(!error) {
-  const char *marker="/private/var/db/com.apple.xpc.launchd/disabled.migrated";
-  error=copyout(marker,scratch,strlen(marker)+1);
-  if(!error) {
-   struct open_args mark={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
-   error=open(p,&mark,&result);
-   if(!error){struct close_args cl={.fd=result};error=sys_close(p,&cl,&result);}
-   else if(error==EEXIST)error=0;
+ if (!error) {
+  const char *marker = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
+  error = copyout(marker, scratch, strlen(marker) + 1);
+  if (!error) {
+   struct open_args mark = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+   error = open(p, &mark, &result);
+   if (!error) {
+    struct close_args cl = {.fd = result};
+    error = sys_close(p, &cl, &result);
+   } else if (error == EEXIST) {
+    error = 0;
+   }
   }
  }
- sheng_watchdog_policy_status=error;
- printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+ sheng_watchdog_policy_status = error;
+ printf("sheng bring-up watchdogd launch policy: %d (trim=%d, bytes=%zu)\n", error, trim, policy_len);
  return error;
 }
+#endif

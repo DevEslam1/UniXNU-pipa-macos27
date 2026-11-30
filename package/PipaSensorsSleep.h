@@ -24,16 +24,24 @@ extern volatile uint32_t pipa_sleep_stage_done;
 extern volatile uint32_t pipa_psci_version;
 extern volatile uint32_t pipa_psci_features_mask;
 extern volatile uint32_t pipa_sleep_idle_entries;
+extern volatile uint32_t pipa_sleep_perf_mode;
+extern volatile uint32_t pipa_sleep_shallow_picks;
+extern volatile uint32_t pipa_sleep_cluster_picks;
+extern volatile uint32_t pipa_sleep_cluster_suppressed;
 extern volatile int pipa_sleep_error;
 
 // Staged entry points invoked from LegacyDisplayProbe.cpp's late probe:
 //   pipa-sensors=<0..3>
 //   pipa-sleep=<0..3>
+//   pipa-sleep-perf=<0|1> (opt-in low-latency idle governor; also enabled by pipa-perf=1 unless overridden)
 void pipa_sensors_probe(void);
 void pipa_sleep_probe(void);
 
-// Safe PSCI 1.0 CPU idle helper (respects pipa-sleep stage; stage 2 = WFI standby only, stage 3 = power collapse).
+// Safe PSCI 1.0 CPU idle helper (respects pipa-sleep stage & pipa-sleep-perf governor profile).
 int pipa_sleep_enter_cpu_idle(unsigned cpu_id, uint32_t expected_idle_us, int allow_cluster);
+
+// Optional interactive-activity hint (holds perf governor in fast shallow sleep for `hold_entries` wakeups).
+void pipa_sleep_notify_interactive(uint32_t hold_entries);
 
 #ifdef __cplusplus
 }

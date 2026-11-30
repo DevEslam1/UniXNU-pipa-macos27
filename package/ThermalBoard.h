@@ -262,7 +262,12 @@ enum thm_tier {
     THM_TIER_CRITICAL = 4,  // >= 95 C (clear < 90 C): emergency floor <= 30% all domains (well below 110 C crit)
 };
 
-// Thresholds (milliCelsius) with 4-5 C hysteresis band to prevent OPP oscillation:
+enum thm_profile {
+    THM_PROFILE_BALANCED = 0,  // default: 65/75/85/95 C 5-tier balanced curve
+    THM_PROFILE_TURBO    = 1,  // opt-in `pipa-thermal-perf=1`: full 3.19/2.42 GHz < 75 C, smooth ramp 75..92 C, hard clamp >= 95 C
+};
+
+// Thresholds (milliCelsius) with 4-5 C hysteresis band to prevent OPP oscillation (Balanced):
 #define THM_TRIP_WARM_MC                65000
 #define THM_CLEAR_WARM_MC               61000
 #define THM_TRIP_HOT_MC                 75000
@@ -271,6 +276,18 @@ enum thm_tier {
 #define THM_CLEAR_SEVERE_MC             81000
 #define THM_TRIP_CRITICAL_MC            95000
 #define THM_CLEAR_CRITICAL_MC           90000
+
+// Turbo profile (`pipa-thermal-perf=1`) thresholds (milliCelsius):
+#define THM_TURBO_BOOST_MAX_MC          75000  // full 3.19 GHz Prime / 2.42 GHz Gold below 75 C
+#define THM_TURBO_CLEAR_BOOST_MC        72000  // 3 C hysteresis before re-entering full boost
+#define THM_TURBO_RAMP_START_MC         75000  // start of smooth multi-step thermal ramp
+#define THM_TURBO_RAMP_END_MC           92000  // end of smooth multi-step thermal ramp
+#define THM_TURBO_TRIP_HOT_MC           81000
+#define THM_TURBO_CLEAR_HOT_MC          78000
+#define THM_TURBO_TRIP_SEVERE_MC        87000
+#define THM_TURBO_CLEAR_SEVERE_MC       84000
+#define THM_TURBO_HARD_CLAMP_MC         95000  // hard safety clamp >= 95 C (well below 110 C DTS crit)
+#define THM_TURBO_CLEAR_CLAMP_MC        90000  // 5 C hysteresis before releasing hard safety clamp
 
 struct thm_snapshot {
     int tsens0_mc[THM_TSENS0_SENSORS];
@@ -289,6 +306,7 @@ struct thm_snapshot {
 
 struct thm_governor_state {
     enum thm_tier tier;
+    enum thm_profile profile;
     unsigned target_row[THM_EPSS_DOMAINS];
     uint32_t target_khz[THM_EPSS_DOMAINS];
     uint32_t actual_khz[THM_EPSS_DOMAINS];
@@ -352,7 +370,23 @@ static inline enum thm_tier thm_next_tier(enum thm_tier current, int control_tem
     return next;
 }
 
-// Per-domain percentage ceiling of max_khz for each thermal tier.
+// Compute next thermal tier for opt-in Turbo profile (`pipa-thermal-perf=1`):
+// Full boost below 75 C, smooth multi-step ramp 75..92 C, hard safety clamp >= 95 C.
+static inline enum thm_tier thm_next_tier_turbo(enum thm_tier current, int control_temp_mc) {
+    if (control_temp_mc >= THM_TURBO_HARD_CLAMP_MC) return THM_TIER_CRITICAL;
+    if (control_temp_mc >= THM_TURBO_TRIP_SEVERE_MC && current < THM_TIER_SEVERE) return THM_TIER_SEVERE;
+    if (control_temp_mc >= THM_TURBO_TRIP_HOT_MC && current < THM_TIER_HOT) return THM_TIER_HOT;
+    if (control_temp_mc >= THM_TURBO_BOOST_MAX_MC && current < THM_TIER_WARM) return THM_TIER_WARM;
+
+    enum thm_tier next = current;
+    if (next == THM_TIER_CRITICAL && control_temp_mc < THM_TURBO_CLEAR_CLAMP_MC) next = THM_TIER_SEVERE;
+    if (next == THM_TIER_SEVERE && control_temp_mc < THM_TURBO_CLEAR_SEVERE_MC) next = THM_TIER_HOT;
+    if (next == THM_TIER_HOT && control_temp_mc < THM_TURBO_CLEAR_HOT_MC) next = THM_TIER_WARM;
+    if (next == THM_TIER_WARM && control_temp_mc < THM_TURBO_CLEAR_BOOST_MC) next = THM_TIER_NOMINAL;
+    return next;
+}
+
+// Per-domain percentage ceiling of max_khz for Balanced thermal tier.
 static inline unsigned thm_domain_pct_cap(enum thm_tier tier, unsigned domain) {
     static const unsigned kCaps[5][THM_EPSS_DOMAINS] = {
         /* NOMINAL  */ { 100u, 100u, 100u },
@@ -367,23 +401,66 @@ static inline unsigned thm_domain_pct_cap(enum thm_tier tier, unsigned domain) {
     return kCaps[t][domain];
 }
 
-// Evaluate one governor step: updates tier and computes safe target LUT rows for all 3 EPSS domains.
+// Per-domain percentage ceiling for Turbo profile (`pipa-thermal-perf=1`):
+// - Below 75 C (NOMINAL): 100% across Silver / Gold (2.42 GHz) / Prime (3.19 GHz).
+// - 75..92 C (smooth multi-step ramp): piecewise-linear ramp per domain (Silver 100->65%,
+//   Gold 96->50%, Prime 95->45%), holding pre-clamp floor 92..94.9 C.
+// - >= 95 C (CRITICAL): hard safety clamp to 30% across all 3 domains.
+static inline unsigned thm_turbo_domain_pct_cap(enum thm_tier tier, int control_temp_mc, unsigned domain) {
+    if (domain >= THM_EPSS_DOMAINS) domain = THM_EPSS_DOMAINS - 1u;
+    if (tier >= THM_TIER_CRITICAL) return 30u;
+    if (tier == THM_TIER_NOMINAL) return 100u;
+
+    static const unsigned kStartPct[THM_EPSS_DOMAINS] = { 100u, 96u, 95u };
+    static const unsigned kEndPct[THM_EPSS_DOMAINS]   = {  65u, 50u, 45u };
+    const int span = THM_TURBO_RAMP_END_MC - THM_TURBO_RAMP_START_MC;  // 17000 mC
+    int t_rel = control_temp_mc - THM_TURBO_RAMP_START_MC;
+    if (t_rel < 0) t_rel = 0;
+    if (t_rel > span) t_rel = span;
+    unsigned drop = ((kStartPct[domain] - kEndPct[domain]) * (unsigned)t_rel) / (unsigned)span;
+    return kStartPct[domain] - drop;
+}
+
+// Resolve boot arguments into (mode, profile). Strictly opt-in: default is mode=1, BALANCED.
+// Explicit `pipa-thermal-perf=<0|1>` overrides `pipa-perf=1`; explicit `pipa-thermal=<0..2>`
+// overrides mode promotion.
+static inline void thm_resolve_boot_config(unsigned mode_arg, int has_mode_arg,
+                                           unsigned perf_arg, int has_perf_arg,
+                                           unsigned global_perf_arg,
+                                           unsigned *out_mode, enum thm_profile *out_profile) {
+    enum thm_profile prof = THM_PROFILE_BALANCED;
+    if (has_perf_arg) {
+        prof = (perf_arg != 0u) ? THM_PROFILE_TURBO : THM_PROFILE_BALANCED;
+    } else if (global_perf_arg != 0u) {
+        prof = THM_PROFILE_TURBO;
+    }
+    unsigned mode = has_mode_arg ? mode_arg : (prof == THM_PROFILE_TURBO ? 2u : 1u);
+    if (out_mode) *out_mode = mode;
+    if (out_profile) *out_profile = prof;
+}
+
+// Evaluate one governor step with an explicit thermal profile (`THM_PROFILE_BALANCED` or `THM_PROFILE_TURBO`).
 // Fails safe: if `snap->valid_count == 0` (no readable TSENS sensors), caps domains to THM_TIER_HOT instead of running unchecked at max.
-static inline void thm_governor_step(struct thm_governor_state *gov,
-                                     const struct thm_snapshot *snap,
-                                     const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
-                                     const uint32_t domain_state_regs[THM_EPSS_DOMAINS]) {
+static inline void thm_governor_step_profile(struct thm_governor_state *gov,
+                                             const struct thm_snapshot *snap,
+                                             const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                             const uint32_t domain_state_regs[THM_EPSS_DOMAINS],
+                                             enum thm_profile profile) {
+    gov->profile = profile;
     enum thm_tier prev = gov->tier;
+    int ctrl = 85000;  // safe fallback control temperature if valid_count == 0
     if (snap->valid_count == 0) {
         gov->tier = THM_TIER_HOT;
     } else {
         // Control temperature is max(CPU, GPU+5C bias since GPU trips 5C earlier at 85C in sm8250.dtsi).
-        int ctrl = snap->max_cpu_mc;
+        ctrl = snap->max_cpu_mc;
         if (snap->max_gpu_mc > THM_PLAUSIBLE_MIN_MC && (snap->max_gpu_mc + 5000) > ctrl) {
             ctrl = snap->max_gpu_mc + 5000;
         }
         if (snap->max_soc_mc > ctrl) ctrl = snap->max_soc_mc;
-        gov->tier = thm_next_tier(gov->tier, ctrl);
+        gov->tier = (profile == THM_PROFILE_TURBO)
+                        ? thm_next_tier_turbo(gov->tier, ctrl)
+                        : thm_next_tier(gov->tier, ctrl);
     }
     if (gov->tier != prev) gov->transitions++;
 
@@ -395,7 +472,9 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
             gov->lmh_throttled[d] = 0;
             continue;
         }
-        unsigned pct = thm_domain_pct_cap(gov->tier, d);
+        unsigned pct = (profile == THM_PROFILE_TURBO)
+                           ? thm_turbo_domain_pct_cap(gov->tier, ctrl, d)
+                           : thm_domain_pct_cap(gov->tier, d);
         uint32_t cap_khz = (uint32_t)(((uint64_t)luts[d].max_khz * (uint64_t)pct) / 100ULL);
         unsigned row = thm_epss_row_for_cap(&luts[d], cap_khz);
         gov->target_row[d] = row;
@@ -404,6 +483,14 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
         // Flag hardware LMh throttling when actual DOMAIN_STATE frequency is > 50 MHz below requested OPP:
         gov->lmh_throttled[d] = (gov->actual_khz[d] > 0u && gov->actual_khz[d] + 50000u < gov->target_khz[d]) ? 1 : 0;
     }
+}
+
+// Backward-compatible wrapper preserving gov->profile (defaults to THM_PROFILE_BALANCED when zero-initialized).
+static inline void thm_governor_step(struct thm_governor_state *gov,
+                                     const struct thm_snapshot *snap,
+                                     const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                     const uint32_t domain_state_regs[THM_EPSS_DOMAINS]) {
+    thm_governor_step_profile(gov, snap, luts, domain_state_regs, gov->profile);
 }
 
 #endif  // PIPA_THERMAL_BOARD_H

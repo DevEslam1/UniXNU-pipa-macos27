@@ -99,6 +99,56 @@ int main(void) {
     put_le32(rec + 0, 0xDEADBEEFu);
     CHECK(sleep_parse_rpmh_stat(rec, sizeof rec, &st) == -2);
 
-    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats)");
+    // 7. Verify low-latency PSCI idle governor (`pipa-sleep-perf=1`, opt-in; balanced remains default).
+    struct psci_idle_gov_state gov;
+    psci_gov_init(&gov);
+    // Balanced profile reproduces exact DTS behavior (cluster sleep at 9987 us).
+    psci_gov_select_sm8250_idle(7u, 10000u, 1, 1, PSCI_IDLE_PROFILE_BALANCED, 0, &gov, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CLUSTER_PC && dec.is_cluster && gov.cluster_picks == 1u && gov.cluster_suppressed == 0u);
+
+    // Perf profile under interactive load (short/medium 120 Hz / 60 Hz windows 10..49 ms):
+    // must pick fast shallow CPU sleep (0x40000004) instead of stutter-prone cluster sleep (0x4100c244).
+    psci_gov_init(&gov);
+    psci_gov_select_sm8250_idle(4u, 2000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec);  // < 4488 us -> WFI
+    CHECK(dec.power_state == SM8250_PSCI_WFI_STANDBY && !dec.is_powerdown && gov.wfi_picks == 1u);
+
+    psci_gov_select_sm8250_idle(0u, 12000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec); // 12 ms Silver -> shallow 0x40000004
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && dec.is_powerdown && !dec.is_cluster &&
+          dec.exit_latency_us == SM8250_SILVER_EXIT_US && gov.cluster_suppressed == 1u);
+
+    psci_gov_select_sm8250_idle(7u, 49999u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec); // just under 50 ms -> shallow 0x40000004
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster &&
+          dec.exit_latency_us == SM8250_GOLD_EXIT_US && gov.cluster_suppressed == 2u);
+
+    // Explicit interactive hint suppresses cluster sleep even on a 100 ms window.
+    psci_gov_select_sm8250_idle(7u, 100000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 1, &gov, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster && gov.cluster_suppressed == 3u);
+
+    // Sustained quiet idle (>= 50 ms for SM8250_PERF_DEEP_IDLE_STREAK=4 consecutive entries, no interactive hint)
+    // smoothly re-enables deep cluster sleep (0x4100c244) for long idle windows.
+    psci_gov_init(&gov);
+    psci_gov_record_idle(&gov, 4000u); // start from interactive EWMA = 4 ms
+    for (unsigned s = 1u; s < SM8250_PERF_DEEP_IDLE_STREAK; ++s) {
+        psci_gov_select_sm8250_idle(7u, 60000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec);
+        CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster && gov.long_idle_streak == s);
+    }
+    psci_gov_select_sm8250_idle(7u, 60000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec); // 4th consecutive >= 50 ms
+    CHECK(dec.power_state == SM8250_PSCI_CLUSTER_PC && dec.is_cluster && gov.cluster_picks == 1u);
+
+    // A single short interactive wakeup immediately resets the streak and returns to low-latency WFI / shallow sleep.
+    psci_gov_select_sm8250_idle(7u, 2000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_WFI_STANDBY && gov.long_idle_streak == 0u);
+    psci_gov_select_sm8250_idle(7u, 60000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, &gov, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster && gov.long_idle_streak == 1u);
+
+    // Stateless perf call (gov == NULL) still enforces 50 ms cluster threshold and interactive_hint.
+    psci_gov_select_sm8250_idle(7u, 20000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, NULL, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster);
+    psci_gov_select_sm8250_idle(7u, 50000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 0, NULL, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CLUSTER_PC && dec.is_cluster);
+    psci_gov_select_sm8250_idle(7u, 50000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 1, NULL, &dec);
+    CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster);
+
+    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats, perf idle governor)");
     return 0;
 }

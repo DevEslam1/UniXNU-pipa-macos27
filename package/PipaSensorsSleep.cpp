@@ -15,6 +15,11 @@
 //   2  enable shallow WFI standby idle hook (`0x00000000`) + publish IOKit `PipaSleep` telemetry service
 //   3  enable full SM8250 CPU/cluster power-collapse idle policy (`0x40000004` core / `0x4100c244` cluster with DTS
 //      residency thresholds 3934 / 4488 / 9987 us) via `pipa_sleep_enter_cpu_idle()`
+//
+// Boot argument `pipa-sleep-perf=<0|1>` (strictly opt-in, default 0; also enabled by `pipa-perf=1` unless overridden):
+//   0  balanced DTS residency thresholds (3934 / 4488 / 9987 us)
+//   1  low-latency interactive idle governor: selects fast shallow CPU sleep (`0x40000004`) under interactive load
+//      and reserves deep cluster sleep (`0x4100c244`) for sustained long idle windows (>= 50 ms, streak >= 4)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -43,6 +48,10 @@ volatile uint32_t pipa_sleep_stage_done;
 volatile uint32_t pipa_psci_version;
 volatile uint32_t pipa_psci_features_mask;
 volatile uint32_t pipa_sleep_idle_entries;
+volatile uint32_t pipa_sleep_perf_mode;
+volatile uint32_t pipa_sleep_shallow_picks;
+volatile uint32_t pipa_sleep_cluster_picks;
+volatile uint32_t pipa_sleep_cluster_suppressed;
 volatile int pipa_sleep_error;
 
 namespace {
@@ -69,6 +78,9 @@ struct SleepState {
     uint32_t psciVer = 0;
     uint32_t featMask = 0;
     bool powerdownAllowed = false;
+    bool perfMode = false;
+    volatile uint32_t interactiveHold = 0;
+    struct psci_idle_gov_state gov[SM8250_CPU_COUNT] = {};
     struct sleep_rpmh_stat aosd = {};
     struct sleep_rpmh_stat cxsd = {};
     bool haveAosd = false;
@@ -122,11 +134,13 @@ void updateSensorsRow(const char *note) {
 
 void updateSleepRow(const char *note) {
     snprintf(pipa_sleep_row, sizeof pipa_sleep_row,
-             "slp stg=%u/%u err=%d psci=%u.%u feat=%x aosd=%u cxsd=%u idle=%u %s",
+             "slp stg=%u/%u err=%d psci=%u.%u feat=%x aosd=%u cxsd=%u idle=%u gov=%s %s",
              pipa_sleep_stage_done, pipa_sleep_stage_req, pipa_sleep_error,
              psci_version_major(gSleep.psciVer), psci_version_minor(gSleep.psciVer),
              gSleep.featMask, gSleep.haveAosd ? gSleep.aosd.count : 0u,
-             gSleep.haveCxsd ? gSleep.cxsd.count : 0u, pipa_sleep_idle_entries,
+             gSleep.haveCxsd ? gSleep.cxsd.count : 0u,
+             __atomic_load_n(&pipa_sleep_idle_entries, __ATOMIC_RELAXED),
+             gSleep.perfMode ? "perf" : "bal",
              note ? note : "");
 }
 
@@ -219,9 +233,13 @@ void PipaSleep::publishTelemetry(void) {
     setProperty("PSCIVersion", static_cast<uint64_t>(gSleep.psciVer), 32);
     setProperty("PSCIFeaturesMask", static_cast<uint64_t>(gSleep.featMask), 32);
     setProperty("PowerCollapseEnabled", gSleep.powerdownAllowed);
+    setProperty("IdleGovernorProfile", gSleep.perfMode ? "perf" : "balanced");
     setProperty("AOSDCount", static_cast<uint64_t>(gSleep.haveAosd ? gSleep.aosd.count : 0u), 32);
     setProperty("CXSDCount", static_cast<uint64_t>(gSleep.haveCxsd ? gSleep.cxsd.count : 0u), 32);
-    setProperty("IdleEntries", static_cast<uint64_t>(pipa_sleep_idle_entries), 32);
+    setProperty("IdleEntries", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_idle_entries, __ATOMIC_RELAXED)), 32);
+    setProperty("ShallowPicks", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_shallow_picks, __ATOMIC_RELAXED)), 32);
+    setProperty("ClusterPicks", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_cluster_picks, __ATOMIC_RELAXED)), 32);
+    setProperty("ClusterSuppressed", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_cluster_suppressed, __ATOMIC_RELAXED)), 32);
 }
 
 extern "C" void pipa_sensors_probe(void) {
@@ -293,12 +311,40 @@ extern "C" void pipa_sensors_probe(void) {
     }
 }
 
+extern "C" void pipa_sleep_notify_interactive(uint32_t hold_entries) {
+    __atomic_store_n(&gSleep.interactiveHold, hold_entries, __ATOMIC_RELAXED);
+}
+
 extern "C" int pipa_sleep_enter_cpu_idle(unsigned cpu_id, uint32_t expected_idle_us, int allow_cluster) {
     if (pipa_sleep_stage_done < 2u || cpu_id >= SM8250_CPU_COUNT) return PSCI_RET_NOT_SUPPORTED;
-    struct psci_idle_decision dec = {};
-    psci_select_sm8250_idle(cpu_id, expected_idle_us, gSleep.powerdownAllowed ? 1 : 0, allow_cluster, &dec);
 
-    pipa_sleep_idle_entries = pipa_sleep_idle_entries + 1u;
+    int interactiveHint = 0;
+    uint32_t hold = __atomic_load_n(&gSleep.interactiveHold, __ATOMIC_RELAXED);
+    while (hold > 0u) {
+        if (__atomic_compare_exchange_n(&gSleep.interactiveHold, &hold, hold - 1u,
+                                        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            interactiveHint = 1;
+            break;
+        }
+    }
+
+    uint32_t prevSuppressed = gSleep.gov[cpu_id].cluster_suppressed;
+    struct psci_idle_decision dec = {};
+    psci_gov_select_sm8250_idle(cpu_id, expected_idle_us,
+                                gSleep.powerdownAllowed ? 1 : 0, allow_cluster,
+                                gSleep.perfMode ? PSCI_IDLE_PROFILE_PERF : PSCI_IDLE_PROFILE_BALANCED,
+                                interactiveHint, &gSleep.gov[cpu_id], &dec);
+
+    __atomic_fetch_add(&pipa_sleep_idle_entries, 1u, __ATOMIC_RELAXED);
+    if (gSleep.gov[cpu_id].cluster_suppressed != prevSuppressed) {
+        __atomic_fetch_add(&pipa_sleep_cluster_suppressed, 1u, __ATOMIC_RELAXED);
+    }
+    if (dec.is_cluster) {
+        __atomic_fetch_add(&pipa_sleep_cluster_picks, 1u, __ATOMIC_RELAXED);
+    } else if (dec.is_powerdown) {
+        __atomic_fetch_add(&pipa_sleep_shallow_picks, 1u, __ATOMIC_RELAXED);
+    }
+
     if (!dec.is_powerdown) {
         // Shallow WFI standby (retention, no warm-boot entry point needed).
 #if defined(__aarch64__)
@@ -321,6 +367,17 @@ extern "C" void pipa_sleep_probe(void) {
     PE_parse_boot_argn("pipa-sleep", &stage, sizeof stage);
     pipa_sleep_stage_req = stage;
     if (stage == 0u) return;
+
+    // Strictly opt-in low-latency idle governor (`pipa-sleep-perf=1`, or `pipa-perf=1` unless explicitly overridden).
+    uint32_t sleepPerf = 0u;
+    uint32_t globalPerf = 0u;
+    bool haveSleepPerf = (PE_parse_boot_argn("pipa-sleep-perf", &sleepPerf, sizeof sleepPerf) != 0);
+    PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof globalPerf);
+    gSleep.perfMode = haveSleepPerf ? (sleepPerf != 0u) : (globalPerf != 0u);
+    pipa_sleep_perf_mode = gSleep.perfMode ? 1u : 0u;
+    for (unsigned c = 0u; c < SM8250_CPU_COUNT; ++c) {
+        psci_gov_init(&gSleep.gov[c]);
+    }
 
     // Stage 1: read-only PSCI 1.0 SMC version & features probe + rpmh-stats SRAM snapshot.
     int64_t ver = psciSmc(PSCI_FN_VERSION, 0, 0, 0);

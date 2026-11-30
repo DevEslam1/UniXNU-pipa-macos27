@@ -197,7 +197,33 @@ gh workflow run macos-build.yml -R DevEslam1/UniXNU-pipa-macos27 \
 | SW-PAC Tier 2 Dynamic In-Place Patcher | `PipaSwPacPatcher.{h,cpp}`, `SwPacPatcherBoard.h`, `SwPacPatcherTests.c` | `sw-pac-rewrite=<0\|1>` | `SwPacPatcherTests.c` PASS | Untested on hardware |
 | SW-PAC Tier 3 EL0+EL1 Trap Emulator & XNU 12377 Patches | `PipaSwPac.{h,cpp}`, `SwPacBoard.h`, `SwPacTests.c`, `patches/xnu-12377/` | `sw-pac=<canonical\|qarma\|off>` | `SwPacTests.c` PASS, `git apply --stat` PASS | Untested on hardware |
 | Multi-OS Partitioning / Dual-Boot Toolkit | `docs/MULTIBOOT.md`, `scripts/setup-multiboot.py`, `scripts/test-multiboot.py` | `--dry-run` CLI | 7/7 Python `unittest` PASS | Dry-run planner (host-verified) |
+| Quiet Ramoops & Daemon-Trim Policy | `BootRamoops.c`, `BootWatchdogPolicy.c`, `PerfPolicyTests.c` | `ramoops-quiet=1`, `trim-daemons=1`, `pipa-perf=1` (opt-in) | `PerfPolicyTests.c` PASS | Untested on hardware |
 | GitHub Actions CI (`host-verify` + `uefi-build`) | `.github/workflows/ci.yml` | GitHub Actions | YAML & local command parity PASS | Runs on `ubuntu-latest` |
+
+### Max Performance Opt-In Boot-Arg Presets
+
+Default `board.toml` `kernel_args` keep full bring-up diagnostics (100 ms `BootRamoops` flush, 10 s telemetry rows, and debug logs) **enabled by default** until real Xiaomi Pad 6 bring-up testing completes. Once verified on hardware, pass any combination of the opt-in performance boot args via `--kernel-arg`:
+
+| Boot Arg (opt-in, default `0`) | Subsystem | Effect |
+| --- | --- | --- |
+| `pipa-perf=1` | Unified preset (`BootRamoops`, `BootWatchdogPolicy`) | Enables `ramoops-quiet=1` + `trim-daemons=1` in one flag while preserving 100% of crash/panic/fastboot dumps |
+| `ramoops-quiet=1` | `BootRamoops.c` | Reduces periodic ramoops flush from `100 ms` to `2000 ms` (20× fewer wakeups) and suppresses 10 s periodic telemetry rows; crash/panic/Vol± fastboot dumps remain 100% active |
+| `trim-daemons=1` | `BootWatchdogPolicy.c` | Suppresses 13 non-essential Apple background daemons that cannot function on non-Apple hardware (`mds`, `mds_stores`, `cloudd`, `bird`, `analyticsd`, `diagnosticd`, `spindump`, `suggestd`, `triald`, `photoanalysisd`, `mediaanalysisd`, `assistantd`, `siriactionsd`) via `disabled.plist` |
+| `pipa-display-hz=120` | `PipaDisplay` | Selects 120 Hz panel refresh preset + DPU SSPP zero-copy physical scanout path (`pipa_display_present_phys`) |
+| `pipa-thermal-perf=1` | `PipaThermal` | Turbo EPSS thermal profile: full 3.19 GHz Prime / 2.42 GHz Gold boost below 75 °C, smooth ramp 75–92 °C, hard safety clamp ≥ 95 °C |
+| `pipa-sleep-perf=1` | `PipaSensorsSleep` | Low-latency PSCI idle governor: shallow CPU sleep (`0x40000004`) under interactive load, deeper cluster sleep (`0x4100c244`) only on extended idle |
+
+Example max-performance payload build:
+
+```sh
+./unixnu build payload -D ../../unixnu-pipa-macos27 --os macos-27 \
+  --kernel-arg pipa-perf=1 \
+  --kernel-arg pipa-display-hz=120 \
+  --kernel-arg pipa-thermal-perf=1 \
+  --kernel-arg pipa-sleep-perf=1
+```
+
+**In-OS UI Smoothness Tip (iPadOS 27 / macOS 27):** On first boot, enabling **Settings → Accessibility → Display → Reduce Transparency** and **Settings → Accessibility → Motion → Reduce Motion** eliminates multi-pass backdrop blur compositing and spring animations, substantially reducing GPU/WindowServer frame times on Adreno 650.
 
 ### Proprietary Firmware Handling
 

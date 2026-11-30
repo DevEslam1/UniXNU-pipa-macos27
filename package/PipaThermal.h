@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Public kernel entry point and diagnostic exports for Xiaomi Pad 6 (pipa, SM8250) TSENS + EPSS thermal governor.
-// Controlled by boot argument `pipa-thermal=<mode>`:
-//   0 = disabled
-//   1 = read-only TSENS0/TSENS1 + EPSS/LMh telemetry monitor (default)
-//   2 = active hysteresis-protected EPSS frequency capping (prevents overheating when pipa-cpufreq=1 is set)
+// Controlled by boot arguments:
+//   pipa-thermal=<0|1|2>      0 = disabled
+//                             1 = read-only TSENS0/TSENS1 + EPSS/LMh telemetry monitor (default)
+//                             2 = active hysteresis-protected EPSS frequency capping
+//   pipa-thermal-perf=<0|1>   0 = Balanced profile (default, strictly opt-in)
+//                             1 = Turbo profile (full 3.19 GHz Prime / 2.42 GHz Gold < 75 C,
+//                                 smooth multi-step ramp 75..92 C, hard safety clamp >= 95 C)
+//   pipa-perf=<0|1>           0 = default; 1 = opt-in global perf preset (enables Turbo unless
+//                                 pipa-thermal-perf=0 is explicitly set)
 #ifndef PIPA_THERMAL_H
 #define PIPA_THERMAL_H
 

@@ -179,6 +179,138 @@ int main(void) {
     CHECK(gov.tier == THM_TIER_HOT);
     CHECK(gov.target_row[2] < 4u);
 
-    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, 5-tier hysteresis governor)");
+    // 7. Opt-in Turbo profile (`pipa-thermal-perf=1`) boot-arg resolution:
+    {
+        unsigned mode = 0u;
+        enum thm_profile prof = THM_PROFILE_TURBO;
+        // Default (no args): strictly opt-in -> mode=1 (read-only), BALANCED:
+        thm_resolve_boot_config(1u, 0, 0u, 0, 0u, &mode, &prof);
+        CHECK(mode == 1u && prof == THM_PROFILE_BALANCED);
+        // `pipa-thermal-perf=1` alone: promotes to active mode=2, TURBO:
+        thm_resolve_boot_config(1u, 0, 1u, 1, 0u, &mode, &prof);
+        CHECK(mode == 2u && prof == THM_PROFILE_TURBO);
+        // `pipa-perf=1` alone: activates TURBO + mode=2:
+        thm_resolve_boot_config(1u, 0, 0u, 0, 1u, &mode, &prof);
+        CHECK(mode == 2u && prof == THM_PROFILE_TURBO);
+        // Explicit `pipa-thermal-perf=0` overrides `pipa-perf=1`:
+        thm_resolve_boot_config(1u, 0, 0u, 1, 1u, &mode, &prof);
+        CHECK(mode == 1u && prof == THM_PROFILE_BALANCED);
+        // Explicit `pipa-thermal=1 pipa-thermal-perf=1` stays read-only monitor in TURBO:
+        thm_resolve_boot_config(1u, 1, 1u, 1, 0u, &mode, &prof);
+        CHECK(mode == 1u && prof == THM_PROFILE_TURBO);
+        // Explicit `pipa-thermal=0 pipa-thermal-perf=1` stays disabled:
+        thm_resolve_boot_config(0u, 1, 1u, 1, 0u, &mode, &prof);
+        CHECK(mode == 0u);
+    }
+
+    // 8. Turbo profile (`pipa-thermal-perf=1`): full 3.19 GHz Prime / 2.42 GHz Gold < 75 C,
+    //    smooth multi-step thermal ramp 75..92 C, and hard safety clamp >= 95 C:
+    {
+        // Dense realistic SM8250-AC EPSS LUTs (9 rows each) to verify smooth multi-step ramp:
+        struct thm_epss_lut dense[THM_EPSS_DOMAINS];
+        const uint32_t d0_f[] = {
+            0u, (1u<<30)|36u, (1u<<30)|48u, (1u<<30)|56u, (1u<<30)|64u,
+            (1u<<30)|74u, (1u<<30)|82u, (1u<<30)|88u, (1u<<30)|94u, (1u<<30)|94u
+        };
+        const uint32_t d1_f[] = {
+            (1u<<30)|37u, (1u<<30)|55u, (1u<<30)|68u, (1u<<30)|77u, (1u<<30)|88u,
+            (1u<<30)|98u, (1u<<30)|108u, (1u<<30)|117u, (1u<<30)|126u, (1u<<30)|126u
+        };
+        const uint32_t d2_f[] = {
+            (1u<<30)|44u, (1u<<30)|71u, (1u<<30)|85u, (1u<<30)|100u, (1u<<30)|114u,
+            (1u<<30)|128u, (1u<<30)|142u, (1u<<30)|154u, (1u<<30)|166u, (1u<<30)|166u
+        };
+        thm_epss_parse_lut(d0_f, NULL, 10u, &dense[0]);
+        thm_epss_parse_lut(d1_f, NULL, 10u, &dense[1]);
+        thm_epss_parse_lut(d2_f, NULL, 10u, &dense[2]);
+        CHECK(dense[0].count == 9u && dense[0].max_khz == 1804800u);
+        CHECK(dense[1].count == 9u && dense[1].max_khz == 2419200u);
+        CHECK(dense[2].count == 9u && dense[2].max_khz == 3187200u);
+
+        struct thm_governor_state tgov;
+        memset(&tgov, 0, sizeof(tgov));
+        struct thm_snapshot tsnap;
+        memset(&tsnap, 0, sizeof(tsnap));
+        tsnap.tsens0_valid_mask = (1u << THM_S0_CPU0) | (1u << THM_S0_CPU4_TOP) |
+                                  (1u << THM_S0_CPU7_TOP) | (1u << THM_S0_GPU_TOP);
+        tsnap.tsens0_mc[THM_S0_CPU0] = 55000;
+        tsnap.tsens0_mc[THM_S0_CPU4_TOP] = 62000;
+        tsnap.tsens0_mc[THM_S0_GPU_TOP] = 55000;
+
+        // 74.9 C (< 75 C): MUST hold full 3.19 GHz Prime (3187.2 MHz) & 2.42 GHz Gold (2419.2 MHz)!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 74900;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.profile == THM_PROFILE_TURBO && tgov.tier == THM_TIER_NOMINAL);
+        CHECK(tgov.target_khz[0] == 1804800u);
+        CHECK(tgov.target_khz[1] == 2419200u);
+        CHECK(tgov.target_khz[2] == 3187200u);
+
+        // Smooth multi-step ramp 75..92 C: verify monotonic decrease across >= 5 distinct Prime steps
+        // and no premature floor clamp before 95 C!
+        const int ramp_temps[] = { 75000, 78000, 81000, 84000, 87000, 90000, 92000 };
+        uint32_t prev_prime = tgov.target_khz[2];
+        uint32_t prev_gold  = tgov.target_khz[1];
+        unsigned distinct_prime_steps = 0u;
+        for (size_t i = 0; i < sizeof(ramp_temps) / sizeof(ramp_temps[0]); ++i) {
+            tsnap.tsens0_mc[THM_S0_CPU7_TOP] = ramp_temps[i];
+            thm_summarize_snapshot(&tsnap);
+            thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+            CHECK(tgov.tier >= THM_TIER_WARM && tgov.tier < THM_TIER_CRITICAL);
+            CHECK(tgov.target_khz[2] <= prev_prime);
+            CHECK(tgov.target_khz[1] <= prev_gold);
+            CHECK(tgov.target_row[2] > 0u);  // still ramping smoothly, not hard-clamped yet
+            if (tgov.target_khz[2] < prev_prime) distinct_prime_steps++;
+            prev_prime = tgov.target_khz[2];
+            prev_gold  = tgov.target_khz[1];
+        }
+        CHECK(distinct_prime_steps >= 5u);
+        // At 92 C end of ramp: Prime ~45% (1434 MHz -> L=71 = 1363.2 MHz, row 1), Gold ~50% (1209 MHz -> row 1):
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 2u) == 45u);
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 1u) == 50u);
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 0u) == 65u);
+
+        // 94 C holds pre-clamp ramp floor (not CRITICAL yet):
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 94000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_SEVERE && tgov.target_row[2] == 1u);
+
+        // >= 95 C: hard safety clamp drops ALL 3 domains immediately to floor row 0 (30% cap)!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 95000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_CRITICAL);
+        CHECK(tgov.target_row[0] == 0u && tgov.target_row[1] == 0u && tgov.target_row[2] == 0u);
+
+        // Hard clamp hysteresis: 91 C stays CRITICAL; 89 C (< 90 C) releases to SEVERE ramp:
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 91000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_CRITICAL && tgov.target_row[2] == 0u);
+
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 89000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_SEVERE && tgov.target_row[2] >= 1u);
+
+        // Ramp exit hysteresis: cooling to 73 C stays WARM; cooling to 71 C (< 72 C) restores full 3.19 GHz boost!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 73000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_WARM);
+
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 71000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_NOMINAL);
+        CHECK(tgov.target_khz[1] == 2419200u && tgov.target_khz[2] == 3187200u);
+
+        // Fail-safe in Turbo mode: 0 valid sensors caps to HOT (never left unchecked at 3.19 GHz):
+        thm_governor_step_profile(&tgov, &empty_snap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_HOT && tgov.target_khz[2] < 3187200u);
+    }
+
+    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, 5-tier balanced + turbo perf ramp governor)");
     return 0;
 }

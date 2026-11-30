@@ -145,7 +145,27 @@ struct swpac_decoded {
     int32_t simm;       // LDRAA/B signed byte offset (S:imm9 * 8, range -4096..+4088)
 };
 
-// ---- Exact ARMv8.3+/v8.4+ Instruction Decoder ----
+// ---- Fast O(1) Top-Byte Pre-Filter ----
+// Only 16 of 256 top-byte values (`insn >> 24`) can match any emulated ARMv8.3+/v8.4+ instruction.
+// Rejecting the other 240/256 (93.75%) in 3 instructions lets EL0/EL1 trap handlers bail out
+// immediately before decoding or copying saved register state.
+static inline int swpac_may_be_emulated(uint32_t insn) {
+    static const uint64_t kTop8Mask[4] = {
+        /* 0x00..0x3F: 0x1E (FJCVTZS), 0x2E/0x2F (FCMA Q=0), 0x38 (LDAPRB), 0x3A (SETF8/16) */
+        (1ULL << 0x1EU) | (1ULL << 0x2EU) | (1ULL << 0x2FU) | (1ULL << 0x38U) | (1ULL << 0x3AU),
+        /* 0x40..0x7F: 0x6E/0x6F (FCMA Q=1), 0x78 (LDAPRH) */
+        (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x78U - 0x40U)),
+        /* 0x80..0xBF: 0x9A (PACGA), 0xB8 (LDAPR32), 0xBA (RMIF) */
+        (1ULL << (0x9AU - 0x80U)) | (1ULL << (0xB8U - 0x80U)) | (1ULL << (0xBAU - 0x80U)),
+        /* 0xC0..0xFF: 0xD5 (CFINV/DIT/SSBS), 0xD6/0xD7 (PAC br/ret), 0xDA (1-src PAC), 0xF8 (LDRAA/LDAPR64) */
+        (1ULL << (0xD5U - 0xC0U)) | (1ULL << (0xD6U - 0xC0U)) | (1ULL << (0xD7U - 0xC0U))
+            | (1ULL << (0xDAU - 0xC0U)) | (1ULL << (0xF8U - 0xC0U)),
+    };
+    uint32_t top8 = insn >> 24;
+    return (int)((kTop8Mask[top8 >> 6] >> (top8 & 63U)) & 1ULL);
+}
+
+// ---- Exact ARMv8.3+/v8.4+ Instruction Decoder (Hot-First Top-Byte Dispatch) ----
 static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     struct swpac_decoded d;
     d.op        = SWPAC_OP_NONE;
@@ -163,169 +183,226 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     d.aux3      = 0U;
     d.simm      = 0;
 
-    // 1. Data-processing (1 source): bits [31:16] == 0xDAC1, bits [15:10] == opcode
-    if ((insn & 0xFFFF0000U) == 0xDAC10000U) {
-        uint32_t opc = (insn >> 10) & 0x3FU;
-        switch (opc) {
-        case 0x00U: d.op = SWPAC_OP_PACIA;  d.key = SWPAC_KEY_IA; d.is_data = 0U; return d;
-        case 0x01U: d.op = SWPAC_OP_PACIB;  d.key = SWPAC_KEY_IB; d.is_data = 0U; return d;
-        case 0x02U: d.op = SWPAC_OP_PACDA;  d.key = SWPAC_KEY_DA; d.is_data = 1U; return d;
-        case 0x03U: d.op = SWPAC_OP_PACDB;  d.key = SWPAC_KEY_DB; d.is_data = 1U; return d;
-        case 0x04U: d.op = SWPAC_OP_AUTIA;  d.key = SWPAC_KEY_IA; d.is_data = 0U; return d;
-        case 0x05U: d.op = SWPAC_OP_AUTIB;  d.key = SWPAC_KEY_IB; d.is_data = 0U; return d;
-        case 0x06U: d.op = SWPAC_OP_AUTDA;  d.key = SWPAC_KEY_DA; d.is_data = 1U; return d;
-        case 0x07U: d.op = SWPAC_OP_AUTDB;  d.key = SWPAC_KEY_DB; d.is_data = 1U; return d;
-        case 0x08U: if (d.rn == 31U) { d.op = SWPAC_OP_PACIZA; d.key = SWPAC_KEY_IA; d.zero_mod = 1U; } return d;
-        case 0x09U: if (d.rn == 31U) { d.op = SWPAC_OP_PACIZB; d.key = SWPAC_KEY_IB; d.zero_mod = 1U; } return d;
-        case 0x0AU: if (d.rn == 31U) { d.op = SWPAC_OP_PACDZA; d.key = SWPAC_KEY_DA; d.is_data = 1U; d.zero_mod = 1U; } return d;
-        case 0x0BU: if (d.rn == 31U) { d.op = SWPAC_OP_PACDZB; d.key = SWPAC_KEY_DB; d.is_data = 1U; d.zero_mod = 1U; } return d;
-        case 0x0CU: if (d.rn == 31U) { d.op = SWPAC_OP_AUTIZA; d.key = SWPAC_KEY_IA; d.zero_mod = 1U; } return d;
-        case 0x0DU: if (d.rn == 31U) { d.op = SWPAC_OP_AUTIZB; d.key = SWPAC_KEY_IB; d.zero_mod = 1U; } return d;
-        case 0x0EU: if (d.rn == 31U) { d.op = SWPAC_OP_AUTDZA; d.key = SWPAC_KEY_DA; d.is_data = 1U; d.zero_mod = 1U; } return d;
-        case 0x0FU: if (d.rn == 31U) { d.op = SWPAC_OP_AUTDZB; d.key = SWPAC_KEY_DB; d.is_data = 1U; d.zero_mod = 1U; } return d;
-        case 0x10U: if (d.rn == 31U) { d.op = SWPAC_OP_XPACI;  d.is_data = 0U; d.zero_mod = 1U; } return d;
-        case 0x11U: if (d.rn == 31U) { d.op = SWPAC_OP_XPACD;  d.is_data = 1U; d.zero_mod = 1U; } return d;
-        default: return d;
-        }
-    }
-
-    // 2. Data-processing (2 source): PACGA Xd, Xn, Xm|SP -> 0x9AC03000 / mask 0xFFE0FC00
-    if ((insn & 0xFFE0FC00U) == 0x9AC03000U) {
-        d.op  = SWPAC_OP_PACGA;
-        d.key = SWPAC_KEY_GA;
-        d.rm  = (uint8_t)((insn >> 16) & 0x1FU);
-        return d;
-    }
-
-    // 3. Unconditional branch (register): RETAA/B, ERETAA/B, BRAA/B/AZ/BZ, BLRAA/B/AZ/BZ
-    if (insn == 0xD65F0BFFU) { d.op = SWPAC_OP_RETAA;  d.key = SWPAC_KEY_IA; d.rn = 30U; d.rm = 31U; return d; }
-    if (insn == 0xD65F0FFFU) { d.op = SWPAC_OP_RETAB;  d.key = SWPAC_KEY_IB; d.rn = 30U; d.rm = 31U; return d; }
-    if (insn == 0xD69F0BFFU) { d.op = SWPAC_OP_ERETAA; d.key = SWPAC_KEY_IA; d.rm = 31U; d.priv_el1 = 1U; return d; }
-    if (insn == 0xD69F0FFFU) { d.op = SWPAC_OP_ERETAB; d.key = SWPAC_KEY_IB; d.rm = 31U; d.priv_el1 = 1U; return d; }
-
-    if ((insn & 0xFFFFFC1FU) == 0xD61F081FU) { d.op = SWPAC_OP_BRAAZ;  d.key = SWPAC_KEY_IA; d.zero_mod = 1U; return d; }
-    if ((insn & 0xFFFFFC1FU) == 0xD61F0C1FU) { d.op = SWPAC_OP_BRABZ;  d.key = SWPAC_KEY_IB; d.zero_mod = 1U; return d; }
-    if ((insn & 0xFFFFFC1FU) == 0xD63F081FU) { d.op = SWPAC_OP_BLRAAZ; d.key = SWPAC_KEY_IA; d.zero_mod = 1U; return d; }
-    if ((insn & 0xFFFFFC1FU) == 0xD63F0C1FU) { d.op = SWPAC_OP_BLRABZ; d.key = SWPAC_KEY_IB; d.zero_mod = 1U; return d; }
-
-    if ((insn & 0xFFFFFC00U) == 0xD71F0800U) { d.op = SWPAC_OP_BRAA;  d.key = SWPAC_KEY_IA; d.rm = (uint8_t)(insn & 0x1FU); return d; }
-    if ((insn & 0xFFFFFC00U) == 0xD71F0C00U) { d.op = SWPAC_OP_BRAB;  d.key = SWPAC_KEY_IB; d.rm = (uint8_t)(insn & 0x1FU); return d; }
-    if ((insn & 0xFFFFFC00U) == 0xD73F0800U) { d.op = SWPAC_OP_BLRAA; d.key = SWPAC_KEY_IA; d.rm = (uint8_t)(insn & 0x1FU); return d; }
-    if ((insn & 0xFFFFFC00U) == 0xD73F0C00U) { d.op = SWPAC_OP_BLRAB; d.key = SWPAC_KEY_IB; d.rm = (uint8_t)(insn & 0x1FU); return d; }
-
-    // 4. Load register (PAC): LDRAA/LDRAB -> 1111_1000 M S 1 imm9[8:0] W 1 Rn Rt (mask 0xFF200400)
-    if ((insn & 0xFF200400U) == 0xF8200400U) {
-        uint32_t m    = (insn >> 23) & 1U;
-        uint32_t s    = (insn >> 22) & 1U;
-        uint32_t imm9 = (insn >> 12) & 0x1FFU;
-        uint32_t w    = (insn >> 11) & 1U;
-        uint32_t u10  = (s << 9) | imm9;
-        int32_t  s10  = (u10 & 0x200U) ? (int32_t)(u10 | 0xFFFFFC00U) : (int32_t)u10;
-        d.op        = m ? SWPAC_OP_LDRAB : SWPAC_OP_LDRAA;
-        d.key       = m ? SWPAC_KEY_DB   : SWPAC_KEY_DA;
-        d.is_data   = 1U;
-        d.zero_mod  = 1U;
-        d.writeback = (uint8_t)w;
-        d.simm      = s10 * 8;
-        return d;
-    }
-
-    // 5. Floating-point JavaScript convert: FJCVTZS Wd, Dn -> 0x1E7E0000 / mask 0xFFFFFC00
-    if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
-        d.op = SWPAC_OP_FJCVTZS;
-        return d;
-    }
-
-    // 6. ARMv8.3 FEAT_LRCPC: LDAPRB (0x38BFC000), LDAPRH (0x78BFC000), LDAPR32 (0xB8BFC000), LDAPR64 (0xF8BFC000)
-    if ((insn & 0x3FFFFC00U) == 0x38BFC000U) {
-        uint32_t sz = (insn >> 30) & 3U;
-        d.aux0 = (uint8_t)(1U << sz); // 1, 2, 4, or 8 bytes
-        switch (sz) {
-        case 0U: d.op = SWPAC_OP_LDAPRB;  return d;
-        case 1U: d.op = SWPAC_OP_LDAPRH;  return d;
-        case 2U: d.op = SWPAC_OP_LDAPR32; return d;
-        default: d.op = SWPAC_OP_LDAPR64; return d;
-        }
-    }
-
-    // 7. ARMv8.4 FEAT_FlagM: CFINV, RMIF, SETF8, SETF16
-    if (insn == 0xD500401FU) {
-        d.op = SWPAC_OP_CFINV;
-        return d;
-    }
-    if ((insn & 0xFFE07C10U) == 0xBA000400U) {
-        d.op   = SWPAC_OP_RMIF;
-        d.aux0 = (uint8_t)((insn >> 15) & 0x3FU); // imm6 shift
-        d.aux1 = (uint8_t)(insn & 0x0FU);         // 4-bit NZCV mask
-        return d;
-    }
-    if ((insn & 0xFFFFFC1FU) == 0x3A00080DU) {
-        d.op = SWPAC_OP_SETF8;
-        return d;
-    }
-    if ((insn & 0xFFFFFC1FU) == 0x3A00480DU) {
-        d.op = SWPAC_OP_SETF16;
-        return d;
-    }
-
-    // 8. ARMv8.4/v8.5 DIT & SSBS (sysreg + PSTATE immediate forms)
-    if ((insn & 0xFFFFFFE0U) == 0xD53B42A0U) { d.op = SWPAC_OP_MRS_DIT;      return d; }
-    if ((insn & 0xFFFFFFE0U) == 0xD51B42A0U) { d.op = SWPAC_OP_MSR_DIT_REG;  return d; }
-    if ((insn & 0xFFFFF0FFU) == 0xD503405FU) { d.op = SWPAC_OP_MSR_DIT_IMM;  d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
-    if ((insn & 0xFFFFFFE0U) == 0xD53B42C0U) { d.op = SWPAC_OP_MRS_SSBS;     return d; }
-    if ((insn & 0xFFFFFFE0U) == 0xD51B42C0U) { d.op = SWPAC_OP_MSR_SSBS_REG; return d; }
-    if ((insn & 0xFFFFF0FFU) == 0xD503403FU) { d.op = SWPAC_OP_MSR_SSBS_IMM; d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
-
-    // 9. ARMv8.3 FEAT_FCMA: FCADD (vector), FCMLA (vector), FCMLA (by element)
-    if ((insn & 0xBF20EC00U) == 0x2E00E400U) {
-        uint8_t q  = (uint8_t)((insn >> 30) & 1U);
-        uint8_t sz = (uint8_t)((insn >> 22) & 3U);
-        if (sz >= 1U && !(q == 0U && sz == 3U)) {
-            d.op   = SWPAC_OP_FCADD;
-            d.rm   = (uint8_t)((insn >> 16) & 31U);
-            d.aux0 = q;
-            d.aux1 = sz;
-            d.aux2 = ((insn >> 12) & 1U) ? 3U : 1U; // 0 -> 90 deg (1), 1 -> 270 deg (3)
-        }
-        return d;
-    }
-    if ((insn & 0xBF20E400U) == 0x2E00C400U) {
-        uint8_t q  = (uint8_t)((insn >> 30) & 1U);
-        uint8_t sz = (uint8_t)((insn >> 22) & 3U);
-        if (sz >= 1U && !(q == 0U && sz == 3U)) {
-            d.op   = SWPAC_OP_FCMLA_VEC;
-            d.rm   = (uint8_t)((insn >> 16) & 31U);
-            d.aux0 = q;
-            d.aux1 = sz;
-            d.aux2 = (uint8_t)((insn >> 11) & 3U); // 0=0, 1=90, 2=180, 3=270
-        }
-        return d;
-    }
-    if ((insn & 0xBF009400U) == 0x2F001000U) {
-        uint8_t q  = (uint8_t)((insn >> 30) & 1U);
-        uint8_t sz = (uint8_t)((insn >> 22) & 3U);
-        uint8_t l  = (uint8_t)((insn >> 21) & 1U);
-        uint8_t m  = (uint8_t)((insn >> 20) & 1U);
-        uint8_t h  = (uint8_t)((insn >> 11) & 1U);
-        if (sz == 1U && (q == 1U || h == 0U)) {
-            d.op   = SWPAC_OP_FCMLA_IDX;
-            d.rm   = (uint8_t)((m << 4) | ((insn >> 16) & 0xFU));
-            d.aux0 = q;
-            d.aux1 = 1U; // FP16
-            d.aux2 = (uint8_t)((insn >> 13) & 3U);
-            d.aux3 = (uint8_t)((h << 1) | l);
-        } else if (sz == 2U && q == 1U && l == 0U) {
-            d.op   = SWPAC_OP_FCMLA_IDX;
-            d.rm   = (uint8_t)((m << 4) | ((insn >> 16) & 0xFU));
-            d.aux0 = 1U;
-            d.aux1 = 2U; // FP32
-            d.aux2 = (uint8_t)((insn >> 13) & 3U);
-            d.aux3 = h;
+    switch (insn >> 24) {
+    // ---- Hot Tier: FEAT_PAuth & FEAT_LRCPC ----
+    case 0xDAU: {
+        // 1. Data-processing (1 source): PACIA/B/DA/B, PACIZA/B/DZA/B, AUTIA/B/DA/B, AUTIZA/B/DZA/B, XPACI/D
+        if ((insn & 0xFFFF0000U) == 0xDAC10000U) {
+            uint32_t opc = (insn >> 10) & 0x3FU;
+            if (opc <= 0x11U && (opc < 8U || d.rn == 31U)) {
+                static const struct {
+                    uint8_t op;
+                    uint8_t key;
+                    uint8_t is_data;
+                    uint8_t zero_mod;
+                } kDp1[18] = {
+                    { SWPAC_OP_PACIA,  SWPAC_KEY_IA, 0U, 0U },
+                    { SWPAC_OP_PACIB,  SWPAC_KEY_IB, 0U, 0U },
+                    { SWPAC_OP_PACDA,  SWPAC_KEY_DA, 1U, 0U },
+                    { SWPAC_OP_PACDB,  SWPAC_KEY_DB, 1U, 0U },
+                    { SWPAC_OP_AUTIA,  SWPAC_KEY_IA, 0U, 0U },
+                    { SWPAC_OP_AUTIB,  SWPAC_KEY_IB, 0U, 0U },
+                    { SWPAC_OP_AUTDA,  SWPAC_KEY_DA, 1U, 0U },
+                    { SWPAC_OP_AUTDB,  SWPAC_KEY_DB, 1U, 0U },
+                    { SWPAC_OP_PACIZA, SWPAC_KEY_IA, 0U, 1U },
+                    { SWPAC_OP_PACIZB, SWPAC_KEY_IB, 0U, 1U },
+                    { SWPAC_OP_PACDZA, SWPAC_KEY_DA, 1U, 1U },
+                    { SWPAC_OP_PACDZB, SWPAC_KEY_DB, 1U, 1U },
+                    { SWPAC_OP_AUTIZA, SWPAC_KEY_IA, 0U, 1U },
+                    { SWPAC_OP_AUTIZB, SWPAC_KEY_IB, 0U, 1U },
+                    { SWPAC_OP_AUTDZA, SWPAC_KEY_DA, 1U, 1U },
+                    { SWPAC_OP_AUTDZB, SWPAC_KEY_DB, 1U, 1U },
+                    { SWPAC_OP_XPACI,  SWPAC_KEY_IA, 0U, 1U },
+                    { SWPAC_OP_XPACD,  SWPAC_KEY_IA, 1U, 1U },
+                };
+                d.op       = (enum swpac_op)kDp1[opc].op;
+                d.key      = kDp1[opc].key;
+                d.is_data  = kDp1[opc].is_data;
+                d.zero_mod = kDp1[opc].zero_mod;
+            }
         }
         return d;
     }
 
-    return d;
+    case 0xD6U: {
+        // 2. RETAA/B, BRAAZ/BZ, BLRAAZ/BZ, ERETAA/B
+        if (insn == 0xD65F0BFFU) { d.op = SWPAC_OP_RETAA; d.key = SWPAC_KEY_IA; d.rn = 30U; d.rm = 31U; return d; }
+        if (insn == 0xD65F0FFFU) { d.op = SWPAC_OP_RETAB; d.key = SWPAC_KEY_IB; d.rn = 30U; d.rm = 31U; return d; }
+        if ((insn & 0xFFDFF81FU) == 0xD61F081FU) {
+            uint32_t link = (insn >> 21) & 1U;
+            uint32_t is_b = (insn >> 10) & 1U;
+            d.op       = link ? (is_b ? SWPAC_OP_BLRABZ : SWPAC_OP_BLRAAZ)
+                              : (is_b ? SWPAC_OP_BRABZ  : SWPAC_OP_BRAAZ);
+            d.key      = is_b ? SWPAC_KEY_IB : SWPAC_KEY_IA;
+            d.zero_mod = 1U;
+            return d;
+        }
+        if (insn == 0xD69F0BFFU) { d.op = SWPAC_OP_ERETAA; d.key = SWPAC_KEY_IA; d.rm = 31U; d.priv_el1 = 1U; return d; }
+        if (insn == 0xD69F0FFFU) { d.op = SWPAC_OP_ERETAB; d.key = SWPAC_KEY_IB; d.rm = 31U; d.priv_el1 = 1U; return d; }
+        return d;
+    }
+
+    case 0xD7U: {
+        // 3. BRAA/B, BLRAA/B
+        if ((insn & 0xFFDFF800U) == 0xD71F0800U) {
+            uint32_t link = (insn >> 21) & 1U;
+            uint32_t is_b = (insn >> 10) & 1U;
+            d.op  = link ? (is_b ? SWPAC_OP_BLRAB : SWPAC_OP_BLRAA)
+                         : (is_b ? SWPAC_OP_BRAB  : SWPAC_OP_BRAA);
+            d.key = is_b ? SWPAC_KEY_IB : SWPAC_KEY_IA;
+            d.rm  = (uint8_t)(insn & 0x1FU);
+        }
+        return d;
+    }
+
+    case 0xF8U: {
+        // 4. LDRAA/LDRAB (0xF8200400 / 0xFF200400) & LDAPR64 (0xF8BFC000 / 0xFFFFFC00)
+        if ((insn & 0xFF200400U) == 0xF8200400U) {
+            uint32_t m    = (insn >> 23) & 1U;
+            uint32_t s    = (insn >> 22) & 1U;
+            uint32_t imm9 = (insn >> 12) & 0x1FFU;
+            uint32_t w    = (insn >> 11) & 1U;
+            uint32_t u10  = (s << 9) | imm9;
+            int32_t  s10  = (u10 & 0x200U) ? (int32_t)(u10 | 0xFFFFFC00U) : (int32_t)u10;
+            d.op        = m ? SWPAC_OP_LDRAB : SWPAC_OP_LDRAA;
+            d.key       = m ? SWPAC_KEY_DB   : SWPAC_KEY_DA;
+            d.is_data   = 1U;
+            d.zero_mod  = 1U;
+            d.writeback = (uint8_t)w;
+            d.simm      = s10 * 8;
+            return d;
+        }
+        if ((insn & 0xFFFFFC00U) == 0xF8BFC000U) {
+            d.op   = SWPAC_OP_LDAPR64;
+            d.aux0 = 8U;
+        }
+        return d;
+    }
+
+    case 0x38U:
+    case 0x78U:
+    case 0xB8U: {
+        // 5. ARMv8.3 FEAT_LRCPC: LDAPRB (0x38BFC000), LDAPRH (0x78BFC000), LDAPR32 (0xB8BFC000)
+        if ((insn & 0x3FFFFC00U) == 0x38BFC000U) {
+            uint32_t sz = (insn >> 30) & 3U;
+            d.aux0 = (uint8_t)(1U << sz);
+            d.op   = (sz == 0U) ? SWPAC_OP_LDAPRB
+                   : (sz == 1U) ? SWPAC_OP_LDAPRH
+                                : SWPAC_OP_LDAPR32;
+        }
+        return d;
+    }
+
+    case 0x9AU: {
+        // 6. Data-processing (2 source): PACGA Xd, Xn, Xm|SP -> 0x9AC03000 / mask 0xFFE0FC00
+        if ((insn & 0xFFE0FC00U) == 0x9AC03000U) {
+            d.op  = SWPAC_OP_PACGA;
+            d.key = SWPAC_KEY_GA;
+            d.rm  = (uint8_t)((insn >> 16) & 0x1FU);
+        }
+        return d;
+    }
+
+    // ---- Rare Tier: DIT/SSBS, FlagM, FJCVTZS, FCMA ----
+    case 0xD5U: {
+        if (insn == 0xD500401FU)                   { d.op = SWPAC_OP_CFINV;        return d; }
+        if ((insn & 0xFFFFFFE0U) == 0xD53B42A0U)   { d.op = SWPAC_OP_MRS_DIT;      return d; }
+        if ((insn & 0xFFFFFFE0U) == 0xD51B42A0U)   { d.op = SWPAC_OP_MSR_DIT_REG;  return d; }
+        if ((insn & 0xFFFFF0FFU) == 0xD503405FU)   { d.op = SWPAC_OP_MSR_DIT_IMM;  d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
+        if ((insn & 0xFFFFFFE0U) == 0xD53B42C0U)   { d.op = SWPAC_OP_MRS_SSBS;     return d; }
+        if ((insn & 0xFFFFFFE0U) == 0xD51B42C0U)   { d.op = SWPAC_OP_MSR_SSBS_REG; return d; }
+        if ((insn & 0xFFFFF0FFU) == 0xD503403FU)   { d.op = SWPAC_OP_MSR_SSBS_IMM; d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
+        return d;
+    }
+
+    case 0x1EU: {
+        if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
+            d.op = SWPAC_OP_FJCVTZS;
+        }
+        return d;
+    }
+
+    case 0xBAU: {
+        if ((insn & 0xFFE07C10U) == 0xBA000400U) {
+            d.op   = SWPAC_OP_RMIF;
+            d.aux0 = (uint8_t)((insn >> 15) & 0x3FU); // imm6 shift
+            d.aux1 = (uint8_t)(insn & 0x0FU);         // 4-bit NZCV mask
+        }
+        return d;
+    }
+
+    case 0x3AU: {
+        if ((insn & 0xFFFFFC1FU) == 0x3A00080DU) { d.op = SWPAC_OP_SETF8;  return d; }
+        if ((insn & 0xFFFFFC1FU) == 0x3A00480DU) { d.op = SWPAC_OP_SETF16; return d; }
+        return d;
+    }
+
+    case 0x2EU:
+    case 0x6EU: {
+        if ((insn & 0xBF20EC00U) == 0x2E00E400U) {
+            uint8_t q  = (uint8_t)((insn >> 30) & 1U);
+            uint8_t sz = (uint8_t)((insn >> 22) & 3U);
+            if (sz >= 1U && !(q == 0U && sz == 3U)) {
+                d.op   = SWPAC_OP_FCADD;
+                d.rm   = (uint8_t)((insn >> 16) & 31U);
+                d.aux0 = q;
+                d.aux1 = sz;
+                d.aux2 = ((insn >> 12) & 1U) ? 3U : 1U; // 0 -> 90 deg (1), 1 -> 270 deg (3)
+            }
+            return d;
+        }
+        if ((insn & 0xBF20E400U) == 0x2E00C400U) {
+            uint8_t q  = (uint8_t)((insn >> 30) & 1U);
+            uint8_t sz = (uint8_t)((insn >> 22) & 3U);
+            if (sz >= 1U && !(q == 0U && sz == 3U)) {
+                d.op   = SWPAC_OP_FCMLA_VEC;
+                d.rm   = (uint8_t)((insn >> 16) & 31U);
+                d.aux0 = q;
+                d.aux1 = sz;
+                d.aux2 = (uint8_t)((insn >> 11) & 3U); // 0=0, 1=90, 2=180, 3=270
+            }
+            return d;
+        }
+        return d;
+    }
+
+    case 0x2FU:
+    case 0x6FU: {
+        if ((insn & 0xBF009400U) == 0x2F001000U) {
+            uint8_t q  = (uint8_t)((insn >> 30) & 1U);
+            uint8_t sz = (uint8_t)((insn >> 22) & 3U);
+            uint8_t l  = (uint8_t)((insn >> 21) & 1U);
+            uint8_t m  = (uint8_t)((insn >> 20) & 1U);
+            uint8_t h  = (uint8_t)((insn >> 11) & 1U);
+            if (sz == 1U && (q == 1U || h == 0U)) {
+                d.op   = SWPAC_OP_FCMLA_IDX;
+                d.rm   = (uint8_t)((m << 4) | ((insn >> 16) & 0xFU));
+                d.aux0 = q;
+                d.aux1 = 1U; // FP16
+                d.aux2 = (uint8_t)((insn >> 13) & 3U);
+                d.aux3 = (uint8_t)((h << 1) | l);
+            } else if (sz == 2U && q == 1U && l == 0U) {
+                d.op   = SWPAC_OP_FCMLA_IDX;
+                d.rm   = (uint8_t)((m << 4) | ((insn >> 16) & 0xFU));
+                d.aux0 = 1U;
+                d.aux1 = 2U; // FP32
+                d.aux2 = (uint8_t)((insn >> 13) & 3U);
+                d.aux3 = h;
+            }
+        }
+        return d;
+    }
+
+    default:
+        return d;
+    }
+}
+
+// Whether `op` is a pure GPR/PC FEAT_PAuth instruction eligible for zero-copy canonical fast-path
+// execution (PAC*/AUT*/XPAC*/BRAA*/BLRAA*/RETAA/B — never touches memory, FP, CPSR, or QARMA).
+static inline int swpac_op_is_fast_canonical(enum swpac_op op) {
+    return ((op >= SWPAC_OP_PACIA && op <= SWPAC_OP_XPACD) ||
+            (op >= SWPAC_OP_BRAA  && op <= SWPAC_OP_RETAB)) ? 1 : 0;
 }
 
 // Whether this decoded op is eligible for Tier 2 trap-once rewriting in canonical mode.
@@ -980,23 +1057,62 @@ static inline void swpac_write_gpr_sp(struct swpac_cpu_state *st, uint8_t reg, u
     if (reg < 31U) st->x[reg] = val; else st->sp = val;
 }
 
-static inline void swpac_emulate(struct swpac_cpu_state *st, uint32_t insn,
-                                 const struct swpac_config *cfg,
-                                 const struct swpac_mem_ops *mem,
-                                 struct swpac_exec_result *res) {
-    struct swpac_decoded d = swpac_decode(insn);
+// Ultra-fast canonical-mode execution for pure GPR/PC FEAT_PAuth ops (zero QARMA/memory/FP overhead).
+// Returns 1 if handled (st updated), 0 if caller must fall back to `swpac_emulate_decoded`.
+static inline int swpac_emulate_canonical_fast(struct swpac_cpu_state *st,
+                                               const struct swpac_decoded *dec,
+                                               uint8_t va_bits) {
+    if (!st || !dec) return 0;
+    enum swpac_op op = dec->op;
+    if (op >= SWPAC_OP_PACIA && op <= SWPAC_OP_XPACD) {
+        if (dec->rd < 31U) {
+            st->x[dec->rd] = swpac_strip_ptr(st->x[dec->rd], dec->is_data, va_bits);
+        }
+        st->pc += 4ULL;
+        return 1;
+    }
+    if (op == SWPAC_OP_RETAA || op == SWPAC_OP_RETAB) {
+        st->pc = swpac_strip_ptr(st->x[30], 0U, va_bits);
+        return 1;
+    }
+    if (op >= SWPAC_OP_BRAA && op <= SWPAC_OP_BRABZ) {
+        uint64_t target = swpac_read_gpr_xzr(st, dec->rn);
+        st->pc = swpac_strip_ptr(target, 0U, va_bits);
+        return 1;
+    }
+    if (op >= SWPAC_OP_BLRAA && op <= SWPAC_OP_BLRABZ) {
+        uint64_t target  = swpac_read_gpr_xzr(st, dec->rn);
+        uint64_t next_lr = st->pc + 4ULL;
+        st->x[30] = next_lr;
+        st->pc    = swpac_strip_ptr(target, 0U, va_bits);
+        return 1;
+    }
+    return 0;
+}
+
+static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
+                                         const struct swpac_decoded *dec,
+                                         const struct swpac_config *cfg,
+                                         const struct swpac_mem_ops *mem,
+                                         struct swpac_exec_result *res) {
     res->status          = SWPAC_RES_UNHANDLED;
-    res->op              = d.op;
+    res->op              = dec ? dec->op : SWPAC_OP_NONE;
     res->fault_addr      = 0ULL;
     res->auth_ok         = 1U;
     res->can_tier2_patch = 0U;
     res->is_eret         = 0U;
 
-    if (!st || d.op == SWPAC_OP_NONE) return;
+    if (!st || !dec || dec->op == SWPAC_OP_NONE) return;
+    struct swpac_decoded d = *dec;
     if (d.priv_el1 && !st->is_el1) return;
 
     uint8_t vb = (cfg && cfg->va_bits >= 32U && cfg->va_bits <= 55U) ? cfg->va_bits : SWPAC_DEFAULT_VA_BITS;
     int canonical = (!cfg || cfg->mode == SWPAC_MODE_CANONICAL);
+    if (canonical && swpac_emulate_canonical_fast(st, &d, vb)) {
+        res->can_tier2_patch = 1U;
+        res->status          = SWPAC_RES_OK;
+        return;
+    }
     res->can_tier2_patch = (canonical && swpac_op_patchable(d.op)) ? 1U : 0U;
 
     int ok = 1;
@@ -1282,6 +1398,23 @@ static inline void swpac_emulate(struct swpac_cpu_state *st, uint32_t insn,
     default:
         return;
     }
+}
+
+static inline void swpac_emulate(struct swpac_cpu_state *st, uint32_t insn,
+                                 const struct swpac_config *cfg,
+                                 const struct swpac_mem_ops *mem,
+                                 struct swpac_exec_result *res) {
+    if (!swpac_may_be_emulated(insn)) {
+        res->status          = SWPAC_RES_UNHANDLED;
+        res->op              = SWPAC_OP_NONE;
+        res->fault_addr      = 0ULL;
+        res->auth_ok         = 1U;
+        res->can_tier2_patch = 0U;
+        res->is_eret         = 0U;
+        return;
+    }
+    struct swpac_decoded d = swpac_decode(insn);
+    swpac_emulate_decoded(st, &d, cfg, mem, res);
 }
 
 #ifdef __cplusplus
