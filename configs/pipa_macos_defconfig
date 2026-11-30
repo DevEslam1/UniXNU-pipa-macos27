@@ -39,7 +39,7 @@ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 # SystemOS cryptex APFS volume UUID from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml.
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="6678E466-2F88-4C56-9408-DC7361BAA0BA"
 # Replaced with the local Data seed volume UUID produced by scripts/make-macos-data-seed.py.
-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="E730F698-2695-498F-955A-1AE2B6AEE7ED"
 CONFIG_XNU_VERIFIED_ROOT_ARCHIVE="{tree}/build/verified-root-key/libVerifiedRootKey.a"
 
 # Ramoops boot progress, watchdog/process probes, and link stubs.
