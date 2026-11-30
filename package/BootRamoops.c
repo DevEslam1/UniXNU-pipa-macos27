@@ -509,6 +509,9 @@ extern int native_legacy_vsync_kick(void) __attribute__((weak_import));
 // SPI block standing in for SGIs.
 extern volatile u32 armcpu_smp_step[8] __attribute__((weak_import));
 extern volatile u32 armcpu_smp_running __attribute__((weak_import));
+extern volatile u32 armcpu_smp_conduit __attribute__((weak_import));
+extern volatile int armcpu_smp_psci_rc[8] __attribute__((weak_import));
+extern volatile u32 armcpu_smp_fail[8] __attribute__((weak_import));
 extern volatile unsigned long armcpu_ipi_sent __attribute__((weak_import));
 extern volatile unsigned long armcpu_ipi_interrupts __attribute__((weak_import));
 extern volatile u32 armcpu_spi_ipi_base __attribute__((weak_import));
@@ -519,6 +522,17 @@ static void cpu_status(void) {
            armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3], armcpu_smp_step[4], armcpu_smp_step[5],
            armcpu_smp_step[6], armcpu_smp_step[7], armcpu_ipi_sent, armcpu_ipi_interrupts, armcpu_spi_ipi_base);
   line("cpus: ", text);
+}
+static void cpu_panic_status(void) {
+  cpu_status();
+  if (!&armcpu_smp_conduit || !&armcpu_smp_psci_rc || !&armcpu_smp_fail) return;
+  char text[160];
+  snprintf(text, sizeof text, "conduit %u psci %d %d %d %d %d %d %d fail %u %u %u %u %u %u %u", armcpu_smp_conduit,
+           armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3], armcpu_smp_psci_rc[4],
+           armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7],
+           armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3], armcpu_smp_fail[4],
+           armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7]);
+  line("cpus diag: ", text);
 }
 
 // The touch controller (TouchProbe.cpp, pipa-touch=<stage>): its status rows (stages, clocks and pins, chip id and firmware info,
@@ -1412,6 +1426,7 @@ void boot_progress_panic_hook(void) {
   __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
   if (!zone) return;
   messages();
+  cpu_panic_status();
   panic_text(1);
   if (!panic_restart_after) return;
   char text[64];

@@ -7,3 +7,4 @@
 03-sw-pac-sleh-synchronous.patch
 04-macos-4k-512g-user-va.patch
 05-macos-lockdown-mode-state-public.patch
+06-smp-clean-cpu-ttep.patch
