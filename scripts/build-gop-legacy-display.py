@@ -380,6 +380,46 @@ public:
         _cxx(probe_src,probe_o,extra=('-DNATIVE_LEGACY_MACOS=1',))
         objs.append(probe_o)
         src_hashes[str(probe_src.relative_to(ROOT))]=sha(probe_src)
+        # Wire real Adreno 650 kernel driver (GpuProbe.cpp + GMU/SQE/zap firmware blobs)
+        # when the proprietary firmware blobs are staged outside Git.
+        _gmu_p=next((p for p in (
+            Path(os.environ['PIPA_GMU_FIRMWARE']) if os.environ.get('PIPA_GMU_FIRMWARE') else None,
+            ROOT/'.cache/firmware/gpu/a650_gmu.bin',
+            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_gmu.bin'),
+        ) if p and p.is_file()),None)
+        _sqe_p=next((p for p in (
+            Path(os.environ['PIPA_SQE_FIRMWARE']) if os.environ.get('PIPA_SQE_FIRMWARE') else None,
+            ROOT/'.cache/firmware/linux-firmware/a650_sqe.fw',
+            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_sqe.fw'),
+        ) if p and p.is_file()),None)
+        _zap_p=next((p for p in (
+            Path(os.environ['PIPA_ZAP_FIRMWARE']) if os.environ.get('PIPA_ZAP_FIRMWARE') else None,
+            ROOT/'.cache/firmware/gpu/a650_zap.elf',
+            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_zap.elf'),
+        ) if p and p.is_file()),None)
+        _use_macos27_gpu=bool(_gmu_p and _sqe_p and _zap_p and (ROOT/'kits/pipa/GpuProbe.cpp').is_file())
+        if _use_macos27_gpu:
+            gpu_src=ROOT/'kits/pipa/GpuProbe.cpp'
+            gpu_o=fp_dir/'GpuProbe.o'
+            _cxx(gpu_src,gpu_o,extra=(
+                '-I',str(device_dir/'drivers/Adreno650'),
+                '-I',str(ROOT/'drivers/Adreno650'),
+                '-I',str(ROOT/'kits/ArmSmmu4K'),
+                '-I',str(ROOT/'kits/AdrenoFirmware'),
+                '-I',str(ROOT/'kits/AdrenoPM4'),
+            ))
+            objs.append(gpu_o)
+            src_hashes[str(gpu_src.relative_to(ROOT))]=sha(gpu_src)
+        _use_macos27_mdss=bool((ROOT/'kits/pipa/MdssProbe.cpp').is_file())
+        if _use_macos27_mdss:
+            mdss_src=ROOT/'kits/pipa/MdssProbe.cpp'
+            mdss_o=fp_dir/'MdssProbe.o'
+            _cxx(mdss_src,mdss_o)
+            objs.append(mdss_o)
+            src_hashes[str(mdss_src.relative_to(ROOT))]=sha(mdss_src)
+    else:
+        _use_macos27_gpu=False
+        _use_macos27_mdss=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -429,10 +469,7 @@ public:
             'F void native_gestures_probe(void) {}\n'
             'F void pipa_keyboard_probe(void) {}\n'
             'F void pipa_pen_charger_probe(void) {}\n'
-            'F void native_gpu_probe(void) {}\n'
-            'F void native_mdss_probe(void) {}\n'
             'F void native_flip_probe(void) {}\n'
-            'F void native_mdss_surface_offered(void *m) { (void)m; }\n'
             'F void native_flip_frame_offered(void) {}\n'
             'F void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, _Bool d) { (void)a; (void)b; (void)c; (void)d; }\n'
             'F void native_adreno_disarm_display_watch(void) {}\n'
@@ -445,6 +482,20 @@ public:
             'F int native_legacy_vsync_kick(void) { return 0; }\n'
             'F unsigned native_legacy_vsync_state(uint64_t *a, uint64_t *b, unsigned *c) { (void)a; (void)b; (void)c; return 0; }\n'
         )
+        if not _use_macos27_gpu:
+            weak_lines.append('F void native_gpu_probe(void) {}\n')
+        else:
+            weak_lines.append(
+                'F void native_adreno_accelerator_static_init_stub(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");\n'
+                'F void native_adreno_accelerator_static_init_stub(void) {}\n'
+                'F void *native_adreno_accelerator_allocate(void) { return 0; }\n'
+                'F unsigned native_adreno_accelerator_instance_size(void) { return 0; }\n'
+            )
+        if not _use_macos27_mdss:
+            weak_lines.append(
+                'F void native_mdss_probe(void) {}\n'
+                'F void native_mdss_surface_offered(void *m) { (void)m; }\n'
+            )
     weak_lines.append(
         'W volatile unsigned native_touch_stage_req = 0;\n'
         'W char native_touch_rows[4][120];\n'
@@ -463,12 +514,6 @@ public:
         'W volatile int native_gesture_error = 0;\n'
         'W char native_gesture_timeline[4096];\n'
         'W volatile unsigned native_gesture_timeline_seq = 0;\n'
-        'W char native_gpu_rows[31][120];\n'
-        'W volatile unsigned native_gpu_changes = 0;\n'
-        'W volatile unsigned native_gpu_step = 0;\n'
-        'W char native_mdss_rows[31][120];\n'
-        'W volatile unsigned native_mdss_changes = 0;\n'
-        'W volatile unsigned native_mdss_step = 0;\n'
         'W char native_flip_rows[16][120];\n'
         'W volatile unsigned native_flip_changes = 0;\n'
         'W volatile uint64_t native_gop_wait_stats[7];\n'
@@ -503,21 +548,55 @@ public:
         'F unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
         'F void nw_wifi_stop(void) {}\n'
     )
+    if not _use_macos27_gpu:
+        weak_lines.append(
+            'W char native_gpu_rows[31][120];\n'
+            'W volatile unsigned native_gpu_changes = 0;\n'
+            'W volatile unsigned native_gpu_step = 0;\n'
+        )
+    if not _use_macos27_mdss:
+        weak_lines.append(
+            'W char native_mdss_rows[31][120];\n'
+            'W volatile unsigned native_mdss_changes = 0;\n'
+            'W volatile unsigned native_mdss_step = 0;\n'
+        )
     weak_c.write_text(''.join(weak_lines))
     c_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
-    c_cmd=[];ca=c_rec['arguments'];cj=0;weak_o=fp_dir/'FirstPassWeakDefaults.o'
+    c_tmpl=[];ca=c_rec['arguments'];cj=0
     while cj<len(ca):
         v=ca[cj]
-        if v==c_rec['file']:c_cmd.append(str(weak_c))
+        if v==c_rec['file']:c_tmpl.append('__PIPA_C_SRC__')
         elif v in ('-o','-MF','-MT','-MJ'):
-            if v=='-o':c_cmd+=['-o',str(weak_o)]
+            if v=='-o':c_tmpl+=['-o','__PIPA_C_OBJ__']
             cj+=1
         elif v=='-Xclang' and cj+1<len(ca) and ca[cj+1].startswith('-W'):cj+=1
-        elif not v.startswith('-W') and v not in ('-MD','-MP'):c_cmd.append(v)
+        elif not v.startswith('-W') and v not in ('-MD','-MP'):c_tmpl.append(v)
         cj+=1
-    c_cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter']
-    run(c_cmd,cwd=c_rec['directory'])
+    c_tmpl+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter']
+    def _cc(src,obj):
+        run([str(src) if x=='__PIPA_C_SRC__' else str(obj) if x=='__PIPA_C_OBJ__' else x for x in c_tmpl],cwd=c_rec['directory'])
+    weak_o=fp_dir/'FirstPassWeakDefaults.o'
+    _cc(weak_c,weak_o)
     objs.append(weak_o)
+    if _use_macos27_gpu:
+        for stem,sym,fw_path,check_elf in (
+            ('GmuFirmware','native_gpu_gmu_firmware',_gmu_p,False),
+            ('SqeFirmware','native_gpu_sqe_firmware',_sqe_p,False),
+            ('ZapFirmware','native_gpu_zap_firmware',_zap_p,True),
+        ):
+            blob=fw_path.read_bytes()
+            if check_elf:
+                require(len(blob)>=52 and blob[:5]==b'\x7fELF\x01',f'{fw_path} is not a 32-bit ELF')
+            else:
+                require(len(blob)>=8 and len(blob)%4==0,f'{fw_path} is not an SQE image')
+            fw_c=fp_dir/f'{stem}.c';fw_o=fp_dir/f'{stem}.o'
+            fw_c.write_text(
+                f'// {fw_path.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
+                f'const uint8_t {sym}[] __attribute__((aligned(16))) = {{{",".join(map(str,blob))}}};\n'
+                f'const uint32_t {sym}_size = {len(blob)};\n'
+            )
+            _cc(fw_c,fw_o)
+            objs.append(fw_o)
     if not _use_macos27_display:
         stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
         stub_cpp.write_text(
@@ -568,7 +647,9 @@ public:
         'runtime_qualified':False,
     },indent=2)+'\n')
     if _use_macos27_display:
-        print(f'macOS 27.3 (26C5035r) GopFramebuffer display + board archive built ({len(objs)} objects, 483-slot NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe -> {archive})')
+        gpu_tag='+ GpuProbe (A650 GMU/SQE/zap)' if _use_macos27_gpu else ''
+        mdss_tag='+ MdssProbe' if _use_macos27_mdss else ''
+        print(f'macOS 27.3 (26C5035r) GopFramebuffer display + board archive built ({len(objs)} objects, 483-slot NativeLegacyDisplay + NativeGOPPresenter + LegacyDisplayProbe {gpu_tag} {mdss_tag} -> {archive})')
     else:
         print(f'First-pass display/board archive built ({len(objs)} objects, 17 pipa drivers + SW-PAC compiled -Werror -> {archive})')
     raise SystemExit(0)
