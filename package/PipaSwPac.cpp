@@ -484,6 +484,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     case SWPAC_OP_MRS_SSBS:
     case SWPAC_OP_MSR_SSBS_REG:
     case SWPAC_OP_MSR_SSBS_IMM:
+    case SWPAC_OP_SB:
         incRelaxed(&pipa_swpac_pstate);
         break;
     case SWPAC_OP_EOR3:

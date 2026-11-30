@@ -164,6 +164,7 @@ static void test_decoder_exhaustive(void) {
     assert(swpac_decode(0xD503415FU).op == SWPAC_OP_MSR_DIT_IMM && swpac_op_patchable(SWPAC_OP_MSR_DIT_IMM) == 1);
     assert(swpac_decode(0xD53B42C2U).op == SWPAC_OP_MRS_SSBS && swpac_decode(0xD51B42C3U).op == SWPAC_OP_MSR_SSBS_REG);
     assert(swpac_decode(0xD503413FU).op == SWPAC_OP_MSR_SSBS_IMM && swpac_op_patchable(SWPAC_OP_MSR_SSBS_IMM) == 1);
+    assert(swpac_decode(0xD50330FFU).op == SWPAC_OP_SB           && swpac_op_patchable(SWPAC_OP_SB) == 1);
 
     // Invalid FCMA combinations MUST decode as SWPAC_OP_NONE (Capstone-verified)
     assert(swpac_decode(enc_fcadd(0U, 3U, 0U, 2U, 1U, 0U)).op == SWPAC_OP_NONE);      // 1D invalid

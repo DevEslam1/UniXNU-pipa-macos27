@@ -119,13 +119,14 @@ enum swpac_op {
     SWPAC_OP_RMIF,
     SWPAC_OP_SETF8,
     SWPAC_OP_SETF16,
-    // ARMv8.4/v8.5 DIT & SSBS
+    // ARMv8.4/v8.5 DIT, SSBS & SB (Speculation Barrier)
     SWPAC_OP_MRS_DIT,
     SWPAC_OP_MSR_DIT_REG,
     SWPAC_OP_MSR_DIT_IMM,
     SWPAC_OP_MRS_SSBS,
     SWPAC_OP_MSR_SSBS_REG,
     SWPAC_OP_MSR_SSBS_IMM,
+    SWPAC_OP_SB,
     // ARMv8.2 optional crypto: FEAT_SHA3 & FEAT_SHA512 (absent on SM8250 Kryo 585; used by FairPlayIOKit & corecrypto)
     SWPAC_OP_EOR3,
     SWPAC_OP_BCAX,
@@ -321,6 +322,7 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
         if ((insn & 0xFFFFFFE0U) == 0xD53B42C0U)   { d.op = SWPAC_OP_MRS_SSBS;     return d; }
         if ((insn & 0xFFFFFFE0U) == 0xD51B42C0U)   { d.op = SWPAC_OP_MSR_SSBS_REG; return d; }
         if ((insn & 0xFFFFF0FFU) == 0xD503403FU)   { d.op = SWPAC_OP_MSR_SSBS_IMM; d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
+        if (insn == 0xD50330FFU)                   { d.op = SWPAC_OP_SB;          return d; }
         return d;
     }
 
@@ -1552,6 +1554,13 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
 
     case SWPAC_OP_MSR_SSBS_IMM:
         st->cpsr = (st->cpsr & ~SWPAC_PSR_SSBS_BIT) | ((d.aux0 & 1U) ? SWPAC_PSR_SSBS_BIT : 0U);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+
+    case SWPAC_OP_SB:
+        // ARMv8.5 FEAT_SB (Speculation Barrier, 0xD50330FF): architecturally a speculation barrier
+        // with no architectural register/flag side effects; exception entry/return already serializes.
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
         return;
