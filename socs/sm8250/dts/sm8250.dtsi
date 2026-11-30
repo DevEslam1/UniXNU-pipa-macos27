@@ -88,19 +88,19 @@
 			compatible = "arm,gic-v3";
 			unixnu,adt-name = "intc";
 			#interrupt-cells = <3>;
+			#address-cells = <0>;
 			interrupt-controller;
 			reg = <0x0 0x17a00000 0x0 0x10000>,
 			      <0x0 0x17a60000 0x0 0x100000>;
 			redistributor-stride = <0x0 0x20000>;
 		};
 
-		// sm8250.dtsi line 2510: UFS 3.1 host controller (SPI 265, level high; SMMU streams 0x0e0/0x4e0).
+		// sm8250.dtsi line 2510: UFS 3.1 host controller (polled by NativeUfs; omit interrupts so
+		// XNU IODTMapInterruptsSharing does not call FindPHandle() on FDT phandle without AAPL,phandle).
 		ufs_mem_hc: ufshc@1d84000 {
 			compatible = "qcom,sm8250-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
 			unixnu,adt-name = "ufshc";
 			reg = <0x0 0x01d84000 0x0 0x3000>;
-			interrupt-parent = <&intc>;
-			interrupts = <0 265 4>;
 		};
 
 		// QCA6390 Wi-Fi node exported as /arm-io/wlan for macOS/iPadOS wifid matching.
