@@ -397,7 +397,7 @@ if ARCH == 'arm64e':
         '        wanted->release(); properties->release();\n'
         '        OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;\n'
         '        matching->release();\n'
-        '        if (!iterator) return 0;\n'
+        '        if (!iterator) { IOSleep(100); continue; }\n'
         '        unsigned matches = 0;\n'
         '        bool authenticated = false;\n'
         '        dev_t candidate = static_cast<dev_t>(-1);\n'
