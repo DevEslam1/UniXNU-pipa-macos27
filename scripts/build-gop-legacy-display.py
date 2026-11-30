@@ -377,7 +377,7 @@ public:
         objs.append(gop_lo)
         probe_src=ROOT/'kits/pipa/LegacyDisplayProbe.cpp'
         probe_o=fp_dir/'LegacyDisplayProbe.o'
-        _cxx(probe_src,probe_o)
+        _cxx(probe_src,probe_o,extra=('-DNATIVE_LEGACY_MACOS=1',))
         objs.append(probe_o)
         src_hashes[str(probe_src.relative_to(ROOT))]=sha(probe_src)
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,

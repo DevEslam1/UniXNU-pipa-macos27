@@ -619,7 +619,11 @@ void native_legacy_display_late_probe(void) {
     native_flip_probe();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
+#else
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
+#endif
     IOService *surface=matching?IOService::waitForMatchingService(matching,5000000000ULL):nullptr;
     native_legacy_surface_found=surface!=nullptr;OSSafeReleaseNULL(surface);OSSafeReleaseNULL(matching);
     PE_Video video={};
