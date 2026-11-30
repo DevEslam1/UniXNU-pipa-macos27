@@ -3,7 +3,7 @@ so macOS 27.3 xzone malloc fixed range groups (455..512 GiB, e.g. 0x7592000000) 
 
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
-@@ -95,6 +95,14 @@
+@@ -95,6 +95,15 @@
  #undef __ARM64_PMAP_SUBPAGE_L1__
  #undef __ARM64_PMAP_KERN_SUBPAGE_L1__
  #endif /* __ARM_42BIT_PA_SPACE__ */
