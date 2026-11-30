@@ -146,6 +146,15 @@ if ARCH == 'arm64e':
     )
     if old_prot in ufs_text:
         ufs_text = ufs_text.replace(old_prot, new_prot, 1)
+    # Under native-ufs-root-noverify=1, NativeUfsBlock::configure(..., false) leaves view == nullptr;
+    # skip vr_verify_block() when no VerifiedRoot view is attached.
+    old_verify = '      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);'
+    new_verify = (
+        '      if (!view) { if (boot_progress_poll) boot_progress_poll (); return kIOReturnSuccess; }\n'
+        '      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);'
+    )
+    if old_verify in ufs_text:
+        ufs_text = ufs_text.replace(old_verify, new_verify, 1)
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 
@@ -271,6 +280,7 @@ if ARCH == 'arm64e':
         'extern "C" {\n'
         'extern kmod_info_t g_kernel_kmod_info;\n'
         'extern kern_return_t OSKextLoadKextWithIdentifier(const char *);\n'
+        'extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);\n'
         'void pipa_ioblock_static_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");\n'
         'void pipa_ufs_static_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");\n'
         'void pipa_ramblock_static_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");\n'
@@ -315,6 +325,10 @@ if ARCH == 'arm64e':
         '\n'
         '__attribute__((weak)) int native_verified_block_root_authorized(dev_t device) {\n'
         '    (void)device;\n'
+        '    int noverify = 0;\n'
+        '    if (PE_parse_boot_argn("native-ufs-root-noverify", &noverify, sizeof(noverify)) && noverify) {\n'
+        '        return 1;\n'
+        '    }\n'
         '    return 0;\n'
         '}\n'
         '__attribute__((weak)) int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48]) {\n'
