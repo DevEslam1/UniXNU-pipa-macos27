@@ -20,8 +20,10 @@ Strictly respects:
   - `AUTIA/B`, `AUTDA/B`, `AUTIZA/B`, `AUTDZA/B`  -> `NOP` (0xD503201F)
   - `XPACI`, `XPACD`                              -> `NOP` (0xD503201F)
   - `RETAA`, `RETAB`                              -> `RET` (0xD65F03C0)
+  - `ERETAA`, `ERETAB`                            -> `ERET` (0xD69F03E0)
   - `BRAA`, `BRAB`, `BRAAZ`, `BRABZ`              -> `BR Xn` (0xD61F0000 | Rn<<5)
   - `BLRAA`, `BLRAB`, `BLRAAZ`, `BLRABZ`          -> `BLR Xn` (0xD63F0000 | Rn<<5)
+  - `PACGA Xd, Xn, Xm`                            -> `EOR Xd, Xn, Xm` (Rm!=31) / `MOV Xd, Xn` (Rm==31) / `NOP` (Rd==31)
   - `LDRAA`, `LDRAB` (in-range):
       * W=0, offset in [0, +4088]                 -> `LDR Xt, [Xn, #off]` (unsigned imm12)
       * W=0, offset in [-256, -8]                 -> `LDUR Xt, [Xn, #off]` (signed imm9)
@@ -31,18 +33,17 @@ Strictly respects:
       * `LDAPRH Wt, [Xn|SP]` (0x78BFC000)         -> `LDARH Wt, [Xn|SP]` (0x48DFFC00)
       * `LDAPR  Wt, [Xn|SP]` (0xB8BFC000)         -> `LDAR  Wt, [Xn|SP]` (0x88DFFC00)
       * `LDAPR  Xt, [Xn|SP]` (0xF8BFC000)         -> `LDAR  Xt, [Xn|SP]` (0xC8DFFC00)
-  - ARMv8.4/v8.5 PSTATE immediate:
+  - ARMv8.4/v8.5 `DIT` / `SSBS` (immediate & register forms):
       * `MSR DIT,  #imm4`    (0xD5034x5F)         -> `NOP` (0xD503201F)
       * `MSR SSBS, #imm4`    (0xD5034x3F)         -> `NOP` (0xD503201F)
+      * `MRS Xt, DIT/SSBS`   (0xD53B42A0/C0)      -> `MOV Xt, XZR` (0xAA1F03E0 | Rt; `NOP` if Rt==31)
+      * `MSR DIT/SSBS, Xt`   (0xD51B42A0/C0)      -> `NOP` (0xD503201F)
 
 Strictly NOT rewritten (left intact and counted for Tier 3 trap emulator):
   - Out-of-range `LDRAA`/`LDRAB` (W=0 offset < -256; W=1 offset < -256 or > +248)
-  - `ERETAA`, `ERETAB` (exception return)
-  - `PACGA` (32-bit generic MAC output into Xd)
   - `FJCVTZS` (ARMv8.3-A JS float-to-int32 conversion)
   - ARMv8.3 `FEAT_FCMA`: `FCADD`, `FCMLA` (vector & indexed)
   - ARMv8.4 `FEAT_FlagM`: `CFINV`, `RMIF`, `SETF8`, `SETF16`
-  - ARMv8.4/v8.5 `MRS`/`MSR` register forms for `DIT`/`SSBS`
   - HINT-space PAC instructions (`PACIASP/IBSP/AUTIASP/IBSP/.../XPACLRI`) are already
     native hardware NOPs on ARMv8.2-A and are left untouched (counted as `hint_nop_native`).
 """
@@ -140,8 +141,12 @@ KNOWN_LITERAL_SPECS = (
 
 ARM64_NOP = 0xD503201F
 ARM64_RET = 0xD65F03C0
+ARM64_ERET = 0xD69F03E0
 ARM64_BR_BASE = 0xD61F0000
 ARM64_BLR_BASE = 0xD63F0000
+ARM64_EOR_BASE = 0xCA000000
+ARM64_MOV_BASE = 0xAA0003E0
+ARM64_MOV_XZR_BASE = 0xAA1F03E0
 ARM64_LDR_UOFF_BASE = 0xF9400000
 ARM64_LDUR_BASE = 0xF8400000
 ARM64_LDR_PRE_BASE = 0xF8400C00
@@ -215,16 +220,16 @@ PSTATE_IMM_OPS = {
     0xD503405F: "msr_dit_imm",
 }
 
-# ARMv8.4/v8.5 system-register forms (kept as Tier-3 fallback)
+# ARMv8.4/v8.5 system-register forms for DIT/SSBS (rewritten in canonical mode to eliminate cswitch.s traps)
 SYSREG_DIT_SSBS_OPS = {
-    0xD53B42A0: "mrs_dit",
-    0xD51B42A0: "msr_dit_reg",
-    0xD53B42C0: "mrs_ssbs",
-    0xD51B42C0: "msr_ssbs_reg",
+    0xD53B42A0: ("mrs_dit", True),
+    0xD51B42A0: ("msr_dit_reg", False),
+    0xD53B42C0: ("mrs_ssbs", True),
+    0xD51B42C0: ("msr_ssbs_reg", False),
 }
 
 LDAPR_MNEMONICS = frozenset({"ldaprb", "ldaprh", "ldapr32", "ldapr64"})
-PSTATE_MNEMONICS = frozenset({"msr_dit_imm", "msr_ssbs_imm"})
+PSTATE_MNEMONICS = frozenset({"msr_dit_imm", "msr_ssbs_imm", "mrs_dit", "msr_dit_reg", "mrs_ssbs", "msr_ssbs_reg"})
 
 # Status tokens returned by decode_and_rewrite_word:
 #   "unchanged"       - normal non-PAC instruction
@@ -249,11 +254,11 @@ def decode_and_rewrite_word(word: int) -> tuple[int, str, str]:
     if word == 0xD65F0FFF:
         return ARM64_RET, "rewritten", "retab"
 
-    # 3. ERETAA / ERETAB -> strictly fallback (exception level return)
+    # 3. ERETAA / ERETAB -> ERET (0xD69F03E0) — eliminates SP1 exception_return traps
     if word == 0xD69F0BFF:
-        return word, "fallback", "eretaa"
+        return ARM64_ERET, "rewritten", "eretaa"
     if word == 0xD69F0FFF:
-        return word, "fallback", "eretab"
+        return ARM64_ERET, "rewritten", "eretab"
 
     # 4. Data-processing 1-source PAC* / AUT* / XPAC* -> NOP
     top_10 = word & 0xFFFFFC00
@@ -266,9 +271,17 @@ def decode_and_rewrite_word(word: int) -> tuple[int, str, str]:
     if dp1_one is not None:
         return ARM64_NOP, "rewritten", dp1_one
 
-    # 5. PACGA (Data-processing 2-source) -> strictly fallback (computes MAC into Xd)
+    # 5. PACGA Xd, Xn, Xm -> EOR Xd, Xn, Xm (Rm != 31) / MOV Xd, Xn (Rm == 31) / NOP (Rd == 31)
+    #    Eliminates SP1 fleh_dispatch64 -> _ml_sign_thread_state traps with a deterministic 1-insn hash.
     if (word & 0xFFE0FC00) == 0x9AC03000:
-        return word, "fallback", "pacga"
+        rm = (word >> 16) & 0x1F
+        rn = (word >> 5) & 0x1F
+        rd = word & 0x1F
+        if rd == 31:
+            return ARM64_NOP, "rewritten", "pacga"
+        if rm == 31:
+            return ARM64_MOV_BASE | (rn << 16) | rd, "rewritten", "pacga"
+        return ARM64_EOR_BASE | (rm << 16) | (rn << 5) | rd, "rewritten", "pacga"
 
     # 6. FJCVTZS (ARMv8.3-A JS float-to-int32) -> strictly fallback
     if top_10 == 0x1E7E0000:
@@ -328,10 +341,14 @@ def decode_and_rewrite_word(word: int) -> tuple[int, str, str]:
     if pstate_name is not None:
         return ARM64_NOP, "rewritten", pstate_name
 
-    # 12. ARMv8.4/v8.5 MRS/MSR register forms for DIT/SSBS -> Tier-3 fallback
-    sysreg_name = SYSREG_DIT_SSBS_OPS.get(top_5)
-    if sysreg_name is not None:
-        return word, "fallback", sysreg_name
+    # 12. ARMv8.4/v8.5 MRS/MSR register forms for DIT/SSBS -> MOV Xt, XZR / NOP (eliminates cswitch.s traps)
+    sysreg = SYSREG_DIT_SSBS_OPS.get(top_5)
+    if sysreg is not None:
+        sysreg_name, is_mrs = sysreg
+        rt = word & 0x1F
+        if is_mrs:
+            return (ARM64_NOP if rt == 31 else (ARM64_MOV_XZR_BASE | rt)), "rewritten", sysreg_name
+        return ARM64_NOP, "rewritten", sysreg_name
 
     # 13. ARMv8.4 FEAT_FlagM: CFINV, RMIF, SETF8, SETF16 -> Tier-3 fallback
     if word == 0xD500401F:

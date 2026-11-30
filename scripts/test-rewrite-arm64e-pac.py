@@ -348,18 +348,28 @@ class TestInstructionRewriter(unittest.TestCase):
         for w in (0x2E00E400, 0x2EC0E400, 0x2E00C400, 0x2EC0C400, 0x2F801000):
             self.assertEqual(MOD.decode_and_rewrite_word(w), (w, "unchanged", ""))
 
-        # MRS/MSR register forms for DIT/SSBS -> fallback (untouched)
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42A0), (0xD53B42A0, "fallback", "mrs_dit"))
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42A1), (0xD51B42A1, "fallback", "msr_dit_reg"))
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42C2), (0xD53B42C2, "fallback", "mrs_ssbs"))
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42C3), (0xD51B42C3, "fallback", "msr_ssbs_reg"))
+        # MRS/MSR register forms for DIT/SSBS -> rewritten (MOV Xt, XZR / NOP, Rt==31 -> NOP)
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42A0), (0xAA1F03E0, "rewritten", "mrs_dit"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42BF), (MOD.ARM64_NOP, "rewritten", "mrs_dit"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42A1), (MOD.ARM64_NOP, "rewritten", "msr_dit_reg"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42C2), (0xAA1F03E2, "rewritten", "mrs_ssbs"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42DF), (MOD.ARM64_NOP, "rewritten", "mrs_ssbs"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42C3), (MOD.ARM64_NOP, "rewritten", "msr_ssbs_reg"))
 
     def test_strict_fallbacks_and_hint_nops_and_non_pac(self):
-        # Strictly untouched fallbacks
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD69F0BFF), (0xD69F0BFF, "fallback", "eretaa"))
-        self.assertEqual(MOD.decode_and_rewrite_word(0xD69F0FFF), (0xD69F0FFF, "fallback", "eretab"))
-        pacga = 0x9AC03000 | (2 << 16) | (1 << 5) | 0  # pacga x0, x1, x2
-        self.assertEqual(MOD.decode_and_rewrite_word(pacga), (pacga, "fallback", "pacga"))
+        # ERETAA/ERETAB -> ERET (0xD69F03E0)
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD69F0BFF), (MOD.ARM64_ERET, "rewritten", "eretaa"))
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD69F0FFF), (MOD.ARM64_ERET, "rewritten", "eretab"))
+
+        # PACGA Xd, Xn, Xm -> EOR Xd, Xn, Xm (Rm != 31) / MOV Xd, Xn (Rm == 31) / NOP (Rd == 31)
+        # Real Mi Pad 6 crash word: 0x9AC13231 = pacga x17, x17, x1 -> 0xCA010231 = eor x17, x17, x1
+        self.assertEqual(MOD.decode_and_rewrite_word(0x9AC13231), (0xCA010231, "rewritten", "pacga"))
+        pacga_sp = 0x9AC03000 | (31 << 16) | (17 << 5) | 17  # pacga x17, x17, sp -> mov x17, x17
+        self.assertEqual(MOD.decode_and_rewrite_word(pacga_sp), (0xAA1103F1, "rewritten", "pacga"))
+        pacga_xzr = 0x9AC03000 | (2 << 16) | (1 << 5) | 31   # pacga xzr, x1, x2 -> nop
+        self.assertEqual(MOD.decode_and_rewrite_word(pacga_xzr), (MOD.ARM64_NOP, "rewritten", "pacga"))
+
+        # FJCVTZS remains strictly untouched fallback
         fjcvtzs = 0x1E7E0000 | (3 << 5) | 4  # fjcvtzs w4, d3
         self.assertEqual(MOD.decode_and_rewrite_word(fjcvtzs), (fjcvtzs, "fallback", "fjcvtzs"))
 
@@ -433,8 +443,8 @@ class TestMachOContainerRewriting(unittest.TestCase):
         # Dry-run must not mutate bytes
         dry_out, dry_rep = MOD.rewrite_macho_bytes(macho_bytes, dry_run=True)
         self.assertEqual(dry_out, macho_bytes)
-        self.assertEqual(dry_rep["rewritten_total"], 5)
-        self.assertEqual(dry_rep["fallback_total"], 4)
+        self.assertEqual(dry_rep["rewritten_total"], 7)  # autda, xpacd, blraa, ldraa, retaa, eretaa, pacga
+        self.assertEqual(dry_rep["fallback_total"], 2)   # ldraa OOB, fjcvtzs
         self.assertEqual(dry_rep["hint_nop_native_total"], 1)
         self.assertEqual(dry_rep["words_excluded"], 4)  # 2 LDR literal + 2 LC_DATA_IN_CODE
         self.assertTrue(dry_rep["has_code_signature"])
@@ -442,8 +452,8 @@ class TestMachOContainerRewriting(unittest.TestCase):
         # Real rewrite with --verify
         out_bytes, rep = MOD.rewrite_macho_bytes(macho_bytes, verify=True)
         self.assertTrue(rep["verified"])
-        self.assertEqual(rep["rewritten_total"], 5)
-        self.assertEqual(rep["fallback_total"], 4)
+        self.assertEqual(rep["rewritten_total"], 7)
+        self.assertEqual(rep["fallback_total"], 2)
 
         out_words = list(struct.unpack_from(f"<{len(words)}I", out_bytes, sec_offs[0]))
         self.assertEqual(out_words[0], 0xD503233F)                    # paciasp unchanged
@@ -457,14 +467,17 @@ class TestMachOContainerRewriting(unittest.TestCase):
         self.assertEqual(out_words[8], 0xDAC10000)
         self.assertEqual(out_words[9], 0xD65F0BFF)
         self.assertEqual(out_words[10], 0xDAC147F1)
-        # Fallbacks untouched
-        self.assertEqual(out_words[11:15], words[11:15])
+        # Rewritten eretaa & pacga; fallbacks ldraa OOB & fjcvtzs untouched
+        self.assertEqual(out_words[11], words[11])                    # ldraa OOB untouched
+        self.assertEqual(out_words[12], MOD.ARM64_ERET)               # eretaa -> ERET
+        self.assertEqual(out_words[13], 0xCA020020)                   # pacga x0, x1, x2 -> eor x0, x1, x2
+        self.assertEqual(out_words[14], words[14])                    # fjcvtzs untouched
 
         # Idempotency: second pass rewrites 0 instructions and produces byte-identical output
         out2, rep2 = MOD.rewrite_macho_bytes(out_bytes, verify=True)
         self.assertEqual(out2, out_bytes)
         self.assertEqual(rep2["rewritten_total"], 0)
-        self.assertEqual(rep2["fallback_total"], 4)
+        self.assertEqual(rep2["fallback_total"], 2)
 
     def test_known_sha256_k_literal_pool_excluded(self):
         # Standard SHA-256 K table (64 LE uint32 words) matching emit_prelink.py SHA256_K_DIGEST
