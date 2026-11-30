@@ -325,6 +325,7 @@ if ARCH == 'arm64e':
         '    if (post == KERN_SUCCESS) {\n'
         '        kick_service_matching(IOService::serviceMatching("IOPlatformExpertDevice"));\n'
         '        kick_service_matching(IOService::nameMatching("ufshc"));\n'
+        '        kick_service_matching(IOService::serviceMatching("IOResources"));\n'
         '    }\n'
         '}\n'
         '\n'
