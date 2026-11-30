@@ -23,7 +23,7 @@ SPEC.loader.exec_module(MB)
 class TestSetupMultiboot(unittest.TestCase):
     def test_all_presets_128gb_and_256gb_valid(self) -> None:
         for storage in ("128gb", "256gb"):
-            for preset in ("dual-android-unixnu", "dual-woa-unixnu", "triple-android-woa-unixnu", "quad-all"):
+            for preset in ("dual-android-unixnu", "dual-woa-unixnu", "triple-android-woa-unixnu", "quad-all", "macos-80gb"):
                 for os_ver in ("17", "26", "27", "macos-27"):
                     plan = MB.build_multiboot_plan(storage=storage, preset=preset, unixnu_os=os_ver)
                     self.assertEqual(MB.validate_plan(plan), [])
@@ -49,14 +49,53 @@ class TestSetupMultiboot(unittest.TestCase):
         self.assertIn("first_lba =", plan.board_toml_userdata_snippet)
         self.assertIn("lba_bytes = 4096", plan.board_toml_userdata_snippet)
 
-    def test_256gb_matches_woa_pipa_geometry(self) -> None:
+    def test_256gb_matches_test3h_hardware_geometry(self) -> None:
         plan = MB.build_multiboot_plan(storage="256gb", preset="quad-all", unixnu_os="macos-27")
         self.assertEqual(plan.region_first_lba, 0x293000)
-        self.assertEqual(plan.region_last_lba, 0x3B007FA)
-        self.assertAlmostEqual(plan.region_gib, 225.70, places=1)
+        self.assertEqual(plan.region_last_lba, 0x3B037FA)
+        self.assertEqual(plan.region_sectors, 59_181_051)
+        self.assertAlmostEqual(plan.region_gib, 225.758, places=2)
         roles = [p.role for p in plan.partitions]
         self.assertEqual(roles, ["esp", "android", "windows", "linux", "unixnu"])
         self.assertEqual(len(plan.boot_entries), 4)
+
+    def test_256gb_macos_80gb_in_place_exact_lbas_and_commands(self) -> None:
+        plan = MB.build_multiboot_plan(storage="256gb", preset="macos-80gb", unixnu_os="macos-27")
+        self.assertEqual(MB.validate_plan(plan), [])
+        self.assertEqual(len(plan.partitions), 2)
+
+        userdata, unixnu = plan.partitions
+        # Exact Test 3h 256 GB non-destructive split keeping HyperOS intact on sda34
+        self.assertEqual(userdata.part_num, 34)
+        self.assertEqual(userdata.label, "userdata")
+        self.assertEqual(userdata.first_lba, 0x293000)
+        self.assertEqual(userdata.last_lba, 0x27036FF)
+        self.assertEqual(userdata.sectors, 38_209_280)
+        self.assertAlmostEqual(userdata.size_gib, 145.7568, places=3)
+
+        self.assertEqual(unixnu.part_num, 35)
+        self.assertEqual(unixnu.label, "unixnu")
+        self.assertEqual(unixnu.first_lba, 0x2703700)
+        self.assertEqual(unixnu.last_lba, 0x3B036FF)
+        self.assertEqual(unixnu.sectors, 20_971_520)
+        self.assertEqual(unixnu.size_gib, 80.0)
+        self.assertEqual(unixnu.sgdisk_code, "8300")
+        self.assertEqual(unixnu.type_guid, "0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+        self.assertEqual(plan.free_tail_sectors, 251)
+        self.assertEqual(userdata.sectors + unixnu.sectors + plan.free_tail_sectors, plan.region_sectors)
+
+        # Board snippet points strictly at sda35 unixnu with 60 GiB suggested Data volume (matching board.toml data_gib = 60)
+        self.assertIn("first_lba = 0x2703700", plan.board_toml_userdata_snippet)
+        self.assertIn("last_lba = 0x3b036ff", plan.board_toml_userdata_snippet)
+        self.assertIn("Suggested data_gib for macos-27.3-26C5035r: 60", plan.board_toml_userdata_snippet)
+
+        # TWRP command plan shrinks F2FS/ext4 before GPT edit, never formats PIPAESP onto sda34
+        sg_text = "\n".join(plan.sgdisk_commands)
+        self.assertIn("resize.f2fs -t 38209280 /dev/block/sda34", sg_text)
+        self.assertIn("resize2fs /dev/block/sda34 38209280", sg_text)
+        self.assertIn("--new=35:40908544:61880063", sg_text)
+        self.assertIn("fastboot flash unixnu", sg_text)
+        self.assertNotIn("mkfs.fat", sg_text)
 
     def test_refuses_intruding_into_android_sda1_33(self) -> None:
         with self.assertRaises(ValueError):
@@ -70,10 +109,12 @@ class TestSetupMultiboot(unittest.TestCase):
         with self.assertRaises(ValueError):
             MB.build_multiboot_plan(storage="128gb", preset="dual-android-unixnu", custom_mib={"android": 4 * 1024})
 
-    def test_refuses_writing_inside_woa_or_dev(self) -> None:
+    def test_refuses_writing_inside_woa_others_or_dev(self) -> None:
         plan = MB.build_multiboot_plan(storage="128gb", preset="dual-android-unixnu")
         with self.assertRaises(PermissionError):
             MB.write_plan_bundle(plan, Path("/run/media/eslam/linux/woa/evil-plan"))
+        with self.assertRaises(PermissionError):
+            MB.write_plan_bundle(plan, Path("/run/media/eslam/linux/Others/evil-plan"))
         with self.assertRaises(PermissionError):
             MB.write_plan_bundle(plan, Path("/dev/null-plan"))
 

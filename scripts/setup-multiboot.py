@@ -32,7 +32,7 @@ SECTORS_PER_GIB = GIB_BYTES // LBA_BYTES        # 262,144 sectors
 
 # Verified Xiaomi Pad 6 (pipa) UFS 3.1 LUN 0 (/dev/block/sda) userdata (p34) geometry:
 # - 128 GB: exact tablet GPT recorded in board.toml (0x293000..0x1d387fa = 27,940,859 sectors = 106.59 GiB)
-# - 256 GB: exact tablet GPT recorded in woa-pipa/README.md (1 GiB ESP + 224.7 GiB NTFS = 225.70 GiB)
+# - 256 GB: exact hardware-measured Test 3h tablet GPT (0x293000..0x3b037fa = 59,181,051 sectors = 225.76 GiB)
 STORAGE_PROFILES: Dict[str, Dict[str, int]] = {
     "128gb": {
         "first_lba": 0x293000,
@@ -42,7 +42,7 @@ STORAGE_PROFILES: Dict[str, Dict[str, int]] = {
     },
     "256gb": {
         "first_lba": 0x293000,
-        "last_lba": 0x3B007FA,
+        "last_lba": 0x3B037FA,
         "lba_bytes": LBA_BYTES,
         "base_part_num": 34,
     },
@@ -50,11 +50,13 @@ STORAGE_PROFILES: Dict[str, Dict[str, int]] = {
 
 # Standard GPT Partition Type GUIDs & sgdisk short codes
 TYPE_GUIDS: Dict[str, Tuple[str, str]] = {
-    "esp":     ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EF00"),
-    "android": ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "8300"),
-    "windows": ("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "0700"),
-    "linux":   ("B921B045-1DF0-41C3-AF44-4C6F280D3FAE", "8305"),
-    "unixnu":  ("7C3457EF-0000-11AA-AA11-00306543ECAC", "AF0A"),
+    "esp":          ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EF00"),
+    "android":      ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "8300"),
+    "windows":      ("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "0700"),
+    "linux":        ("B921B045-1DF0-41C3-AF44-4C6F280D3FAE", "8305"),
+    "unixnu":       ("7C3457EF-0000-11AA-AA11-00306543ECAC", "AF0A"),
+    # Linux filesystem data GUID (matches UniXNU/scripts/dual_sys/gpt.py LINUX_DATA for fastboot flash unixnu)
+    "unixnu_linux": ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "8300"),
 }
 
 MIN_SIZES_MIB: Dict[str, int] = {
@@ -65,6 +67,10 @@ MIN_SIZES_MIB: Dict[str, int] = {
     "unixnu": 24 * 1024,
 }
 
+# In-place non-destructive presets keep Android `userdata` at sda34 (shrunk in place, no PIPAESP wipe)
+# and append `unixnu` at sda35 (fastboot-flashable LINUX_DATA GUID, booted via `fastboot boot boot.img`).
+IN_PLACE_PRESETS = frozenset({"macos-80gb"})
+
 # Default preset allocations (MiB; 0 means "take remaining usable space")
 PRESETS: Dict[str, Dict[str, Dict[str, int]]] = {
     "128gb": {
@@ -72,12 +78,14 @@ PRESETS: Dict[str, Dict[str, Dict[str, int]]] = {
         "dual-woa-unixnu":           {"esp": 1024, "windows": 52 * 1024, "unixnu": 0},
         "triple-android-woa-unixnu": {"esp": 1024, "android": 24 * 1024, "windows": 40 * 1024, "unixnu": 0},
         "quad-all":                  {"esp": 1024, "android": 20 * 1024, "windows": 36 * 1024, "linux": 16 * 1024, "unixnu": 0},
+        "macos-80gb":                {"android": 0, "unixnu": 80 * 1024},
     },
     "256gb": {
         "dual-android-unixnu":       {"esp": 1024, "android": 96 * 1024, "unixnu": 0},
         "dual-woa-unixnu":           {"esp": 1024, "windows": 120 * 1024, "unixnu": 0},
         "triple-android-woa-unixnu": {"esp": 1024, "android": 64 * 1024, "windows": 80 * 1024, "unixnu": 0},
         "quad-all":                  {"esp": 1024, "android": 48 * 1024, "windows": 72 * 1024, "linux": 32 * 1024, "unixnu": 0},
+        "macos-80gb":                {"android": 0, "unixnu": 80 * 1024},
     },
 }
 
@@ -90,6 +98,7 @@ UNIXNU_OS_MAP: Dict[str, Dict[str, str]] = {
 
 FORBIDDEN_WRITE_PREFIXES = (
     "/run/media/eslam/linux/woa",
+    "/run/media/eslam/linux/Others",
     "/dev",
 )
 
@@ -225,34 +234,41 @@ def build_multiboot_plan(
     region_sectors = region_last - region_first + 1
     region_gib = (region_sectors * LBA_BYTES) / GIB_BYTES
 
-    # Determine role allocation order (ESP first, then Android userdata if present so HyperOS keeps p35/userdata,
-    # Windows, Linux, and UniXNU container last).
+    in_place = preset in IN_PLACE_PRESETS
+    # Determine role allocation order (ESP first when present, then Android userdata, Windows, Linux, UniXNU last).
     alloc = dict(PRESETS[storage][preset])
     if custom_mib:
         for role, mib in custom_mib.items():
             if mib is not None:
-                if mib == 0 and role != "unixnu":
+                if mib == 0 and role != "unixnu" and not (in_place and role == "android"):
                     alloc.pop(role, None)
                 else:
                     alloc[role] = mib
 
     ordered_roles = [r for r in ("esp", "android", "windows", "linux", "unixnu") if r in alloc]
-    if "esp" not in ordered_roles:
+    if not in_place and "esp" not in ordered_roles:
         raise ValueError("Layout must include an 'esp' partition")
+    if in_place and (ordered_roles != ["android", "unixnu"]):
+        raise ValueError(f"In-place preset '{preset}' requires exactly ['android', 'unixnu'], got {ordered_roles}")
 
     role_meta = {
         "esp":     ("PIPAESP",    "FAT32 (4096B sector)"),
-        "android": ("userdata",   "f2fs / ext4 (HyperOS)"),
+        "android": ("userdata",   "f2fs / ext4 (HyperOS — shrunk in place)" if in_place else "f2fs / ext4 (HyperOS)"),
         "windows": ("win",        "NTFS (Windows on ARM)"),
         "linux":   ("linux_root", "ext4 / btrfs (ARM64 Linux)"),
-        "unixnu":  ("unixnu",     f"APFS / UniXNU ({UNIXNU_OS_MAP[unixnu_os]['profile']})"),
+        "unixnu":  (
+            "unixnu",
+            f"UniXNU SHNGROOT / APFS ({UNIXNU_OS_MAP[unixnu_os]['profile']}, fastboot-flashable 8300)"
+            if in_place
+            else f"APFS / UniXNU ({UNIXNU_OS_MAP[unixnu_os]['profile']})",
+        ),
     }
 
     # Align usable window start up to 1 MiB and end down to 1 MiB boundary (-1 for inclusive last_lba)
     cursor = _align_up(region_first)
     usable_end = _align_down(region_last + 1) - 1
 
-    # Compute fixed-size sum so any role with alloc == 0 takes the remainder
+    # Compute fixed-size sum so any single role with alloc == 0 takes the exact remaining aligned sectors
     remainder_roles = [r for r in ordered_roles if alloc[r] == 0]
     if len(remainder_roles) > 1:
         raise ValueError(f"At most one partition may use remainder sizing (0), got {remainder_roles}")
@@ -264,13 +280,14 @@ def build_multiboot_plan(
             f"Requested fixed partitions ({fixed_sectors / SECTORS_PER_GIB:.2f} GiB) exceed "
             f"usable region ({total_usable_sectors / SECTORS_PER_GIB:.2f} GiB)"
         )
+    remainder_sectors = total_usable_sectors - fixed_sectors
 
     partitions: List[PartitionEntry] = []
     part_num = prof["base_part_num"]
     for role in ordered_roles:
         req_mib = alloc[role]
         if req_mib == 0:
-            sectors = usable_end - cursor + 1
+            sectors = remainder_sectors
         else:
             sectors = req_mib * SECTORS_PER_MIB
         p_first = cursor
@@ -278,7 +295,7 @@ def build_multiboot_plan(
         if p_last > region_last:
             raise ValueError(f"Partition '{role}' overflows region_last {hex(region_last)}")
         label, fs = role_meta[role]
-        guid, code = TYPE_GUIDS[role]
+        guid, code = TYPE_GUIDS["unixnu_linux"] if (in_place and role == "unixnu") else TYPE_GUIDS[role]
         partitions.append(
             PartitionEntry(
                 part_num=part_num,
@@ -300,35 +317,74 @@ def build_multiboot_plan(
     free_tail = region_last - (partitions[-1].last_lba)
 
     # Generate sgdisk & parted command plans (for manual execution inside TWRP/Linux recovery ONLY)
-    sgdisk_cmds = [
-        "# DRY-RUN PLAN ONLY — Run from TWRP / recovery shell after verifying `sgdisk -p /dev/block/sda`!",
-        "sgdisk --backup=/tmp/pipa-sda-gpt-backup.bin /dev/block/sda",
-        "# Verify partition 34 is `userdata` before removing:",
-        "sgdisk --info=34 /dev/block/sda",
-        "sgdisk --delete=34 /dev/block/sda",
-    ]
-    parted_cmds = [
-        "# DRY-RUN PLAN ONLY — Equivalent parted commands (unit s, 4096-byte UFS sectors):",
-        "parted -s /dev/block/sda unit s print",
-        "parted -s /dev/block/sda rm 34",
-    ]
-    for p in partitions:
-        sgdisk_cmds.append(
-            f"sgdisk --new={p.part_num}:{p.first_lba}:{p.last_lba} "
-            f"--typecode={p.part_num}:{p.sgdisk_code} "
-            f"--change-name={p.part_num}:'{p.label}' /dev/block/sda"
-        )
-        parted_cmds.append(
-            f"parted -s /dev/block/sda unit s mkpart '{p.label}' {p.first_lba}s {p.last_lba}s"
-        )
-    sgdisk_cmds.append("sgdisk --verify /dev/block/sda && sgdisk --print /dev/block/sda")
-    sgdisk_cmds.append("mkfs.fat -F32 -S 4096 -n PIPAESP /dev/block/sda34")
+    if in_place:
+        android_p = partitions[0]
+        unixnu_p = partitions[1]
+        sgdisk_cmds = [
+            "# DRY-RUN PLAN ONLY — In-place HyperOS + UniXNU split (keeps HyperOS intact on sda34; NO PIPAESP wipe!).",
+            "# Run inside TWRP / recovery shell AFTER verifying `sgdisk --print /dev/block/sda` and unmounting /data!",
+            "sgdisk --backup=/tmp/pipa-sda-gpt-backup.bin /dev/block/sda",
+            "# Verify partition 34 is `userdata` spanning your expected LBA window before shrinking:",
+            "sgdisk --info=34 /dev/block/sda",
+            "umount /data 2>/dev/null || true",
+            f"# STEP 1 (MANDATORY BEFORE GPT EDIT): Shrink the existing HyperOS filesystem to {android_p.sectors} x 4K blocks ({android_p.size_gib:.2f} GiB).",
+            "#   - If HyperOS /data is F2FS (default on Xiaomi Pad 6): run fsck + resize.f2fs (or UniXNU/scripts/dual_sys/partition.py f2fs-shrink):",
+            f"fsck.f2fs -f /dev/block/sda34 && resize.f2fs -t {android_p.sectors} /dev/block/sda34",
+            f"#   - Alternatively, if /data is ext4: e2fsck -f /dev/block/sda34 && resize2fs /dev/block/sda34 {android_p.sectors}",
+            "# STEP 2: Shrink GPT entry 34 in place (preserving exact start LBA) and append 80 GiB `unixnu` at sda35:",
+            "sgdisk --delete=34 /dev/block/sda",
+            (
+                f"sgdisk --new={android_p.part_num}:{android_p.first_lba}:{android_p.last_lba} "
+                f"--typecode={android_p.part_num}:{android_p.sgdisk_code} "
+                f"--change-name={android_p.part_num}:'{android_p.label}' /dev/block/sda"
+            ),
+            (
+                f"sgdisk --new={unixnu_p.part_num}:{unixnu_p.first_lba}:{unixnu_p.last_lba} "
+                f"--typecode={unixnu_p.part_num}:{unixnu_p.sgdisk_code} "
+                f"--change-name={unixnu_p.part_num}:'{unixnu_p.label}' /dev/block/sda"
+            ),
+            "sgdisk --verify /dev/block/sda && sgdisk --print /dev/block/sda",
+            "# STEP 3 (HOST PC in fastboot mode after `adb reboot bootloader` — DO NOT format sda34!):",
+            "# fastboot flash unixnu /run/media/eslam/Data/unixnu-macos27-rootfs/userdata-root.sparse.img",
+            "# fastboot boot /run/media/eslam/linux/mac/out/macos-27.3/boot.img",
+        ]
+        parted_cmds = [
+            "# DRY-RUN PLAN ONLY — Equivalent parted commands AFTER shrinking HyperOS filesystem on sda34:",
+            "parted -s /dev/block/sda unit s print",
+            f"parted -s /dev/block/sda unit s resizepart 34 {android_p.last_lba}s",
+            f"parted -s /dev/block/sda unit s mkpart '{unixnu_p.label}' {unixnu_p.first_lba}s {unixnu_p.last_lba}s",
+        ]
+    else:
+        sgdisk_cmds = [
+            "# DRY-RUN PLAN ONLY — Run from TWRP / recovery shell after verifying `sgdisk -p /dev/block/sda`!",
+            "sgdisk --backup=/tmp/pipa-sda-gpt-backup.bin /dev/block/sda",
+            "# Verify partition 34 is `userdata` before removing:",
+            "sgdisk --info=34 /dev/block/sda",
+            "sgdisk --delete=34 /dev/block/sda",
+        ]
+        parted_cmds = [
+            "# DRY-RUN PLAN ONLY — Equivalent parted commands (unit s, 4096-byte UFS sectors):",
+            "parted -s /dev/block/sda unit s print",
+            "parted -s /dev/block/sda rm 34",
+        ]
+        for p in partitions:
+            sgdisk_cmds.append(
+                f"sgdisk --new={p.part_num}:{p.first_lba}:{p.last_lba} "
+                f"--typecode={p.part_num}:{p.sgdisk_code} "
+                f"--change-name={p.part_num}:'{p.label}' /dev/block/sda"
+            )
+            parted_cmds.append(
+                f"parted -s /dev/block/sda unit s mkpart '{p.label}' {p.first_lba}s {p.last_lba}s"
+            )
+        sgdisk_cmds.append("sgdisk --verify /dev/block/sda && sgdisk --print /dev/block/sda")
+        sgdisk_cmds.append("mkfs.fat -F32 -S 4096 -n PIPAESP /dev/block/sda34")
 
     # Board.toml [userdata] snippet pointing strictly at the UniXNU partition
     unixnu_part = next((p for p in partitions if p.role == "unixnu"), None)
     if unixnu_part is not None:
         os_info = UNIXNU_OS_MAP[unixnu_os]
-        data_gib = max(12, int(unixnu_part.size_gib) - 16)
+        reserve_gib = 20 if unixnu_os == "macos-27" else 16
+        data_gib = max(12, int(unixnu_part.size_gib) - reserve_gib)
         board_snippet = (
             f"# Dedicated Multi-OS UniXNU slice ({unixnu_part.label}, sda{unixnu_part.part_num}, "
             f"{unixnu_part.size_gib:.2f} GiB) — {os_info['profile']}\n"
@@ -351,7 +407,11 @@ def build_multiboot_plan(
                     title="Xiaomi HyperOS (Android)",
                     loader_path="boot_a/boot_b (stock ABL fastboot slot)",
                     partition_label=p.label,
-                    notes="Reboot without flashing uefi-pipa, or select Android slot in ABL/boot switcher.",
+                    notes=(
+                        "HyperOS stays untouched on sda34; normal power-on boots Android as usual."
+                        if in_place
+                        else "Reboot without flashing uefi-pipa, or select Android slot in ABL/boot switcher."
+                    ),
                 )
             )
         elif p.role == "windows":
@@ -380,7 +440,11 @@ def build_multiboot_plan(
                 BootMenuEntry(
                     id=f"unixnu-{unixnu_os}",
                     title=os_info["title"],
-                    loader_path=f"{os_info['esp_dir']}\\DarwinBoot.efi",
+                    loader_path=(
+                        "fastboot boot boot.img (DarwinBoot + payload.img)"
+                        if in_place
+                        else f"{os_info['esp_dir']}\\DarwinBoot.efi"
+                    ),
                     partition_label=p.label,
                     notes=f"Profile {os_info['profile']}; reads [userdata] LBA {hex(p.first_lba)}..{hex(p.last_lba)}.",
                 )
