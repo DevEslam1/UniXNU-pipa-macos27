@@ -12,6 +12,10 @@
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#include <kern/thread.h>
+#include <libkern/OSKextLib.h>
+#endif
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -410,7 +414,7 @@ static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 typ
     if(stat && stat->regs<kRegEvents){auto &e=stat->reg[stat->regs++];e.type=type;e.port=(uint64_t)(uintptr_t)port;e.ref=refCon;e.status=(uint32_t)status;}
     return status;
 }
-static void interpose(IOUserClient *client,int pid) {
+static __attribute__((unused)) void interpose(IOUserClient *client,int pid) {
     if(seenClientCount>=kSeenClients)return;
     ClientStat &stat=seenClients[seenClientCount];
     memset(&stat,0,sizeof stat);
@@ -456,7 +460,9 @@ extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     return at;
 }
 void native_legacy_client_observed(IOReturn status,IOUserClient *client) {
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
     if(client && !status)interpose(client,native_legacy_client_pid);
+#endif
     native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;
     if(client)strlcpy(native_legacy_client_class,client->getMetaClass()->getClassName(),sizeof(native_legacy_client_class));
     native_legacy_client_checkpoint();
@@ -586,6 +592,29 @@ extern void native_flip_probe(void);
 // pipa-battery=<0|1|2>; the only one on by default) and the Adreno 650 power bring-up (GpuProbe.cpp, pipa-gpu=<mode>), the rest
 // default off. sheng's CPU frequency and GPU power probes and UniXNU-tb128fu's GPU and USB log probes drive other hardware and
 // are not in this board's archive.
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+static void attachAppleDisplayObject(void *context,wait_result_t) {
+    IOService *parent=static_cast<IOService *>(context);
+    const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+    OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("AppleDisplay"):nullptr;
+    IOService *iodisp=OSDynamicCast(IOService,object);
+    OSData *edid=OSDynamicCast(OSData,parent->getProperty("NativeDisplayEDID"));
+    bool attached=false;
+    if(iodisp && edid && edid->getLength()>=12 && iodisp->init()) {
+        const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+        iodisp->setProperty("IODisplayEDID",edid);
+        iodisp->setProperty("DisplayVendorID",(unsigned long long)((bytes[8]<<8)|bytes[9]),32);
+        iodisp->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|(bytes[11]<<8)),32);
+        iodisp->setName("NativeDisplay");
+        attached=iodisp->attach(parent);
+        if(attached)iodisp->registerService();
+    }
+    IOLog("LegacyDisplayProbe: AppleDisplay (IODisplay) %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+    OSSafeReleaseNULL(object);
+    parent->release();
+    thread_terminate(current_thread());
+}
+#endif
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
     native_hid_input_probe();
@@ -670,6 +699,12 @@ void native_legacy_display_late_probe(void) {
                     if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                        display->retain();
+                        thread_t dt=nullptr;
+                        if(kernel_thread_start(attachAppleDisplayObject,display,&dt)==KERN_SUCCESS)thread_deallocate(dt);
+                        else display->release();
+#endif
                         {
                             unsigned gpu=0;PE_parse_boot_argn("sheng-fb-gpu",&gpu,sizeof gpu);
                             if(gpu==1) {
