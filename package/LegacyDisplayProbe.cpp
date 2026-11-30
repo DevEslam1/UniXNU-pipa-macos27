@@ -607,7 +607,6 @@ static void attachAppleDisplayObject(void *context,wait_result_t) {
         iodisp->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|(bytes[11]<<8)),32);
         iodisp->setName("NativeDisplay");
         attached=iodisp->attach(parent);
-        if(attached)iodisp->registerService();
     }
     IOLog("LegacyDisplayProbe: AppleDisplay (IODisplay) %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
     OSSafeReleaseNULL(object);
