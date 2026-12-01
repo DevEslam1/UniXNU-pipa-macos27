@@ -113,7 +113,7 @@ def check_defconfig(path, errors):
             errors.append(f'{path.name}:{lineno}: malformed defconfig line: {line}')
 
 
-def check_kernel_args(label, args, errors, notes):
+def check_kernel_args(label, args, errors, notes, confirm_args=()):
     for item in args:
         if not ARG_RE.fullmatch(item):
             errors.append(f'{label}: unsupported kernel argument {item!r}')
@@ -122,6 +122,17 @@ def check_kernel_args(label, args, errors, notes):
         errors.append(f'{label}: kernel_args is {len(line)} bytes (DarwinBoot limit is 1000)')
     else:
         notes.append(f'{label}: kernel_args {len(line)}/1000 bytes ({len(args)} args)')
+    for idx, extra in enumerate(confirm_args):
+        for item in extra.split():
+            if not ARG_RE.fullmatch(item):
+                errors.append(f'{label} confirm_args[{idx}]: unsupported kernel argument {item!r}')
+        combined = f'{line} {extra}'.strip() if extra else line
+        if len(combined) > 1022:
+            errors.append(f'{label}: kernel_args + confirm_args[{idx}] is {len(combined)} bytes (DarwinBoot CommandLine[1024] limit is 1022)')
+        elif len(combined) > 1000:
+            errors.append(f'{label}: kernel_args + confirm_args[{idx}] is {len(combined)} bytes (exceeds 1000-byte budget)')
+        else:
+            notes.append(f'{label}: install confirm_args[{idx}] combined {len(combined)}/1000 bytes')
 
 
 def check_native_battery(device_root, errors, notes):
@@ -332,8 +343,13 @@ def check_board_and_macos27(device_root, errors, notes):
     if not mac:
         errors.append('board.toml: missing [os_overrides."macos-27.3-26C5035r"]')
     else:
-        mac_args = mac.get('payload', {}).get('kernel_args', [])
-        check_kernel_args('macos-27.3-26C5035r', mac_args, errors, notes)
+        mac_payload = mac.get('payload', {})
+        mac_args = mac_payload.get('kernel_args', [])
+        mac_confirm = mac_payload.get('install', {}).get('confirm_args', [])
+        check_kernel_args('macos-27.3-26C5035r', mac_args, errors, notes, confirm_args=mac_confirm)
+        mac_size_mib = mac_payload.get('size_mib', 0)
+        if mac_size_mib < 224 or mac_size_mib > 240:
+            errors.append(f'macos-27.3-26C5035r: payload size_mib={mac_size_mib} must be in 224..240 MiB for Metal gpuaddon headroom and <250 MiB boot.img')
         if 'timebase-hz=24000000' not in mac_args:
             errors.append('macos-27.3-26C5035r: kernel_args missing timebase-hz=24000000 (required for 19.2 MHz -> 24 MHz scaling)')
         if 'sw-pac=canonical' not in mac_args and 'sw-pac=qarma' not in mac_args:

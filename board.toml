@@ -302,7 +302,7 @@ VirtioMmioBlock = "build-pipa-ufs.py"
 
 [os_overrides."macos-27.3-26C5035r".payload]
 timeout = 1
-size_mib = 192
+size_mib = 224
 title = "Xiaomi Pad 6 (pipa): macOS 27.3 (26C5035r)"
 # Timebase reconciliation:
 #   SM8250's architectural counter (CNTFRQ_EL0) runs at 19.2 MHz, which stays as 19200000 in
@@ -313,12 +313,11 @@ title = "Xiaomi Pad 6 (pipa): macOS 27.3 (26C5035r)"
 # Batch 2 opt-in bring-up boot args (default off to preserve headroom under DarwinBoot's 1000B limit;
 # pass via `--kernel-arg`): pipa-usbc=1..4, pipa-fastcharge=1..4, pipa-kbd=1..4, pipa-pen=1..4,
 # pipa-wcd9380=1..4, pipa-sensors=1..3, pipa-sleep=1..3.
-# All arguments stay well below DarwinBoot's 1000-byte kernel command line limit.
+# Both default and [payload.install] confirm_args stay below DarwinBoot's 1000-byte command line limit.
 kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
-  "ml-timeout-lock-panic-scale=40",
   "use_contiguous_hint=0",
   "vc-text=1",
   "apfs-boot-shim=1",
@@ -331,7 +330,6 @@ kernel_args = [
   "arm64_maxoffset=0x7ffe000000",
   "boot-payload-release=1",
   "armcpu-edge=1",
-  "pmgr=2",
   "native-ufs-root=1",
   "native-ufs-root-noverify=1",
   "native-ufs-diagnostics=1",
