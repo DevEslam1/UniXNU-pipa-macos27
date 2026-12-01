@@ -440,14 +440,46 @@ if ARCH == 'arm64e':
     else:
         objcopy = Path(subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin/llvm-objcopy'
 
-    ram_cpp = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
-    if not ram_cpp.is_file():
-        sys.exit(f'build-pipa-ufs: missing {ram_cpp}')
+    ram_cpp_src = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
+    if not ram_cpp_src.is_file():
+        sys.exit(f'build-pipa-ufs: missing {ram_cpp_src}')
+    ram_text = ram_cpp_src.read_text()
+    old_seed = (
+        'extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t size,\n'
+        '    uint64_t *base,uint64_t *bytes,uint8_t digest[32]) {\n'
+        '  if(!base || !bytes || !digest)return 0;\n'
+        '  *base=0;*bytes=0;memset(digest,0,32);\n'
+        '  return selectVolumeSeed(uuid,device,path,size,base,bytes,digest);\n'
+        '}'
+    )
+    new_seed = (
+        'extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t size,\n'
+        '    uint64_t *base,uint64_t *bytes,uint8_t digest[32]) {\n'
+        '  if(!base || !bytes || !digest)return 0;\n'
+        '  *base=0;*bytes=0;memset(digest,0,32);\n'
+        '  // Under 8-core SMP + active IPIs, bsd_init + SystemOS mount can outrun APFS\n'
+        '  // container probe publishing the Data volume IOMedia UUID/BSD name.\n'
+        '  for (unsigned tries = 0; tries < 200; ++tries) {\n'
+        '    if (selectVolumeSeed(uuid,device,path,size,base,bytes,digest)) {\n'
+        '      if (tries > 0) IOLog("NativeRamBlock: Data volume %s ready after %u ms\\n", uuid, tries * 50);\n'
+        '      return 1;\n'
+        '    }\n'
+        '    IOSleep(50);\n'
+        '  }\n'
+        '  return 0;\n'
+        '}'
+    )
+    if old_seed in ram_text:
+        ram_text = ram_text.replace(old_seed, new_seed, 1)
+    elif 'for (unsigned tries = 0; tries < 200; ++tries)' not in ram_text:
+        sys.exit('build-pipa-ufs: unexpected native_ram_block_volume_seed() in NativeRamBlock.cpp')
+    ram_cpp = out / 'NativeRamBlock.cpp'
+    ram_cpp.write_text(ram_text)
 
     for src, extra, late_stage in (
         (base_cpp, [*osx_flags, '-Wno-error'], True),
         (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(out), '-I', str(source.parent), '-Wno-sign-conversion'], True),
-        (ram_cpp, [*osx_flags, '-I', str(ram_cpp.parent)], True),
+        (ram_cpp, [*osx_flags, '-I', str(ram_cpp_src.parent)], True),
         (glue_cpp, [], False),
     ):
         obj = out / f'{src.stem}.o'

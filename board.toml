@@ -283,7 +283,7 @@ archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
-  "component:ArmCpu",
+  "build-pipa-armcpu.py",
   "build-libpthread-kernel.py",
   "build-pipa-ufs.py",
   "build-link-stubs.py",
@@ -296,6 +296,7 @@ archives = [
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+ArmCpu = "build-pipa-armcpu.py"
 RamBlock = "build-pipa-ufs.py"
 VirtioMmioBlock = "build-pipa-ufs.py"
 
