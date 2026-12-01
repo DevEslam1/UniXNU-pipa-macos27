@@ -516,10 +516,148 @@ public:
             _cxx(mdss_src,mdss_o)
             objs.append(mdss_o)
             src_hashes[str(mdss_src.relative_to(ROOT))]=sha(mdss_src)
+        # Wire real macOS 27.3 (26C5035r) IONetworkingFamily::IOEthernetController (en0)
+        # so IOTimeSyncClockManager derives its TimeSync clock ID and unblocks WindowServer.
+        _use_macos27_eth=bool((ROOT/'kits/pipa/PipaEthernet.cpp').is_file() and 'com.apple.iokit.IONetworkingFamily' in kc_ents)
+        if _use_macos27_eth:
+            net_syms=_entry_syms('com.apple.iokit.IONetworkingFamily')
+            eztv_va=net_syms['__ZTV20IOEthernetController']
+            eslot_vas=[]; eslot_divs=[]
+            for si in range(401):
+                rw=struct.unpack('<Q',_kc_read(eztv_va+16+si*8,8))[0]
+                if si==400:
+                    require(rw==0,'26C5035r IOEthernetController vtable must terminate at slot 400')
+                    break
+                eslot_divs.append((rw>>32)&0xffff)
+                if rw==0: eslot_vas.append(0)
+                elif (rw>>63)&1: eslot_vas.append(kc_kbase+(rw&0x3fffffff))
+                else: eslot_vas.append(rw|0xfffffe0000000000 if rw<0xffff000000000000 else rw)
+            require(len(eslot_vas)==400,'26C5035r IOEthernetController must have 400 vtable slots')
+            eth_abi='''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated statically from macOS 27.3 (26C5035r) IONetworkingFamily IOEthernetController.
+#pragma once
+#include <IOKit/IOService.h>
+struct __mbuf;
+struct IOEthernetAddress { UInt8 bytes[6]; };
+class IONetworkMedium;
+class IONetworkInterface : public IOService {
+ OSDeclareAbstractStructors(IONetworkInterface)
+};
+class IONetworkController : public IOService {
+ OSDeclareAbstractStructors(IONetworkController)
+ unsigned char originalNetPrivate[0x110-sizeof(IOService)];
+public:
+ void systemWillShutdown(IOOptionBits specifier) override;
+ bool start(IOService *provider) override;
+ void stop(IOService *provider) override;
+ bool handleOpen(IOService *forClient,IOOptionBits options,void *arg) override;
+ void handleClose(IOService *forClient,IOOptionBits options) override;
+ bool handleIsOpen(const IOService *forClient) const override;
+ IOReturn message(UInt32 type,IOService *provider,void *argument=nullptr) override;
+ IOReturn setAggressiveness(unsigned long type,unsigned long newLevel) override;
+'''
+            net_named={
+                273:' virtual UInt32 outputPacket(__mbuf *m,void *param);\n',
+                275:' virtual const OSString *newVendorString() const;\n',
+                276:' virtual const OSString *newModelString() const;\n',
+                303:' virtual void freePacket(__mbuf *m,UInt32 param=0);\n',
+                310:' virtual bool setLinkStatus(UInt32 status,const IONetworkMedium *activeMedium=nullptr,UInt64 speed=0,OSData *data=nullptr);\n',
+                312:' virtual bool createWorkLoop();\n',
+                316:' virtual IOReturn enable(IONetworkInterface *netif);\n',
+                317:' virtual IOReturn disable(IONetworkInterface *netif);\n',
+                318:' virtual bool attachInterface(IONetworkInterface **interfaceRef,bool doRegister=true);\n',
+            }
+            for si in range(272,361):
+                eth_abi+=net_named.get(si,f' virtual void opaqueNet{si}();\n')
+            eth_abi+='''};
+static_assert(sizeof(IONetworkController)==0x110,"26C5035r IONetworkController size");
+class IOEthernetController : public IONetworkController {
+ OSDeclareAbstractStructors(IOEthernetController)
+ unsigned char originalEthPrivate[0x118-sizeof(IONetworkController)];
+public:
+ void free() override;
+ bool init(OSDictionary *properties=nullptr) override;
+'''
+            eth_named={
+                362:' virtual IOReturn getHardwareAddress(IOEthernetAddress *addrP)=0;\n',
+                364:' virtual IOReturn setMulticastMode(bool active);\n',
+                366:' virtual IOReturn setPromiscuousMode(bool active);\n',
+            }
+            for si in range(361,400):
+                eth_abi+=eth_named.get(si,f' virtual void opaqueEth{si}();\n')
+            eth_abi+='};\nstatic_assert(sizeof(IOEthernetController)==0x118,"26C5035r IOEthernetController size");\n'
+            (fp_dir/'OriginalEthernetControllerABI.h').write_text(eth_abi)
+            eth_src=ROOT/'kits/pipa/PipaEthernet.cpp'
+            eth_o=fp_dir/'PipaEthernet.o';eth_lo=fp_dir/'PipaEthernet.late.o'
+            _cxx(eth_src,eth_o,extra=('-I',str(fp_dir),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_PipaEthernet.cpp',eth_o,eth_lo])
+            require(_text_bytes(eth_o)==_text_bytes(eth_lo),'PipaEthernet: text changed during late init staging')
+            eraw=eth_o.read_bytes();eimg=_macho_any(eraw)
+            est=next(p for c,p,_ in eimg['commands'] if c==2)
+            esy,escnt,estrs,_=struct.unpack_from('<4I',eraw,est+8)
+            esyms=[]
+            for eidx in range(escnt):
+                eix,ekind,_,_,eva=struct.unpack_from('<IBBHQ',eraw,esy+eidx*16)
+                esyms.append((eraw[estrs+eix:eraw.index(b'\0',estrs+eix)].decode(),eva,ekind))
+            evtable=next(va for nm,va,_ in esyms if nm=='__ZTV22PipaEthernetController')
+            erelocs={}; evsec=None
+            for seg in eimg['segments']:
+                for sec in seg['sections']:
+                    if sec['va']<=evtable<sec['va']+sec['size']:
+                        evsec=sec
+                        ro,rc=struct.unpack_from('<2I',eraw,sec['command_offset']+56)
+                        for idx in range(rc):
+                            off,bits=struct.unpack_from('<2I',eraw,ro+idx*8)
+                            rtype=bits>>28
+                            if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                erelocs[sec['va']+off]=esyms[bits&0xffffff][0]
+            ecomp=[erelocs.get(evtable+16+i*8) for i in range(400)]
+            require(all(ecomp) and (evtable+16+400*8) not in erelocs,
+                    f'Expected exact 400-slot PipaEthernetController vtable (missing={[i for i,x in enumerate(ecomp) if not x][:8]})')
+            # Verify arm64e PAC vtable slot diversities match 26C5035r IOEthernetController on all overridden slots!
+            for si in (22,190,273,275,276,303,310,312,316,317,318,362,364,366):
+                w_off=evsec['fileoff']+(evtable+16+si*8-evsec['va'])
+                w_val=struct.unpack_from('<Q',eraw,w_off)[0]
+                got_div=(w_val>>32)&0xffff
+                require(got_div==eslot_divs[si],
+                        f'PipaEthernetController vtable slot {si} ({ecomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {eslot_divs[si]:#06x}')
+            ebind={
+                '__ZN20IOEthernetControllerC2EPK11OSMetaClass':net_syms['__ZN20IOEthernetControllerC2EPK11OSMetaClass'],
+                '__ZN20IOEthernetControllerD2Ev':net_syms['__ZN20IOEthernetControllerD2Ev'],
+                '__ZN20IOEthernetController10gMetaClassE':net_syms['__ZN20IOEthernetController10gMetaClassE'],
+                '__ZTV20IOEthernetController':eztv_va,
+                '__ZN19IONetworkController5startEP9IOService':net_syms['__ZN19IONetworkController5startEP9IOService'],
+                '__ZN20IOEthernetController4freeEv':net_syms['__ZN20IOEthernetController4freeEv'],
+            }
+            for si,nm in enumerate(ecomp):
+                if '20IOEthernetController' in nm or '19IONetworkController' in nm:
+                    require(si!=362,f'Pure virtual slot 362 left unbound: {nm}')
+                    ebind[nm]=eslot_vas[si]
+            eundef={nm for nm,_,k in esyms if k==1 and ('20IOEthernetController' in nm or '19IONetworkController' in nm)}
+            require(not (eundef-set(ebind)),f'Unbound IOEthernetController symbols: {sorted(eundef-set(ebind))}')
+            edata={'__ZN20IOEthernetController10gMetaClassE','__ZTV20IOEthernetController'}
+            etxt,eaddr='.text\n.p2align 2\n',''
+            for nm,va in sorted(ebind.items()):
+                if nm not in eundef: continue
+                if nm in edata:
+                    eaddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                else:
+                    eaddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                    etxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+            ebind_s=fp_dir/'eth-bindings.S';eaddr_s=fp_dir/'eth-addresses.S'
+            ebind_s.write_text(etxt);eaddr_s.write_text(eaddr)
+            for s_in,o_out in ((ebind_s,fp_dir/'eth-bindings.o'),(eaddr_s,fp_dir/'eth-addresses.o')):
+                run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                objs.append(o_out)
+            objs.append(eth_lo)
+            src_hashes[str(eth_src.relative_to(ROOT))]=sha(eth_src)
+            print('PASS: 26C5035r PipaEthernetController (IONetworkingFamily::IOEthernetController, size 280, 400 slots, PAC diversities verified) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False
         _use_macos27_mdss=False
+        _use_macos27_eth=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -596,6 +734,8 @@ public:
                 'F void native_mdss_probe(void) {}\n'
                 'F void native_mdss_surface_offered(void *m) { (void)m; }\n'
             )
+        if not _use_macos27_eth:
+            weak_lines.append('F void pipa_ethernet_probe(void) {}\n')
     weak_lines.append(
         'W volatile unsigned native_touch_stage_req = 0;\n'
         'W char native_touch_rows[4][120];\n'

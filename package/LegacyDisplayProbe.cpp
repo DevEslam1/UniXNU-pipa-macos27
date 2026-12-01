@@ -578,6 +578,9 @@ extern void pipa_source_storage_probe(void);
 extern void pipa_hakios_metal_probe(void);
 extern void pipa_camera_probe(void);
 extern void native_wifi_probe(void);
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+extern void pipa_ethernet_probe(void);
+#endif
 extern void pipa_backlight_probe(void);
 extern void pipa_bt_probe(void);
 extern void pipa_audio_probe(void);
@@ -640,6 +643,9 @@ void native_legacy_display_late_probe(void) {
     pipa_source_storage_probe();
     pipa_hakios_metal_probe();
     pipa_camera_probe();
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    pipa_ethernet_probe();
+#endif
     native_wifi_probe();
     pipa_backlight_probe();
     pipa_bt_probe();
