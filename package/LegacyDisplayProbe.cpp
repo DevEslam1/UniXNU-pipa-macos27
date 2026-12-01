@@ -366,6 +366,8 @@ void native_legacy_registration_observed(IOService *display) {
 void native_legacy_client_enter(task_t task,uint32_t type) {
     native_legacy_client_calls=native_legacy_client_calls+1;native_legacy_client_task=(uintptr_t)task;
     native_legacy_client_type=type;native_legacy_client_pid=task?proc_pid((proc_t)get_bsdtask_info(task)):0;
+    IOLog("NativeLegacyDisplay: client open #%u pid=%d type=0x%x\n",
+          (unsigned)native_legacy_client_calls,native_legacy_client_pid,(unsigned)type);
 }
 // Every framebuffer user client seen (object, pid), with what it does: the original client's vtable is copied and two entries (externalMethod, slot 168,
 // and registerNotificationPort(port,type,refCon), slot 175) are pointed at wrappers that count and forward to the original function. The original code
@@ -465,6 +467,9 @@ void native_legacy_client_observed(IOReturn status,IOUserClient *client) {
 #endif
     native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;
     if(client)strlcpy(native_legacy_client_class,client->getMetaClass()->getClassName(),sizeof(native_legacy_client_class));
+    IOLog("NativeLegacyDisplay: client #%u pid=%d -> status=0x%x class=%s\n",
+          (unsigned)native_legacy_client_calls,native_legacy_client_pid,(unsigned)status,
+          client?native_legacy_client_class:"(null)");
     native_legacy_client_checkpoint();
 }
 __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *object,IOMemoryMap *mapping,uint32_t width,uint32_t height) {

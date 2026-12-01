@@ -1197,9 +1197,15 @@ bool metal() {
     };
     native_gpu_step = 160;
     stage = 1;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const kern_return_t kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+    if (kext) return stop(kext);
+    const OSSymbol *name = OSSymbol::withCString("IOAccelerator");
+#else
     const kern_return_t kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
     if (kext) return stop(kext);
     const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+#endif
     const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
     OSSafeReleaseNULL(name);
     if (!parent || parent->getClassSize() != 136) return stop(kIOReturnNotFound);
@@ -1215,7 +1221,11 @@ bool metal() {
     if (!accelerator) return stop(kIOReturnNoMemory);
     if (!accelerator->init()) {accelerator->release(); return stop(kIOReturnError);}
     accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    accelerator->setProperty("NativeSandboxGrantProcess", "WindowServer,loginwindow,Finder,SystemSettings,iconservicesagent");
+#else
     accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,Preferences");
+#endif
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     // Turnip's options for this board, which replace the plugin's default "sysmem,nocb" (NativeAdrenoMetalPlugin.mm
     // applyBoardTurnipDebug). That default keeps every pass in system memory against a hang of the A740's concurrent binning (BV
@@ -1257,7 +1267,11 @@ bool metal() {
     stage = 4;
     if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); return stop(kIOReturnNotAttached);}
     accelerator->registerService();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    snprintf(row, cap, "METAL ok: accelerator registered (IOGraphicsFamily IOAccelerator size 136), Turnip options %s", turnip);
+#else
     snprintf(row, cap, "METAL ok: accelerator registered (IOGPUFamily loaded, class size 136), Turnip options %s", turnip);
+#endif
     changed();
     return true;
 }

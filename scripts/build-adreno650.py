@@ -29,7 +29,15 @@ sources += [driver / (name + '.cpp') for name in (
     'NativeAdrenoUserClient', 'NativeAdrenoPublish', 'NativeAdrenoCpInit', 'NativeAdrenoIrq',
     'NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory')]
 objects = []
+is_macos = 'XNU_TARGET_OS_OSX' in ' '.join(cxx_recipe['arguments'])
 for source in sources:
+    if is_macos and source.name == 'NativeAdrenoPublish.cpp':
+        staged = out / 'NativeAdrenoPublish.macos.cpp'
+        text = source.read_text(encoding='utf-8')
+        if '"backboardd"' not in text:
+            sys.exit('NativeAdrenoPublish.cpp missing expected render-server checks')
+        staged.write_text(text.replace('"backboardd"', '"WindowServer"'), encoding='utf-8')
+        source = staged
     recipe = c_recipe if source.suffix == '.c' else cxx_recipe
     obj = out / (source.stem + ('.kit.o' if source.suffix == '.c' else '.o'))
     command, i = [], 0

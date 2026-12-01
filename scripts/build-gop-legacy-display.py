@@ -398,6 +398,7 @@ public:
             Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_zap.elf'),
         ) if p and p.is_file()),None)
         _use_macos27_gpu=bool(_gmu_p and _sqe_p and _zap_p and (ROOT/'kits/pipa/GpuProbe.cpp').is_file())
+        _use_macos27_accel=False
         if _use_macos27_gpu:
             gpu_src=ROOT/'kits/pipa/GpuProbe.cpp'
             gpu_o=fp_dir/'GpuProbe.o'
@@ -410,6 +411,104 @@ public:
             ))
             objs.append(gpu_o)
             src_hashes[str(gpu_src.relative_to(ROOT))]=sha(gpu_src)
+            # Wire real macOS 27.3 (26C5035r) IOGraphicsFamily::IOAccelerator subclass (AGXAccelerator)
+            # using UniXNU's audited scripts/data/ioaccelerator-base-abi-26C5035r.json (size=136, 272 slots).
+            accel_plan_p=next((p for p in (
+                ROOT/'scripts/data/ioaccelerator-base-abi-26C5035r.json',
+                Path(os.environ['UNIXNU_CORE'])/'scripts/data/ioaccelerator-base-abi-26C5035r.json' if os.environ.get('UNIXNU_CORE') else None,
+            ) if p and p.is_file()),None)
+            if accel_plan_p:
+                aplan=json.loads(accel_plan_p.read_text())
+                require(aplan.get('base_class')=='IOAccelerator' and aplan.get('instance_bytes')==136
+                        and aplan.get('virtual_entries')==272 and not aplan.get('operational_overrides'),
+                        f'Unexpected 26C5035r IOAccelerator ABI plan: {accel_plan_p}')
+                accel_abi_h=fp_dir/'OriginalAcceleratorABI.h'
+                accel_abi_h.write_text(
+                    '// SPDX-License-Identifier: MIT\n'
+                    '#pragma once\n'
+                    '#include <IOKit/IOService.h>\n'
+                    'class IOAccelerator : public IOService {\n'
+                    ' OSDeclareAbstractStructors(IOAccelerator)\n'
+                    '};\n'
+                    '#define NATIVE_ACCELERATOR_BASE IOAccelerator\n'
+                    'static_assert(sizeof(IOService)==136 && sizeof(NATIVE_ACCELERATOR_BASE)==136,"Qualified original accelerator base extent");\n'
+                )
+                accel_cpp=fp_dir/'NativeAdrenoAccelerator.cpp'
+                accel_cpp.write_text(
+                    '// SPDX-License-Identifier: MIT\n'
+                    '#include "OriginalAcceleratorABI.h"\n'
+                    '#include <IOKit/IOUserClient.h>\n'
+                    'extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);\n'
+                    'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
+                    'extern "C" void native_adreno_note_property_read(const char *);\n'
+                    'class AGXAccelerator : public NATIVE_ACCELERATOR_BASE {\n'
+                    '    OSDeclareDefaultStructors(AGXAccelerator)\n'
+                    'public:\n'
+                    '    IOReturn newUserClient(task_t owningTask,void *securityID,UInt32 type,OSDictionary *properties,\n'
+                    '        IOUserClient **handler) APPLE_KEXT_OVERRIDE;\n'
+                    '    OSObject *copyProperty(const OSSymbol *key) const APPLE_KEXT_OVERRIDE;\n'
+                    '    OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;\n'
+                    '    OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;\n'
+                    '};\n'
+                    'OSDefineMetaClassAndStructors(AGXAccelerator,NATIVE_ACCELERATOR_BASE)\n'
+                    'IOReturn AGXAccelerator::newUserClient(task_t owningTask,void *securityID,UInt32 type,OSDictionary *properties,\n'
+                    '    IOUserClient **handler) {\n'
+                    '    unsigned limit=0;\n'
+                    '    PE_parse_boot_argn("gpu-metal-opens",&limit,sizeof(limit));\n'
+                    '    return native_adreno_new_user_client(this,owningTask,securityID,type,properties,handler,limit);\n'
+                    '}\n'
+                    'OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const {\n'
+                    '    native_adreno_note_property_read(key?key->getCStringNoCopy():nullptr);\n'
+                    '    return IORegistryEntry::copyProperty(key);\n'
+                    '}\n'
+                    'OSObject *AGXAccelerator::copyProperty(const OSString *key) const {\n'
+                    '    native_adreno_note_property_read(key?key->getCStringNoCopy():nullptr);\n'
+                    '    return IORegistryEntry::copyProperty(key);\n'
+                    '}\n'
+                    'OSObject *AGXAccelerator::copyProperty(const char *key) const {\n'
+                    '    native_adreno_note_property_read(key);\n'
+                    '    return IORegistryEntry::copyProperty(key);\n'
+                    '}\n'
+                    'extern "C" IOService *native_adreno_accelerator_allocate(void) {return new AGXAccelerator;}\n'
+                    'extern "C" unsigned native_adreno_accelerator_instance_size(void) {return sizeof(AGXAccelerator);}\n'
+                )
+                accel_o=fp_dir/'NativeAdrenoAccelerator.o'
+                accel_lo=fp_dir/'NativeAdrenoAccelerator.late.o'
+                _cxx(accel_cpp,accel_o,extra=('-I',str(fp_dir),'-Wno-overloaded-virtual'))
+                run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                     '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp',accel_o,accel_lo])
+                require(_text_bytes(accel_o)==_text_bytes(accel_lo),'NativeAdrenoAccelerator: text changed during late init staging')
+                araw=accel_o.read_bytes();aimg=_macho_any(araw)
+                ast=next(p for c,p,_ in aimg['commands'] if c==2)
+                asy,ascnt,astrs,_=struct.unpack_from('<4I',araw,ast+8)
+                asyms=[]
+                for aidx in range(ascnt):
+                    aix,akind,_,_,ava=struct.unpack_from('<IBBHQ',araw,asy+aidx*16)
+                    asyms.append((araw[astrs+aix:araw.index(b'\0',astrs+aix)].decode(),ava,akind))
+                abind={
+                    '__ZN13IOAcceleratorC2EPK11OSMetaClass':int(aplan['protected_compatible_constructor_aliases'][0],16),
+                    '__ZN13IOAcceleratorD2Ev':int(aplan['nondeleting_destructor'],16),
+                    '__ZN13IOAccelerator10gMetaClassE':int(aplan['metaclass'],16),
+                }
+                aundef={nm for nm,_,k in asyms if k==1 and '13IOAccelerator' in nm}
+                require(aundef and not (aundef-set(abind)),f'Unexpected IOAccelerator imports: {sorted(aundef-set(abind))}')
+                aslide=int(aplan['collection_slide'],16)
+                atxt,aaddr='.text\n.p2align 2\n',''
+                for nm,va in sorted(abind.items()):
+                    if nm not in aundef:continue
+                    if nm.endswith('gMetaClassE'):
+                        aaddr+=f'.globl {nm}\n.set {nm}, {va+aslide:#x}\n'
+                    else:
+                        aaddr+=f'.globl {nm}.original\n.set {nm}.original, {va+aslide:#x}\n'
+                        atxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+                abind_s=fp_dir/'accel-bindings.S';aaddr_s=fp_dir/'accel-addresses.S'
+                abind_s.write_text(atxt);aaddr_s.write_text(aaddr)
+                for s_in,o_out in ((abind_s,fp_dir/'accel-bindings.o'),(aaddr_s,fp_dir/'accel-addresses.o')):
+                    run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                    objs.append(o_out)
+                objs.append(accel_lo)
+                _use_macos27_accel=True
+                print('PASS: 26C5035r AGXAccelerator (IOGraphicsFamily::IOAccelerator, size 136, 272 slots) staged')
         _use_macos27_mdss=bool((ROOT/'kits/pipa/MdssProbe.cpp').is_file())
         if _use_macos27_mdss:
             mdss_src=ROOT/'kits/pipa/MdssProbe.cpp'
@@ -419,6 +518,7 @@ public:
             src_hashes[str(mdss_src.relative_to(ROOT))]=sha(mdss_src)
     else:
         _use_macos27_gpu=False
+        _use_macos27_accel=False
         _use_macos27_mdss=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
@@ -484,7 +584,7 @@ public:
         )
         if not _use_macos27_gpu:
             weak_lines.append('F void native_gpu_probe(void) {}\n')
-        else:
+        elif not _use_macos27_accel:
             weak_lines.append(
                 'F void native_adreno_accelerator_static_init_stub(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");\n'
                 'F void native_adreno_accelerator_static_init_stub(void) {}\n'
