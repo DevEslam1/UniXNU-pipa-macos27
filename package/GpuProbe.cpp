@@ -1222,7 +1222,10 @@ bool metal() {
     if (!accelerator->init()) {accelerator->release(); return stop(kIOReturnError);}
     accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    accelerator->setProperty("NativeSandboxGrantProcess", "WindowServer,loginwindow,Finder,SystemSettings,iconservicesagent");
+    accelerator->setProperty("NativeSandboxGrantProcess",
+        "WindowServer,loginwindow,Dock,Finder,ControlCenter,NotificationCenter,Setup Assistant,"
+        "SystemUIServer,SystemSettings,WallpaperAgent,Spotlight,Terminal,Safari,TextEdit,"
+        "SecurityAgent,iconservicesagent,corebrightnessd,talagent,MTLCompilerService");
 #else
     accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,Preferences");
 #endif
