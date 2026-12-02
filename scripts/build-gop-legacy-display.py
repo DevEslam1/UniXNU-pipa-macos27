@@ -777,7 +777,7 @@ public:
         '#ifndef XNU_TARGET_OS_OSX\n'
         'F _Bool ml_static_mfree_prepare(uintptr_t a, uintptr_t b) { (void)a; (void)b; return 0; }\n'
         '#endif\n'
-        'F int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return -1; }\n'
+        'W int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return 0; }\n'
         'struct lx_platform; struct nw_board;\n'
         'F int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
         'F void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'

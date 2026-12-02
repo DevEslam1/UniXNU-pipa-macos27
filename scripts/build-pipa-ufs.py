@@ -172,6 +172,45 @@ if ARCH == 'arm64e':
     )
     if old_unverified in ufs_text:
         ufs_text = ufs_text.replace(old_unverified, new_unverified, 1)
+    # Implement native_ufs_store_write_cached (FUA=false) matching native_ufs_store_write so
+    # NativeRamBlock's write-back direct mode (sheng-data-persist=2) writes to UFS instead of
+    # falling back to a weak stub.
+    if 'native_ufs_store_write_cached' not in ufs_text:
+        old_store_write = (
+            'extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)\n'
+            '{\n'
+            '  if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||\n'
+            '      blocks > gStoreRegionBlocks - rel) return 0;\n'
+            '  while (blocks) {\n'
+            '    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;\n'
+            '    // Forced unit access: the block is on the medium when the command completes, so the overlay needs no cache flush.\n'
+            '    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, true) != kIOReturnSuccess) return 0;\n'
+            '    src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;\n'
+            '    rel += chunk;\n'
+            '    blocks -= chunk;\n'
+            '  }\n'
+            '  return 1;\n'
+            '}\n'
+        )
+        new_store_write = old_store_write + (
+            '\n'
+            'extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)\n'
+            '{\n'
+            '  if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||\n'
+            '      blocks > gStoreRegionBlocks - rel) return 0;\n'
+            '  while (blocks) {\n'
+            '    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;\n'
+            '    // Cached write (FUA=false): made durable by native_ufs_store_sync() in NativeRamBlock::flushStore().\n'
+            '    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, false) != kIOReturnSuccess) return 0;\n'
+            '    src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;\n'
+            '    rel += chunk;\n'
+            '    blocks -= chunk;\n'
+            '  }\n'
+            '  return 1;\n'
+            '}\n'
+        )
+        assert old_store_write in ufs_text, 'build-pipa-ufs: native_ufs_store_write anchor not found in NativeUfs.cpp'
+        ufs_text = ufs_text.replace(old_store_write, new_store_write, 1)
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 
