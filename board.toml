@@ -332,7 +332,6 @@ kernel_args = [
   "armcpu-edge=1",
   "native-ufs-root=1",
   "native-ufs-root-noverify=1",
-  "native-ufs-diagnostics=1",
   "sheng-data-persist=2",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
@@ -366,6 +365,7 @@ kernel_args = [
   "pipa-thermal=1",
   "pipa-gpu=12",
   "gpu-addon=1",
+  "sheng-fb-gpu=1",
   "pipa-restart-after=360",
   "sheng-disable-watchdogd=1",
   "wdt=-1",
@@ -384,6 +384,8 @@ confirm_args = ["data-reset=1 sheng-data-reset=1"]
 # Required by macOS 27.3 watchdogd/AMFI (backs kern.hv_vmm_present; without it watchdogd SIGTRAPs 3x and panics).
 sleep-disabled = 1
 vmm-present = 1
+# Without /defaults/kern.maxvnodes, XNU falls back to 1024 vnodes and hits vnode-limit jetsam kills (Test 4z6).
+"kern.maxvnodes" = 66560
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # T6050 chip ID for Mac17,11 (from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml).
