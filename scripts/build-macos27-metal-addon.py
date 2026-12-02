@@ -254,15 +254,27 @@ def main():
     run([clang, *c_common, "-std=c11", "-c", args.unixnu_core / "kits/AdrenoPM4/AdrenoPM4.c", "-o", pm4])
 
     objs = []
+    patched_src = out / "src"
+    patched_src.mkdir(parents=True, exist_ok=True)
     for mm in ("NativeAdrenoMetalPlugin.mm", "NativeBridgeMetalFrontend.mm"):
+        src_mm = src_root / mm
+        if mm == "NativeAdrenoMetalPlugin.mm":
+            text = src_mm.read_text()
+            old_line = 'snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());'
+            new_line = 'snprintf(text, sizeof text, "PUB: %.56s", nmb_last_error());'
+            if old_line not in text:
+                raise SystemExit(f"Expected refusal log line not found in {src_mm}")
+            src_mm = patched_src / mm
+            src_mm.write_text(text.replace(old_line, new_line, 1))
         obj = out / (mm + ".o")
         run([
             clangxx, *c_common, "-std=c++17", "-fobjc-arc", "-Wno-deprecated-declarations",
+            "-I", src_root,
             "-I", args.unixnu_core / "drivers/Adreno740",
             "-I", args.unixnu_core / "kits/AdrenoPM4",
             "-I", args.vulkan_include,
             "-I", smoke_dir,
-            "-x", "objective-c++", "-c", src_root / mm, "-o", obj,
+            "-x", "objective-c++", "-c", src_mm, "-o", obj,
         ])
         objs.append(obj)
 

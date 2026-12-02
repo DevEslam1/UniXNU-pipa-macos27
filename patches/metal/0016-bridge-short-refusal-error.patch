@@ -1,0 +1,28 @@
+--- a/drivers/AdrenoMetal/bridge/NativeMetalBridge.rs	2026-11-29 17:15:31.181094427 +0200
++++ b/drivers/AdrenoMetal/bridge/NativeMetalBridge.rs	2026-12-03 01:07:18.256918700 +0200
+@@ -151,7 +151,8 @@
+     let mut refusals = Vec::new();
+     for physical in physicals {
+         if let Err(why) = physical.check() {
+-            refusals.push(format!("runtime floor: {why:?}"));
++            let items: Vec<String> = why.missing.iter().map(ToString::to_string).collect();
++            refusals.push(format!("floor: {}", items.join("; ")));
+             continue;
+         }
+         let mut options = DeviceOptions::default();
+@@ -170,10 +171,13 @@
+                 registry.bind(&device);
+                 return Ok((device, registry));
+             }
+-            Err(why) => refusals.push(format!("device creation: {why:?}")),
++            Err(why) => refusals.push(format!("dev: {why}")),
+         }
+     }
+-    Err(format!("no bundled Vulkan device meets the runtime contract: {}", refusals.join("; ")))
++    if refusals.is_empty() {
++        return Err("vk: 0 physical devices".into());
++    }
++    Err(format!("vk: {}", refusals.join("; ")))
+ }
+ 
+ fn compute(device: &Device, library: &crate::library::Library) -> Result<u32, String> {
