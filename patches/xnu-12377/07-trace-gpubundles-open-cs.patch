@@ -1,27 +1,45 @@
-Bounded diagnostic trace for macOS GPUBundles / NativeAdrenoMetal lookup, open, and CS blob attach.
+Bounded diagnostic trace for macOS GPUBundles / NativeAdrenoMetal VFS, mmap, fcntl, and CS/LV gates.
 
-Logs at most 32 non-kernel VFS namei/vn_open_auth events matching NativeAdrenoMetal,
-GPUBundles, or libvulkan_freedreno and at most 16 ubc_cs_blob_add verdicts on
-NativeAdrenoMetal / Turnip so console-ramoops-0 pinpoints any bundle gate in 1 boot.
+Skips NativeAdrenoMetal.cache noise, raises VFS namei/vn_open_auth trace cap to 64 slots, and
+logs up to 48 bounded events across mmap, F_ADDSIGS*/F_ADDFILESIGS*, F_CHECK_LV (with
+lv_error_message), F_GETSIGSINFO, and ubc_cs_blob_add (both cs_blob_init_validated early return
+and out:) on NativeAdreno / freedreno / CodeResources vnodes.
 
-diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 --- a/bsd/vfs/vfs_lookup.c
 +++ b/bsd/vfs/vfs_lookup.c
-@@ -308,6 +308,38 @@
+@@ -308,6 +308,73 @@
   *		lookup: ???
   *		VNOP_READLINK:???
   */
 +#if XNU_TARGET_OS_OSX
 +static volatile uint32_t native_gpubundle_vfs_trace_seq = 0;
++static volatile uint32_t native_gpubundle_op_trace_seq = 0;
 +bool
 +native_gpubundle_path_match(const char *s)
 +{
 +	if (s == NULL) {
 +		return false;
 +	}
++	if (strnstr(s, "NativeAdrenoMetal.cache", MAXPATHLEN) != NULL) {
++		return false;
++	}
 +	return strnstr(s, "NativeAdrenoMetal", MAXPATHLEN) != NULL ||
 +	    strnstr(s, "GPUBundles", MAXPATHLEN) != NULL ||
 +	    strnstr(s, "libvulkan_freedreno", MAXPATHLEN) != NULL;
++}
++bool
++native_gpubundle_vnode_match(vnode_t vp)
++{
++	const char *vn = (vp != NULLVP) ? vp->v_name : NULL;
++	if (vn == NULL) {
++		return false;
++	}
++	if (strnstr(vn, "NativeAdrenoMetal.cache", 64) != NULL) {
++		return false;
++	}
++	return strnstr(vn, "NativeAdreno", 64) != NULL ||
++	    strnstr(vn, "freedreno", 64) != NULL ||
++	    strnstr(vn, "CodeResources", 64) != NULL;
 +}
 +void
 +native_gpubundle_trace_vfs(const char *tag, proc_t p, const char *path, int error, vnode_t vp, int extra)
@@ -30,15 +48,32 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 +		return;
 +	}
 +	uint32_t seq = __atomic_load_n(&native_gpubundle_vfs_trace_seq, __ATOMIC_RELAXED);
-+	if (seq >= 32) {
++	if (seq >= 64) {
 +		return;
 +	}
 +	seq = __atomic_fetch_add(&native_gpubundle_vfs_trace_seq, 1, __ATOMIC_RELAXED);
-+	if (seq < 32) {
++	if (seq < 64) {
 +		uint32_t mflag = (vp != NULLVP && vp->v_mount != NULL) ? vp->v_mount->mnt_flag : 0;
 +		uint32_t vflag = (vp != NULLVP) ? vp->v_flag : 0;
-+		printf("[gpubundle-trace %u/32] %s pid=%d(%s) err=%d aux=0x%x vfl=0x%x mnt=0x%x path=%s\n",
++		printf("[gpubundle-trace %u/64] %s pid=%d(%s) err=%d aux=0x%x vfl=0x%x mnt=0x%x path=%s\n",
 +		    seq + 1, tag, proc_getpid(p), p->p_comm, error, (unsigned)extra, vflag, mflag, path);
++	}
++}
++void
++native_gpubundle_trace_op(const char *op, proc_t p, const char *vname, int error,
++    uint64_t a0, uint64_t a1, uint64_t a2, const char *msg)
++{
++	uint32_t seq = __atomic_load_n(&native_gpubundle_op_trace_seq, __ATOMIC_RELAXED);
++	if (seq >= 48) {
++		return;
++	}
++	seq = __atomic_fetch_add(&native_gpubundle_op_trace_seq, 1, __ATOMIC_RELAXED);
++	if (seq < 48) {
++		printf("[gpubundle-op %u/48] %s pid=%d(%s) file=%s err=%d a0=0x%llx a1=0x%llx a2=0x%llx%s%s\n",
++		    seq + 1, op, p ? proc_getpid(p) : -1, p ? p->p_comm : "?",
++		    vname ? vname : "?", error,
++		    (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
++		    (msg && msg[0]) ? " msg=" : "", (msg && msg[0]) ? msg : "");
 +	}
 +}
 +#endif /* XNU_TARGET_OS_OSX */
@@ -46,7 +81,7 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
  int
  namei(struct nameidata *ndp)
  {
-@@ -805,6 +837,9 @@
+@@ -805,6 +872,9 @@
  				volfs_vp = NULLVP;
  			}
  
@@ -56,7 +91,7 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
  			return 0;
  		}
  
-@@ -878,6 +913,11 @@
+@@ -878,6 +948,11 @@
  		volfs_vp = NULLVP;
  	}
  
@@ -68,7 +103,6 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
  	if ((cnp->cn_flags & HASBUF)) {
  		cnp->cn_flags &= ~HASBUF;
  		namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
-diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 --- a/bsd/vfs/vfs_vnops.c
 +++ b/bsd/vfs/vfs_vnops.c
 @@ -394,6 +394,10 @@
@@ -102,31 +136,228 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
  	nameidone(ndp);
  	return error;
  }
-diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -275,6 +275,11 @@
+  * XXX usage is PROT_* from an interface perspective.  Thus the values of
+  * XXX VM_PROT_* and PROT_* need to correspond.
+  */
++#if XNU_TARGET_OS_OSX
++extern bool native_gpubundle_vnode_match(vnode_t vp);
++extern void native_gpubundle_trace_op(const char *op, proc_t p, const char *vname, int error, uint64_t a0, uint64_t a1, uint64_t a2, const char *msg);
++#endif
++
+ int
+ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ {
+@@ -298,6 +303,10 @@
+ 	int                     fpref = 0;
+ 	int                     error = 0;
+ 	int                     fd = uap->fd;
++#if XNU_TARGET_OS_OSX
++	char                    trace_vn[32];
++	trace_vn[0] = '\0';
++#endif
+ 	int                     num_retries = 0;
+ 	kern_return_t           kr;
+ 	/* page-aligned "user_map" quantities */
+@@ -580,6 +589,11 @@
+ 		if (error != 0) {
+ 			goto bad;
+ 		}
++#if XNU_TARGET_OS_OSX
++		if (native_gpubundle_vnode_match(vp)) {
++			strlcpy(trace_vn, vp->v_name, sizeof(trace_vn));
++		}
++#endif
+ 
+ 		if (vp->v_type != VREG && vp->v_type != VCHR) {
+ 			(void)vnode_put(vp);
+@@ -948,6 +962,13 @@
+ 		break;
+ 	}
+ bad:
++#if XNU_TARGET_OS_OSX
++	if (trace_vn[0] != '\0') {
++		native_gpubundle_trace_op("mmap", p, trace_vn, error,
++		    ((uint64_t)(uint32_t)prot << 32) | (uint32_t)flags,
++		    (uint64_t)file_pos, (uint64_t)user_size, NULL);
++	}
++#endif
+ 	if (pager != MEMORY_OBJECT_NULL) {
+ 		/*
+ 		 * Release the reference on the pager.
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2876,6 +2876,11 @@
+ 	return sys_fcntl_outdrop(p, fd, fp, vp, error);
+ }
+ 
++#if XNU_TARGET_OS_OSX
++extern bool native_gpubundle_vnode_match(vnode_t vp);
++extern void native_gpubundle_trace_op(const char *op, proc_t p, const char *vname, int error, uint64_t a0, uint64_t a1, uint64_t a2, const char *msg);
++#endif
++
+ int
+ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ {
+@@ -4104,8 +4109,13 @@
+ 	case F_ADDFILESIGS_INFO:
+ 	{
+ 		struct cs_blob *blob = NULL;
+-		struct user_fsignatures fs;
++		struct user_fsignatures fs = {};
+ 		kern_return_t kr;
++#if XNU_TARGET_OS_OSX
++		char trace_vn[32];
++		trace_vn[0] = '\0';
++		int trace_cached = 0;
++#endif
+ 		vm_offset_t kernel_blob_addr;
+ 		vm_size_t kernel_blob_size;
+ 		int blob_add_flags = 0;
+@@ -4133,6 +4143,11 @@
+ 		if (error) {
+ 			goto outdrop;
+ 		}
++#if XNU_TARGET_OS_OSX
++		if (native_gpubundle_vnode_match(vp)) {
++			strlcpy(trace_vn, vp->v_name, sizeof(trace_vn));
++		}
++#endif
+ 
+ 		if (IS_64BIT_PROCESS(p)) {
+ 			error = copyin(argp, &fs, sizeof_fs);
+@@ -4161,6 +4176,9 @@
+ 		 */
+ 		blob = ubc_cs_blob_get(vp, CPU_TYPE_ANY, CPU_SUBTYPE_ANY, fs.fs_file_start);
+ 		if (blob != NULL) {
++#if XNU_TARGET_OS_OSX
++			trace_cached = 1;
++#endif
+ 			/* If this is for dyld_sim revalidate the blob */
+ 			if (cmd == F_ADDFILESIGS_FOR_DYLD_SIM) {
+ 				error = ubc_cs_blob_revalidate(vp, blob, NULL, blob_add_flags, proc_platform(p));
+@@ -4244,6 +4262,13 @@
+ 
+ 			/* ubc_blob_add() has consumed "kernel_blob_addr" if it is zeroed */
+ 			if (error) {
++#if XNU_TARGET_OS_OSX
++				if (trace_vn[0] != '\0') {
++					native_gpubundle_trace_op("addsig", p, trace_vn, error,
++					    ((uint64_t)(uint32_t)cmd << 32) | (uint32_t)trace_cached,
++					    (uint64_t)fs.fs_blob_start, (uint64_t)fs.fs_blob_size, "ubc_err");
++				}
++#endif
+ 				if (kernel_blob_addr) {
+ 					ubc_cs_blob_deallocate(kernel_blob_addr,
+ 					    kernel_blob_size);
+@@ -4303,6 +4328,13 @@
+ 			}
+ 		}
+ 
++#if XNU_TARGET_OS_OSX
++		if (trace_vn[0] != '\0') {
++			native_gpubundle_trace_op("addsig", p, trace_vn, error,
++			    ((uint64_t)(uint32_t)cmd << 32) | (uint32_t)trace_cached,
++			    (uint64_t)fs.fs_blob_start, blob ? (uint64_t)blob->csb_end_offset : 0, NULL);
++		}
++#endif
+ 		(void) vnode_put(vp);
+ 		break;
+ 	}
+@@ -4450,6 +4482,26 @@
+ 		error = mac_file_check_library_validation(p, fg, lv.lv_file_start,
+ 		    (user_long_t)lv.lv_error_message, lv.lv_error_message_size);
+ #endif
++#if XNU_TARGET_OS_OSX
++		{
++			struct vnode *lvvp = (struct vnode *)fg_get_data(fg);
++			if (lvvp != NULLVP && vnode_getwithref(lvvp) == 0) {
++				if (native_gpubundle_vnode_match(lvvp)) {
++					char lv_msg[96];
++					lv_msg[0] = '\0';
++					if (error && lv.lv_error_message && lv.lv_error_message_size > 0) {
++						size_t mlen = lv.lv_error_message_size < sizeof(lv_msg) ? lv.lv_error_message_size : sizeof(lv_msg) - 1;
++						if (copyin((user_addr_t)lv.lv_error_message, lv_msg, mlen) == 0) {
++							lv_msg[mlen] = '\0';
++						}
++					}
++					native_gpubundle_trace_op("checklv", p, lvvp->v_name, error,
++					    (uint64_t)lv.lv_file_start, (uint64_t)proc_getcsflags(p), 0, lv_msg);
++				}
++				vnode_put(lvvp);
++			}
++		}
++#endif
+ 
+ 		break;
+ 	}
+@@ -4478,6 +4530,11 @@
+ 		blob = ubc_cs_blob_get(vp, CPU_TYPE_ANY, CPU_SUBTYPE_ANY, sigsinfo.fg_file_start);
+ 		if (blob == NULL) {
+ 			error = ENOENT;
++#if XNU_TARGET_OS_OSX
++			if (native_gpubundle_vnode_match(vp)) {
++				native_gpubundle_trace_op("sigsinfo", p, vp->v_name, error, (uint64_t)sigsinfo.fg_info_request, 0, 0, "no_blob");
++			}
++#endif
+ 			vnode_put(vp);
+ 			goto outdrop;
+ 		}
+@@ -4497,6 +4554,12 @@
+ 			vnode_put(vp);
+ 			goto outdrop;
+ 		}
++#if XNU_TARGET_OS_OSX
++		if (native_gpubundle_vnode_match(vp)) {
++			native_gpubundle_trace_op("sigsinfo", p, vp->v_name, error,
++			    (uint64_t)sigsinfo.fg_info_request, (uint64_t)sigsinfo.fg_sig_is_platform, 0, NULL);
++		}
++#endif
+ 		vnode_put(vp);
+ 		break;
+ 	}
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -5210,6 +5210,25 @@
+@@ -4762,6 +4762,11 @@
+ 	return 0;
+ }
+ 
++#if XNU_TARGET_OS_OSX
++extern bool native_gpubundle_vnode_match(vnode_t vp);
++extern void native_gpubundle_trace_op(const char *op, proc_t p, const char *vname, int error, uint64_t a0, uint64_t a1, uint64_t a2, const char *msg);
++#endif
++
+ int
+ ubc_cs_blob_add(
+ 	struct vnode    *vp,
+@@ -4810,6 +4815,11 @@
+ 	error = cs_blob_init_validated(addr, size, &tmp_blob, &cd);
+ 	if (error != 0) {
+ 		printf("unable to create a validated cs_blob object: %d\n", error);
++#if XNU_TARGET_OS_OSX
++		if (native_gpubundle_vnode_match(vp)) {
++			native_gpubundle_trace_op("cs_init", current_proc(), vp->v_name, error, (uint64_t)size, (uint64_t)base_offset, 0, "init_fail");
++		}
++#endif
+ 		return error;
+ 	}
+ 
+@@ -5210,6 +5220,17 @@
  		}
  	}
  
-+	{
 +#if XNU_TARGET_OS_OSX
-+		static volatile uint32_t native_gpubundle_cs_seq = 0;
-+		const char *vn = (vp != NULLVP) ? vp->v_name : NULL;
-+		if (vn != NULL && (strnstr(vn, "NativeAdreno", 64) != NULL || strnstr(vn, "freedreno", 64) != NULL)) {
-+			uint32_t cseq = __atomic_load_n(&native_gpubundle_cs_seq, __ATOMIC_RELAXED);
-+			if (cseq < 16) {
-+				cseq = __atomic_fetch_add(&native_gpubundle_cs_seq, 1, __ATOMIC_RELAXED);
-+				if (cseq < 16) {
-+					proc_t cp = current_proc();
-+					uint32_t cflags = (error == 0 && blob_ro != NULL) ? blob_ro->csb_flags : tmp_blob.csb_flags;
-+					printf("[gpubundle-trace cs %u/16] pid=%d(%s) file=%s err=%d cs_flags=0x%x\n",
-+					    cseq + 1, cp ? proc_getpid(cp) : -1, cp ? cp->p_comm : "?", vn, error, cflags);
-+				}
-+			}
-+		}
-+#endif /* XNU_TARGET_OS_OSX */
++	if (native_gpubundle_vnode_match(vp)) {
++		const struct cs_blob *tb = (error == 0 && blob_ro != NULL) ? blob_ro : &tmp_blob;
++		uint64_t cdh4 = ((uint64_t)tb->csb_cdhash[0] << 24) | ((uint64_t)tb->csb_cdhash[1] << 16) |
++		    ((uint64_t)tb->csb_cdhash[2] << 8) | (uint64_t)tb->csb_cdhash[3];
++		native_gpubundle_trace_op("cs_add", current_proc(), vp->v_name, error,
++		    ((uint64_t)tb->csb_flags << 32) | ((uint64_t)tb->csb_platform_binary << 16) | (uint32_t)tb->csb_validation_category,
++		    cdh4, (uint64_t)size, NULL);
 +	}
++#endif
 +
  	if (error == EAGAIN) {
  		/*
