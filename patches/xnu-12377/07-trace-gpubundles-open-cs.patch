@@ -174,30 +174,45 @@ frames, and dyld Diagnostics error string).
  int
  mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
  {
-@@ -298,6 +318,10 @@
+@@ -298,6 +318,12 @@
  	int                     fpref = 0;
  	int                     error = 0;
  	int                     fd = uap->fd;
 +#if XNU_TARGET_OS_OSX
 +	char                    trace_vn[32];
++	char                    trace_msg[128];
 +	trace_vn[0] = '\0';
++	trace_msg[0] = '\0';
 +#endif
  	int                     num_retries = 0;
  	kern_return_t           kr;
  	/* page-aligned "user_map" quantities */
-@@ -580,6 +604,11 @@
+@@ -580,6 +606,24 @@
  		if (error != 0) {
  			goto bad;
  		}
 +#if XNU_TARGET_OS_OSX
 +		if (native_gpubundle_vnode_match(vp)) {
 +			strlcpy(trace_vn, vp->v_name, sizeof(trace_vn));
++			if (vp->v_type == VREG) {
++				uint8_t kh[16] = {0};
++				int kresid = 0;
++				int kerr = vn_rdwr(UIO_READ, vp, (caddr_t)kh, (int)sizeof(kh), 0,
++				    UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &kresid, p);
++				mount_t mp = vnode_mount(vp);
++				const char *fsname = (mp != NULL) ? vfs_statfs(mp)->f_fstypename : "?";
++				snprintf(trace_msg, sizeof(trace_msg),
++				    "fs=%s tag=%d ubc=0x%llx kerr=%d/%d kh=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
++				    fsname, (int)vnode_tag(vp), (unsigned long long)ubc_getsize(vp), kerr, kresid,
++				    kh[0], kh[1], kh[2], kh[3], kh[4], kh[5], kh[6], kh[7],
++				    kh[8], kh[9], kh[10], kh[11], kh[12], kh[13], kh[14], kh[15]);
++			}
 +		}
 +#endif
  
  		if (vp->v_type != VREG && vp->v_type != VCHR) {
  			(void)vnode_put(vp);
-@@ -948,6 +977,21 @@
+@@ -948,6 +992,22 @@
  		break;
  	}
  bad:
@@ -213,13 +228,14 @@ frames, and dyld Diagnostics error string).
 +#endif
 +		native_gpubundle_trace_op("mmap", p, trace_vn, error,
 +		    ((uint64_t)(uint32_t)prot << 32) | (uint32_t)flags,
-+		    (uint64_t)file_pos, (uint64_t)user_size, NULL);
++		    (uint64_t)file_pos, (uint64_t)user_size,
++		    (error == 0 && trace_msg[0]) ? trace_msg : NULL);
 +	}
 +#endif
  	if (pager != MEMORY_OBJECT_NULL) {
  		/*
  		 * Release the reference on the pager.
-@@ -1125,6 +1169,80 @@
+@@ -1125,6 +1185,92 @@
  		    KERN_INVALID_ARGUMENT);
  		return EINVAL;
  	}
@@ -247,7 +263,10 @@ frames, and dyld Diagnostics error string).
 +				uint64_t mask = 0x0000ffffffffffffULL;
 +				uint64_t pc = 0, lr = 0, fp = 0, x19 = 0, x20 = 0, x21 = 0;
 +				uint64_t f1[2] = {0, 0}, f2[2] = {0, 0};
-+				uint64_t raw_str = 0;
++				uint64_t raw_str = 0, sp160 = 0;
++				uint8_t uh[16] = {0};
++				int uerr = copyin((user_addr_t)user_addr, uh, sizeof(uh));
++				int serr = -1;
 +				char diag_buf[161];
 +				diag_buf[0] = '\0';
 +				if (ss != NULL && is_saved_state64(ss)) {
@@ -258,6 +277,10 @@ frames, and dyld Diagnostics error string).
 +					x19 = s64->x[19];
 +					x20 = s64->x[20];
 +					x21 = s64->x[21];
++					uint64_t usp = s64->sp & mask;
++					if (usp >= 0x10000ULL && (usp & 7ULL) == 0) {
++						serr = copyin((user_addr_t)(usp + 0x160ULL), &sp160, sizeof(sp160));
++					}
 +					if (fp >= 0x10000ULL && (fp & 7ULL) == 0 &&
 +					    copyin((user_addr_t)fp, f1, sizeof(f1)) == 0) {
 +						uint64_t fp1 = f1[0] & mask;
@@ -293,6 +316,11 @@ frames, and dyld Diagnostics error string).
 +				    (unsigned long long)x19, (unsigned long long)x20, (unsigned long long)x21,
 +				    (unsigned long long)raw_str,
 +				    diag_buf[0] ? diag_buf : "<empty>");
++				printf("[gpubundle-munmap-bytes %u/16] pid=%d addr=0x%llx uerr=%d uh=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x serr=%d sp160=0x%llx\n",
++				    mseq + 1, cur_pid, (unsigned long long)user_addr, uerr,
++				    uh[0], uh[1], uh[2], uh[3], uh[4], uh[5], uh[6], uh[7],
++				    uh[8], uh[9], uh[10], uh[11], uh[12], uh[13], uh[14], uh[15],
++				    serr, (unsigned long long)sp160);
 +			}
 +		}
 +	}
