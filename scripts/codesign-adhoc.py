@@ -9,6 +9,7 @@ import hashlib
 import math
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -146,8 +147,34 @@ def encode_der_entitlements(ent_dict: dict) -> bytes:
     return encode_der_tlv(0x70, body)
 
 
+NESTED_CODE_RE = re.compile(
+    r"^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/"
+)
+
+
+def extract_macho_cdhash(macho_path: Path) -> bytes:
+    data = macho_path.read_bytes()
+    info = parse_macho64(data)
+    if not info["cs"]:
+        raise ValueError(f"Nested code binary {macho_path} is unsigned (missing LC_CODE_SIGNATURE)")
+    cs_off, cs_size = info["cs"]
+    sb = data[cs_off : cs_off + cs_size]
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", sb, 0)
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE or sb_len > cs_size:
+        raise ValueError(f"Nested code binary {macho_path} has invalid CS_SuperBlob")
+    for i in range(sb_count):
+        stype, soff = struct.unpack_from(">II", sb, 12 + i * 8)
+        if stype == CSSLOT_CODEDIRECTORY:
+            bmagic, blen = struct.unpack_from(">II", sb, soff)
+            if bmagic != CSMAGIC_CODEDIRECTORY:
+                raise ValueError(f"Nested code binary {macho_path} has bad CodeDirectory magic {bmagic:#x}")
+            cd = sb[soff : soff + blen]
+            return hashlib.sha256(cd).digest()[:20]
+    raise ValueError(f"Nested code binary {macho_path} missing CSSLOT_CODEDIRECTORY")
+
+
 def build_code_resources(bundle_dir: Path, main_rel_from_contents: str) -> bytes:
-    """Build standard macOS Contents/_CodeSignature/CodeResources plist covering Resources/ and sibling files."""
+    """Build standard macOS Contents/_CodeSignature/CodeResources plist sealing nested code in files2 and data in Resources/."""
     contents = bundle_dir / "Contents"
     files_v1 = {}
     files_v2 = {}
@@ -156,33 +183,54 @@ def build_code_resources(bundle_dir: Path, main_rel_from_contents: str) -> bytes
         if not p.is_file():
             continue
         rel = p.relative_to(contents).as_posix()
-        if rel == "Info.plist" or rel == main_rel_from_contents or rel.startswith("_CodeSignature/"):
+        if (
+            rel in ("Info.plist", "PkgInfo", main_rel_from_contents)
+            or rel.startswith("_CodeSignature/")
+            or p.name == ".DS_Store"
+        ):
+            continue
+        is_nested = bool(NESTED_CODE_RE.match(rel)) or (
+            "/" not in rel and rel not in ("version.plist", "embedded.provisionprofile")
+        )
+        if is_nested:
+            cdhash_bytes = extract_macho_cdhash(p)
+            files_v2[rel] = {
+                "cdhash": cdhash_bytes,
+                "requirement": f'cdhash H"{cdhash_bytes.hex()}"',
+            }
             continue
         raw = p.read_bytes()
         sha1 = hashlib.sha1(raw).digest()
         sha256 = hashlib.sha256(raw).digest()
-        files_v1[rel] = sha1
-        files_v2[rel] = {"hash": sha1, "hash2": sha256}
+        if rel.startswith("Resources/") or rel == "version.plist":
+            files_v1[rel] = sha1
+        files_v2[rel] = {"hash2": sha256}
 
     plist_obj = {
         "files": files_v1,
         "files2": files_v2,
         "rules": {
-            "^.*": True,
-            "^.*\\.lproj/": {"optional": True, "weight": 1000.0},
-            "^.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
-            "^Base\\.lproj/": {"weight": 1010.0},
+            "^Resources/": True,
+            "^Resources/.*\\.lproj/": {"optional": True, "weight": 1000.0},
+            "^Resources/.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
+            "^Resources/Base\\.lproj/": {"weight": 1010.0},
             "^version.plist$": True,
         },
         "rules2": {
             ".*\\.dSYM($|/)": {"weight": 11.0},
             "^(.*/)?\\.DS_Store$": {"omit": True, "weight": 2000.0},
+            "^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/": {
+                "nested": True,
+                "weight": 10.0,
+            },
             "^.*": True,
-            "^.*\\.lproj/": {"optional": True, "weight": 1000.0},
-            "^.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
-            "^Base\\.lproj/": {"weight": 1010.0},
             "^Info\\.plist$": {"omit": True, "weight": 20.0},
             "^PkgInfo$": {"omit": True, "weight": 20.0},
+            "^Resources/": {"weight": 20.0},
+            "^Resources/.*\\.lproj/": {"optional": True, "weight": 1000.0},
+            "^Resources/.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
+            "^Resources/Base\\.lproj/": {"weight": 1010.0},
+            "^[^/]+$": {"nested": True, "weight": 10.0},
             "^embedded\\.provisionprofile$": {"weight": 20.0},
             "^version\\.plist$": {"weight": 20.0},
         },
@@ -225,10 +273,6 @@ def build_superblob(
         special_map[CSSLOT_ENTITLEMENTS] = hashlib.sha256(ent_xml_blob).digest()
     if ent_der_blob is not None:
         special_map[CSSLOT_DER_ENTITLEMENTS] = hashlib.sha256(ent_der_blob).digest()
-
-    # Keep standalone Mach-O minimal when no Info.plist / CodeResources / Entitlements
-    if info_plist_bytes is None and code_resources_bytes is None and ent_xml_blob is None:
-        special_map = {}
 
     n_special = max(special_map.keys()) if special_map else 0
     n_code = math.ceil(code_limit / PAGE_SIZE_4K)
@@ -466,13 +510,31 @@ def verify_target(target: Path) -> tuple[str, int, str]:
         # Also verify every file listed in CodeResources
         cr = plistlib.loads(code_resources_bytes)
         contents = target / "Contents"
+        files_v1 = cr.get("files", {})
         for rel, entry in cr.get("files2", {}).items():
             fp = contents / rel
             if not fp.is_file():
                 raise SystemExit(f"VERIFY FAIL: sealed file missing: {rel}")
-            raw = fp.read_bytes()
-            if hashlib.sha256(raw).digest() != entry["hash2"]:
-                raise SystemExit(f"VERIFY FAIL: sealed file SHA-256 mismatch: {rel}")
+            if "cdhash" in entry:
+                if rel in files_v1:
+                    raise SystemExit(f"VERIFY FAIL: nested code {rel} must not appear in v1 files")
+                got_cdhash = extract_macho_cdhash(fp)
+                if got_cdhash != entry["cdhash"]:
+                    raise SystemExit(f"VERIFY FAIL: nested code CDHash mismatch: {rel}")
+                want_req = f'cdhash H"{got_cdhash.hex()}"'
+                if entry.get("requirement") != want_req:
+                    raise SystemExit(f"VERIFY FAIL: nested code requirement mismatch: {rel}")
+            else:
+                raw = fp.read_bytes()
+                if hashlib.sha256(raw).digest() != entry["hash2"]:
+                    raise SystemExit(f"VERIFY FAIL: sealed file SHA-256 mismatch: {rel}")
+                if "hash" in entry and hashlib.sha1(raw).digest() != entry["hash"]:
+                    raise SystemExit(f"VERIFY FAIL: sealed file SHA-1 mismatch: {rel}")
+    if CSSLOT_REQUIREMENTS in blobs and nspec >= CSSLOT_REQUIREMENTS:
+        if special_slot(CSSLOT_REQUIREMENTS) != hashlib.sha256(blobs[CSSLOT_REQUIREMENTS]).digest():
+            raise SystemExit("VERIFY FAIL: Requirements slot hash mismatch")
+    elif CSSLOT_REQUIREMENTS in blobs:
+        raise SystemExit("VERIFY FAIL: Requirements blob present in SuperBlob without specialSlot[-2] digest")
     if CSSLOT_ENTITLEMENTS in blobs and nspec >= CSSLOT_ENTITLEMENTS:
         if special_slot(CSSLOT_ENTITLEMENTS) != hashlib.sha256(blobs[CSSLOT_ENTITLEMENTS]).digest():
             raise SystemExit("VERIFY FAIL: Entitlements slot hash mismatch")

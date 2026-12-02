@@ -154,6 +154,7 @@ def main():
     p.add_argument("--sdk", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/MacOSX27.0.sdk"))
     p.add_argument("--cross-bin", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/tools/cross-bin"))
     p.add_argument("--glslang", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/tools/bin/glslangValidator"))
+    p.add_argument("--rcodesign", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/tools/bin/rcodesign"))
     p.add_argument("--unixnu-core", type=Path, default=Path(os.environ.get("UNIXNU_CORE", "/run/media/eslam/linux/mac/unixnu-deps/UniXNU")))
     p.add_argument("--out", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/plugin-macos27"))
     p.add_argument("--bootshim-addon", type=Path, default=Path("/run/media/eslam/Data/unixnu-macos27-rootfs/macos-27.3-bootshim.gpuaddon"))
@@ -292,16 +293,30 @@ def main():
 
     # 8. Write Info.plist and 4K-sign NativeAdrenoMetal.bundle
     (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleDevelopmentRegion": "English",
         "CFBundleIdentifier": "org.blu-sharky.NativeAdrenoMetal",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "NativeAdrenoMetal",
         "CFBundleExecutable": "NativeAdrenoMetal",
         "CFBundlePackageType": "BNDL",
+        "CFBundleSignature": "????",
+        "CFBundleSupportedPlatforms": ["MacOSX"],
         "CFBundleVersion": "1",
         "CFBundleShortVersionString": "1",
+        "DTPlatformName": "macosx",
+        "DTPlatformVersion": "27.3",
         "NSPrincipalClass": "NativeAdrenoMetalDevice",
         "LSMinimumSystemVersion": "27.0",
     }, fmt=plistlib.FMT_XML))
     b_out = subprocess.check_output([sys.executable, str(SIGNER), "--identifier", "org.blu-sharky.NativeAdrenoMetal", str(bundle)], text=True)
     bundle_cdhash = parse_cdhash(b_out)
+
+    cr_check = plistlib.loads((contents / "_CodeSignature/CodeResources").read_bytes())
+    assert "MacOS/libvulkan_freedreno.dylib" not in cr_check.get("files", {}), "Turnip dylib leaked into v1 CodeResources files!"
+    assert cr_check["files2"]["MacOS/libvulkan_freedreno.dylib"] == {
+        "cdhash": bytes.fromhex(turnip_cdhash),
+        "requirement": f'cdhash H"{turnip_cdhash}"',
+    }, "Turnip dylib nested seal mismatch in v2 CodeResources files2!"
 
     # Verify arm64e Mach-O header on both binaries
     for label, binpath in (("NativeAdrenoMetal", exe), ("libvulkan_freedreno.dylib", turnip_lib)):
@@ -311,6 +326,25 @@ def main():
             raise SystemExit(f"{label} is not arm64e Mach-O ({magic:#x}, {cputype:#x}, {subtype:#x})")
         run([sys.executable, SIGNER, "--verify", binpath], stdout=subprocess.DEVNULL)
     run([sys.executable, SIGNER, "--verify", bundle], stdout=subprocess.DEVNULL)
+
+    if args.rcodesign and args.rcodesign.is_file():
+        for label, binpath, want_cdhash in (
+            ("NativeAdrenoMetal", exe, bundle_cdhash),
+            ("libvulkan_freedreno.dylib", turnip_lib, turnip_cdhash),
+        ):
+            rc_info = subprocess.check_output([str(args.rcodesign), "print-signature-info", str(binpath)], text=True)
+            m_sz = re.search(r"signed_entity_size:\s+(\d+)", rc_info)
+            m_cnt = re.search(r"code_digests_count:\s+(\d+)", rc_info)
+            assert m_sz and m_cnt, f"rcodesign missing size/count for {label}"
+            entity_sz, digest_cnt = int(m_sz.group(1)), int(m_cnt.group(1))
+            assert (entity_sz + 4095) // 4096 == digest_cnt, (
+                f"rcodesign confirmed non-4K page size on {label} ({entity_sz} / {digest_cnt})"
+            )
+            assert f"sha256: {want_cdhash}" in rc_info or want_cdhash in rc_info, (
+                f"rcodesign CDHash mismatch on {label} (want {want_cdhash})"
+            )
+            assert "RequirementSet (2):" in rc_info, f"rcodesign missing RequirementSet (2) slot digest on {label}"
+        print(f"PASS: rcodesign validated 4096-byte pages + slot digests on NativeAdrenoMetal & Turnip")
 
     # 9. Pack NGPUADD2 (preserving bootshim/apfs_boot_util + GPUBundles/NativeAdrenoMetal.bundle + publish marker)
     addon_entries = extract_ngpuadd2(args.bootshim_addon)

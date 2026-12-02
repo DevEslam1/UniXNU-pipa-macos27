@@ -1,0 +1,133 @@
+Bounded diagnostic trace for macOS GPUBundles / NativeAdrenoMetal lookup, open, and CS blob attach.
+
+Logs at most 32 non-kernel VFS namei/vn_open_auth events matching NativeAdrenoMetal,
+GPUBundles, or libvulkan_freedreno and at most 16 ubc_cs_blob_add verdicts on
+NativeAdrenoMetal / Turnip so console-ramoops-0 pinpoints any bundle gate in 1 boot.
+
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -308,6 +308,38 @@
+  *		lookup: ???
+  *		VNOP_READLINK:???
+  */
++#if XNU_TARGET_OS_OSX
++static volatile uint32_t native_gpubundle_vfs_trace_seq = 0;
++bool
++native_gpubundle_path_match(const char *s)
++{
++	if (s == NULL) {
++		return false;
++	}
++	return strnstr(s, "NativeAdrenoMetal", MAXPATHLEN) != NULL ||
++	    strnstr(s, "GPUBundles", MAXPATHLEN) != NULL ||
++	    strnstr(s, "libvulkan_freedreno", MAXPATHLEN) != NULL;
++}
++void
++native_gpubundle_trace_vfs(const char *tag, proc_t p, const char *path, int error, vnode_t vp, int extra)
++{
++	if (p == NULL || proc_getpid(p) <= 1 || !native_gpubundle_path_match(path)) {
++		return;
++	}
++	uint32_t seq = __atomic_load_n(&native_gpubundle_vfs_trace_seq, __ATOMIC_RELAXED);
++	if (seq >= 32) {
++		return;
++	}
++	seq = __atomic_fetch_add(&native_gpubundle_vfs_trace_seq, 1, __ATOMIC_RELAXED);
++	if (seq < 32) {
++		uint32_t mflag = (vp != NULLVP && vp->v_mount != NULL) ? vp->v_mount->mnt_flag : 0;
++		uint32_t vflag = (vp != NULLVP) ? vp->v_flag : 0;
++		printf("[gpubundle-trace %u/32] %s pid=%d(%s) err=%d aux=0x%x vfl=0x%x mnt=0x%x path=%s\n",
++		    seq + 1, tag, proc_getpid(p), p->p_comm, error, (unsigned)extra, vflag, mflag, path);
++	}
++}
++#endif /* XNU_TARGET_OS_OSX */
++
+ int
+ namei(struct nameidata *ndp)
+ {
+@@ -805,6 +837,9 @@
+ 				volfs_vp = NULLVP;
+ 			}
+ 
++#if XNU_TARGET_OS_OSX
++			native_gpubundle_trace_vfs("namei", p, cnp->cn_pnbuf, 0, ndp->ni_vp, (int)cnp->cn_nameiop);
++#endif
+ 			return 0;
+ 		}
+ 
+@@ -878,6 +913,11 @@
+ 		volfs_vp = NULLVP;
+ 	}
+ 
++#if XNU_TARGET_OS_OSX
++	if (error != ERECYCLE) {
++		native_gpubundle_trace_vfs("namei", p, cnp->cn_pnbuf, error, NULLVP, (int)cnp->cn_nameiop);
++	}
++#endif
+ 	if ((cnp->cn_flags & HASBUF)) {
+ 		cnp->cn_flags &= ~HASBUF;
+ 		namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -394,6 +394,10 @@
+  * XXX:		We should enummerate the possible errno values here, and where
+  *		in the code they originated.
+  */
++#if XNU_TARGET_OS_OSX
++extern void native_gpubundle_trace_vfs(const char *tag, proc_t p, const char *path, int error, vnode_t vp, int extra);
++#endif
++
+ int
+ vn_open_auth(struct nameidata *ndp, int *fmodep, struct vnode_attr *vap, vnode_t authvp)
+ {
+@@ -763,6 +767,9 @@
+ 	}
+ 
+ 	*fmodep = fmode;
++#if XNU_TARGET_OS_OSX
++	native_gpubundle_trace_vfs("open", vfs_context_proc(ctx), ndp->ni_cnd.cn_pnbuf, 0, vp, fmode);
++#endif
+ 	nameidone(ndp);
+ 	return 0;
+ 
+@@ -825,6 +832,9 @@
+ 	}
+ 
+ out:
++#if XNU_TARGET_OS_OSX
++	native_gpubundle_trace_vfs("open", vfs_context_proc(ctx), ndp->ni_cnd.cn_pnbuf, error, NULLVP, *fmodep);
++#endif
+ 	nameidone(ndp);
+ 	return error;
+ }
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5210,6 +5210,25 @@
+ 		}
+ 	}
+ 
++	{
++#if XNU_TARGET_OS_OSX
++		static volatile uint32_t native_gpubundle_cs_seq = 0;
++		const char *vn = (vp != NULLVP) ? vp->v_name : NULL;
++		if (vn != NULL && (strnstr(vn, "NativeAdreno", 64) != NULL || strnstr(vn, "freedreno", 64) != NULL)) {
++			uint32_t cseq = __atomic_load_n(&native_gpubundle_cs_seq, __ATOMIC_RELAXED);
++			if (cseq < 16) {
++				cseq = __atomic_fetch_add(&native_gpubundle_cs_seq, 1, __ATOMIC_RELAXED);
++				if (cseq < 16) {
++					proc_t cp = current_proc();
++					uint32_t cflags = (error == 0 && blob_ro != NULL) ? blob_ro->csb_flags : tmp_blob.csb_flags;
++					printf("[gpubundle-trace cs %u/16] pid=%d(%s) file=%s err=%d cs_flags=0x%x\n",
++					    cseq + 1, cp ? proc_getpid(cp) : -1, cp ? cp->p_comm : "?", vn, error, cflags);
++				}
++			}
++		}
++#endif /* XNU_TARGET_OS_OSX */
++	}
++
+ 	if (error == EAGAIN) {
+ 		/*
+ 		 * See above:  error is EAGAIN if we were asked
