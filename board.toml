@@ -348,6 +348,7 @@ kernel_args = [
   "offline-key-events=1",
   "sheng-aks=1",
   "offline-hid-input=1",
+  "offline-hid-home=1",
   "vsync=60",
   "vsync-fixed=1",
   "smp=1",
@@ -388,6 +389,11 @@ sleep-disabled = 1
 vmm-present = 1
 # Without /defaults/kern.maxvnodes, XNU falls back to 1024 vnodes and hits vnode-limit jetsam kills (Test 4z6).
 "kern.maxvnodes" = 66560
+
+[os_overrides."macos-27.3-26C5035r".adt.product.u32]
+# Xiaomi Pad 6 has an unoccluded rectangular 1800x2880 panel (profile.toml inherits 1 from notched K114cAP).
+"partially-occluded-display" = 0
+"has-round-cornered-mac-display" = 0
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # T6050 chip ID for Mac17,11 (from UniXNU profiles/os/macos-27.3-26C5035r/profile.toml).

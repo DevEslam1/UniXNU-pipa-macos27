@@ -108,6 +108,12 @@ struct SpmiContext {
     volatile uint32_t *core = nullptr;
     volatile uint32_t *cnfg = nullptr;
     uint32_t numApids = 0;
+    uint32_t apidDcdc = 0xFFFFFFFFu;
+    uint32_t apidUsbin = 0xFFFFFFFFu;
+    uint32_t apidTypec = 0xFFFFFFFFu;
+    uint8_t ownerDcdc = 0xFFu;
+    uint8_t ownerUsbin = 0xFFu;
+    uint8_t ownerTypec = 0xFFu;
     volatile uint32_t *obsDcdc = nullptr;
     volatile uint32_t *chDcdc = nullptr;
     volatile uint32_t *obsUsbin = nullptr;
@@ -115,15 +121,21 @@ struct SpmiContext {
     volatile uint32_t *chTypec = nullptr;
     bool ready = false;
 
-    int findApid(uint16_t ppid, uint32_t *apid) const {
+    int findApid(uint16_t ppid, uint32_t *apid, uint8_t *ownerOut) const {
         int found = -1;
+        uint8_t foundOwner = 0xFFu;
         for (uint32_t i = 0; i < numApids; ++i) {
             uint32_t entry = core[(kSpmiApidMap + 4u * i) / 4u];
             if (!entry || ((entry >> 8) & 0xFFFu) != ppid) continue;
-            if (found < 0 || (cnfg[(kSpmiCnfgOwner + 4u * i) / 4u] & 7u) == 0u) found = static_cast<int>(i);
+            uint8_t own = static_cast<uint8_t>(cnfg[(kSpmiCnfgOwner + 4u * i) / 4u] & 7u);
+            if (found < 0 || own == 0u) {
+                found = static_cast<int>(i);
+                foundOwner = own;
+            }
         }
         if (found < 0) return -1;
         *apid = static_cast<uint32_t>(found);
+        if (ownerOut) *ownerOut = foundOwner;
         return 0;
     }
 
@@ -135,19 +147,20 @@ struct SpmiContext {
         cnfg = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(kSpmiCnfg, 0x1000ULL)));
         if (!cnfg) return false;
 
-        uint32_t apid = 0;
-        if (findApid(USBH_SPMI_PPID_SMB_TYPEC, &apid) == 0) {
-            obsTypec = mapPage(kSpmiObsrvr + kSpmiObsStride * apid);
-            chTypec = mapPage(kSpmiChnls + kSpmiChnlStride * apid);
+        if (findApid(USBH_SPMI_PPID_SMB_TYPEC, &apidTypec, &ownerTypec) == 0) {
+            obsTypec = mapPage(kSpmiObsrvr + kSpmiObsStride * apidTypec);
+            chTypec = mapPage(kSpmiChnls + kSpmiChnlStride * apidTypec);
         }
-        if (findApid(USBH_SPMI_PPID_SMB_DCDC, &apid) == 0) {
-            obsDcdc = mapPage(kSpmiObsrvr + kSpmiObsStride * apid);
-            chDcdc = mapPage(kSpmiChnls + kSpmiChnlStride * apid);
+        if (findApid(USBH_SPMI_PPID_SMB_DCDC, &apidDcdc, &ownerDcdc) == 0) {
+            obsDcdc = mapPage(kSpmiObsrvr + kSpmiObsStride * apidDcdc);
+            chDcdc = mapPage(kSpmiChnls + kSpmiChnlStride * apidDcdc);
         }
-        if (findApid(USBH_SPMI_PPID_SMB_USBIN, &apid) == 0) {
-            obsUsbin = mapPage(kSpmiObsrvr + kSpmiObsStride * apid);
+        if (findApid(USBH_SPMI_PPID_SMB_USBIN, &apidUsbin, &ownerUsbin) == 0) {
+            obsUsbin = mapPage(kSpmiObsrvr + kSpmiObsStride * apidUsbin);
         }
         ready = (obsTypec != nullptr && obsDcdc != nullptr && obsUsbin != nullptr);
+        IOLog("PipaUsbHost: spmi typec=%u(ee%u) dcdc=%u(ee%u) usbin=%u(ee%u) ready=%d\n",
+              apidTypec, ownerTypec, apidDcdc, ownerDcdc, apidUsbin, ownerUsbin, ready ? 1 : 0);
         return ready;
     }
 
@@ -166,29 +179,50 @@ struct SpmiContext {
         return nullptr;
     }
 
-    volatile uint32_t *channelFor(uint16_t ppid) const {
-        if (ppid == USBH_SPMI_PPID_SMB_TYPEC) return chTypec;
-        if (ppid == USBH_SPMI_PPID_SMB_DCDC) return chDcdc;
+    volatile uint32_t *channelFor(uint16_t ppid, uint8_t *ownerOut) const {
+        if (ppid == USBH_SPMI_PPID_SMB_TYPEC) {
+            if (ownerOut) *ownerOut = ownerTypec;
+            return chTypec;
+        }
+        if (ppid == USBH_SPMI_PPID_SMB_DCDC) {
+            if (ownerOut) *ownerOut = ownerDcdc;
+            return chDcdc;
+        }
         return nullptr;
     }
 
     int read8(uint16_t ppid, uint8_t reg, uint8_t *out) const {
         volatile uint32_t *obs = observerFor(ppid);
         if (!obs) return -1;
-        obs[kSpmiCmd / 4u] = (1u << 27) | (static_cast<uint32_t>(reg) << 4);
-        dsbBarrier();
-        int rc = waitDone(obs);
-        if (rc == 0) *out = static_cast<uint8_t>(obs[kSpmiRdata0 / 4u]);
+        int rc = -1;
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            obs[kSpmiCmd / 4u] = (1u << 27) | (static_cast<uint32_t>(reg) << 4);
+            dsbBarrier();
+            rc = waitDone(obs);
+            if (rc == 0) {
+                *out = static_cast<uint8_t>(obs[kSpmiRdata0 / 4u]);
+                return 0;
+            }
+            IODelay(100);
+        }
         return rc;
     }
 
     int write8(uint16_t ppid, uint8_t reg, uint8_t val) const {
-        volatile uint32_t *ch = channelFor(ppid);
+        uint8_t own = 0xFFu;
+        volatile uint32_t *ch = channelFor(ppid, &own);
         if (!ch) return -1;
-        ch[kSpmiWdata0 / 4u] = val;
-        ch[kSpmiCmd / 4u] = static_cast<uint32_t>(reg) << 4;
-        dsbBarrier();
-        return waitDone(ch);
+        if (own != 0u) return -2;
+        int rc = -1;
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            ch[kSpmiWdata0 / 4u] = val;
+            ch[kSpmiCmd / 4u] = static_cast<uint32_t>(reg) << 4;
+            dsbBarrier();
+            rc = waitDone(ch);
+            if (rc == 0) return 0;
+            IODelay(100);
+        }
+        return rc;
     }
 };
 
@@ -205,6 +239,8 @@ struct UsbHostContext {
     int smmuBank = -1;
     unsigned smmuPages = 0;
     bool smmuCoherent = false;
+    bool tlmmVbusInited = false;
+    bool vbusDisWarned = false;
     int lastQmpOrient = -1;
     struct usbh_bringup_result result = {};
 };
@@ -394,16 +430,48 @@ int configureUsbSmmuBypass() {
     return 0;
 }
 
+// Apply pipa.dts/dtbo_16.dts pinctrl-0 = usb_vbus_suspend (output-low, pull-down) on TLMM SOUTH GPIO 74
+// unless firmware explicitly asserted vbus_disable_active (OE=1, OUT=1).
+void initVbusDisableGpio() {
+    if (gCtx.tlmmVbusInited) return;
+    gCtx.tlmmVbusInited = true;
+    if (!gCtx.tlmmVbusDis.va &&
+        !mapRegion(USBH_TLMM_BASE + USBH_GPIO_VBUS_DISABLE_CTL, 0x1000ULL, gCtx.tlmmVbusDis)) {
+        return;
+    }
+    volatile uint32_t *ctlReg = reinterpret_cast<volatile uint32_t *>(gCtx.tlmmVbusDis.va + USBH_TLMM_CFG_OFF);
+    volatile uint32_t *ioReg = reinterpret_cast<volatile uint32_t *>(gCtx.tlmmVbusDis.va + USBH_TLMM_IN_OUT_OFF);
+    uint32_t ctl0 = *ctlReg;
+    uint32_t io0 = *ioReg;
+    if (!usbh_vbus_gpio_explicitly_disabled(ctl0, io0) &&
+        (ctl0 != USBH_TLMM_VBUS_SUSPEND_CFG || (io0 & (USBH_TLMM_IN_BIT | USBH_TLMM_OUT_BIT)) != 0u)) {
+        *ioReg = 0u;
+        *ctlReg = USBH_TLMM_VBUS_SUSPEND_CFG;
+        dsbBarrier();
+        IODelay(50);
+    }
+    uint32_t ctl1 = *ctlReg;
+    uint32_t io1 = *ioReg;
+    IOLog("PipaUsbHost: TLMM GPIO%u (vbus-disable) ctl=%03x->%03x io=%x->%x\n",
+          USBH_GPIO_VBUS_DISABLE, ctl0, ctl1, io0, io1);
+}
+
 // Check pipa.dts vbus-disable-gpio (TLMM SOUTH GPIO 74): returns true if VBUS output is not inhibited.
 bool vbusOutputAllowed() {
-    if (!mapRegion(USBH_TLMM_BASE + USBH_GPIO_VBUS_DISABLE_CTL, 0x1000ULL, gCtx.tlmmVbusDis)) {
+    if (!gCtx.tlmmVbusDis.va &&
+        !mapRegion(USBH_TLMM_BASE + USBH_GPIO_VBUS_DISABLE_CTL, 0x1000ULL, gCtx.tlmmVbusDis)) {
         return true;
     }
-    uint32_t ioVal = *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmVbusDis.va + 4u);
-    bool disabled = (ioVal & 1u) != 0u;
-    if (disabled) {
-        IOLog("PipaUsbHost: TLMM GPIO%u (vbus-disable) is asserted high; keeping 5V OTG VBUS off\n",
-              USBH_GPIO_VBUS_DISABLE);
+    uint32_t ctl = *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmVbusDis.va + USBH_TLMM_CFG_OFF);
+    uint32_t ioVal = *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmVbusDis.va + USBH_TLMM_IN_OUT_OFF);
+    bool disabled = usbh_vbus_gpio_explicitly_disabled(ctl, ioVal) != 0 ||
+                    (ioVal & USBH_TLMM_IN_BIT) != 0u;
+    if (disabled && !gCtx.vbusDisWarned) {
+        gCtx.vbusDisWarned = true;
+        IOLog("PipaUsbHost: TLMM GPIO%u (vbus-disable) asserted high (ctl=%03x io=%x); keeping 5V OTG VBUS off\n",
+              USBH_GPIO_VBUS_DISABLE, ctl, ioVal);
+    } else if (!disabled) {
+        gCtx.vbusDisWarned = false;
     }
     return !disabled;
 }
@@ -758,6 +826,23 @@ void usbHostThread(void *, wait_result_t) {
         return;
     }
 
+    // Ensure TLMM GPIO74 (vbus-disable-gpio) is in default usb_vbus_suspend (output-low) and PM8150B Type-C
+    // is in DRP Try.SNK (not SNK-only/disabled left over from fastboot) before evaluating OTG VBUS.
+    if (gCtx.stageReq >= 4u) {
+        initVbusDisableGpio();
+        if (gCtx.spmi.ready) {
+            int drpChanged = 0;
+            uint8_t oldMode = 0, newMode = 0;
+            int drc = usbh_ensure_typec_drp(&io, &drpChanged, &oldMode, &newMode);
+            if (drpChanged || drc != 0) {
+                IOLog("PipaUsbHost: Type-C DRP mode_cfg %02x->%02x (rc=%d)\n", oldMode, newMode, drc);
+                if (drpChanged && drc == 0) {
+                    (void)usbh_stage1_snapshot(&io, &gCtx.result.snap);
+                }
+            }
+        }
+    }
+
     int wantOtgVbus = 0;
     if (gCtx.vbusPolicy == 1) {
         wantOtgVbus = vbusOutputAllowed() ? 1 : 0;
@@ -775,10 +860,12 @@ void usbHostThread(void *, wait_result_t) {
     if (gCtx.result.superspeed_ready) {
         gCtx.lastQmpOrient = static_cast<int>(gCtx.result.snap.typec.orientation);
     }
-    IOLog("PipaUsbHost: typec cc=%02x src=%02x snk=%02x otg=%02x otg_cfg=%02x mode_cfg=%02x role=%d\n",
+    uint8_t initOtgIcl = 0;
+    if (gCtx.spmi.ready) (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, &initOtgIcl);
+    IOLog("PipaUsbHost: typec cc=%02x src=%02x snk=%02x usbin=%02x otg=%02x cfg=%02x icl=%02x mode=%02x role=%d\n",
           gCtx.result.snap.typec.misc_sts, gCtx.result.snap.typec.src_sts, gCtx.result.snap.typec.snk_sts,
-          gCtx.result.snap.typec.otg_cmd, gCtx.result.snap.typec.otg_cfg, gCtx.result.snap.typec.mode_cfg,
-          static_cast<int>(gCtx.result.snap.typec.role));
+          gCtx.result.snap.typec.usbin_sts, gCtx.result.snap.typec.otg_cmd, gCtx.result.snap.typec.otg_cfg,
+          initOtgIcl, gCtx.result.snap.typec.mode_cfg, static_cast<int>(gCtx.result.snap.typec.role));
 
     if (gCtx.stageReq >= 5u) {
         if (!publishXhciHostNub()) {
@@ -790,19 +877,31 @@ void usbHostThread(void *, wait_result_t) {
     }
 
     // Periodic root-port, Type-C OTG VBUS hotplug, & IOUSBHostDevice telemetry loop:
-    int otgActive = wantOtgVbus;
+    int otgActive = -1;  // force reconciliation against actual hardware CMD_OTG + OTG_CFG
+    int lastOtgErr = 0;
     uint32_t lastLogPm = 0xffffffffu, lastLogCmd = 0xffffffffu, lastLogSts = 0xffffffffu;
     uint32_t lastLogP0 = 0xffffffffu, lastLogP1 = 0xffffffffu, lastLogDevs = 0xffffffffu;
     bool smmuFaultLogged = false;
     for (;;) {
         if (gCtx.stageReq >= 4u && gCtx.spmi.ready && gCtx.vbusPolicy != 0) {
-            uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0;
+            uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0, otgCfg = 0, modeCfg = 0;
             if (!cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MISC_STATUS, &misc)) {
                 (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SRC_STATUS, &src);
                 (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SNK_STATUS, &snk);
                 (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &otg);
                 (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_USBIN, USBH_SMB_USBIN_RT_STS, &usbin);
+                (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, &otgCfg);
+                (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MODE_CFG, &modeCfg);
+                if (usbh_typec_needs_drp_fix(modeCfg)) {
+                    int drpChanged = 0;
+                    uint8_t oldMode = modeCfg, newMode = modeCfg;
+                    int drc = usbh_ensure_typec_drp(&io, &drpChanged, &oldMode, &newMode);
+                    IOLog("PipaUsbHost: restored Type-C DRP mode_cfg %02x->%02x (rc=%d)\n", oldMode, newMode, drc);
+                    modeCfg = newMode;
+                }
                 struct usbh_typec_state tc = usbh_decode_typec(misc, src, snk, otg, usbin);
+                tc.otg_cfg = otgCfg;
+                tc.mode_cfg = modeCfg;
                 gCtx.result.snap.typec = tc;
                 if (gCtx.result.superspeed_ready && tc.attached &&
                     static_cast<int>(tc.orientation) != gCtx.lastQmpOrient && gCtx.wins[USBH_WIN_QMPPHY].va) {
@@ -810,15 +909,31 @@ void usbHostThread(void *, wait_result_t) {
                                     usbh_qmp_typec_ctrl_val(tc.orientation));
                     gCtx.lastQmpOrient = static_cast<int>(tc.orientation);
                 }
+                int allowed = vbusOutputAllowed() ? 1 : 0;
                 int needOtg = (gCtx.vbusPolicy == 1)
-                                  ? (vbusOutputAllowed() ? 1 : 0)
-                                  : ((tc.role == USBH_ROLE_HOST && vbusOutputAllowed()) ? 1 : 0);
-                if (needOtg != otgActive) {
-                    (void)cbSpmiWrite8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG,
-                                       needOtg ? USBH_SMB_DCDC_OTG_EN : 0u);
-                    otgActive = needOtg;
-                    IOLog("PipaUsbHost: Type-C role=%d cc=%02x -> 5V OTG VBUS %s\n",
-                          static_cast<int>(tc.role), tc.misc_sts, needOtg ? "ON" : "OFF");
+                                  ? allowed
+                                  : ((tc.role == USBH_ROLE_HOST && allowed) ? 1 : 0);
+                int hwOtgOn = usbh_otg_vbus_hw_on(otg, otgCfg);
+                if (needOtg != hwOtgOn || needOtg != otgActive) {
+                    int vrc = usbh_set_otg_vbus(&io, needOtg);
+                    uint8_t rbOtg = otg, rbCfg = otgCfg;
+                    (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &rbOtg);
+                    (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, &rbCfg);
+                    if (vrc == 0) {
+                        bool shouldLog = (needOtg != otgActive || lastOtgErr != 0);
+                        otgActive = needOtg;
+                        lastOtgErr = 0;
+                        if (shouldLog) {
+                            IOLog("PipaUsbHost: Type-C role=%d cc=%02x src=%02x usbin=%02x -> 5V OTG VBUS %s (otg=%02x cfg=%02x mode=%02x)\n",
+                                  static_cast<int>(tc.role), tc.misc_sts, tc.src_sts, tc.usbin_sts,
+                                  needOtg ? "ON" : "OFF", rbOtg, rbCfg, modeCfg);
+                        }
+                    } else if (vrc != lastOtgErr) {
+                        lastOtgErr = vrc;
+                        IOLog("PipaUsbHost: 5V OTG VBUS %s FAILED rc=%d (role=%d cc=%02x src=%02x otg=%02x cfg=%02x)\n",
+                              needOtg ? "ON" : "OFF", vrc, static_cast<int>(tc.role), tc.misc_sts,
+                              tc.src_sts, rbOtg, rbCfg);
+                    }
                 }
             }
         }
@@ -863,7 +978,7 @@ void usbHostThread(void *, wait_result_t) {
         }
         updateStatusRow(portsc0, portsc1, devs);
         if (gCtx.stageReq < 4u) break;
-        IOSleep(2000u);
+        IOSleep(500u);
     }
 }
 

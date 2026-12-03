@@ -169,10 +169,17 @@ struct SpmiBus {
                                  (ppid == USBC_SPMI_PPID_DCDC)  ? obsDcdc :
                                  (ppid == USBC_SPMI_PPID_USBIN) ? obsUsbin : nullptr;
         if (!obs) return -1;
-        obs[0] = (1u << 27) | (static_cast<uint32_t>(reg) << 4);
-        dsbBarrier();
-        int rc = waitDone(obs);
-        if (rc == 0) *val = static_cast<uint8_t>(obs[6]);  // RDATA0 +0x18
+        int rc = -1;
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            obs[0] = (1u << 27) | (static_cast<uint32_t>(reg) << 4);
+            dsbBarrier();
+            rc = waitDone(obs);
+            if (rc == 0) {
+                *val = static_cast<uint8_t>(obs[6]);  // RDATA0 +0x18
+                return 0;
+            }
+            IODelay(100);
+        }
         return rc;
     }
 
@@ -180,10 +187,16 @@ struct SpmiBus {
         volatile uint32_t *ch = (ppid == USBC_SPMI_PPID_TYPEC) ? chTypec :
                                 (ppid == USBC_SPMI_PPID_PDPHY) ? chPdphy : nullptr;
         if (!ch) return -1;
-        ch[4] = val;  // WDATA0 +0x10
-        ch[0] = static_cast<uint32_t>(reg) << 4;
-        dsbBarrier();
-        return waitDone(ch);
+        int rc = -1;
+        for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+            ch[4] = val;  // WDATA0 +0x10
+            ch[0] = static_cast<uint32_t>(reg) << 4;
+            dsbBarrier();
+            rc = waitDone(ch);
+            if (rc == 0) return 0;
+            IODelay(100);
+        }
+        return rc;
     }
 };
 

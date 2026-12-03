@@ -96,6 +96,13 @@
 #define USBH_GPIO_VBUS_DISABLE          74u
 #define USBH_GPIO_VBUS_DISABLE_CTL      (USBH_TLMM_SOUTH_TILE + USBH_GPIO_VBUS_DISABLE * USBH_TLMM_GPIO_STRIDE)
 #define USBH_GPIO_VBUS_DISABLE_IO       (USBH_GPIO_VBUS_DISABLE_CTL + 4u)
+#define USBH_TLMM_CFG_OFF               0x00u
+#define USBH_TLMM_IN_OUT_OFF            0x04u
+#define USBH_TLMM_PULL_DOWN             1u
+#define USBH_TLMM_OE_BIT                (1u << 9)
+#define USBH_TLMM_IN_BIT                (1u << 0)
+#define USBH_TLMM_OUT_BIT               (1u << 1)
+#define USBH_TLMM_VBUS_SUSPEND_CFG      (USBH_TLMM_OE_BIT | USBH_TLMM_PULL_DOWN)
 
 // ============================================================================
 // 2. GCC USB30 Primary Clocks, RCGs, GDSC, and Resets (gcc-sm8250.c)
@@ -336,6 +343,8 @@
 #define USBH_SMB_DCDC_CMD_OTG           0x40u
 #define USBH_SMB_DCDC_OTG_EN            (1u << 0)
 #define USBH_SMB_DCDC_OTG_ICL_CFG       0x52u
+#define USBH_SMB_DCDC_OTG_ICL_MASK      0x1fu
+#define USBH_SMB_DCDC_OTG_ICL_DEFAULT   0x1eu  // 1200 mA (PmicDxeLa max OTG current limit)
 #define USBH_SMB_DCDC_OTG_CFG           0x53u
 #define USBH_SMB_DCDC_OTG_EN_SRC_CFG    (1u << 1)  // 0 = SW CMD_OTG, 1 = HW Type-C
 
@@ -597,6 +606,31 @@ static inline uint32_t usbh_qmp_typec_ctrl_val(enum usbh_orientation orient) {
     return USBH_QMP_TYPEC_PORTSELECT_MUX | (orient == USBH_ORIENT_REVERSE ? USBH_QMP_TYPEC_PORTSELECT_VAL : 0u);
 }
 
+// True only if TLMM GPIO74 (vbus-disable-gpio) was explicitly driven output-high (`vbus_disable_active`).
+static inline int usbh_vbus_gpio_explicitly_disabled(uint32_t ctl, uint32_t io) {
+    return ((ctl & USBH_TLMM_OE_BIT) != 0u && (io & USBH_TLMM_OUT_BIT) != 0u) ? 1 : 0;
+}
+
+// True if PM8150B Type-C MODE_CFG is locked into SNK-only, SRC-only, or disabled (cannot detect both DRP roles).
+static inline int usbh_typec_needs_drp_fix(uint8_t mode_cfg) {
+    return (mode_cfg & (USBH_TYPEC_MODE_DISABLE_CMD | USBH_TYPEC_MODE_EN_SNK_ONLY |
+                        USBH_TYPEC_MODE_EN_SRC_ONLY)) != 0u ? 1 : 0;
+}
+
+// Dual-role Try.SNK value matching pipamainline.dts (`try-power-role = "sink"`) & PmicDxeLa (`0x2ca0`).
+static inline uint8_t usbh_typec_drp_val(uint8_t mode_cfg) {
+    uint8_t role_mask = (uint8_t)(USBH_TYPEC_MODE_DISABLE_CMD | USBH_TYPEC_MODE_EN_SNK_ONLY |
+                                  USBH_TYPEC_MODE_EN_SRC_ONLY | USBH_TYPEC_MODE_EN_TRY_SRC |
+                                  USBH_TYPEC_MODE_EN_TRY_SNK);
+    return (uint8_t)((mode_cfg & (uint8_t)~role_mask) | USBH_TYPEC_MODE_EN_TRY_SNK);
+}
+
+// True when PM8150B DCDC OTG is switched to SW CMD_OTG control and CMD_OTG.OTG_EN is asserted.
+static inline int usbh_otg_vbus_hw_on(uint8_t otg_cmd, uint8_t otg_cfg) {
+    return ((otg_cmd & USBH_SMB_DCDC_OTG_EN) != 0u &&
+            (otg_cfg & USBH_SMB_DCDC_OTG_EN_SRC_CFG) == 0u) ? 1 : 0;
+}
+
 // Internal I/O helpers for staged bring-up:
 static inline void usbh_delay(const struct usbh_io *io, unsigned us) {
     if (io && io->delay_us) io->delay_us(io->cookie, us);
@@ -823,6 +857,61 @@ static inline int usbh_select_utmi_fallback(const struct usbh_io *io) {
     return 0;
 }
 
+// Ensure PM8150B Type-C port mode is DRP Try.SNK if left in Sink-only, Source-only, or Disabled by bootloader/fastboot.
+static inline int usbh_ensure_typec_drp(const struct usbh_io *io, int *changed, uint8_t *old_mode, uint8_t *new_mode) {
+    if (changed) *changed = 0;
+    if (!io || !io->spmi_read8 || !io->spmi_write8) return -1;
+    uint8_t cur = 0;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MODE_CFG, &cur)) return -441;
+    if (old_mode) *old_mode = cur;
+    if (new_mode) *new_mode = cur;
+    if (!usbh_typec_needs_drp_fix(cur)) return 0;
+
+    uint8_t want = usbh_typec_drp_val(cur);
+    if (io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MODE_CFG, want)) return -442;
+    usbh_delay(io, 5000u);
+    uint8_t rb = 0;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MODE_CFG, &rb)) return -443;
+    if (new_mode) *new_mode = rb;
+    if (changed) *changed = 1;
+    return usbh_typec_needs_drp_fix(rb) ? -444 : 0;
+}
+
+// Enable or disable PM8150B 5V OTG VBUS boost following pipa PmicDxeLa (`pm_schg_otg_enable` 0x22e08):
+// 1) clear OTG_CFG.OTG_EN_SRC_CFG (0x211:0x53 bit 1 = 0 -> SW CMD_OTG control),
+// 2) ensure non-zero OTG_ICL_CFG (0x211:0x52) when enabling,
+// 3) RMW CMD_OTG.OTG_EN (0x211:0x40 bit 0) and verify readback.
+static inline int usbh_set_otg_vbus(const struct usbh_io *io, int enable) {
+    if (!io || !io->spmi_read8 || !io->spmi_write8) return -1;
+
+    uint8_t otg_cfg = 0;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, &otg_cfg)) return -451;
+    if ((otg_cfg & USBH_SMB_DCDC_OTG_EN_SRC_CFG) != 0u) {
+        uint8_t sw_cfg = (uint8_t)(otg_cfg & (uint8_t)~USBH_SMB_DCDC_OTG_EN_SRC_CFG);
+        if (io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, sw_cfg)) return -452;
+    }
+
+    if (enable) {
+        uint8_t icl = 0;
+        if (!io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, &icl) &&
+            (icl & USBH_SMB_DCDC_OTG_ICL_MASK) == 0u) {
+            uint8_t want_icl = (uint8_t)((icl & (uint8_t)~USBH_SMB_DCDC_OTG_ICL_MASK) | USBH_SMB_DCDC_OTG_ICL_DEFAULT);
+            if (io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, want_icl)) return -453;
+        }
+    }
+
+    uint8_t cmd = 0;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &cmd)) return -454;
+    uint8_t want_cmd = enable ? (uint8_t)(cmd | USBH_SMB_DCDC_OTG_EN)
+                              : (uint8_t)(cmd & (uint8_t)~USBH_SMB_DCDC_OTG_EN);
+    if (io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, want_cmd)) return -455;
+
+    uint8_t rb_cmd = 0, rb_cfg = 0;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &rb_cmd)) return -456;
+    if (io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, &rb_cfg)) return -457;
+    return (usbh_otg_vbus_hw_on(rb_cmd, rb_cfg) == (enable ? 1 : 0)) ? 0 : -458;
+}
+
 // Stage 4: Configure DWC3 core into Host (xHCI) mode, apply SM8250 quirks, optionally enable PM8150B 5V OTG VBUS,
 // and verify xHCI capability/operational registers.
 static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enable_otg_vbus,
@@ -866,9 +955,9 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &res->gctl_after);
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSTS, &res->gsts_after);
 
-    // Optional PM8150B 5V OTG VBUS boost via SMB5 DCDC CMD_OTG (0x211:0x40 bit 0) for powering bus-powered USB peripherals.
-    if (enable_otg_vbus && io->spmi_write8) {
-        (void)io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, USBH_SMB_DCDC_OTG_EN);
+    // Optional PM8150B 5V OTG VBUS boost via SMB5 DCDC OTG_CFG + CMD_OTG for powering bus-powered USB peripherals.
+    if (enable_otg_vbus && io->spmi_read8 && io->spmi_write8) {
+        (void)usbh_set_otg_vbus(io, 1);
     }
 
     // Verify xHCI capability & operational header registers at 0x0a600000:

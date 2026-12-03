@@ -362,7 +362,47 @@ int main(void) {
           (USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW));
     CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == 0u);
 
-    // 8. Verify SMMU stream 0x0000 bypass planning and coherent Stage-1 identity setup:
+    // 8. Verify TLMM GPIO74 vbus-disable-gpio helper, PM8150B Type-C DRP recovery, and OTG_CFG + CMD_OTG VBUS sequence:
+    CHECK(usbh_vbus_gpio_explicitly_disabled(0x000u, 0x001u) == 0);                      // input pull-up (not active output-high)
+    CHECK(usbh_vbus_gpio_explicitly_disabled(USBH_TLMM_VBUS_SUSPEND_CFG, 0x000u) == 0);  // usb_vbus_suspend output-low
+    CHECK(usbh_vbus_gpio_explicitly_disabled(USBH_TLMM_OE_BIT | 3u, USBH_TLMM_OUT_BIT) == 1);  // usb_vbus_active output-high
+
+    CHECK(usbh_typec_needs_drp_fix(0x00u) == 0);
+    CHECK(usbh_typec_needs_drp_fix(USBH_TYPEC_MODE_EN_TRY_SNK) == 0);
+    CHECK(usbh_typec_needs_drp_fix(USBH_TYPEC_MODE_EN_SNK_ONLY) == 1);
+    CHECK(usbh_typec_needs_drp_fix(USBH_TYPEC_MODE_DISABLE_CMD) == 1);
+    CHECK(usbh_typec_drp_val(0xa0u | USBH_TYPEC_MODE_EN_SNK_ONLY) == (0xa0u | USBH_TYPEC_MODE_EN_TRY_SNK));
+
+    init_mock_hw(hw);
+    hw->spmi_typec[USBH_SMB_TYPEC_MODE_CFG] = 0x80u | USBH_TYPEC_MODE_EN_SNK_ONLY;
+    int drp_changed = 0;
+    uint8_t old_mode = 0, new_mode = 0;
+    CHECK(usbh_ensure_typec_drp(&io, &drp_changed, &old_mode, &new_mode) == 0);
+    CHECK(drp_changed == 1);
+    CHECK(old_mode == (0x80u | USBH_TYPEC_MODE_EN_SNK_ONLY));
+    CHECK(new_mode == (0x80u | USBH_TYPEC_MODE_EN_TRY_SNK));
+    CHECK(hw->spmi_typec[USBH_SMB_TYPEC_MODE_CFG] == (0x80u | USBH_TYPEC_MODE_EN_TRY_SNK));
+    // Re-running once DRP Try.SNK is set must be a no-op:
+    CHECK(usbh_ensure_typec_drp(&io, &drp_changed, &old_mode, &new_mode) == 0);
+    CHECK(drp_changed == 0);
+
+    // PM8150B OTG boost: OTG_CFG starts with OTG_EN_SRC_CFG=1 (HW mode) and OTG_ICL=0.
+    // usbh_set_otg_vbus(1) MUST clear OTG_EN_SRC_CFG, set non-zero OTG_ICL, and set CMD_OTG.OTG_EN while preserving other bits.
+    hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG] = 0x40u | USBH_SMB_DCDC_OTG_EN_SRC_CFG;
+    hw->spmi_dcdc[USBH_SMB_DCDC_OTG_ICL_CFG] = 0x00u;
+    hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] = 0x00u;
+    CHECK(usbh_otg_vbus_hw_on(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG], hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG]) == 0);
+    CHECK(usbh_set_otg_vbus(&io, 1) == 0);
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG] == 0x40u);
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_OTG_ICL_CFG] == USBH_SMB_DCDC_OTG_ICL_DEFAULT);
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == USBH_SMB_DCDC_OTG_EN);
+    CHECK(usbh_otg_vbus_hw_on(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG], hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG]) == 1);
+    // Turning OTG off clears CMD_OTG.OTG_EN and preserves SW control:
+    CHECK(usbh_set_otg_vbus(&io, 0) == 0);
+    CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == 0x00u);
+    CHECK(usbh_otg_vbus_hw_on(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG], hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG]) == 0);
+
+    // 9. Verify SMMU stream 0x0000 bypass planning and coherent Stage-1 identity setup:
     test_smmu_stream0();
     test_smmu_coherent_identity();
 
