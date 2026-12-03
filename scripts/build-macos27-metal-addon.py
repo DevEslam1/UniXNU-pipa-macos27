@@ -266,6 +266,15 @@ def main():
                 raise SystemExit(f"Expected refusal log line not found in {src_mm}")
             src_mm = patched_src / mm
             src_mm.write_text(text.replace(old_line, new_line, 1))
+        elif mm == "NativeBridgeMetalFrontend.mm":
+            staged_mm = patched_src / "drivers/AdrenoMetal" / mm
+            staged_mm.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_mm, staged_mm)
+            frontend_patch = REPO_ROOT / "patches/metal/0017-frontend-stderr-texture-refusal.patch"
+            if not frontend_patch.is_file():
+                raise SystemExit(f"Missing frontend patch: {frontend_patch}")
+            run(["patch", "-p1", "--no-backup-if-mismatch", "-d", patched_src, "-i", frontend_patch])
+            src_mm = staged_mm
         obj = out / (mm + ".o")
         run([
             clangxx, *c_common, "-std=c++17", "-fobjc-arc", "-Wno-deprecated-declarations",

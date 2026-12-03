@@ -1,0 +1,100 @@
+--- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-03 04:58:57.895053301 +0200
++++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm	2026-12-03 04:58:57.895431496 +0200
+@@ -794,11 +794,28 @@
+ __attribute__((weak)) volatile uint32_t native_prime_scope;              // 0 no pass yet, 1 loaded bundles only, 2 the whole system
+ }
+ #endif
++static void __attribute__((format(printf,1,2))) logTexRefusal(const char *fmt,...) {
++ static std::atomic<uint32_t> budget{0};
++ if(budget.fetch_add(1,std::memory_order_relaxed)>=16)return;
++ char buf[160];
++ va_list ap;va_start(ap,fmt);
++ int n=vsnprintf(buf,sizeof buf,fmt,ap);
++ va_end(ap);
++ if(n<=0)return;
++ size_t len=(size_t)n<sizeof(buf)-1?(size_t)n:sizeof(buf)-2;
++ buf[len++]='\n';
++ (void)fwrite(buf,1,len,stderr);
++}
+ static void refuseSurface(uint32_t step,IOSurfaceRef surface,MTLTextureDescriptor *d,NSUInteger plane,uint64_t offset,uint64_t row) {
+  gSurfaceRefusals++;
+  SurfaceRefusal r={step,surface?IOSurfaceGetPixelFormat(surface):0,surface?(uint32_t)IOSurfaceGetPlaneCount(surface):0,(uint32_t)plane,
+                    d?(uint32_t)d.pixelFormat:0,offset,row,surface?IOSurfaceGetAllocSize(surface):0,d?d.width:0,d?d.height:0,
+                    surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,textureRotation(d),textureFlag(d,"framebufferOnly")};
++ const char *err=nmb_last_error();
++ logTexRefusal("nam-refuse-surf st=%u sf=%x pl=%u/%u f=%lu %lux%lu r=%llu o=%llu a=%llu u=%lx op=%lx e=%s",
++               step,r.format,r.plane,r.planes,(unsigned long)r.pixelFormat,(unsigned long)r.width,(unsigned long)r.height,
++               (unsigned long long)row,(unsigned long long)offset,(unsigned long long)r.allocation,
++               d?(unsigned long)d.usage:0ul,d?(unsigned long)d.resourceOptions:0ul,err?err:"");
+  std::lock_guard<std::mutex> lock(gProblemLock);gSurfaceLastRefusal=r;
+ }
+ static void noteFormat(uint32_t format,bool made) {
+@@ -1474,7 +1491,7 @@
+  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
+  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+- if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-sbuf id=%u sz=%zu e=%s",IOSurfaceGetID(surface),bytes,err?err:"");CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
+  // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
+  // strictly after m2v unregisters the VkDeviceMemory in free_own().
+  nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
+@@ -1667,7 +1684,7 @@
+ }
+ NB_RESOURCE_SPI
+ - (id<MTLTexture>)view:(NmbTexture *)handle {
+- if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-view sf=%llu %llux%llu e=%s",(unsigned long long)_descriptor.format,(unsigned long long)_descriptor.width,(unsigned long long)_descriptor.height,err?err:"");NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
+@@ -1776,9 +1793,9 @@
+  return flushed;
+ }
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
++ NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor)){logTexRefusal("nam-refuse-tbuf-arg s=%d buf=%d d=%d",(int)surface,buffer!=nil,d!=nil);return nil;}
+  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
+- if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-tbuf s=%d f=%lu %lux%lu r=%lu o=%lu u=%lx op=%lx e=%s",(int)surface,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)row,(unsigned long)offset,(unsigned long)d.usage,(unsigned long)d.resourceOptions,err?err:"");NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+ }
+@@ -1825,7 +1842,7 @@
+  NmbTexture *handle=nmb_texture_new_on_surface(gDevice,buffer.handle,&descriptor,offset,row,IOSurfaceGetPixelFormat(surface),plane,
+   IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),chromaOffset,chromaRow,surfaceYCbCrMatrix(surface),
+   seedContext ? surfaceSeed : nullptr, seedContext);
+- if(!handle){NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-tsurf sf=%x pl=%lu f=%lu %lux%lu r=%lu o=%lu e=%s",surface?IOSurfaceGetPixelFormat(surface):0u,(unsigned long)plane,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)row,(unsigned long)offset,err?err:"");NBLOG(@"native-metal: texture over surface refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+ }
+@@ -1860,7 +1877,7 @@
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
+- if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-tlin f=%lu %lux%lu r=%lu o=%lu e=%s",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)row,(unsigned long)offset,err?err:"");NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
+ }
+@@ -5939,9 +5956,9 @@
+         (unsigned long)_heapType,(unsigned long long)answer[0],(unsigned long long)answer[1],(unsigned long)nmb_heap_size(_handle),
+         (unsigned long)nmb_heap_used_size(_handle),(unsigned long)nmb_heap_max_available_size(_handle,answer[1]?answer[1]:1),
+         (unsigned long)d.usage,(unsigned long)d.resourceOptions,(int)d.allowGPUOptimizedContents,d);
+-  if(offset!=UINT64_MAX)return nil;
++  if(offset!=UINT64_MAX){const char *err=nmb_last_error();logTexRefusal("nam-refuse-heap o=%llx f=%lu %lux%lu u=%lx op=%lx e=%s",(unsigned long long)offset,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(unsigned long)d.resourceOptions,err?err:"");return nil;}
+   handle=nmb_texture_new(gDevice,&descriptor);
+-  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
++  if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-heapfb f=%lu %lux%lu u=%lx op=%lx e=%s",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.usage,(unsigned long)d.resourceOptions,err?err:"");NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  }
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+@@ -6259,7 +6276,7 @@
+         (unsigned long long)gTexturesLogged.load(),(unsigned long long)descriptor.width,(unsigned long long)descriptor.height,
+         (unsigned long long)descriptor.format,(unsigned long long)descriptor.type,(unsigned long long)descriptor.levels,
+         (unsigned long long)descriptor.usage,(unsigned long long)descriptor.options,handle?"made":"REFUSED");
+- if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
++ if(!handle){const char *err=nmb_last_error();logTexRefusal("nam-refuse-tex f=%lu %lux%lu L=%lu t=%lu u=%lx op=%lx e=%s",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,(unsigned long)d.textureType,(unsigned long)d.usage,(unsigned long)d.resourceOptions,err?err:"");NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+  return (id<MTLTexture>)texture;
