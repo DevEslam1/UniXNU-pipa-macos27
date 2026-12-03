@@ -384,7 +384,8 @@ void btBringupThread(void *arg, int waitResult) {
     }
 
     // Stage 4: optionally download embedded QCA6390 rampatch + NVM, switch to 3.0 Mbps, publish IOKit transport.
-    if (&pipa_bt_rampatch_fw != nullptr && &pipa_bt_rampatch_size != nullptr && pipa_bt_rampatch_size > 4u) {
+    if (gBt.ver.fw_rom_ver == 0x20u &&
+        &pipa_bt_rampatch_fw != nullptr && &pipa_bt_rampatch_size != nullptr && pipa_bt_rampatch_size > 4u) {
         // Switch to operating baud before large TLV upload (Linux hci_qca.c qca_set_baudrate).
         cmdLen = bt_build_qca_set_baud(cmd, sizeof cmd, BT_OPER_BAUD);
         if (cmdLen && uartWriteLocked(cmd, cmdLen) == 0) {

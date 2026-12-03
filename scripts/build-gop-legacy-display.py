@@ -893,9 +893,13 @@ public:
 '''
             hid_named={
                 275:'    virtual OSString *newTransportString() const;\n',
+                276:'    virtual OSString *newManufacturerString() const;\n',
                 277:'    virtual OSString *newProductString() const;\n',
+                278:'    virtual OSNumber *newVendorIDNumber() const;\n',
+                279:'    virtual OSNumber *newProductIDNumber() const;\n',
                 284:'    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const = 0;\n',
                 285:'    virtual IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType reportType = kIOHIDReportTypeInput, IOOptionBits options = 0);\n',
+                287:'    virtual IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options = 0);\n',
             }
             for si in range(272,334):
                 hid_abi+=hid_named.get(si,f'    virtual void opaqueHid{si}();\n')
@@ -949,6 +953,49 @@ public:
                     require(si!=284,f'Pure virtual slot 284 left unbound: {nm}')
                     hbind[nm]=hslot_vas[si]
             hundef={nm for nm,_,k in hsyms if k==1 and '11IOHIDDevice' in nm}
+            _use_macos27_kbd=bool((ROOT/'kits/pipa/PipaKeyboard.cpp').is_file())
+            if _use_macos27_kbd:
+                kbd_src=ROOT/'kits/pipa/PipaKeyboard.cpp'
+                kbd_o=fp_dir/'PipaKeyboard.o';kbd_lo=fp_dir/'PipaKeyboard.late.o'
+                _cxx(kbd_src,kbd_o,extra=('-DPIPA_KBD_HAVE_MACOS27_HID_ABI=1','-I',str(fp_dir),'-Wno-overloaded-virtual'))
+                run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                     '--globalize-symbol=__GLOBAL__sub_I_PipaKeyboard.cpp',kbd_o,kbd_lo])
+                require(_text_bytes(kbd_o)==_text_bytes(kbd_lo),'PipaKeyboard: text changed during late init staging')
+                kraw=kbd_o.read_bytes();kimg=_macho_any(kraw)
+                kst=next(p for c,p,_ in kimg['commands'] if c==2)
+                ksy,kscnt,kstrs,_=struct.unpack_from('<4I',kraw,kst+8)
+                ksyms=[]
+                for kidx in range(kscnt):
+                    kix,kkind,_,_,kva=struct.unpack_from('<IBBHQ',kraw,ksy+kidx*16)
+                    ksyms.append((kraw[kstrs+kix:kraw.index(b'\0',kstrs+kix)].decode(),kva,kkind))
+                kvtable=next(va for nm,va,_ in ksyms if nm=='__ZTV15PipaKeyboardHid')
+                krelocs={};kvsec=None
+                for seg in kimg['segments']:
+                    for sec in seg['sections']:
+                        if sec['va']<=kvtable<sec['va']+sec['size']:
+                            kvsec=sec
+                            ro,rc=struct.unpack_from('<2I',kraw,sec['command_offset']+56)
+                            for idx in range(rc):
+                                off,bits=struct.unpack_from('<2I',kraw,ro+idx*8)
+                                rtype=bits>>28
+                                if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                    krelocs[sec['va']+off]=ksyms[bits&0xffffff][0]
+                kcomp=[krelocs.get(kvtable+16+i*8) for i in range(334)]
+                require(all(kcomp) and (kvtable+16+334*8) not in krelocs,
+                        f'Expected exact 334-slot PipaKeyboardHid vtable (missing={[i for i,x in enumerate(kcomp) if not x][:8]})')
+                for si in (22,190,275,276,277,278,279,284,285,287):
+                    w_off=kvsec['fileoff']+(kvtable+16+si*8-kvsec['va'])
+                    w_val=struct.unpack_from('<Q',kraw,w_off)[0]
+                    got_div=(w_val>>32)&0xffff
+                    require(got_div==hslot_divs[si],
+                            f'PipaKeyboardHid vtable slot {si} ({kcomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {hslot_divs[si]:#06x}')
+                for si,nm in enumerate(kcomp):
+                    if '11IOHIDDevice' in nm and si!=284:
+                        hbind[nm]=hslot_vas[si]
+                hundef|={nm for nm,_,k in ksyms if k==1 and '11IOHIDDevice' in nm}
+                objs.append(kbd_lo)
+                src_hashes[str(kbd_src.relative_to(ROOT))]=sha(kbd_src)
+                print('PASS: 26C5035r PipaKeyboardHid (IOHIDFamily::IOHIDDevice, size 0xd0, 334 slots, PAC diversities verified) staged')
             require(not (hundef-set(hbind)),f'Unbound IOHIDDevice symbols: {sorted(hundef-set(hbind))}')
             hdata={'__ZN11IOHIDDevice10gMetaClassE','__ZTV11IOHIDDevice'}
             htxt,haddr='.text\n.p2align 2\n.globl __GLOBAL__sub_I_NativeHidInput.cpp\n__GLOBAL__sub_I_NativeHidInput.cpp:\n b __GLOBAL__sub_I_PipaMacHidInput.cpp\n',''
@@ -972,6 +1019,161 @@ public:
             src_hashes[str(hid_src.relative_to(ROOT))]=sha(hid_src)
             src_hashes[str(hid_probe_src.relative_to(ROOT))]=sha(hid_probe_src)
             print('PASS: 26C5035r PipaMacHidInput (IOHIDFamily::IOHIDDevice, size 0xd0, 334 slots, PAC diversities verified) staged')
+        else:
+            _use_macos27_kbd=False
+        # Wire real macOS 27.3 (26C5035r) AppleUSBXHCI subclass (PipaUsbXhci) so PipaUsbHost can
+        # enumerate USB keyboards/mice/hubs over DWC3 xHCI on SM8250.
+        _use_macos27_usb=bool(
+            'com.apple.driver.usb.AppleUSBXHCI' in kc_ents
+            and 'com.apple.iokit.IOUSBHostFamily' in kc_ents
+            and (ROOT/'kits/pipa/PipaUsbHost.cpp').is_file()
+        )
+        if _use_macos27_usb:
+            xhci_syms=_entry_syms('com.apple.driver.usb.AppleUSBXHCI')
+            usbfam_syms=_entry_syms('com.apple.iokit.IOUSBHostFamily')
+            xztv_va=xhci_syms['__ZTV12AppleUSBXHCI']
+            xslot_vas=[];xslot_divs=[]
+            for si in range(428):
+                rw=struct.unpack_from('<Q',_kc_read(xztv_va+16+si*8,8),0)[0]
+                if si==427:
+                    require(rw==0,'26C5035r AppleUSBXHCI vtable must terminate at slot 427')
+                    break
+                xslot_divs.append((rw>>32)&0xffff)
+                if rw==0:xslot_vas.append(0)
+                elif (rw>>63)&1:xslot_vas.append(kc_kbase+(rw&0x3fffffff))
+                else:xslot_vas.append(rw|0xfffffe0000000000 if rw<0xffff000000000000 else rw)
+            require(len(xslot_vas)==427,'26C5035r AppleUSBXHCI must have 427 vtable slots')
+            xhci_abi='''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated statically from macOS 27.3 (26C5035r) IOUSBHostFamily::AppleUSBHostController + AppleUSBXHCI.
+#pragma once
+#include <IOKit/IOService.h>
+class AppleUSBHostController : public IOService {
+    OSDeclareAbstractStructors(AppleUSBHostController)
+    unsigned char originalUsbHostPrivate[0x8b8 - sizeof(IOService)];
+public:
+    using IOService::setProperty;
+    using IOService::matchPropertyTable;
+    using IOService::newUserClient;
+    using IOService::open;
+    using IOService::close;
+    using IOService::attach;
+    void free() override;
+    bool init(OSDictionary *properties = nullptr) override;
+    IOReturn setProperties(OSObject *properties) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
+    void registerService(IOOptionBits options = 0) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool open(IOService *forClient, IOOptionBits options = 0, void *arg = nullptr) override;
+    void close(IOService *forClient, IOOptionBits options = 0) override;
+    bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
+    void handleClose(IOService *forClient, IOOptionBits options) override;
+    bool handleIsOpen(const IOService *forClient) const override;
+    bool terminate(IOOptionBits options = 0) override;
+    bool matchPropertyTable(OSDictionary *table, SInt32 *score) override;
+    bool attach(IOService *provider) override;
+    IOWorkLoop *getWorkLoop() const override;
+    IOReturn message(UInt32 type, IOService *provider, void *argument = nullptr) override;
+    void PMstop() override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override;
+    unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override;
+    IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) override;
+    IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) override;
+'''
+            host_named={
+                292:'    virtual UInt32 defaultPowerState() const;\n',
+            }
+            for si in range(272,385):
+                xhci_abi+=host_named.get(si,f'    virtual void opaqueHost{si}();\n')
+            xhci_abi+='''};
+static_assert(sizeof(AppleUSBHostController) == 0x8b8, "26C5035r AppleUSBHostController size");
+class AppleUSBXHCI : public AppleUSBHostController {
+    OSDeclareAbstractStructors(AppleUSBXHCI)
+    unsigned char originalXhciPrivate[0xf88 - sizeof(AppleUSBHostController)];
+public:
+    void free() override;
+    bool init(OSDictionary *properties = nullptr) override;
+    bool start(IOService *provider) override;
+'''
+            xhci_named={
+                419:'    virtual uint64_t regRead64(uint64_t base, uint32_t offset);\n',
+                421:'    virtual void regWrite64(uint64_t base, uint32_t offset, uint64_t value);\n',
+            }
+            for si in range(385,427):
+                xhci_abi+=xhci_named.get(si,f'    virtual void opaqueXhci{si}();\n')
+            xhci_abi+='};\nstatic_assert(sizeof(AppleUSBXHCI) == 0xf88, "26C5035r AppleUSBXHCI size");\n'
+            (fp_dir/'OriginalUsbXhciABI.h').write_text(xhci_abi)
+            objs=[o for o in objs if o!=fp_dir/'PipaUsbHost.late.o']
+            usb_src=ROOT/'kits/pipa/PipaUsbHost.cpp'
+            usb_o=fp_dir/'PipaUsbHost.o';usb_lo=fp_dir/'PipaUsbHost.late.o'
+            _cxx(usb_src,usb_o,extra=('-DPIPA_USB_HAVE_APPLE_XHCI_ABI=1','-I',str(fp_dir),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_PipaUsbHost.cpp',usb_o,usb_lo])
+            require(_text_bytes(usb_o)==_text_bytes(usb_lo),'PipaUsbHost: text changed during late init staging')
+            uraw=usb_o.read_bytes();uimg=_macho_any(uraw)
+            ust=next(p for c,p,_ in uimg['commands'] if c==2)
+            usy,uscnt,ustrs,_=struct.unpack_from('<4I',uraw,ust+8)
+            usyms=[]
+            for uidx in range(uscnt):
+                uix,ukind,_,_,uva=struct.unpack_from('<IBBHQ',uraw,usy+uidx*16)
+                usyms.append((uraw[ustrs+uix:uraw.index(b'\0',ustrs+uix)].decode(),uva,ukind))
+            uvtable=next(va for nm,va,_ in usyms if nm=='__ZTV11PipaUsbXhci')
+            urelocs={};uvsec=None
+            for seg in uimg['segments']:
+                for sec in seg['sections']:
+                    if sec['va']<=uvtable<sec['va']+sec['size']:
+                        uvsec=sec
+                        ro,rc=struct.unpack_from('<2I',uraw,sec['command_offset']+56)
+                        for idx in range(rc):
+                            off,bits=struct.unpack_from('<2I',uraw,ro+idx*8)
+                            rtype=bits>>28
+                            if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                urelocs[sec['va']+off]=usyms[bits&0xffffff][0]
+            ucomp=[urelocs.get(uvtable+16+i*8) for i in range(427)]
+            require(all(ucomp) and (uvtable+16+427*8) not in urelocs,
+                    f'Expected exact 427-slot PipaUsbXhci vtable (missing={[i for i,x in enumerate(ucomp) if not x][:8]})')
+            for si in (22,77,190,292,419,421):
+                w_off=uvsec['fileoff']+(uvtable+16+si*8-uvsec['va'])
+                w_val=struct.unpack_from('<Q',uraw,w_off)[0]
+                got_div=(w_val>>32)&0xffff
+                require(got_div==xslot_divs[si],
+                        f'PipaUsbXhci vtable slot {si} ({ucomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {xslot_divs[si]:#06x}')
+            ubind={
+                '__ZN12AppleUSBXHCIC2EPK11OSMetaClass':xhci_syms['__ZN12AppleUSBXHCIC2EPK11OSMetaClass'],
+                '__ZN12AppleUSBXHCID2Ev':xhci_syms['__ZN12AppleUSBXHCID2Ev'],
+                '__ZN12AppleUSBXHCI10gMetaClassE':xhci_syms['__ZN12AppleUSBXHCI10gMetaClassE'],
+                '__ZTV12AppleUSBXHCI':xztv_va,
+                '__ZN12AppleUSBXHCI5startEP9IOService':xhci_syms['__ZN12AppleUSBXHCI5startEP9IOService'],
+                '__ZN12AppleUSBXHCI4freeEv':xhci_syms['__ZN12AppleUSBXHCI4freeEv'],
+            }
+            for si,nm in enumerate(ucomp):
+                if '12AppleUSBXHCI' in nm or '22AppleUSBHostController' in nm:
+                    ubind[nm]=xslot_vas[si]
+            uundef={nm for nm,_,k in usyms if k==1 and ('12AppleUSBXHCI' in nm or '22AppleUSBHostController' in nm)}
+            for nm in list(uundef):
+                if nm not in ubind:
+                    if nm in xhci_syms: ubind[nm]=xhci_syms[nm]
+                    elif nm in usbfam_syms: ubind[nm]=usbfam_syms[nm]
+            require(not (uundef-set(ubind)),f'Unbound AppleUSBXHCI symbols: {sorted(uundef-set(ubind))}')
+            udata={'__ZN12AppleUSBXHCI10gMetaClassE','__ZTV12AppleUSBXHCI'}
+            utxt,uaddr='.text\n.p2align 2\n',''
+            for nm,va in sorted(ubind.items()):
+                if nm not in uundef:continue
+                if nm in udata:
+                    uaddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                else:
+                    uaddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                    utxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+            ubind_s=fp_dir/'usb-xhci-bindings.S';uaddr_s=fp_dir/'usb-xhci-addresses.S'
+            ubind_s.write_text(utxt);uaddr_s.write_text(uaddr)
+            for s_in,o_out in ((ubind_s,fp_dir/'usb-xhci-bindings.o'),(uaddr_s,fp_dir/'usb-xhci-addresses.o')):
+                run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                objs.append(o_out)
+            objs.append(usb_lo)
+            src_hashes[str(usb_src.relative_to(ROOT))]=sha(usb_src)
+            print('PASS: 26C5035r PipaUsbXhci (AppleUSBXHCI, size 0xf88, 427 slots, PAC diversities verified) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False
@@ -979,6 +1181,8 @@ public:
         _use_macos27_eth=False
         _use_macos27_touch=False
         _use_macos27_hid=False
+        _use_macos27_kbd=False
+        _use_macos27_usb=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -990,6 +1194,8 @@ public:
         '#define W __attribute__((weak))\n',
         '#define F\n',
     ]
+    _bt_rampatch_p=next((p for p in (ROOT/'.cache/firmware/bt/htbtfw20.tlv',Path('/run/media/eslam/linux/mac/unixnu-pipa-macos27/.cache/firmware/bt/htbtfw20.tlv')) if p.is_file()),None)
+    _bt_nvm_p=next((p for p in (ROOT/'.cache/firmware/bt/htnv20.bin',Path('/run/media/eslam/linux/mac/unixnu-pipa-macos27/.cache/firmware/bt/htnv20.bin')) if p.is_file()),None)
     if not _use_macos27_display:
         weak_lines.append(
             'W volatile uint32_t native_legacy_stage = 0;\n'
@@ -1023,7 +1229,6 @@ public:
         weak_lines.append(
             'F void native_keystore_probe(void) {}\n'
             'F void native_gestures_probe(void) {}\n'
-            'F void pipa_keyboard_probe(void) {}\n'
             'F void pipa_pen_charger_probe(void) {}\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
@@ -1042,6 +1247,8 @@ public:
         )
         if not _use_macos27_hid:
             weak_lines.append('F void native_hid_input_probe(void) {}\n')
+        if not _use_macos27_kbd:
+            weak_lines.append('F void pipa_keyboard_probe(void) {}\n')
         if not _use_macos27_touch:
             weak_lines.append(
                 'F void native_touch_probe(void) {}\n'
@@ -1097,10 +1304,11 @@ public:
         'W const uint32_t native_venus_firmware_size = 0;\n'
         'W const uint8_t pipa_audio_acf_fw[1] = {0};\n'
         'W const uint32_t pipa_audio_acf_size = 0;\n'
-        'W const uint8_t pipa_bt_nvm_fw[1] = {0};\n'
-        'W const uint32_t pipa_bt_nvm_size = 0;\n'
-        'W const uint8_t pipa_bt_rampatch_fw[1] = {0};\n'
-        'W const uint32_t pipa_bt_rampatch_size = 0;\n'
+        + ('' if (_use_macos27_display and _bt_rampatch_p and _bt_nvm_p) else
+           'W const uint8_t pipa_bt_nvm_fw[1] = {0};\n'
+           'W const uint32_t pipa_bt_nvm_size = 0;\n'
+           'W const uint8_t pipa_bt_rampatch_fw[1] = {0};\n'
+           'W const uint32_t pipa_bt_rampatch_size = 0;\n') +
         'W uint64_t native_pac_keys[11];\n'
         'W volatile uint32_t armcpu_spi_ipi_base = 0;\n'
         'W void (*arm64_platform_sleep_hook)(int) = 0;\n'
@@ -1182,6 +1390,18 @@ public:
             _cc(c_src,c_o,extra=_touch_includes)
             objs.append(c_o)
         print(f'PASS: 26C5035r Novatek NT36532 touch ({_touch_fw_p.name}, {len(tblob)} B) + SPMI Buttons staged')
+    if _use_macos27_display and _bt_rampatch_p and _bt_nvm_p:
+        for stem,sym,fw_p in (('BtRampatchFw','pipa_bt_rampatch',_bt_rampatch_p),('BtNvmFw','pipa_bt_nvm',_bt_nvm_p)):
+            bblob=fw_p.read_bytes()
+            require(len(bblob)>4,f'{fw_p} is empty')
+            bfw_c=fp_dir/f'{stem}.c';bfw_o=fp_dir/f'{stem}.o'
+            bfw_c.write_text(
+                f'// {fw_p.name}, sha256 {hashlib.sha256(bblob).hexdigest()}\n#include <stdint.h>\n'
+                f'uint8_t {sym}_fw[] __attribute__((aligned(16))) = {{{",".join(map(str,bblob))}}};\n'
+                f'const uint32_t {sym}_size = {len(bblob)};\n'
+            )
+            _cc(bfw_c,bfw_o);objs.append(bfw_o)
+        print(f'PASS: 26C5035r QCA6390 BT firmware ({_bt_rampatch_p.name} {_bt_rampatch_p.stat().st_size} B + {_bt_nvm_p.name} {_bt_nvm_p.stat().st_size} B) staged')
     if not _use_macos27_display:
         stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
         stub_cpp.write_text(

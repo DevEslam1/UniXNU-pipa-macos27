@@ -10,7 +10,12 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#ifdef PIPA_KBD_HAVE_MACOS27_HID_ABI
+#include "OriginalHidDeviceMacABI.h"
+#include <mach/kmod.h>
+#else
 #include <IOKit/hid/IOHIDDevice.h>
+#endif
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -26,6 +31,11 @@ extern "C" {
 #include "PipaKeyboard.h"
 
 extern uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+#ifdef PIPA_KBD_HAVE_MACOS27_HID_ABI
+extern kmod_info_t g_kernel_kmod_info;
+kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
+void pipa_keyboard_static_init(void) __asm__("__GLOBAL__sub_I_PipaKeyboard.cpp");
+#endif
 
 char native_kbd_rows[4][120];
 volatile uint32_t native_kbd_stage_req;
@@ -67,6 +77,8 @@ uint64_t nowMs() {
     absolutetime_to_nanoseconds(absT, &ns);
     return ns / 1000000ULL;
 }
+
+} // namespace
 
 // Combined HID descriptor: Report ID 1 = Boot Keyboard (8B payload), Report ID 4 = Relative Pointer + Wheel (4B payload).
 static const uint8_t kKbdHidDescriptor[] = {
@@ -124,6 +136,8 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PipaKeyboardHid, IOHIDDevice)
+
+namespace {
 
 struct KbdState {
     Region gcc, tlmm, se;
@@ -412,6 +426,14 @@ void kbdThread(void *, wait_result_t) {
     if (req < KBD_STAGE_ACTIVE) return;
 
     // Stage 4: publish PipaKeyboardHid IOHIDDevice and run IRQ-polled packet loop with 75 ms touchpad release timer.
+#ifdef PIPA_KBD_HAVE_MACOS27_HID_ABI
+    (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (modHandle) {
+        pipa_keyboard_static_init();
+        (void)OSMetaClass::postModLoad(modHandle);
+    }
+#endif
     PipaKeyboardHid *hid = new PipaKeyboardHid;
     if (hid && hid->init()) {
         IOService *plat = IOService::getPlatform();
