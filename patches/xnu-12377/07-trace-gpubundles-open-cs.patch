@@ -530,3 +530,35 @@ frames, and dyld Diagnostics error string).
  	return write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0,
  	           NULL, retval);
  }
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6627,7 +6627,28 @@
+ 	} else {
+ 		ret = externalMethod(selector, args);
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
++	{
++		const char *cname = getMetaClass() ? getMetaClass()->getClassName() : nullptr;
++		if (cname && strnstr(cname, "IOMobileFramebuffer", 64) != nullptr) {
++			char pname[32] = {};
++			proc_selfname(pname, sizeof(pname));
++			if (strncmp(pname, "WindowServer", 12) == 0) {
++				static volatile uint32_t ws_iomfb_n = 0;
++				uint32_t n = __atomic_fetch_add(&ws_iomfb_n, 1, __ATOMIC_RELAXED);
++				if (n < 64 || (ret != kIOReturnSuccess && n < 128)) {
++					IOLog("[ws-iomfb %u] sel=%u ret=0x%x inS=%u outS=%u inSt=%u outSt=%u async=%u\n",
++					    n + 1, selector, (unsigned)ret,
++					    args ? args->scalarInputCount : 0u,
++					    args ? args->scalarOutputCount : 0u,
++					    args ? (unsigned)args->structureInputSize : 0u,
++					    args ? (unsigned)args->structureOutputSize : 0u,
++					    (args && args->asyncWakePort != MACH_PORT_NULL) ? 1u : 0u);
++				}
++			}
++		}
++	}
++
+ 	return ret;
+ }
+
