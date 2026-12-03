@@ -805,11 +805,180 @@ public:
             objs.append(aes_probe_o)
             src_hashes[str(aes_probe_src.relative_to(ROOT))]=sha(aes_probe_src)
             print('PASS: 26C5035r NativeAES (IOCryptoAcceleratorFamily::IOAESAccelerator, size 0x120, 285 slots, PAC diversities verified) staged')
+        # Wire Xiaomi Pad 6 (pipa) Novatek NT36532 SPI touchscreen + PM8150 SPMI buttons on macOS 27.3.
+        _touch_fw_p=next((p for p in (
+            Path(os.environ['PIPA_TOUCH_FIRMWARE']) if os.environ.get('PIPA_TOUCH_FIRMWARE') else None,
+            ROOT/'.cache/firmware/touch/novatek_nt36532_m82_fw_tm.bin',
+            Path('/run/media/eslam/linux/mac/unixnu-pipa-macos27/.cache/firmware/touch/novatek_nt36532_m82_fw_tm.bin'),
+        ) if p and p.is_file()),None)
+        _geni_dir=next((p for p in (
+            ROOT/'drivers/QcomGeniSpi',
+            Path(os.environ['UNIXNU_CORE'])/'drivers/QcomGeniSpi' if os.environ.get('UNIXNU_CORE') else None,
+            Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/QcomGeniSpi'),
+        ) if p and (p/'GeniSpi.c').is_file() and (p/'GeniSpi.h').is_file()),None)
+        _nvt_dir=next((p for p in (
+            ROOT/'drivers/PipaNovatekTouch',
+            device_dir/'drivers/PipaNovatekTouch',
+        ) if p and (p/'NvtProtocol.c').is_file() and (p/'NvtProtocol.h').is_file()),None)
+        _use_macos27_touch=bool(
+            _touch_fw_p and _geni_dir and _nvt_dir
+            and (ROOT/'kits/pipa/TouchState.cpp').is_file()
+            and (ROOT/'kits/pipa/TouchProbe.cpp').is_file()
+            and (ROOT/'kits/pipa/Buttons.c').is_file()
+        )
+        _touch_includes=('-I',str(ROOT/'kits/pipa'),'-I',str(_geni_dir),'-I',str(_nvt_dir)) if _use_macos27_touch else ()
+        if _use_macos27_touch:
+            for nm in ('TouchState','TouchProbe'):
+                t_src=ROOT/'kits/pipa'/f'{nm}.cpp';t_o=fp_dir/f'{nm}.o'
+                _cxx(t_src,t_o,extra=_touch_includes if nm=='TouchProbe' else ())
+                objs.append(t_o);src_hashes[str(t_src.relative_to(ROOT))]=sha(t_src)
+        # Wire real macOS 27.3 (26C5035r) IOHIDFamily::IOHIDDevice subclass (PipaMacHidInput) + HidInputProbe
+        # presenting Novatek touch as an Absolute Pointer/Mouse plus Keyboard and Consumer buttons.
+        _use_macos27_hid=bool(
+            'com.apple.iokit.IOHIDFamily' in kc_ents
+            and (ROOT/'kits/pipa/PipaMacHidInput.cpp').is_file()
+            and (ROOT/'kits/pipa/HidInputProbe.cpp').is_file()
+        )
+        if _use_macos27_hid:
+            hid_syms=_entry_syms('com.apple.iokit.IOHIDFamily')
+            hztv_va=hid_syms['__ZTV11IOHIDDevice']
+            hslot_vas=[];hslot_divs=[]
+            for si in range(335):
+                rw=struct.unpack_from('<Q',_kc_read(hztv_va+16+si*8,8),0)[0]
+                if si==334:
+                    require(rw==0,'26C5035r IOHIDDevice vtable must terminate at slot 334')
+                    break
+                hslot_divs.append((rw>>32)&0xffff)
+                if rw==0:hslot_vas.append(0)
+                elif (rw>>63)&1:hslot_vas.append(kc_kbase+(rw&0x3fffffff))
+                else:hslot_vas.append(rw|0xfffffe0000000000 if rw<0xffff000000000000 else rw)
+            require(len(hslot_vas)==334,'26C5035r IOHIDDevice must have 334 vtable slots')
+            hid_abi='''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated statically from macOS 27.3 (26C5035r) IOHIDFamily IOHIDDevice.
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+class IOHIDElementPrivate;
+class IOHIDEventQueue;
+class IOHIDCompletion;
+class IOBufferMemoryDescriptor;
+enum IOHIDReportType {
+    kIOHIDReportTypeInput = 0,
+    kIOHIDReportTypeOutput = 1,
+    kIOHIDReportTypeFeature = 2
+};
+class IOHIDDevice : public IOService {
+    OSDeclareAbstractStructors(IOHIDDevice)
+    unsigned char originalHidPrivate[0xd0 - sizeof(IOService)];
+public:
+    using IOService::setProperty;
+    using IOService::matchPropertyTable;
+    using IOService::newUserClient;
+    kern_return_t Dispatch(const IORPC rpc) override;
+    void free() override;
+    bool init(OSDictionary *properties = nullptr) override;
+    bool setProperty(const OSSymbol *aKey, OSObject *anObject) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+    IOReturn configureReport(IOReportChannelList *channels, IOReportConfigureAction action, void *result, void *destination) override;
+    IOReturn updateReport(IOReportChannelList *channels, IOReportUpdateAction action, void *result, void *destination) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
+    void handleClose(IOService *forClient, IOOptionBits options) override;
+    bool handleIsOpen(const IOService *forClient) const override;
+    bool matchPropertyTable(OSDictionary *table, SInt32 *score) override;
+    IOReturn message(UInt32 type, IOService *provider, void *argument = nullptr) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
+'''
+            hid_named={
+                275:'    virtual OSString *newTransportString() const;\n',
+                277:'    virtual OSString *newProductString() const;\n',
+                284:'    virtual IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const = 0;\n',
+                285:'    virtual IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType reportType = kIOHIDReportTypeInput, IOOptionBits options = 0);\n',
+            }
+            for si in range(272,334):
+                hid_abi+=hid_named.get(si,f'    virtual void opaqueHid{si}();\n')
+            hid_abi+='};\nstatic_assert(sizeof(IOHIDDevice) == 0xd0, "26C5035r IOHIDDevice size");\n'
+            (fp_dir/'OriginalHidDeviceMacABI.h').write_text(hid_abi)
+            hid_src=ROOT/'kits/pipa/PipaMacHidInput.cpp'
+            hid_o=fp_dir/'PipaMacHidInput.o';hid_lo=fp_dir/'PipaMacHidInput.late.o'
+            _cxx(hid_src,hid_o,extra=('-I',str(fp_dir),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_PipaMacHidInput.cpp',hid_o,hid_lo])
+            require(_text_bytes(hid_o)==_text_bytes(hid_lo),'PipaMacHidInput: text changed during late init staging')
+            hraw=hid_o.read_bytes();himg=_macho_any(hraw)
+            hst=next(p for c,p,_ in himg['commands'] if c==2)
+            hsy,hscnt,hstrs,_=struct.unpack_from('<4I',hraw,hst+8)
+            hsyms=[]
+            for hidx in range(hscnt):
+                hix,hkind,_,_,hva=struct.unpack_from('<IBBHQ',hraw,hsy+hidx*16)
+                hsyms.append((hraw[hstrs+hix:hraw.index(b'\0',hstrs+hix)].decode(),hva,hkind))
+            hvtable=next(va for nm,va,_ in hsyms if nm=='__ZTV15PipaMacHidInput')
+            hrelocs={};hvsec=None
+            for seg in himg['segments']:
+                for sec in seg['sections']:
+                    if sec['va']<=hvtable<sec['va']+sec['size']:
+                        hvsec=sec
+                        ro,rc=struct.unpack_from('<2I',hraw,sec['command_offset']+56)
+                        for idx in range(rc):
+                            off,bits=struct.unpack_from('<2I',hraw,ro+idx*8)
+                            rtype=bits>>28
+                            if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                hrelocs[sec['va']+off]=hsyms[bits&0xffffff][0]
+            hcomp=[hrelocs.get(hvtable+16+i*8) for i in range(334)]
+            require(all(hcomp) and (hvtable+16+334*8) not in hrelocs,
+                    f'Expected exact 334-slot PipaMacHidInput vtable (missing={[i for i,x in enumerate(hcomp) if not x][:8]})')
+            for si in (12,22,77,79,132,133,137,138,190,191,195,196,197,205,236,244,275,277,284,285):
+                w_off=hvsec['fileoff']+(hvtable+16+si*8-hvsec['va'])
+                w_val=struct.unpack_from('<Q',hraw,w_off)[0]
+                got_div=(w_val>>32)&0xffff
+                require(got_div==hslot_divs[si],
+                        f'PipaMacHidInput vtable slot {si} ({hcomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {hslot_divs[si]:#06x}')
+            hbind={
+                '__ZN11IOHIDDeviceC2EPK11OSMetaClass':hid_syms['__ZN11IOHIDDeviceC2EPK11OSMetaClass'],
+                '__ZN11IOHIDDeviceD2Ev':hid_syms['__ZN11IOHIDDeviceD2Ev'],
+                '__ZN11IOHIDDevice10gMetaClassE':hid_syms['__ZN11IOHIDDevice10gMetaClassE'],
+                '__ZTV11IOHIDDevice':hztv_va,
+                '__ZN11IOHIDDevice5startEP9IOService':hid_syms['__ZN11IOHIDDevice5startEP9IOService'],
+                '__ZN11IOHIDDevice4stopEP9IOService':hid_syms['__ZN11IOHIDDevice4stopEP9IOService'],
+                '__ZN11IOHIDDevice4freeEv':hid_syms['__ZN11IOHIDDevice4freeEv'],
+            }
+            for si,nm in enumerate(hcomp):
+                if '11IOHIDDevice' in nm:
+                    require(si!=284,f'Pure virtual slot 284 left unbound: {nm}')
+                    hbind[nm]=hslot_vas[si]
+            hundef={nm for nm,_,k in hsyms if k==1 and '11IOHIDDevice' in nm}
+            require(not (hundef-set(hbind)),f'Unbound IOHIDDevice symbols: {sorted(hundef-set(hbind))}')
+            hdata={'__ZN11IOHIDDevice10gMetaClassE','__ZTV11IOHIDDevice'}
+            htxt,haddr='.text\n.p2align 2\n.globl __GLOBAL__sub_I_NativeHidInput.cpp\n__GLOBAL__sub_I_NativeHidInput.cpp:\n b __GLOBAL__sub_I_PipaMacHidInput.cpp\n',''
+            for nm,va in sorted(hbind.items()):
+                if nm not in hundef:continue
+                if nm in hdata:
+                    haddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                else:
+                    haddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                    htxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+            hbind_s=fp_dir/'hid-bindings.S';haddr_s=fp_dir/'hid-addresses.S'
+            hbind_s.write_text(htxt);haddr_s.write_text(haddr)
+            for s_in,o_out in ((hbind_s,fp_dir/'hid-bindings.o'),(haddr_s,fp_dir/'hid-addresses.o')):
+                run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                objs.append(o_out)
+            objs.append(hid_lo)
+            hid_probe_src=ROOT/'kits/pipa/HidInputProbe.cpp'
+            hid_probe_o=fp_dir/'HidInputProbe.o'
+            _cxx(hid_probe_src,hid_probe_o)
+            objs.append(hid_probe_o)
+            src_hashes[str(hid_src.relative_to(ROOT))]=sha(hid_src)
+            src_hashes[str(hid_probe_src.relative_to(ROOT))]=sha(hid_probe_src)
+            print('PASS: 26C5035r PipaMacHidInput (IOHIDFamily::IOHIDDevice, size 0xd0, 334 slots, PAC diversities verified) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False
         _use_macos27_mdss=False
         _use_macos27_eth=False
+        _use_macos27_touch=False
+        _use_macos27_hid=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -853,12 +1022,11 @@ public:
     else:
         weak_lines.append(
             'F void native_keystore_probe(void) {}\n'
-            'F void native_hid_input_probe(void) {}\n'
-            'F void native_touch_probe(void) {}\n'
-            'F void native_buttons_probe(void) {}\n'
             'F void native_gestures_probe(void) {}\n'
             'F void pipa_keyboard_probe(void) {}\n'
             'F void pipa_pen_charger_probe(void) {}\n'
+            'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
+            'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
             'F void native_flip_probe(void) {}\n'
             'F void native_flip_frame_offered(void) {}\n'
             'F void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, _Bool d) { (void)a; (void)b; (void)c; (void)d; }\n'
@@ -872,6 +1040,13 @@ public:
             'F int native_legacy_vsync_kick(void) { return 0; }\n'
             'F unsigned native_legacy_vsync_state(uint64_t *a, uint64_t *b, unsigned *c) { (void)a; (void)b; (void)c; return 0; }\n'
         )
+        if not _use_macos27_hid:
+            weak_lines.append('F void native_hid_input_probe(void) {}\n')
+        if not _use_macos27_touch:
+            weak_lines.append(
+                'F void native_touch_probe(void) {}\n'
+                'F void native_buttons_probe(void) {}\n'
+            )
         if not _use_macos27_gpu:
             weak_lines.append('F void native_gpu_probe(void) {}\n')
         elif not _use_macos27_accel:
@@ -888,17 +1063,20 @@ public:
             )
         if not _use_macos27_eth:
             weak_lines.append('F void pipa_ethernet_probe(void) {}\n')
+    if not _use_macos27_touch:
+        weak_lines.append(
+            'W volatile unsigned native_touch_stage_req = 0;\n'
+            'W char native_touch_rows[4][120];\n'
+            'W char native_touch_trace[8][120];\n'
+            'W volatile int native_touch_strokes[16][7];\n'
+            'W volatile unsigned native_touch_stroke_count = 0;\n'
+            'W volatile int native_touch_extent[4];\n'
+            'W char native_buttons_row[120];\n'
+            'W volatile unsigned native_buttons_changes = 0;\n'
+            'W volatile int native_buttons_error = 0;\n'
+            'W volatile uint32_t native_buttons_mask = 0;\n'
+        )
     weak_lines.append(
-        'W volatile unsigned native_touch_stage_req = 0;\n'
-        'W char native_touch_rows[4][120];\n'
-        'W char native_touch_trace[8][120];\n'
-        'W volatile int native_touch_strokes[16][7];\n'
-        'W volatile unsigned native_touch_stroke_count = 0;\n'
-        'W volatile int native_touch_extent[4];\n'
-        'W char native_buttons_row[120];\n'
-        'W volatile unsigned native_buttons_changes = 0;\n'
-        'W volatile int native_buttons_error = 0;\n'
-        'W volatile uint32_t native_buttons_mask = 0;\n'
         'W char native_kbd_rows[4][120];\n'
         'W char native_pen_rows[4][120];\n'
         'W char native_gesture_rows[8][120];\n'
@@ -965,8 +1143,8 @@ public:
         elif not v.startswith('-W') and v not in ('-MD','-MP'):c_tmpl.append(v)
         cj+=1
     c_tmpl+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter']
-    def _cc(src,obj):
-        run([str(src) if x=='__PIPA_C_SRC__' else str(obj) if x=='__PIPA_C_OBJ__' else x for x in c_tmpl],cwd=c_rec['directory'])
+    def _cc(src,obj,extra=()):
+        run([str(src) if x=='__PIPA_C_SRC__' else str(obj) if x=='__PIPA_C_OBJ__' else x for x in c_tmpl]+list(extra),cwd=c_rec['directory'])
     weak_o=fp_dir/'FirstPassWeakDefaults.o'
     _cc(weak_c,weak_o)
     objs.append(weak_o)
@@ -989,6 +1167,21 @@ public:
             )
             _cc(fw_c,fw_o)
             objs.append(fw_o)
+    if _use_macos27_touch:
+        tblob=_touch_fw_p.read_bytes()
+        require(len(tblob)>4096 and (tblob[-4096]+tblob[-4095])&0xff==0xff,
+                f'{_touch_fw_p} fails the version check of the vendor driver')
+        tfw_c=fp_dir/'NovatekFirmware.c'
+        tfw_c.write_text(
+            f'// {_touch_fw_p.name}, sha256 {hashlib.sha256(tblob).hexdigest()}\n#include <stdint.h>\n'
+            f'uint8_t native_touch_firmware[] __attribute__((aligned(16))) = {{{",".join(map(str,tblob))}}};\n'
+            f'const uint32_t native_touch_firmware_size = {len(tblob)};\n'
+        )
+        for c_src in (_geni_dir/'GeniSpi.c',_nvt_dir/'NvtProtocol.c',tfw_c,ROOT/'kits/pipa/Buttons.c'):
+            c_o=fp_dir/(c_src.stem+'.o')
+            _cc(c_src,c_o,extra=_touch_includes)
+            objs.append(c_o)
+        print(f'PASS: 26C5035r Novatek NT36532 touch ({_touch_fw_p.name}, {len(tblob)} B) + SPMI Buttons staged')
     if not _use_macos27_display:
         stub_cpp=fp_dir/'FirstPassLegacyDisplayStub.cpp'
         stub_cpp.write_text(
