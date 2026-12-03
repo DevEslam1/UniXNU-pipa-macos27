@@ -9,3 +9,5 @@
 05-macos-lockdown-mode-state-public.patch
 06-smp-clean-cpu-ttep.patch
 07-trace-gpubundles-open-cs.patch
+08-decmpfs-swpac-verify-clean.patch
+09-swpac-skip-vmtc-revalidate.patch

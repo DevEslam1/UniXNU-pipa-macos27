@@ -25,6 +25,8 @@ extern uint64_t gPhysBase;
 extern uint64_t gPhysSize;
 uintptr_t phystokv(uint64_t pa);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+int proc_selfpid(void);
+int pipa_swpac_pa_is_cs_ready(uint64_t pa) __attribute__((weak_import));
 int snprintf(char *, unsigned long, const char *, ...);
 
 char native_swpac_patcher_row[160];
@@ -36,6 +38,7 @@ namespace {
 volatile uint32_t gPatcherClaimed = 0u;
 volatile uint32_t gPatcherReady   = 0u;
 volatile uint32_t gPatcherEnabled = 0u;
+volatile uint32_t gFipsPassed     = 0u;
 swpac_patcher_stats_t gStats = {};
 
 // Lock-free hardware VA -> PA translation via ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1`.
@@ -54,7 +57,14 @@ int xnuVaToPa(void *, uint64_t va, int is_el1, uint64_t *pa_out) {
                          : [par] "=&r"(par) : [va] "r"(va) : "memory");
     }
     __asm__ volatile("msr daif, %[daif]" :: [daif] "r"(daif) : "memory");
-    return swpac_par_to_pa(par, va, gPhysBase, gPhysSize, pa_out);
+    int rc = swpac_par_to_pa(par, va, gPhysBase, gPhysSize, pa_out);
+    if (rc != SWPAC_PATCH_OK) {
+        return rc;
+    }
+    if (!is_el1 && &pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(*pa_out)) {
+        return SWPAC_PATCH_ERR_FAULT;
+    }
+    return SWPAC_PATCH_OK;
 #else
     (void)va;
     (void)is_el1;
@@ -171,6 +181,24 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     }
     int enabled = __atomic_load_n(&gPatcherEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
     if (!enabled) return SWPAC_PATCH_ERR_DISABLED;
+
+    // Defer EL0 in-place patching until after early boot cc_fips_test (pid 10)
+    // has verified libcorecrypto.dylib's unmodified __TEXT FIPS HMAC in RAM.
+    if (!is_el1 && __atomic_load_n(&gFipsPassed, __ATOMIC_ACQUIRE) == 0u) {
+        if (proc_selfpid() >= 25) {
+            __atomic_store_n(&gFipsPassed, 1u, __ATOMIC_RELEASE);
+        } else {
+            return SWPAC_PATCH_ERR_DISABLED;
+        }
+    }
+
+    // Restrict EL0 Tier 2 in-place patching to the uncompressed dyld_shared_cache
+    // shared region [0x180000000, 0x280000000). Standalone executables below 0x180000000
+    // may be APFS decmpfs-compressed (16 KiB UPL clusters), where modifying one 4 KiB
+    // page breaks decmpfs_pagein_compressed verification on sibling page-in.
+    if (!is_el1 && (va < 0x180000000ULL || va >= 0x280000000ULL)) {
+        return SWPAC_PATCH_ERR_DISABLED;
+    }
 
     const swpac_patcher_ops_t ops = {
         xnuVaToPa,

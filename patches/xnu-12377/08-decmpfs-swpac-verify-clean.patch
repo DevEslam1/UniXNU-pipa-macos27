@@ -1,0 +1,40 @@
+Re-verify partial decmpfs compressed clusters from a freshly decompressed clean buffer
+when Tier 2 SW-PAC dynamic code patching is enabled and VNOP_VERIFY fails on a cluster
+containing already-resident valid pages.
+
+--- a/bsd/kern/decmpfs.c
++++ b/bsd/kern/decmpfs.c
+@@ -1607,6 +1607,33 @@
+ 		if (signed_data) {
+ 			kfree_data(signed_data, rounded_uplSize);
+ 		}
++		if (err && num_valid_pages > 0) {
++			extern int pipa_swpac_patcher_is_enabled(void) __attribute__((weak_import));
++			if (&pipa_swpac_patcher_is_enabled != NULL && pipa_swpac_patcher_is_enabled()) {
++				void *clean_buf = kalloc_data((size_t)rounded_uplSize, Z_WAITOK);
++				if (clean_buf != NULL) {
++					decmpfs_vector clean_vec = {
++						.buf = (char *)clean_buf,
++						.size = (user_ssize_t)rounded_uplSize,
++					};
++					uint64_t clean_read = 0;
++					int clean_err = decmpfs_fetch_uncompressed_data(vp, cp, hdr, uplPos, uplSize, 1, &clean_vec, &clean_read);
++					if (!clean_err) {
++						if (clean_read < (uint64_t)rounded_uplSize) {
++							memset((char *)clean_buf + clean_read, 0, (size_t)(rounded_uplSize - clean_read));
++						}
++						void *clean_signed = cs_text_fixup_signed_copy(vp, uplPos, clean_buf, rounded_uplSize);
++						cur_verify_block_size = verify_block_size;
++						err = VNOP_VERIFY(vp, uplPos, clean_signed ? clean_signed : clean_buf, rounded_uplSize,
++						    &cur_verify_block_size, NULL, 0, NULL, NULL);
++						if (clean_signed) {
++							kfree_data(clean_signed, rounded_uplSize);
++						}
++					}
++					kfree_data(clean_buf, (size_t)rounded_uplSize);
++				}
++			}
++		}
+ 		if (err) {
+ 			ErrorLogWithPath("Verification failed with error %d, uplPos = %lld, uplSize = %d, did_read = %d, valid_pages = %d, invalid_pages = %d, tail_page_valid = %d\n",
+ 			    err, (long long)uplPos, (int)rounded_uplSize, (int)did_read, num_valid_pages, num_invalid_pages, file_tail_page_valid);
