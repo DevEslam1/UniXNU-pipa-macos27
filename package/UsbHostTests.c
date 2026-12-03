@@ -201,6 +201,55 @@ static void test_smmu_stream0(void) {
     free(s);
 }
 
+static void test_smmu_coherent_identity(void) {
+    struct mock_smmu *s = (struct mock_smmu *)calloc(1, sizeof(*s));
+    CHECK(s != NULL);
+    // Exact hardware IDRs observed on Xiaomi Pad 6 (pipa) in console-ramoops:
+    s->regs[0x20 / 4u] = 0x4c017e57u;  // IDR0: S1TS=1, NUMSMRG=87
+    s->regs[0x24 / 4u] = 0x6000004au;  // IDR1: NUMPAGENDXB=6 (128 pages), NUMCB=74
+    s->regs[0x28 / 4u] = 0x00005111u;  // IDR2: PTFSv8_4K=1, 36-bit IAS/OAS/UBS (code 1)
+    // Pre-populate slot 0 -> UFS shared bypass bank 73, and slot 5 -> UEFI XhciDxe bank 5 (non-coherent SCTLR=0xe0):
+    s->regs[0x800 / 4u + 0u] = 0x80000000u | 0xe0u;
+    s->regs[0xc00 / 4u + 0u] = 73u;
+    s->regs[0x800 / 4u + 5u] = 0x80000000u | USBH_SMMU_SID;
+    s->regs[0xc00 / 4u + 5u] = 5u;
+    s->regs[128u * 1024u + 5u * 1024u] = 0xe0u;
+    s->regs[0x1000 / 4u + 5u] = 0x1f000u;
+    s->regs[0x1800 / 4u + 5u] = 1u;
+
+    uint64_t l1[512];
+    usbh_smmu_fill_identity_l1(l1);
+    CHECK(l1[0] == 0ULL && l1[1] == 0ULL);
+    CHECK(l1[2] == ((2ULL << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL));
+    CHECK(l1[63] == ((63ULL << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL));
+    CHECK(l1[64] == 0ULL);
+
+    struct usbh_smmu_coherent_io io = { s, mock_smmu_rd, mock_smmu_wr, NULL };
+    uint64_t table_pa = 0x108000000ULL;  // realistic XNU DRAM PA (>4 GiB, <64 GiB)
+    struct usbh_smmu_coherent_plan plan = usbh_smmu_configure_coherent(&io, USBH_SMMU_SID, table_pa);
+    CHECK(plan.error == NULL);
+    CHECK(plan.reclaimed == 1);
+    CHECK(plan.slot == 5u);
+    CHECK(plan.bank == 72u);  // skips shared bypass bank 73
+    CHECK(plan.oas == 1u);
+    CHECK(s->regs[0x800 / 4u + 5u] == (0x80000000u | USBH_SMMU_SID));
+    CHECK(s->regs[0xc00 / 4u + 5u] == 72u);
+    unsigned cb_w = (128u + 72u) * 1024u;
+    CHECK(s->regs[0x1800 / 4u + 72u] == 1u);
+    CHECK(s->regs[0x1000 / 4u + 72u] == USBH_SMMU_CBAR_S1_BYPASS_S2);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_TCR2 / 4u] == (1u | (7u << 15)));
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_TCR / 4u] == USBH_SMMU_CB_TCR_64G_WB_ISH);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_TTBR0_LO / 4u] == (uint32_t)table_pa);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_TTBR0_HI / 4u] == (uint32_t)(table_pa >> 32));
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_MAIR0 / 4u] == 0xffu);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_SCTLR / 4u] == USBH_SMMU_CB_SCTLR_COHERENT);
+
+    // Reject table PA outside 36-bit OAS (>= 64 GiB):
+    struct usbh_smmu_coherent_plan bad_pa = usbh_smmu_configure_coherent(&io, USBH_SMMU_SID, (1ULL << 36));
+    CHECK(bad_pa.error != NULL);
+    free(s);
+}
+
 int main(void) {
     // 1. Verify SM8250 / pipa hardware addresses, IRQs, clocks, and table size against DTS/Linux sources:
     CHECK(USBH_GCC_BASE == 0x00100000ULL);
@@ -313,8 +362,9 @@ int main(void) {
           (USBH_QSCRATCH_PIPE_UTMI_CLK_SEL | USBH_QSCRATCH_PIPE3_PHYSTATUS_SW));
     CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == 0u);
 
-    // 8. Verify SMMU stream 0x0000 bypass planning:
+    // 8. Verify SMMU stream 0x0000 bypass planning and coherent Stage-1 identity setup:
     test_smmu_stream0();
+    test_smmu_coherent_identity();
 
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");

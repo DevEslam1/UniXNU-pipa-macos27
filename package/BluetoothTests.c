@@ -67,7 +67,8 @@ int main(void) {
     CHECK(pkt[0] == 0x01u && pkt[1] == 0x48u && pkt[2] == 0xFCu && pkt[3] == 0x01u && pkt[4] == BT_QCA_BAUD_3000000);
     CHECK(bt_build_qca_set_baud(pkt, sizeof pkt, 12345u) == 0u);
 
-    // 5. Verify QCA6390 version VSE parser (ROM v2.0 -> 0x0200 -> fw_rom_ver 0x20 -> htbtfw20.tlv / htnv20.bin).
+    // 5. Verify QCA6390 version reply parser across all formats:
+    //    (a) 17-byte VSE (0x04 0xFF 0x0E 0x00 0x19 <12B>)
     const uint8_t ver_evt[17] = {
         0x04u, 0xFFu, 0x0Eu, 0x00u, 0x19u,
         0x08u, 0x00u, 0x00u, 0x00u, // product_id = 0x00000008
@@ -79,21 +80,91 @@ int main(void) {
     CHECK(bt_parse_qca_ver_evt(ver_evt, sizeof ver_evt, &ver) == 0);
     CHECK(ver.rom_ver == 0x0200u && ver.soc_id == 0x40010110u);
     CHECK(ver.soc_ver == 0x01100200u && ver.fw_rom_ver == 0x20u);
+
+    //    (b) 20-byte Command Complete (0x04 0x0E 0x11 0x01 0x00 0xFC 0x00 0x19 <12B>)
+    const uint8_t ver_cc20[20] = {
+        0x04u, 0x0Eu, 0x11u, 0x01u, 0x00u, 0xFCu, 0x00u, 0x19u,
+        0x10u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u,
+        0x00u, 0x02u,
+        0x10u, 0x01u, 0x01u, 0x40u
+    };
+    memset(&ver, 0, sizeof ver);
+    CHECK(bt_parse_qca_ver_evt(ver_cc20, sizeof ver_cc20, &ver) == 0);
+    CHECK(ver.product_id == 0x10u && ver.rom_ver == 0x0200u && ver.fw_rom_ver == 0x20u);
+
+    //    (c) 19-byte Command Complete without sub-event byte (0x04 0x0E 0x10 0x01 0x00 0xFC 0x00 <12B>)
+    const uint8_t ver_cc19[19] = {
+        0x04u, 0x0Eu, 0x10u, 0x01u, 0x00u, 0xFCu, 0x00u,
+        0x10u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u,
+        0x00u, 0x02u,
+        0x10u, 0x01u, 0x01u, 0x40u
+    };
+    memset(&ver, 0, sizeof ver);
+    CHECK(bt_parse_qca_ver_evt(ver_cc19, sizeof ver_cc19, &ver) == 0);
+    CHECK(ver.product_id == 0x10u && ver.fw_rom_ver == 0x20u);
+
+    //    (d) Back-to-back 7-byte CC + 17-byte VSE (24 bytes) & 20-byte VSE with 3 extra trailing bytes
+    uint8_t ver_stream[24] = {0x04u, 0x0Eu, 0x04u, 0x01u, 0x00u, 0xFCu, 0x00u};
+    memcpy(ver_stream + 7, ver_evt, sizeof ver_evt);
+    memset(&ver, 0, sizeof ver);
+    CHECK(bt_parse_qca_ver_evt(ver_stream, sizeof ver_stream, &ver) == 0);
+    CHECK(ver.soc_id == 0x40010110u && ver.fw_rom_ver == 0x20u);
+
+    const uint8_t ver_vse20[20] = {
+        0x04u, 0xFFu, 0x11u, 0x00u, 0x19u,
+        0x10u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u,
+        0x00u, 0x02u,
+        0x10u, 0x01u, 0x01u, 0x40u,
+        0x00u, 0x00u, 0x00u
+    };
+    memset(&ver, 0, sizeof ver);
+    CHECK(bt_parse_qca_ver_evt(ver_vse20, sizeof ver_vse20, &ver) == 0);
+    CHECK(ver.fw_rom_ver == 0x20u);
+
     // Also check ROM v1.0 -> 0x0100 -> fw_rom_ver 0x10 -> htbtfw10.tlv / htnv10.bin.
     CHECK(bt_qca_fw_rom_ver(bt_qca_soc_ver(0x40010110u, 0x0100u)) == 0x10u);
 
-    // 6. Verify QCA TLV header parsing against actual pipa htbtfw20.tlv (188628 bytes) & htnv20.bin (5733 bytes) headers.
-    const uint8_t htbtfw20_hdr[4] = {0x01u, 0xD0u, 0xE0u, 0x02u}; // type=1, len=0x02E0D0 = 188624 (+4 = 188628)
+    // 6. Verify QCA TLV header parsing (including download_mode=3 on actual pipa htbtfw20.tlv) & NVM IBS tag 27 patch.
+    const uint8_t htbtfw20_hdr[32] = {
+        0x01u, 0xD0u, 0xE0u, 0x02u, // type=1, len=0x02E0D0 = 188624 (+4 = 188628)
+        0xB0u, 0xE0u, 0x02u, 0x00u,
+        0x8Cu, 0xE0u, 0x02u, 0x00u,
+        0x01u, 0x00u, 0x03u, 0x00u, // download_mode = 3 (SKIP_EVT_VSE_CC) at offset 14
+        0x10u, 0x00u, 0x00u, 0x02u, 0xEDu, 0x27u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+    };
     struct bt_qca_tlv_info tlv = {0};
     CHECK(bt_parse_qca_tlv_header(htbtfw20_hdr, 188628u, &tlv) == 0);
-    CHECK(tlv.type == BT_QCA_TLV_TYPE_PATCH && tlv.payload_len == 188624u && tlv.total_len == 188628u);
+    CHECK(tlv.type == BT_QCA_TLV_TYPE_PATCH && tlv.download_mode == BT_QCA_DL_SKIP_VSE_CC);
+    CHECK(tlv.payload_len == 188624u && tlv.total_len == 188628u);
     CHECK(tlv.segments == (188628u + 242u) / 243u);
+    CHECK(bt_qca_seg_expects_ack(tlv.download_mode, 0u, tlv.segments) == 0);
+    CHECK(bt_qca_seg_expects_ack(tlv.download_mode, tlv.segments - 1u, tlv.segments) == 1);
+    CHECK(bt_qca_seg_expects_ack(BT_QCA_DL_ACK_ALL, 0u, 10u) == 1);
 
     const uint8_t htnv20_hdr[4] = {0x02u, 0x61u, 0x16u, 0x00u}; // type=2, len=0x001661 = 5729 (+4 = 5733)
     CHECK(bt_parse_qca_tlv_header(htnv20_hdr, 5733u, &tlv) == 0);
-    CHECK(tlv.type == BT_QCA_TLV_TYPE_NVM && tlv.payload_len == 5729u && tlv.total_len == 5733u);
+    CHECK(tlv.type == BT_QCA_TLV_TYPE_NVM && tlv.download_mode == BT_QCA_DL_ACK_ALL);
+    CHECK(tlv.payload_len == 5729u && tlv.total_len == 5733u);
     // Reject truncated/mismatched length or invalid type.
     CHECK(bt_parse_qca_tlv_header(htnv20_hdr, 100u, &tlv) != 0);
+
+    // Verify NVM tag 27 IBS disable helper clears bit 0 without touching other tags.
+    uint8_t sample_nvm[4 + 12 + 6 + 12 + 9] = {
+        0x02u, 39u, 0x00u, 0x00u,
+        // tag 2 (len=6)
+        0x02u, 0x00u, 0x06u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xADu, 0x5Au, 0x00u, 0x00u, 0x00u, 0x00u,
+        // tag 27 (len=9): IBS enabled (0x01)
+        27u, 0x00u, 0x09u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x01u, 0x01u, 0x0Au, 0x28u, 0x00u, 0x00u, 0x00u, 0xFFu, 0xFFu
+    };
+    CHECK(bt_patch_qca_nvm_disable_ibs(sample_nvm, sizeof sample_nvm) == 1);
+    CHECK(sample_nvm[4 + 12 + 6 + 12] == 0x00u);
+    CHECK(sample_nvm[4 + 12] == 0xADu); // tag 2 untouched
 
     // 7. Verify EDL TLV segment command framing.
     uint8_t seg_cmd[260];

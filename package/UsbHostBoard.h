@@ -60,6 +60,25 @@
 #define USBH_APPS_SMMU_SIZE             0x00100000ULL
 #define USBH_SMMU_SID                   0x0000u
 
+// Apps SMMUv2 stage-1 coherent identity context bank registers & attributes (arm-smmu.c / QcomDwc3.cpp):
+#define USBH_SMMU_CB_SCTLR              0x000u
+#define USBH_SMMU_CB_TCR2               0x010u
+#define USBH_SMMU_CB_TTBR0_LO           0x020u
+#define USBH_SMMU_CB_TTBR0_HI           0x024u
+#define USBH_SMMU_CB_TTBR1_LO           0x028u
+#define USBH_SMMU_CB_TTBR1_HI           0x02cu
+#define USBH_SMMU_CB_TCR                0x030u
+#define USBH_SMMU_CB_MAIR0              0x038u
+#define USBH_SMMU_CB_MAIR1              0x03cu
+#define USBH_SMMU_CB_FSR                0x058u
+#define USBH_SMMU_CB_TLBIASID           0x610u
+#define USBH_SMMU_CB_TLBSYNC            0x7f0u
+#define USBH_SMMU_CB_TLBSTATUS          0x7f4u
+#define USBH_SMMU_GFSR                  0x048u
+#define USBH_SMMU_CB_SCTLR_COHERENT     (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12))  // M|TRE|AFE|CFRE|ASIDPNE
+#define USBH_SMMU_CBAR_S1_BYPASS_S2     ((1u << 16) | (0xfu << 12) | (3u << 8))               // TYPE=S1_TRANS_S2_BYPASS
+#define USBH_SMMU_CB_TCR_64G_WB_ISH     (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23))
+
 // sm8250.dtsi: usb_1_dwc3 interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH> (pipa.dts: <0x00 0x85 0x04>)
 // GICv3 INTID = 32 + SPI = 165. QSCRATCH pwr_event = SPI 130 (INTID 162), hs_phy_irq = SPI 131 (INTID 163).
 #define USBH_IRQ_DWC3_SPI               133u
@@ -422,6 +441,8 @@ struct usbh_typec_state {
     uint8_t snk_sts;
     uint8_t otg_cmd;
     uint8_t usbin_sts;
+    uint8_t otg_cfg;
+    uint8_t mode_cfg;
     int attached;
     enum usbh_orientation orientation;
     enum usbh_typec_role role;
@@ -548,6 +569,8 @@ static inline struct usbh_typec_state usbh_decode_typec(uint8_t misc_sts, uint8_
     st.snk_sts = snk_sts;
     st.otg_cmd = otg_cmd;
     st.usbin_sts = usbin_sts;
+    st.otg_cfg = 0u;
+    st.mode_cfg = 0u;
     st.attached = (misc_sts & USBH_TYPEC_MISC_CC_ATTACHED) != 0u;
     st.orientation = (misc_sts & USBH_TYPEC_MISC_CC_ORIENTATION) ? USBH_ORIENT_REVERSE : USBH_ORIENT_NORMAL;
     st.vbus_in = (usbin_sts & USBH_SMB_USBIN_PLUGIN) != 0u;
@@ -657,13 +680,17 @@ static inline int usbh_stage1_snapshot(const struct usbh_io *io, struct usbh_sna
     }
 
     if (io->spmi_read8) {
-        uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0;
+        uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0, otg_cfg = 0, mode_cfg = 0;
         if (!io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MISC_STATUS, &misc)) {
             (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SRC_STATUS, &src);
             (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_SNK_STATUS, &snk);
             (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_CMD_OTG, &otg);
             (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_USBIN, USBH_SMB_USBIN_RT_STS, &usbin);
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_CFG, &otg_cfg);
+            (void)io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MODE_CFG, &mode_cfg);
             s->typec = usbh_decode_typec(misc, src, snk, otg, usbin);
+            s->typec.otg_cfg = otg_cfg;
+            s->typec.mode_cfg = mode_cfg;
         }
     }
     return 0;
@@ -901,6 +928,186 @@ static inline int usbh_run_stages(const struct usbh_io *io, unsigned stage_req, 
     if (rc) { res->error = rc; return rc; }
     res->stage_done = 4u;
     return 0;
+}
+
+// ============================================================================
+// 10. Coherent Stage-1 WB-ISH Identity SMMU Setup for Non-Coherent DWC3 DMA
+// ============================================================================
+// Matches UniXNU QcomDwc3::smmuIdentity(): SM8250 usb_1_dwc3 is not dma-coherent in sm8250.dtsi, while Apple's
+// AppleUSBXHCI driver performs no cache maintenance on TRBs/rings/DCBAA. Mapping SID 0x0000 through a dedicated
+// Stage-1 Normal WB-ISH identity context bank (covering 2 GiB .. 64 GiB in 1 GiB blocks) makes DWC3 snooped/coherent.
+struct usbh_smmu_coherent_io {
+    void *ctx;
+    uint32_t (*rd)(void *ctx, unsigned offset);
+    void (*wr)(void *ctx, unsigned offset, uint32_t value);
+    void (*delay_us)(void *ctx, unsigned us);
+};
+
+struct usbh_smmu_coherent_plan {
+    unsigned slot;
+    unsigned bank;
+    unsigned pages;
+    unsigned oas;
+    int reclaimed;
+    uint32_t old_smr;
+    uint32_t old_s2cr;
+    uint32_t old_sctlr;
+    uint32_t old_cbar;
+    uint32_t old_cba2r;
+    const char *error;
+};
+
+static inline void usbh_smmu_fill_identity_l1(uint64_t *l1_512) {
+    for (unsigned i = 0; i < 512u; ++i) l1_512[i] = 0ULL;
+    // T0SZ=28 (64 GiB L1 table): map 1 GiB blocks at 2 GiB .. 63 GiB with AF=1, SH=ISH(3), AP=RW(1), Attr=0 (MAIR0=0xff).
+    // Keep 0..2 GiB unmapped (fault) so null/low stray DMA addresses trap cleanly.
+    for (uint64_t i = 2ULL; i < 64ULL; ++i) {
+        l1_512[i] = (i << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
+    }
+}
+
+static inline struct usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
+    const struct usbh_smmu_coherent_io *io, uint16_t stream, uint64_t table_pa) {
+    struct usbh_smmu_coherent_plan p;
+    __builtin_memset(&p, 0, sizeof p);
+    p.slot = 0xffffffffu;
+    p.bank = 0xffffffffu;
+
+    if (!io || !io->rd || !io->wr || !table_pa || (table_pa & 0xfffULL)) {
+        p.error = "invalid SMMU coherent arguments";
+        return p;
+    }
+
+    uint32_t idr0 = io->rd(io->ctx, 0x20u);
+    uint32_t idr1 = io->rd(io->ctx, 0x24u);
+    uint32_t idr2 = io->rd(io->ctx, 0x28u);
+    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12))) {
+        p.error = "SMMU AArch64 4K stage 1 unsupported";
+        return p;
+    }
+    unsigned ias = idr2 & 15u;
+    unsigned oas = (idr2 >> 4) & 15u;
+    if (ias < 1u || oas < 1u || oas > 5u) {
+        p.error = "SMMU address width unsupported";
+        return p;
+    }
+    static const unsigned kWidthBits[6] = {32u, 36u, 40u, 42u, 44u, 48u};
+    if (table_pa >= (1ULL << kWidthBits[oas])) {
+        p.error = "SMMU L1 table PA exceeds OAS";
+        return p;
+    }
+    p.oas = oas;
+
+    unsigned groups = idr0 & 255u;
+    if (groups > 128u) groups = 128u;
+    unsigned banks = idr1 & 255u;
+    p.pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    if ((idr1 >> 31) || !groups || p.pages > 128u || banks < 2u || banks > 128u ||
+        (p.pages + banks) * 4096u > 0xd0000u) {
+        p.error = "unsupported SMMU geometry";
+        return p;
+    }
+
+    uint64_t used_banks[2] = {0ULL, 0ULL};
+    unsigned free_slot = 0xffffffffu;
+    unsigned reclaim_slot = 0xffffffffu;
+    unsigned reclaim_bank = 0xffffffffu;
+    unsigned matches = 0u;
+
+    for (unsigned i = 0; i < groups; ++i) {
+        uint32_t smr = io->rd(io->ctx, 0x800u + 4u * i);
+        if (!(smr & 0x80000000u)) {
+            if (free_slot == 0xffffffffu) free_slot = i;
+            continue;
+        }
+        uint32_t s2cr = io->rd(io->ctx, 0xc00u + 4u * i);
+        uint32_t mask = (smr >> 16) & 0x7fffu;
+        uint32_t s2cr_type = (s2cr >> 16) & 3u;
+        unsigned s2cr_bank = s2cr & 255u;
+
+        if (((smr ^ stream) & 0xffffu & ~mask) == 0u) {
+            if (matches == 0u && mask == 0u && (smr & 0xffffu) == stream) {
+                reclaim_slot = i;
+                reclaim_bank = s2cr_bank;
+                p.old_smr = smr;
+                p.old_s2cr = s2cr;
+                if (s2cr_bank < banks) {
+                    p.old_sctlr = io->rd(io->ctx, (p.pages + s2cr_bank) * 4096u);
+                    p.old_cbar = io->rd(io->ctx, 0x1000u + 4u * s2cr_bank);
+                    p.old_cba2r = io->rd(io->ctx, 0x1800u + 4u * s2cr_bank);
+                }
+            }
+            ++matches;
+            continue;
+        }
+        if (s2cr_type == 0u && s2cr_bank < 128u) {
+            used_banks[s2cr_bank / 64u] |= 1ULL << (s2cr_bank % 64u);
+        }
+    }
+
+    if (matches > 1u || (matches == 1u && reclaim_slot == 0xffffffffu)) {
+        p.slot = reclaim_slot;
+        p.error = "conflicting stream mapping";
+        return p;
+    }
+
+    p.slot = (reclaim_slot != 0xffffffffu) ? reclaim_slot : free_slot;
+    if (p.slot == 0xffffffffu) {
+        p.error = "no free stream-match group";
+        return p;
+    }
+
+    // Reserve bank (banks - 1) as shared bypass bank; choose highest unused, disabled context bank below it.
+    for (unsigned b = banks - 1u; b-- > 0u;) {
+        if ((used_banks[b / 64u] >> (b % 64u)) & 1ULL) continue;
+        if (reclaim_slot != 0xffffffffu && b == reclaim_bank) continue;
+        if (io->rd(io->ctx, (p.pages + b) * 4096u) & 1u) continue;
+        p.bank = b;
+        break;
+    }
+    if (p.bank == 0xffffffffu) {
+        p.error = "no free context bank";
+        return p;
+    }
+
+    if (reclaim_slot != 0xffffffffu) {
+        io->wr(io->ctx, 0x800u + 4u * p.slot, 0u);
+        if (io->rd(io->ctx, 0x800u + 4u * p.slot) & 0x80000000u) {
+            p.error = "SMR reclaim write-protected";
+            return p;
+        }
+        p.reclaimed = 1;
+    }
+
+    unsigned cb = (p.pages + p.bank) * 4096u;
+    io->wr(io->ctx, 0x1800u + 4u * p.bank, 1u);  // CBA2R: VA64
+    io->wr(io->ctx, 0x1000u + 4u * p.bank, USBH_SMMU_CBAR_S1_BYPASS_S2);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TCR2, oas | (7u << 15));
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TCR, USBH_SMMU_CB_TCR_64G_WB_ISH);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR0_LO, (uint32_t)table_pa);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR0_HI, (uint32_t)(table_pa >> 32));
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR1_LO, 0u);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR1_HI, 0u);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_MAIR0, 0xffu);  // Attr0 = Normal Write-Back RA+WA
+    io->wr(io->ctx, cb + USBH_SMMU_CB_MAIR1, 0u);
+
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TLBIASID, 0u);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_TLBSYNC, 0u);
+    for (unsigned i = 0; i < 1000u && (io->rd(io->ctx, cb + USBH_SMMU_CB_TLBSTATUS) & 1u); ++i) {
+        if (io->delay_us) io->delay_us(io->ctx, 10u);
+    }
+    io->wr(io->ctx, cb + USBH_SMMU_CB_FSR, io->rd(io->ctx, cb + USBH_SMMU_CB_FSR));
+    io->wr(io->ctx, cb + USBH_SMMU_CB_SCTLR, USBH_SMMU_CB_SCTLR_COHERENT);
+
+    io->wr(io->ctx, 0xc00u + 4u * p.slot, p.bank);
+    io->wr(io->ctx, 0x800u + 4u * p.slot, 0x80000000u | (uint32_t)stream);
+
+    if ((io->rd(io->ctx, cb + USBH_SMMU_CB_SCTLR) & 1u) == 0u ||
+        (io->rd(io->ctx, 0xc00u + 4u * p.slot) & 255u) != p.bank ||
+        io->rd(io->ctx, 0x800u + 4u * p.slot) != (0x80000000u | (uint32_t)stream)) {
+        p.error = "SMMU coherent readback mismatch";
+    }
+    return p;
 }
 
 #endif  // PIPA_USB_HOST_BOARD_H

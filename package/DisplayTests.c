@@ -31,11 +31,16 @@ typedef struct mock_disp {
     uint32_t dpu_hw_ver;
     uint32_t dsi0_ver;
     uint32_t dsi1_ver;
+    uint32_t dsi0_6g_ver;
+    uint32_t dsi1_6g_ver;
     uint32_t dsi_ctrl[2];
     uint32_t dsi_vid_comp[2];
     uint32_t dsi_total[2];
+    uint32_t dsi_ctrl_writes;
+    uint32_t phy_writes;
     uint32_t phy_timings[2][14];
     uint32_t intf_en[2];
+    uint32_t intf_hsync_ctl[2];
     uint32_t intf_vsync_period[2];
     uint32_t intf_frame_count[2];
     uint32_t vig_src_size[2];
@@ -90,12 +95,30 @@ static uint32_t mock_rd32(void *vctx, int blk, uint32_t off) {
         if (off == DISP_DPU_HW_VERSION) return m->dpu_hw_ver;
         if (off == DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN) return m->intf_en[0];
         if (off == DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN) return m->intf_en[1];
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_HSYNC_CTL)        return m->intf_hsync_ctl[0];
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_HSYNC_CTL)        return m->intf_hsync_ctl[1];
+        if (off == DISP_DPU_INTF1_OFF + DISP_INTF_VSYNC_PERIOD_F0)  return m->intf_vsync_period[0];
+        if (off == DISP_DPU_INTF2_OFF + DISP_INTF_VSYNC_PERIOD_F0)  return m->intf_vsync_period[1];
         if (off == DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT)      return m->intf_frame_count[0];
         if (off == DISP_DPU_INTF2_OFF + DISP_INTF_FRAME_COUNT)      return m->intf_frame_count[1];
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC0_ADDR)         return m->vig_src0_addr[0];
+        if (off == DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_YSTRIDE0)      return m->vig_src_ystride0[0];
         return 0u;
     }
-    if (blk == DISP_BLK_DSI0 && off == DISP_DSI_VERSION) return m->dsi0_ver;
-    if (blk == DISP_BLK_DSI1 && off == DISP_DSI_VERSION) return m->dsi1_ver;
+    if (blk == DISP_BLK_DSI0) {
+        if (off == DISP_DSI_6G_HW_VERSION)      return m->dsi0_6g_ver;
+        if (off == DISP_DSI_CTRL)               return m->dsi_ctrl[0];
+        if (off == DISP_DSI_VERSION)            return m->dsi0_ver;
+        if (off == DISP_DSI_VID_COMP_MODE_CTRL) return m->dsi_vid_comp[0];
+        return 0u;
+    }
+    if (blk == DISP_BLK_DSI1) {
+        if (off == DISP_DSI_6G_HW_VERSION)      return m->dsi1_6g_ver;
+        if (off == DISP_DSI_CTRL)               return m->dsi_ctrl[1];
+        if (off == DISP_DSI_VERSION)            return m->dsi1_ver;
+        if (off == DISP_DSI_VID_COMP_MODE_CTRL) return m->dsi_vid_comp[1];
+        return 0u;
+    }
     return 0u;
 }
 
@@ -142,13 +165,17 @@ static void mock_wr32(void *vctx, int blk, uint32_t off, uint32_t val) {
     }
     if (blk == DISP_BLK_DSI0 || blk == DISP_BLK_DSI1) {
         int idx = (blk == DISP_BLK_DSI1) ? 1 : 0;
-        if (off == DISP_DSI_CTRL)               m->dsi_ctrl[idx] = val;
+        if (off == DISP_DSI_CTRL) {
+            m->dsi_ctrl[idx] = val;
+            m->dsi_ctrl_writes++;
+        }
         if (off == DISP_DSI_VID_COMP_MODE_CTRL) m->dsi_vid_comp[idx] = val;
         if (off == DISP_DSI_TOTAL)              m->dsi_total[idx] = val;
         return;
     }
     if (blk == DISP_BLK_DSI0_PHY || blk == DISP_BLK_DSI1_PHY) {
         int idx = (blk == DISP_BLK_DSI1_PHY) ? 1 : 0;
+        m->phy_writes++;
         if (off >= DISP_PHY_CMN_TIMING_CTRL_0 && off < DISP_PHY_CMN_TIMING_CTRL_0 + 14u * 4u) {
             m->phy_timings[idx][(off - DISP_PHY_CMN_TIMING_CTRL_0) / 4u] = val;
         }
@@ -402,12 +429,87 @@ static void test_zero_copy_scanout_and_120hz_preset(void) {
     CHECK(st.scanout_width == 1280u && st.scanout_height == 720u && st.scanout_flushes == 2u);
 }
 
+static int mock_send_dcs_eoverflow(void *vctx, uint8_t dtype, const uint8_t *buf, size_t len) {
+    mock_disp_t *m = (mock_disp_t *)vctx;
+    (void)dtype;
+    (void)buf;
+    (void)len;
+    m->dcs_tx_count++;
+    return -75;  // Simulates XNU >4 GiB RAM where <4 GiB CMD DMA buffer is unavailable
+}
+
+static void test_dsi6g_shift_and_handoff(void) {
+    // 1. Verify SM8250 DSI 6G +4 byte register shift (dsi_host.c L47-81, L1912):
+    CHECK(DISP_DSI_6G_HW_VERSION == 0x000u);
+    CHECK(DISP_DSI_6G_REG_SHIFT == 0x004u);
+    CHECK(DISP_DSI_CTRL == 0x004u);
+    CHECK(DISP_DSI_VID_CFG0 == 0x010u);
+    CHECK(DISP_DSI_TOTAL == 0x02cu);
+    CHECK(DISP_DSI_INTR_CTRL == 0x110u);
+    CHECK(DISP_DSI_CLK_CTRL == 0x11cu);
+    CHECK(DISP_DSI_VERSION == 0x1f4u);
+    CHECK(DISP_DSI_VID_COMP_MODE_CTRL == 0x2a0u);
+
+    // 2. UEFI continuous-splash handoff: DSI_6G_HW_VERSION=0x20040001 at 0x000, DSI_CTRL active at 0x004,
+    //    INTF1/2 timing enabled, VIG0 scanning out 0x9c000000 stride 7200, send_dcs returns -75.
+    //    Must reach Stage 4 with err=0, ho=1, ZERO PHY writes, ZERO DSI_CTRL writes, ZERO DCS TX!
+    mock_disp_t m;
+    memset(&m, 0, sizeof(m));
+    m.gcc_disp_ahb        = DISP_CBCR_CLK_ENABLE;
+    m.gcc_disp_hf_axi     = DISP_CBCR_CLK_ENABLE;
+    m.mdss_gdsc           = DISP_GDSC_PWR_ON;
+    m.dispcc_xo           = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_ahb          = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_mdp          = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_vsync        = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_esc0         = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_esc1         = DISP_CBCR_CLK_ENABLE;
+    m.mdss_hw_ver         = 0x60000000u;
+    m.dpu_hw_ver          = 0x60000000u;
+    m.dsi0_6g_ver         = 0x20040001u;  // bit 1 == 0! Must NOT be confused with DSI_CTRL!
+    m.dsi1_6g_ver         = 0x20040001u;
+    m.dsi_ctrl[0]         = DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN | DISP_DSI_CTRL_ALL_4_LANES | DISP_DSI_CTRL_CLK_EN;
+    m.dsi_ctrl[1]         = m.dsi_ctrl[0];
+    m.dsi_vid_comp[0]     = 0x03840b41u;
+    m.intf_en[0]          = 1u;
+    m.intf_en[1]          = 1u;
+    m.intf_hsync_ctl[0]   = (448u << 16) | 2u;
+    m.intf_vsync_period[0]= 3122u * 448u;
+    m.intf_frame_count[0] = 420u;
+    m.intf_frame_count[1] = 420u;
+    m.vig_src0_addr[0]    = 0x9c000000u;
+    m.vig_src_ystride0[0] = 7200u;
+
+    pipa_disp_ops_t ops = { mock_rd32, mock_wr32, NULL, mock_send_dcs_eoverflow, mock_read_maker, &m };
+    pipa_disp_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    CHECK(pipa_disp_run_stage(4u, 120u, &ops, &st) == 0);
+    CHECK(st.stage_done == 4u && st.last_error == 0);
+    CHECK(st.clocks_safe == 1u && st.handoff_active == 1u);
+    CHECK(st.dsi0_ver == 0x20040001u && st.dsi1_ver == 0x20040001u);
+    CHECK(st.active_hz == 120u && st.dsc_enabled == 1u);
+    CHECK(st.scanout_fb_pa == 0x9c000000ULL && st.scanout_stride == 7200u);
+    CHECK(st.intf1_frame_count == 420u && st.intf2_frame_count == 420u);
+    CHECK(m.phy_writes == 0u && m.dsi_ctrl_writes == 0u && m.dcs_tx_count == 0u);
+
+    // 3. Sentinel 0xffffffff reads must NOT spoof handoff_active == 1:
+    m.dsi_ctrl[0] = 0xffffffffu;
+    m.dsi_ctrl[1] = 0xffffffffu;
+    m.intf_en[0]  = 0xffffffffu;
+    m.intf_en[1]  = 0xffffffffu;
+    memset(&st, 0, sizeof(st));
+    CHECK(pipa_disp_run_stage(2u, 120u, &ops, &st) == 0);
+    CHECK(st.handoff_active == 0u);
+}
+
 int main(void) {
     test_constants_and_tlmm();
     test_modes_dfps_and_dsc_pps();
     test_dsi_packets_ecc_and_crc();
     test_serror_gate_and_stages();
     test_zero_copy_scanout_and_120hz_preset();
-    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 120 Hz preset, zero-copy SSPP/CTL scanout, DSC v1.1 PPS, Dual-DSI, SError guard)\n");
+    test_dsi6g_shift_and_handoff();
+    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 120 Hz preset, zero-copy SSPP/CTL scanout, DSC v1.1 PPS, Dual-DSI 6G, handoff, SError guard)\n");
     return 0;
 }

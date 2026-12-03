@@ -15,6 +15,7 @@
 //   - Cold-init path: initializes 7nm Dual-DSI PHYs, DSI0/1 DMA DCS TX (guarded < 4 GiB), VESA
 //     DSC v1.1 PPS, NT36532 timing, and DPU INTF1/2 when UEFI did not leave the panel active.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -374,6 +375,19 @@ void publishStats(const pipa_disp_state_t &st) {
              static_cast<uint32_t>(st.scanout_fb_pa & 0xffffffffULL));
 }
 
+int loadDisplayClass() {
+    static int state = 0;
+    if (state) return state > 0 ? 0 : state;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {
+        state = -1;
+        return state;
+    }
+    pipa_display_static_init();
+    state = (OSMetaClass::postModLoad(handle) == kIOReturnSuccess) ? 1 : -2;
+    return state > 0 ? 0 : state;
+}
+
 void displayWorker(void *, wait_result_t) {
     uint32_t stage = 0u;
     uint32_t hz_arg = DISP_PERF_PRESET_HZ;
@@ -409,10 +423,22 @@ void displayWorker(void *, wait_result_t) {
 
     publishStats(gDisp.state);
     IOLog("PipaDisplay: %s\n", native_display_row);
+    IOLog("PipaDisplay: hw dsi0=%08x/%08x dsi1=%08x/%08x intf=%x/%x phy=%x/%x hsync=%08x vsync=%08x\n",
+          gDisp.state.dsi0_ver, gDisp.state.dsi0_ctrl,
+          gDisp.state.dsi1_ver, gDisp.state.dsi1_ctrl,
+          gDisp.state.intf1_timing_en, gDisp.state.intf2_timing_en,
+          gDisp.state.phy0_status, gDisp.state.phy1_status,
+          gDisp.state.live_hsync_ctl, gDisp.state.live_vsync_period);
 
     if (gDisp.state.stage_done >= 4u) {
-        PipaDisplayService *svc = new PipaDisplayService;
-        IOService *parent = IOService::getResourceService();
+        int clsRc = loadDisplayClass();
+        if (clsRc != 0) {
+            IOLog("PipaDisplay: metaClass load failed (%d)\n", clsRc);
+            return;
+        }
+        PipaDisplayService *svc = OSTypeAlloc(PipaDisplayService);
+        IOService *parent = IOService::getPlatform();
+        if (!parent) parent = IOService::getResourceService();
         if (svc && parent && svc->init() && svc->attach(parent) && svc->start(parent)) {
             svc->setName("PipaDisplay");
             svc->publish(gDisp.state);
@@ -445,7 +471,6 @@ extern "C" void pipa_display_probe(void) {
     uint32_t stage = 0u;
     if (!PE_parse_boot_argn("pipa-display", &stage, sizeof(stage)) || stage == 0u) return;
     gDisp.started = true;
-    pipa_display_static_init();
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(displayWorker, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
         thread_deallocate(th);

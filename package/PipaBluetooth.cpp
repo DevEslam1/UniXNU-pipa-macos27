@@ -446,6 +446,19 @@ int runLoopbackSelfTest(void) {
     return 0;
 }
 
+void logHexBytes(const char *tag, const uint8_t *buf, int len) {
+    char hex[100];
+    int n = (len < 0) ? 0 : (len > 32 ? 32 : len);
+    size_t pos = 0;
+    hex[0] = '\0';
+    for (int i = 0; i < n && pos + 4u < sizeof hex; ++i) {
+        int w = snprintf(hex + pos, sizeof hex - pos, "%s%02x", i ? " " : "", buf[i]);
+        if (w <= 0) break;
+        pos += static_cast<size_t>(w);
+    }
+    IOLog("PipaBluetooth: %s (%d B): %s\n", tag, len, hex);
+}
+
 int downloadTlvBlobLocked(const uint8_t *blob, size_t size, const char *tag) {
     struct bt_qca_tlv_info info = {};
     if (bt_parse_qca_tlv_header(blob, size, &info) != 0) {
@@ -453,8 +466,9 @@ int downloadTlvBlobLocked(const uint8_t *blob, size_t size, const char *tag) {
         return -35;
     }
     uint8_t cmdBuf[BT_QCA_MAX_TLV_SEG + 8u];
-    uint8_t rxBuf[32];
+    uint8_t rxBuf[64];
     size_t offset = 0;
+    uint32_t segIdx = 0;
     while (offset < size) {
         uint8_t segLen = static_cast<uint8_t>((size - offset > BT_QCA_MAX_TLV_SEG)
                                                   ? BT_QCA_MAX_TLV_SEG
@@ -462,13 +476,28 @@ int downloadTlvBlobLocked(const uint8_t *blob, size_t size, const char *tag) {
         size_t pktLen = bt_build_qca_tlv_seg_cmd(cmdBuf, sizeof cmdBuf, blob + offset, segLen);
         if (!pktLen) return -36;
         int rc = uartWriteLocked(cmdBuf, pktLen);
-        if (rc) return rc;
-        // Wait for controller VSE/CC acknowledgement on segment download.
-        int got = uartReadLocked(rxBuf, sizeof rxBuf, 200u);
-        if (got < 4) return -37;
+        if (rc) {
+            IOLog("PipaBluetooth: %s seg %u/%u tx err=%d\n", tag, segIdx, info.segments, rc);
+            return rc;
+        }
+        if (bt_qca_seg_expects_ack(info.download_mode, segIdx, info.segments)) {
+            unsigned waitMs = (segIdx + 1u >= info.segments) ? 2000u : 250u;
+            int got = uartReadLocked(rxBuf, sizeof rxBuf, waitMs);
+            if (got < 4) {
+                IOLog("PipaBluetooth: %s seg %u/%u ack timeout (got=%d mode=%u)\n",
+                      tag, segIdx, info.segments, got, info.download_mode);
+                return -37;
+            }
+        } else {
+            // download_mode == 3 (SKIP_EVT_VSE_CC): controller skips intermediate ACKs; drain any unsolicited bytes.
+            (void)uartDrainRxNowLocked(rxBuf, sizeof rxBuf);
+            IODelay(150);
+        }
         offset += segLen;
+        segIdx++;
     }
-    IOLog("PipaBluetooth: downloaded %s (%u bytes, %u segments)\n", tag, info.total_len, info.segments);
+    IOLog("PipaBluetooth: downloaded %s (%u bytes, %u segments, mode=%u)\n",
+          tag, info.total_len, info.segments, info.download_mode);
     return 0;
 }
 
@@ -905,9 +934,18 @@ void btBringupThread(void *arg, int waitResult) {
         return;
     }
 
+    // Drain any trailing bytes from HCI_Reset before sending EDL_PATCH_VER_REQ.
+    (void)uartDrainRxNowLocked(rx, sizeof rx);
+
     cmdLen = bt_build_qca_ver_req(cmd, sizeof cmd);
     rc = uartWriteLocked(cmd, cmdLen);
     got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u);
+    if (!rc && got > 0 && got < 17 && static_cast<size_t>(got) < sizeof rx) {
+        // Handle split Command Status/Complete (6-7 B) + Vendor Specific Event (17 B) replies.
+        int more = uartReadLocked(rx + got, sizeof rx - static_cast<size_t>(got), 300u);
+        if (more > 0) got += more;
+    }
+    logHexBytes("QCA ver rx", rx, got);
     if (got < 17 || bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) != 0) {
         IOLockUnlock(gBt.lock);
         pipa_bt_error = -31;
@@ -932,10 +970,12 @@ void btBringupThread(void *arg, int waitResult) {
     if (gBt.ver.fw_rom_ver == 0x20u &&
         &pipa_bt_rampatch_fw != nullptr && &pipa_bt_rampatch_size != nullptr && pipa_bt_rampatch_size > 4u) {
         // Switch to operating baud before large TLV upload (Linux hci_qca.c qca_set_baudrate).
+        (void)uartDrainRxNowLocked(rx, sizeof rx);
         cmdLen = bt_build_qca_set_baud(cmd, sizeof cmd, BT_OPER_BAUD);
         if (cmdLen && uartWriteLocked(cmd, cmdLen) == 0) {
-            (void)uartReadLocked(rx, sizeof rx, 200u);
-            IOSleep(20);
+            int baudGot = uartReadLocked(rx, sizeof rx, 250u);
+            logHexBytes("QCA set_baud rx", rx, baudGot);
+            IOSleep(25);
             if (geniUartConfigure(gBt.se.va, BT_OPER_BAUD, true, false) == 0) {
                 if (downloadTlvBlobLocked(pipa_bt_rampatch_fw, pipa_bt_rampatch_size, "rampatch") == 0) {
                     gBt.patchLoaded = true;
@@ -943,12 +983,26 @@ void btBringupThread(void *arg, int waitResult) {
             }
         }
         if (gBt.patchLoaded && &pipa_bt_nvm_fw != nullptr && &pipa_bt_nvm_size != nullptr && pipa_bt_nvm_size > 4u) {
-            if (downloadTlvBlobLocked(pipa_bt_nvm_fw, pipa_bt_nvm_size, "nvm") == 0) {
+            // Patch a mutable copy of htnv20.bin to disable QCA IBS sleep (tag 27 bit 0) for pure H4 mode.
+            size_t nvmSize = pipa_bt_nvm_size;
+            uint8_t *nvmCopy = static_cast<uint8_t *>(IOMalloc(nvmSize));
+            const uint8_t *nvmSrc = pipa_bt_nvm_fw;
+            if (nvmCopy) {
+                memcpy(nvmCopy, pipa_bt_nvm_fw, nvmSize);
+                int ibsPatched = bt_patch_qca_nvm_disable_ibs(nvmCopy, nvmSize);
+                IOLog("PipaBluetooth: NVM IBS tag27 disable patched=%d\n", ibsPatched);
+                nvmSrc = nvmCopy;
+            }
+            if (downloadTlvBlobLocked(nvmSrc, nvmSize, "nvm") == 0) {
                 gBt.nvmLoaded = true;
+                IOSleep(50);
+                (void)uartDrainRxNowLocked(rx, sizeof rx);
                 cmdLen = bt_build_hci_reset(cmd, sizeof cmd);
                 (void)uartWriteLocked(cmd, cmdLen);
-                (void)uartReadLocked(rx, sizeof rx, 500u);
+                int rstGot = uartReadLocked(rx, sizeof rx, 500u);
+                logHexBytes("post-NVM HCI_Reset rx", rx, rstGot);
             }
+            if (nvmCopy) IOFree(nvmCopy, nvmSize);
         }
     }
     IOLockUnlock(gBt.lock);

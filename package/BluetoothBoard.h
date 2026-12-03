@@ -311,9 +311,14 @@ static const struct bt_rcg_freq kBtS6FreqTable[BT_S6_FREQ_COUNT] = {
 #define BT_QCA_BAUD_4000000     15u
 #define BT_QCA_BAUD_3200000     17u
 
-// QCA TLV firmware container types (pipa_firmware/bt/htbtfw{10,20}.tlv & htnv{10,20}.bin).
+// QCA TLV firmware container types & patch download modes (Linux btqca.h / btqca.c).
 #define BT_QCA_TLV_TYPE_PATCH   1u
 #define BT_QCA_TLV_TYPE_NVM     2u
+#define BT_QCA_DL_ACK_ALL       0u
+#define BT_QCA_DL_SKIP_VSE      1u
+#define BT_QCA_DL_SKIP_CC       2u
+#define BT_QCA_DL_SKIP_VSE_CC   3u
+#define BT_QCA_NVM_TAG_IBS      27u
 
 struct bt_uart_clock_choice {
     unsigned level;
@@ -334,6 +339,7 @@ struct bt_qca_version {
 
 struct bt_qca_tlv_info {
     uint8_t  type;
+    uint8_t  download_mode;
     uint32_t payload_len;
     uint32_t total_len;
     uint32_t segments;
@@ -489,28 +495,76 @@ static inline uint8_t bt_qca_fw_rom_ver(uint32_t soc_ver) {
     return (uint8_t)(((soc_ver & 0x00000F00u) >> 4) | (soc_ver & 0x0000000Fu));
 }
 
-// Parse H4 Vendor-Specific Event response to EDL_PATCH_VER_REQ_CMD (0x04 0xFF <len> 0x00 0x19 <12-byte qca_btsoc_version>).
-// Returns 0 on success.
-static inline int bt_parse_qca_ver_evt(const uint8_t *pkt, size_t len, struct bt_qca_version *out) {
-    if (!pkt || !out || len < 17u) return -1;
-    if (pkt[0] != BT_HCI_PKT_EVT || pkt[1] != BT_HCI_EVT_VENDOR) return -2;
-    uint8_t plen = pkt[2];
-    if ((size_t)plen + 3u > len || plen < 14u) return -3;
-    if (pkt[3] != BT_QCA_EDL_CMD_RES_EVT) return -4;
-    if (pkt[4] != BT_QCA_EDL_VER_RES_EVT && pkt[4] != BT_QCA_EDL_APP_VER_EVT) return -5;
-
-    const uint8_t *v = pkt + 5;
-    out->product_id = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
-    out->patch_ver  = (uint16_t)((uint16_t)v[4] | ((uint16_t)v[5] << 8));
-    out->rom_ver    = (uint16_t)((uint16_t)v[6] | ((uint16_t)v[7] << 8));
-    out->soc_id     = (uint32_t)v[8] | ((uint32_t)v[9] << 8) | ((uint32_t)v[10] << 16) | ((uint32_t)v[11] << 24);
-    if (out->soc_id == 0u || out->rom_ver == 0u) return -6;
-    out->soc_ver    = bt_qca_soc_ver(out->soc_id, out->rom_ver);
+// Decode 12-byte qca_btsoc_version payload into bt_qca_version. Returns 0 on success.
+static inline int bt_decode_qca_ver_fields(const uint8_t *v, struct bt_qca_version *out) {
+    if (!v || !out) return -1;
+    uint32_t prod  = (uint32_t)v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+    uint16_t patch = (uint16_t)((uint16_t)v[4] | ((uint16_t)v[5] << 8));
+    uint16_t rom   = (uint16_t)((uint16_t)v[6] | ((uint16_t)v[7] << 8));
+    uint32_t soc   = (uint32_t)v[8] | ((uint32_t)v[9] << 8) | ((uint32_t)v[10] << 16) | ((uint32_t)v[11] << 24);
+    if (soc == 0u || rom == 0u) return -6;
+    out->product_id = prod;
+    out->patch_ver  = patch;
+    out->rom_ver    = rom;
+    out->soc_id     = soc;
+    out->soc_ver    = bt_qca_soc_ver(soc, rom);
     out->fw_rom_ver = bt_qca_fw_rom_ver(out->soc_ver);
     return 0;
 }
 
-// Parse and validate a QCA TLV header (byte 0 = type 1/2, bytes 1..3 = 24-bit LE payload length). Returns 0 on success.
+// Parse H4 response stream to EDL_PATCH_VER_REQ_CMD (0xFC00 / sub 0x19).
+// Handles all QCA6390/Rome/Hastings response formats:
+//   1. VSE (0x04 0xFF <plen>=14+ 0x00 <0x19|0x02> <12B qca_btsoc_version>) — standalone or following CC/CS
+//   2. Command Complete 20-byte (0x04 0x0E <plen>=17 <ncmd> 0x00 0xFC 0x00 <0x19|0x02> <12B qca_btsoc_version>)
+//   3. Command Complete 19-byte+ (0x04 0x0E <plen>=16+ <ncmd> 0x00 0xFC 0x00 <12B qca_btsoc_version>)
+// Returns 0 on success.
+static inline int bt_parse_qca_ver_evt(const uint8_t *pkt, size_t len, struct bt_qca_version *out) {
+    if (!pkt || !out || len < 17u) return -1;
+
+    size_t pos = 0u;
+    while (pos + 3u <= len) {
+        if (pkt[pos] != BT_HCI_PKT_EVT) {
+            pos++;
+            continue;
+        }
+        uint8_t evt = pkt[pos + 1u];
+        uint8_t plen = pkt[pos + 2u];
+        size_t total = 3u + (size_t)plen;
+        if (pos + total > len) {
+            // Also tolerate truncated tail if header is intact and remaining bytes cover payload.
+            pos++;
+            continue;
+        }
+        const uint8_t *p = pkt + pos;
+
+        // Format 1: Vendor-Specific Event (0x04 0xFF <plen>=14+ 0x00 <0x19|0x02> <12B version>).
+        if (evt == BT_HCI_EVT_VENDOR && plen >= 14u &&
+            p[3] == BT_QCA_EDL_CMD_RES_EVT &&
+            (p[4] == BT_QCA_EDL_VER_RES_EVT || p[4] == BT_QCA_EDL_APP_VER_EVT)) {
+            if (bt_decode_qca_ver_fields(p + 5u, out) == 0) return 0;
+        }
+
+        // Format 2 & 3: HCI Command Complete for opcode 0xFC00 (status 0x00).
+        if (evt == BT_HCI_EVT_CMD_COMPLETE && plen >= 16u &&
+            p[4] == (uint8_t)(BT_QCA_OP_EDL_PATCH & 0xFFu) &&
+            p[5] == (uint8_t)((BT_QCA_OP_EDL_PATCH >> 8) & 0xFFu) &&
+            p[6] == 0x00u) {
+            // 20-byte reply with sub-event byte (0x19/0x02) at p[7], 12B version at p[8..19].
+            if (plen >= 17u && (p[7] == BT_QCA_EDL_VER_RES_EVT || p[7] == BT_QCA_EDL_APP_VER_EVT)) {
+                if (bt_decode_qca_ver_fields(p + 8u, out) == 0) return 0;
+            }
+            // 19-byte+ reply with 12B version directly after status at p[7..18].
+            if (bt_decode_qca_ver_fields(p + 7u, out) == 0) return 0;
+        }
+
+        pos += total;
+    }
+    return -2;
+}
+
+// Parse and validate a QCA TLV header (byte 0 = type 1/2, bytes 1..3 = 24-bit LE payload length).
+// For patch TLVs (type 1), also extracts download_mode at offset 4+10 (e.g. 3 = SKIP_EVT_VSE_CC on htbtfw20.tlv).
+// Returns 0 on success.
 static inline int bt_parse_qca_tlv_header(const uint8_t *data, size_t len, struct bt_qca_tlv_info *out) {
     if (!data || !out || len < 4u) return -1;
     uint8_t type = data[0];
@@ -518,10 +572,45 @@ static inline int bt_parse_qca_tlv_header(const uint8_t *data, size_t len, struc
     uint32_t plen = (uint32_t)data[1] | ((uint32_t)data[2] << 8) | ((uint32_t)data[3] << 16);
     if (plen == 0u || (size_t)plen + 4u != len) return -3;
     out->type = type;
+    out->download_mode = BT_QCA_DL_ACK_ALL;
+    if (type == BT_QCA_TLV_TYPE_PATCH && len >= 26u && data[14] <= BT_QCA_DL_SKIP_VSE_CC) {
+        out->download_mode = data[14];
+    }
     out->payload_len = plen;
     out->total_len = plen + 4u;
     out->segments = (out->total_len + BT_QCA_MAX_TLV_SEG - 1u) / BT_QCA_MAX_TLV_SEG;
     return 0;
+}
+
+// Whether segment seg_idx of total_segs expects a VSE/CC reply under download_mode (final segment always does).
+static inline int bt_qca_seg_expects_ack(uint8_t download_mode, uint32_t seg_idx, uint32_t total_segs) {
+    if (total_segs == 0u || seg_idx + 1u >= total_segs) return 1;
+    return (download_mode == BT_QCA_DL_SKIP_VSE_CC) ? 0 : 1;
+}
+
+// Clear QCA IBS in-band sleep bit (NVM tag 27 byte 0 bit 0) in a mutable copy of a QCA NVM TLV blob
+// so the controller stays awake in pure H4 mode for macOS bluetoothd. Returns number of tags patched (>=0), or <0 on error.
+static inline int bt_patch_qca_nvm_disable_ibs(uint8_t *nvm, size_t len) {
+    if (!nvm || len < 4u || nvm[0] != BT_QCA_TLV_TYPE_NVM) return -1;
+    uint32_t plen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+    if ((size_t)plen + 4u != len) return -2;
+
+    int patched = 0;
+    size_t off = 4u;
+    while (off + 12u <= len) {
+        uint16_t tid  = (uint16_t)((uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8));
+        uint16_t tlen = (uint16_t)((uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8));
+        off += 12u;
+        if (off + (size_t)tlen > len) return -3;
+        if (tid == BT_QCA_NVM_TAG_IBS && tlen >= 1u) {
+            if (nvm[off] & 0x01u) {
+                nvm[off] = (uint8_t)(nvm[off] & ~0x01u);
+                patched++;
+            }
+        }
+        off += (size_t)tlen;
+    }
+    return patched;
 }
 
 // Build one EDL_PATCH_TLV_REQ_CMD H4 packet for a <= 243 byte chunk of TLV data. Returns packet byte length.

@@ -310,6 +310,7 @@ constexpr unsigned kMaxDmaBlocks = 2048;
 struct WifiSession {
     Region gcc, tlmm, parf, phy, dbi, atu, cfg, smmu, bar0;
     IOBufferMemoryDescriptor *dmaDesc = nullptr;
+    IOBufferMemoryDescriptor *msiDesc = nullptr;
     uint8_t *dmaVirt = nullptr;
     uint64_t dmaPhys = 0;
     size_t dmaTotal = 0;
@@ -609,11 +610,15 @@ int rpmhVoteVreg(volatile uint32_t *drv, uint32_t baseAddr, uint32_t mv, uint32_
     constexpr uint32_t kTcsBase = 0xd00u, kTcsStride = 672u, kCmdStride = 20u;
     auto tcs = [&](unsigned id, uint32_t reg) -> uint32_t { return kTcsBase + kTcsStride * id + reg; };
 
-    unsigned id = 0;
-    for (; id < 2u; ++id) {
-        if (r(tcs(id, 0x18u))) break;
+    if (tcsCount < 2u || perTcs < 3u) return -1;
+    unsigned id = 2u;
+    for (unsigned wait = 0; wait < 50u && id == 2u; ++wait) {
+        for (unsigned cand = 0; cand < 2u; ++cand) {
+            if (r(tcs(cand, 0x18u))) { id = cand; break; }
+        }
+        if (id == 2u) IODelay(20u);
     }
-    if (id == 2u || tcsCount < 2u || perTcs < 3u) return -1;
+    if (id == 2u) return -1;
 
     const uint32_t addrs[3] = {
         baseAddr + WPB_VRM_REG_VOLTAGE,
@@ -648,15 +653,26 @@ int rpmhVoteVreg(volatile uint32_t *drv, uint32_t baseAddr, uint32_t mv, uint32_
 unsigned enableWifiRegulators() {
     uint64_t dbVa = ml_io_map(WPB_CMD_DB_BASE, WPB_CMD_DB_SIZE);
     uint64_t rscVa = ml_io_map(WPB_RPMH_RSC_DRV2_BASE, WPB_RPMH_RSC_DRV2_SIZE);
-    if (!dbVa || !rscVa) return 0u;
+    if (!dbVa || !rscVa) {
+        IOLog("PipaWifiPcie: RPMh map failed (db=%llx rsc=%llx)\n",
+              static_cast<unsigned long long>(dbVa), static_cast<unsigned long long>(rscVa));
+        return 0u;
+    }
     const uint8_t *db = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(dbVa));
     volatile uint32_t *drv = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(rscVa));
 
     unsigned ok = 0;
     for (unsigned i = 0; i < WPB_WIFI_VREG_COUNT; ++i) {
         gpb_cmd_db_entry entry = {};
-        if (gpb_cmd_db_find(db, WPB_CMD_DB_SIZE, wpb_wifi_vregs[i].cmd_db_name, &entry) == 0 && entry.address) {
-            if (rpmhVoteVreg(drv, entry.address, wpb_wifi_vregs[i].mv, wpb_wifi_vregs[i].mode) == 0) ++ok;
+        int found = gpb_cmd_db_find(db, WPB_CMD_DB_SIZE, wpb_wifi_vregs[i].cmd_db_name, &entry);
+        if (found == 0 && entry.address) {
+            int vr = rpmhVoteVreg(drv, entry.address, wpb_wifi_vregs[i].mv, wpb_wifi_vregs[i].mode);
+            if (vr == 0) ++ok;
+            else IOLog("PipaWifiPcie: vreg %s (@%#x %umV) vote failed: %d\n",
+                       wpb_wifi_vregs[i].cmd_db_name, entry.address, wpb_wifi_vregs[i].mv, vr);
+        } else {
+            IOLog("PipaWifiPcie: vreg %s not found in CMD-DB (rc=%d addr=%#x)\n",
+                  wpb_wifi_vregs[i].cmd_db_name, found, entry.address);
         }
     }
     IODelay(2000u);
@@ -699,7 +715,11 @@ void platPoll(void) {
 
 void platLog(int level, const char *line) {
     if (!line) return;
-    if (level <= 4 || gWifi.diagnostics) IOLog("pipa-wifi[%d]: %s\n", level, line);
+    static volatile uint32_t infoBudget = 0;
+    if (level <= 4 || gWifi.diagnostics ||
+        (level <= 6 && __atomic_fetch_add(&infoBudget, 1u, __ATOMIC_RELAXED) < 80u)) {
+        IOLog("pipa-wifi[%d]: %s\n", level, line);
+    }
 }
 
 void platHalt(void) {
@@ -1096,20 +1116,24 @@ void wifiThread(void *, wait_result_t) {
     const unsigned req = native_wifi_stage_req;
     unsigned diag = 0;
     if (PE_parse_boot_argn("log-wifi", &diag, sizeof diag) && diag) gWifi.diagnostics = true;
+    IOLog("PipaWifiPcie: wifiThread starting req=%u diag=%d\n", req, gWifi.diagnostics ? 1 : 0);
     // Preload QCA6390 firmware from NGPUADD2 GpuAddon right away before boot-payload-release=1 frees it.
     if (req >= WPB_STAGE_ATH11K_HANDOFF) preloadWifiFwFromAddon();
 
-    // Map all required MMIO regions.
-    if (!mapRegion(WPB_GCC_BASE, WPB_GCC_SIZE, gWifi.gcc) ||
-        !mapRegion(WPB_TLMM_BASE, 0x00c00000ULL, gWifi.tlmm) ||
-        !mapRegion(WPB_PCIE0_PARF_BASE, WPB_PCIE0_PARF_SIZE, gWifi.parf) ||
-        !mapRegion(WPB_PCIE0_PHY_BASE, WPB_PCIE0_PHY_SIZE, gWifi.phy) ||
-        !mapRegion(WPB_PCIE0_DBI_BASE, WPB_PCIE0_DBI_PAGE_SIZE, gWifi.dbi) ||
-        !mapRegion(WPB_PCIE0_ATU_BASE, WPB_PCIE0_ATU_SIZE, gWifi.atu) ||
-        !mapRegion(WPB_PCIE0_CONFIG_BASE, WPB_PCIE0_CONFIG_SIZE, gWifi.cfg) ||
-        !mapRegion(WPB_APPS_SMMU_BASE, WPB_APPS_SMMU_SIZE, gWifi.smmu)) {
+    // Map all required MMIO regions (log exact region on failure).
+    const char *failedWin = nullptr;
+    if (!mapRegion(WPB_GCC_BASE, WPB_GCC_SIZE, gWifi.gcc)) failedWin = "gcc";
+    else if (!mapRegion(WPB_TLMM_BASE, 0x00c00000ULL, gWifi.tlmm)) failedWin = "tlmm";
+    else if (!mapRegion(WPB_PCIE0_PARF_BASE, WPB_PCIE0_PARF_SIZE, gWifi.parf)) failedWin = "parf";
+    else if (!mapRegion(WPB_PCIE0_PHY_BASE, WPB_PCIE0_PHY_SIZE, gWifi.phy)) failedWin = "phy";
+    else if (!mapRegion(WPB_PCIE0_DBI_BASE, WPB_PCIE0_DBI_PAGE_SIZE, gWifi.dbi)) failedWin = "dbi";
+    else if (!mapRegion(WPB_PCIE0_ATU_BASE, WPB_PCIE0_ATU_SIZE, gWifi.atu)) failedWin = "atu";
+    else if (!mapRegion(WPB_PCIE0_CONFIG_BASE, WPB_PCIE0_CONFIG_SIZE, gWifi.cfg)) failedWin = "cfg";
+    else if (!mapRegion(WPB_APPS_SMMU_BASE, WPB_APPS_SMMU_SIZE, gWifi.smmu)) failedWin = "smmu";
+    if (failedWin) {
         native_wifi_error = -1;
         formatRows(0, "mmio-map-failed");
+        IOLog("PipaWifiPcie: MMIO map failed for %s\n", failedWin);
         return;
     }
 
@@ -1119,18 +1143,33 @@ void wifiThread(void *, wait_result_t) {
     wpb_stage1_snapshot(&io, &gWifi.snap);
     native_wifi_stage_done = WPB_STAGE_SNAPSHOT;
     formatRows(0, "stage1-snapshot");
+    IOLog("PipaWifiPcie: %s | %s | %s\n", native_wifi_rows[0], native_wifi_rows[1], native_wifi_rows[2]);
     if (req < WPB_STAGE_POWER_PHY) return;
 
-    // Stage 2: RPMh regulators + GCC clocks/GDSC/resets + TLMM pins + SM8250 QMP Gen3x1 PHY.
+    // Stage 2: RPMh regulators + ensure GPLL0 voted + GCC clocks/GDSC/resets + TLMM pins + SM8250 QMP Gen3x1 PHY.
     gWifi.vregsVoted = enableWifiRegulators();
+    uint32_t gpll0Vote = rd32(gWifi.gcc.va, WPB_GCC_GPLL0_VOTE_REG);
+    if ((gpll0Vote & 1u) == 0u) {
+        wr32(gWifi.gcc.va, WPB_GCC_GPLL0_VOTE_REG, gpll0Vote | 1u);
+        IODelay(100u);
+    }
     int rc = wpb_stage2_clocks_phy(&io, &phyPolls);
     if (rc != 0) {
         native_wifi_error = rc - 10;
         formatRows(phyPolls, "stage2-phy-failed");
+        IOLog("PipaWifiPcie: stage2 failed rc=%d err=%d vregs=%u/%u gdsc=%08x aux=%08x ref=%08x phy_st=%08x polls=%u\n",
+              rc, native_wifi_error, gWifi.vregsVoted, static_cast<unsigned>(WPB_WIFI_VREG_COUNT),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_GDSCR),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_AUX_RCGR),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE_REFGEN_RCGR),
+              rd32(gWifi.phy.va, WPB_QMP_PHY_STATUS_OFF), phyPolls);
         return;
     }
     native_wifi_stage_done = WPB_STAGE_POWER_PHY;
     formatRows(phyPolls, "stage2-phy-ready");
+    IOLog("PipaWifiPcie: stage2 OK vregs=%u/%u phy_polls=%u gdsc=%08x vote=%08x\n",
+          gWifi.vregsVoted, static_cast<unsigned>(WPB_WIFI_VREG_COUNT), phyPolls,
+          rd32(gWifi.gcc.va, WPB_GCC_PCIE0_GDSCR), rd32(gWifi.gcc.va, WPB_GCC_VOTE_REG));
     if (req < WPB_STAGE_LINK_ENUM) return;
 
     // Stage 3: PERST# deassert, DWC LTSSM training, QCA6390 (0x17cb:0x1101) enumeration.
@@ -1138,40 +1177,97 @@ void wifiThread(void *, wait_result_t) {
     if (rc != 0) {
         native_wifi_error = rc - 20;
         formatRows(phyPolls, "stage3-link-failed");
+        IOLog("PipaWifiPcie: stage3 failed rc=%d err=%d ltssm=%08x dbg0=%08x dbg1=%08x id=%04x:%04x polls=%u\n",
+              rc, native_wifi_error, rd32(gWifi.parf.va, WPB_PARF_LTSSM),
+              rd32(gWifi.dbi.va, WPB_DBI_PORT_DEBUG0), gWifi.ep.debug1,
+              gWifi.ep.vendor_id, gWifi.ep.device_id, gWifi.ep.link_polls);
         return;
     }
     native_wifi_stage_done = WPB_STAGE_LINK_ENUM;
     formatRows(phyPolls, "stage3-qca6390-enum");
+    IOLog("PipaWifiPcie: stage3 OK %s\n", native_wifi_rows[3]);
     if (req < WPB_STAGE_BAR_MSI_SMMU) return;
 
-    // Stage 4: allocate 64 MiB contiguous DMA pool + 4 KiB MSI target page, configure SMMU pass-through, BAR0, MSI.
+    // Stage 4: allocate separate 4 KiB MSI target page + tiered contiguous DMA pool (32/24/16/8 MiB).
+    // XNU on SM8250 pipa holds virtually all usable DRAM at 0x10866C000..0x27866C000 (above 4 GiB, inside 36-bit
+    // < 64 GiB); QCA6390 supports 36-bit DMA (ATH11K_PCI_DMA_MASK = 36) and 64-bit MSI LO/HI, so try <4 GiB first
+    // and fall back to page-aligned 36-bit mask 0xffffff000ULL.
+    auto allocContig = [](size_t bytes) -> IOBufferMemoryDescriptor * {
+        static const mach_vm_address_t kMasks[] = { 0xfffff000ULL, 0xffffff000ULL };
+        for (unsigned m = 0; m < sizeof(kMasks) / sizeof(kMasks[0]); ++m) {
+            IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+                kernel_task,
+                static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+                bytes, kMasks[m]);
+            if (cand && cand->prepare() == kIOReturnSuccess) return cand;
+            if (cand) cand->release();
+        }
+        return nullptr;
+    };
+    auto releaseDmaAlloc = [&]() {
+        if (gWifi.dmaDesc) { gWifi.dmaDesc->complete(); gWifi.dmaDesc->release(); gWifi.dmaDesc = nullptr; }
+        if (gWifi.msiDesc) { gWifi.msiDesc->complete(); gWifi.msiDesc->release(); gWifi.msiDesc = nullptr; }
+        if (gWifi.dmaLock) { IOLockFree(gWifi.dmaLock); gWifi.dmaLock = nullptr; }
+        gWifi.dmaVirt = nullptr;
+        gWifi.dmaPhys = 0;
+        gWifi.dmaTotal = 0;
+        gWifi.msiTargetPhys = 0;
+    };
+
     gWifi.dmaLock = IOLockAlloc();
-    gWifi.dmaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        WPB_WIFI_DMA_WINDOW_BYTES + 4096ULL, 0xffffffffULL);
-    if (!gWifi.dmaLock || !gWifi.dmaDesc || gWifi.dmaDesc->prepare() != kIOReturnSuccess) {
+    gWifi.msiDesc = allocContig(4096ULL);
+    if (gWifi.msiDesc) {
+        gWifi.msiTargetPhys = gWifi.msiDesc->getPhysicalAddress();
+    }
+    static const size_t kDmaTiers[] = {
+        32u * 1024u * 1024u,
+        24u * 1024u * 1024u,
+        16u * 1024u * 1024u,
+        8u  * 1024u * 1024u,
+    };
+    for (unsigned t = 0; t < sizeof(kDmaTiers) / sizeof(kDmaTiers[0]); ++t) {
+        gWifi.dmaDesc = allocContig(kDmaTiers[t]);
+        if (gWifi.dmaDesc) {
+            gWifi.dmaTotal = kDmaTiers[t];
+            break;
+        }
+    }
+    if (!gWifi.dmaLock || !gWifi.dmaDesc || !gWifi.msiTargetPhys) {
         native_wifi_error = -31;
+        IOLog("PipaWifiPcie: stage4 DMA alloc failed (lock=%p dmaDesc=%p msiPhys=%llx)\n",
+              gWifi.dmaLock, gWifi.dmaDesc, static_cast<unsigned long long>(gWifi.msiTargetPhys));
+        releaseDmaAlloc();
         formatRows(phyPolls, "stage4-dma-alloc-failed");
         return;
     }
     gWifi.dmaVirt = static_cast<uint8_t *>(gWifi.dmaDesc->getBytesNoCopy());
     gWifi.dmaPhys = gWifi.dmaDesc->getPhysicalAddress();
-    gWifi.dmaTotal = WPB_WIFI_DMA_WINDOW_BYTES;
-    gWifi.msiTargetPhys = gWifi.dmaPhys + WPB_WIFI_DMA_WINDOW_BYTES;
 
-    // Map apps_smmu bypass for both PCIe0 RC (0x1c00) and QCA6390 EP (0x1c01) using shared SmmuBypass.h.
+    // Map apps_smmu bypass for both PCIe0 RC (0x1c00) and QCA6390 EP (0x1c01) using shared SmmuBypass.h,
+    // verifying both the DMA pool and MSI target page sit within the SMMU 36-bit physical window.
     smmu_io sio = { reinterpret_cast<void *>(gWifi.smmu.va), smmuRd, smmuWr };
-    smmu_plan planRc = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_RC, gWifi.dmaPhys, WPB_WIFI_DMA_WINDOW_BYTES + 4096ULL);
-    if (planRc.error || smmu_configure_bypass(&sio, &planRc, WPB_PCIE0_SMMU_SID_RC) != nullptr) {
+    smmu_plan planRc = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_RC, gWifi.dmaPhys, gWifi.dmaTotal);
+    if (!planRc.error) {
+        smmu_plan msiChk = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_RC, gWifi.msiTargetPhys, 4096ULL);
+        if (msiChk.error) planRc.error = msiChk.error;
+    }
+    const char *smmuErrRc = planRc.error ? planRc.error : smmu_configure_bypass(&sio, &planRc, WPB_PCIE0_SMMU_SID_RC);
+    if (smmuErrRc != nullptr) {
         native_wifi_error = -32;
         formatRows(phyPolls, "stage4-smmu-rc-failed");
+        IOLog("PipaWifiPcie: stage4 SMMU RC (0x%x) failed: %s\n", WPB_PCIE0_SMMU_SID_RC, smmuErrRc);
         return;
     }
-    smmu_plan planEp = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, gWifi.dmaPhys, WPB_WIFI_DMA_WINDOW_BYTES + 4096ULL);
-    if (planEp.error || smmu_configure_bypass(&sio, &planEp, WPB_PCIE0_SMMU_SID_EP) != nullptr) {
+    smmu_plan planEp = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, gWifi.dmaPhys, gWifi.dmaTotal);
+    if (!planEp.error) {
+        smmu_plan msiChk = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, gWifi.msiTargetPhys, 4096ULL);
+        if (msiChk.error) planEp.error = msiChk.error;
+    }
+    const char *smmuErrEp = planEp.error ? planEp.error : smmu_configure_bypass(&sio, &planEp, WPB_PCIE0_SMMU_SID_EP);
+    if (smmuErrEp != nullptr) {
         native_wifi_error = -33;
         formatRows(phyPolls, "stage4-smmu-ep-failed");
+        IOLog("PipaWifiPcie: stage4 SMMU EP (0x%x) failed: %s\n", WPB_PCIE0_SMMU_SID_EP, smmuErrEp);
         return;
     }
     gWifi.smmuSlotRc = static_cast<int>(planRc.slot);
@@ -1182,6 +1278,10 @@ void wifiThread(void *, wait_result_t) {
     if (rc != 0 || !mapRegion(gWifi.barMsi.bar0_phys, gWifi.barMsi.bar0_size, gWifi.bar0)) {
         native_wifi_error = rc ? (rc - 40) : -49;
         formatRows(phyPolls, "stage4-bar-msi-failed");
+        IOLog("PipaWifiPcie: stage4 BAR/MSI failed rc=%d err=%d bar0=%llx+%llx\n",
+              rc, native_wifi_error,
+              static_cast<unsigned long long>(gWifi.barMsi.bar0_phys),
+              static_cast<unsigned long long>(gWifi.barMsi.bar0_size));
         return;
     }
 
@@ -1193,12 +1293,14 @@ void wifiThread(void *, wait_result_t) {
     gWifi.ready = true;
     native_wifi_stage_done = WPB_STAGE_BAR_MSI_SMMU;
     formatRows(phyPolls, "stage4-bar-msi-smmu-ok");
+    IOLog("PipaWifiPcie: stage4 OK %s\n", native_wifi_rows[4]);
     if (req < WPB_STAGE_ATH11K_HANDOFF) return;
 
     // Stage 5: hand off to PipaAth11kWifi core (MHI + QRTR + QMI + ath11k + mac80211/cfg80211 + org.unixnu.wifi.control).
     if (!&nw_wifi_start || !&nw_wifi_step) {
         native_wifi_error = -50;
         formatRows(phyPolls, "stage5-ath11k-not-linked");
+        IOLog("PipaWifiPcie: stage5 failed: nw_wifi_start/step not linked\n");
         return;
     }
     if (&nw_wifi_set_platform) nw_wifi_set_platform(&gPlat);
@@ -1209,6 +1311,7 @@ void wifiThread(void *, wait_result_t) {
     if (rc != 0) {
         native_wifi_error = rc;
         formatRows(phyPolls, "stage5-nw-start-failed");
+        IOLog("PipaWifiPcie: stage5 nw_wifi_start failed rc=%d\n", rc);
         return;
     }
     gWifi.running = true;
@@ -1233,6 +1336,7 @@ void wifiThread(void *, wait_result_t) {
     if (&pipa_eth_set_mac) pipa_eth_set_mac(activeMac);
     (void)pipa_wifi_publish_wlan_registry("en0", activeMac);
     formatRows(phyPolls, "stage5-ath11k-running");
+    IOLog("PipaWifiPcie: stage5 RUNNING %s\n", native_wifi_rows[5]);
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
     uint32_t rowTicks = 0;

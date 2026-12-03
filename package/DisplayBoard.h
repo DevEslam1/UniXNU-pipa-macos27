@@ -166,37 +166,42 @@ extern "C" {
 #define DISP_DSI1_MDSS_IRQ              5u
 
 // DSI Controller register offsets (drivers/gpu/drm/msm/registers/display/dsi.xml)
-#define DISP_DSI_CTRL                   0x000u
-#define DISP_DSI_STATUS0                0x004u
-#define DISP_DSI_FIFO_STATUS            0x008u
-#define DISP_DSI_VID_CFG0               0x00cu
-#define DISP_DSI_VID_CFG1               0x01cu
-#define DISP_DSI_ACTIVE_H               0x020u
-#define DISP_DSI_ACTIVE_V               0x024u
-#define DISP_DSI_TOTAL                  0x028u
-#define DISP_DSI_ACTIVE_HSYNC           0x02cu
-#define DISP_DSI_ACTIVE_VSYNC_HPOS      0x030u
-#define DISP_DSI_ACTIVE_VSYNC_VPOS      0x034u
-#define DISP_DSI_CMD_DMA_CTRL           0x038u
-#define DISP_DSI_DMA_BASE               0x044u
-#define DISP_DSI_DMA_LEN                0x048u
-#define DISP_DSI_ACK_ERR_STATUS         0x064u
-#define DISP_DSI_RDBK_DATA0             0x068u
-#define DISP_DSI_TRIG_CTRL              0x080u
-#define DISP_DSI_TRIG_DMA               0x08cu
-#define DISP_DSI_LANE_STATUS            0x0a4u
-#define DISP_DSI_LANE_CTRL              0x0a8u
-#define DISP_DSI_LANE_SWAP_CTRL         0x0acu
-#define DISP_DSI_CLKOUT_TIMING_CTRL     0x0c0u
-#define DISP_DSI_EOT_PACKET_CTRL        0x0c8u
-#define DISP_DSI_INTR_CTRL              0x10cu
-#define DISP_DSI_RESET                  0x114u
-#define DISP_DSI_CLK_CTRL               0x118u
-#define DISP_DSI_CLK_STATUS             0x11cu
-#define DISP_DSI_PHY_RESET              0x128u
-#define DISP_DSI_RDBK_DATA_CTRL         0x1d0u
-#define DISP_DSI_VERSION                0x1f0u
-#define DISP_DSI_VID_COMP_MODE_CTRL     0x29cu  // VIDEO_COMPRESSION_MODE_CTRL
+// SM8250 uses DSI 6G v2.4.1 (0x20040001): 6G_HW_VERSION sits at 0x000 and all other
+// controller registers are shifted down by +4 bytes (dsi_host.c L47-81, L1912: io_offset = 4).
+#define DISP_DSI_6G_HW_VERSION          0x000u
+#define DISP_DSI_6G_REG_SHIFT           0x004u
+
+#define DISP_DSI_CTRL                   (0x000u + DISP_DSI_6G_REG_SHIFT)  // 0x004
+#define DISP_DSI_STATUS0                (0x004u + DISP_DSI_6G_REG_SHIFT)  // 0x008
+#define DISP_DSI_FIFO_STATUS            (0x008u + DISP_DSI_6G_REG_SHIFT)  // 0x00c
+#define DISP_DSI_VID_CFG0               (0x00cu + DISP_DSI_6G_REG_SHIFT)  // 0x010
+#define DISP_DSI_VID_CFG1               (0x01cu + DISP_DSI_6G_REG_SHIFT)  // 0x020
+#define DISP_DSI_ACTIVE_H               (0x020u + DISP_DSI_6G_REG_SHIFT)  // 0x024
+#define DISP_DSI_ACTIVE_V               (0x024u + DISP_DSI_6G_REG_SHIFT)  // 0x028
+#define DISP_DSI_TOTAL                  (0x028u + DISP_DSI_6G_REG_SHIFT)  // 0x02c
+#define DISP_DSI_ACTIVE_HSYNC           (0x02cu + DISP_DSI_6G_REG_SHIFT)  // 0x030
+#define DISP_DSI_ACTIVE_VSYNC_HPOS      (0x030u + DISP_DSI_6G_REG_SHIFT)  // 0x034
+#define DISP_DSI_ACTIVE_VSYNC_VPOS      (0x034u + DISP_DSI_6G_REG_SHIFT)  // 0x038
+#define DISP_DSI_CMD_DMA_CTRL           (0x038u + DISP_DSI_6G_REG_SHIFT)  // 0x03c
+#define DISP_DSI_DMA_BASE               (0x044u + DISP_DSI_6G_REG_SHIFT)  // 0x048
+#define DISP_DSI_DMA_LEN                (0x048u + DISP_DSI_6G_REG_SHIFT)  // 0x04c
+#define DISP_DSI_ACK_ERR_STATUS         (0x064u + DISP_DSI_6G_REG_SHIFT)  // 0x068
+#define DISP_DSI_RDBK_DATA0             (0x068u + DISP_DSI_6G_REG_SHIFT)  // 0x06c
+#define DISP_DSI_TRIG_CTRL              (0x080u + DISP_DSI_6G_REG_SHIFT)  // 0x084
+#define DISP_DSI_TRIG_DMA               (0x08cu + DISP_DSI_6G_REG_SHIFT)  // 0x090
+#define DISP_DSI_LANE_STATUS            (0x0a4u + DISP_DSI_6G_REG_SHIFT)  // 0x0a8
+#define DISP_DSI_LANE_CTRL              (0x0a8u + DISP_DSI_6G_REG_SHIFT)  // 0x0ac
+#define DISP_DSI_LANE_SWAP_CTRL         (0x0acu + DISP_DSI_6G_REG_SHIFT)  // 0x0b0
+#define DISP_DSI_CLKOUT_TIMING_CTRL     (0x0c0u + DISP_DSI_6G_REG_SHIFT)  // 0x0c4
+#define DISP_DSI_EOT_PACKET_CTRL        (0x0c8u + DISP_DSI_6G_REG_SHIFT)  // 0x0cc
+#define DISP_DSI_INTR_CTRL              (0x10cu + DISP_DSI_6G_REG_SHIFT)  // 0x110
+#define DISP_DSI_RESET                  (0x114u + DISP_DSI_6G_REG_SHIFT)  // 0x118
+#define DISP_DSI_CLK_CTRL               (0x118u + DISP_DSI_6G_REG_SHIFT)  // 0x11c
+#define DISP_DSI_CLK_STATUS             (0x11cu + DISP_DSI_6G_REG_SHIFT)  // 0x120
+#define DISP_DSI_PHY_RESET              (0x128u + DISP_DSI_6G_REG_SHIFT)  // 0x12c
+#define DISP_DSI_RDBK_DATA_CTRL         (0x1d0u + DISP_DSI_6G_REG_SHIFT)  // 0x1d4
+#define DISP_DSI_VERSION                (0x1f0u + DISP_DSI_6G_REG_SHIFT)  // 0x1f4
+#define DISP_DSI_VID_COMP_MODE_CTRL     (0x29cu + DISP_DSI_6G_REG_SHIFT)  // 0x2a0 (VIDEO_COMPRESSION_MODE_CTRL)
 
 #define DISP_DSI_CTRL_ENABLE            (1u << 0)
 #define DISP_DSI_CTRL_VID_MODE_EN       (1u << 1)
@@ -1028,8 +1033,10 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
         st->last_error = -19;  // ENODEV (not SDE 6.0)
         return st->last_error;
     }
-    st->dsi0_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_VERSION);
-    st->dsi1_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_VERSION);
+    st->dsi0_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_6G_HW_VERSION);
+    if (st->dsi0_ver == 0u) st->dsi0_ver = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_VERSION);
+    st->dsi1_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_6G_HW_VERSION);
+    if (st->dsi1_ver == 0u) st->dsi1_ver = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_VERSION);
     st->dsi0_ctrl       = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_CTRL);
     st->dsi1_ctrl       = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_CTRL);
     st->intf1_timing_en = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN);
@@ -1037,12 +1044,13 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
     st->phy0_status     = ops->rd32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PHY_STATUS);
     st->phy1_status     = ops->rd32(ops->ctx, DISP_BLK_DSI1_PHY, DISP_PHY_CMN_PHY_STATUS);
 
-    // Detect live UEFI continuous-splash handoff (both INTF1/2 + both DSI0/1 video engines live).
-    const uint32_t dsi_live_mask = DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN;
-    st->handoff_active = ((st->intf1_timing_en & 1u) != 0u &&
-                          (st->intf2_timing_en & 1u) != 0u &&
-                          (st->dsi0_ctrl & dsi_live_mask) == dsi_live_mask &&
-                          (st->dsi1_ctrl & dsi_live_mask) == dsi_live_mask) ? 1u : 0u;
+    // Detect live UEFI continuous-splash handoff (DPU INTF timing engine + DSI controller enabled;
+    // reject 0xffffffff sentinel reads so unmapped blocks never spoof handoff).
+    const int intf1_on = (st->intf1_timing_en != 0xffffffffu) && ((st->intf1_timing_en & 1u) != 0u);
+    const int intf2_on = (st->intf2_timing_en != 0xffffffffu) && ((st->intf2_timing_en & 1u) != 0u);
+    const int dsi0_on  = (st->dsi0_ctrl != 0xffffffffu) && ((st->dsi0_ctrl & DISP_DSI_CTRL_ENABLE) != 0u);
+    const int dsi1_on  = (st->dsi1_ctrl != 0xffffffffu) && ((st->dsi1_ctrl & DISP_DSI_CTRL_ENABLE) != 0u);
+    st->handoff_active = ((intf1_on || intf2_on) && (dsi0_on || dsi1_on)) ? 1u : 0u;
     st->stage_done = 2u;
     if (target_stage < 3u) return 0;
 
