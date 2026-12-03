@@ -682,6 +682,14 @@ void native_legacy_display_late_probe(void) {
         OSArray *ranges=OSArray::withCapacity(1);
         if(nub && memory && ranges && parent && nub->init()) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+            // Physical pixel density of the Xiaomi Pad 6 11-inch 1800x2880 panel (309 PPI)
+            // so NativeLegacyDisplay::getDotPitch() reports real panel dimensions in mm.
+            {
+                const uint32_t dotsPerInch=309;
+                if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
+            }
+#endif
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
             if(nubStarted) {
                 unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
@@ -716,7 +724,9 @@ void native_legacy_display_late_probe(void) {
                         else display->release();
 #endif
                         {
-                            unsigned gpu=0;PE_parse_boot_argn("sheng-fb-gpu",&gpu,sizeof gpu);
+                            unsigned gpu=0;
+                            PE_parse_boot_argn("fb-gpu",&gpu,sizeof gpu);
+                            if(!gpu)PE_parse_boot_argn("sheng-fb-gpu",&gpu,sizeof gpu);
                             if(gpu==1) {
                                 IOService *handoff=native_gop_presenter_create();
                                 // Not a child of the display subsystem's node: the original display code enumerates that node's children (int-075/077:

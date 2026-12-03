@@ -205,20 +205,34 @@ if not _have_full_inputs:
 #pragma once
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
+#define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
 #define NATIVE_LEGACY_LEAVES(LEAF)
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
 static constexpr unsigned kLegacyCurrentSwap=8192,kLegacyVsyncClients=8312,
-    kLegacySwapInfoTime=8880,kLegacySwapInfoHeld=9107;
+    kLegacyDefaultSurface=8472,kLegacySwapInfoTime=264,kLegacySwapInfoHeld=9114;
 static constexpr unsigned kRequestRect0=17,kRequestRect1=81,kRequestSwapInfoA=1072,
-    kRequestDropReasons=1136,kRequestMasks=1144,kRequestOptions=1156,kRequestDims=1168,
-    kRequestSwapInfoB=1188,kRequestSurfaces=3336;
-static constexpr unsigned kNotifyAsyncReference=24,kNotifyMask=88,kNotifyLastTime=96;
+    kRequestSwapInfoB=1136,kRequestMasks=1144,kRequestOptions=1156,kRequestDropReasons=1164,
+    kRequestDims=1168,kRequestSurfaces=3336,kRequestNext=4040;
+static constexpr unsigned kNotifyAsyncReference=24,kNotifyMask=120,kNotifyLastTime=128;
 struct OriginalLegacySwapRequest;
-struct OriginalLegacyStateRequest { uint32_t a,b,c,d; uint8_t e,pad[15]; };
+struct OriginalLegacyStateRequest { uint32_t skipRequested,requested,skipPowered,powered; uint8_t changed; uint8_t pad[11]; };
 class IOMobileFramebufferLegacy : public IOService {
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[0x23a0-sizeof(IOService)];
 public:
+ bool installDefaultSurface(uint32_t width,uint32_t height) {
+  auto self=reinterpret_cast<unsigned char *>(this);
+  OSObject *root=nullptr,*surface=nullptr;
+  memcpy(&surface,self+kLegacyDefaultSurface,sizeof(surface));
+  if(surface)return true;
+  memcpy(&root,self+8448,sizeof(root));
+  if(!root)return false;
+  surface=native_legacy_default_surface_create(root,width,height);
+  if(!surface)return false;
+  memcpy(self+kLegacyDefaultSurface,&surface,sizeof(surface));
+  return true;
+ }
  void installBootDimensions(uint32_t width,uint32_t height) {
   *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+8624)=width;
   *reinterpret_cast<uint32_t *>(reinterpret_cast<unsigned char *>(this)+8628)=height;
@@ -278,6 +292,7 @@ public:
             411:' virtual void kickSwapQueue();\n',
             416:' virtual void completeCurrentSwap();\n',
             417:' virtual bool validateSwap(const OriginalLegacySwapRequest *);\n',
+            420:' virtual void create_default_fb_surface();\n',
             423:' virtual bool getRefreshAttributes(uint64_t *,bool);\n',
             428:' virtual IOReturn setFrameInfoNotificationState(void *,bool)=0;\n',
             429:' virtual IOReturn doSwapInfoNotify(void *,const void *)=0;\n',
@@ -285,7 +300,7 @@ public:
             462:' virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n',
             463:' virtual IOReturn notifyCrcReady(uint32_t)=0;\n',
             470:' virtual bool cancelSwapsAfterTimeout()=0;\n',
-            479:' virtual bool applyStateRequest(const OriginalLegacyStateRequest *,bool);\n',
+            479:' virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);\n',
         }
         for si in range(272,483):
             if si in named_slots:macos_abi+=named_slots[si]
@@ -335,6 +350,8 @@ public:
             '_native_legacy_ioav_timing':ioav_syms['__ZN22IOAVVideoTimingElement8withDataEPK19IOAVVideoTimingData16IOAVStandardType23IOAVVideoTimingStandard'],
             '_native_legacy_ioav_timing_colors':ioav_syms['__ZN22IOAVVideoTimingElement16setColorElementsEP7OSArray'],
             '_native_legacy_ioav_color':ioav_syms['__ZN21IOAVVideoColorElement16withCapabilitiesE16IOAVStandardTypej22IOAVVideoPixelEncoding26IOAVVideoColorDynamicRange18IOAVVideoColorEOTF20IOAVVideoColorimetrybPK12OSDictionaryS7_S7_PK5OSSet'],
+            '_native_legacy_surface_create':surf_syms['__ZN13IOSurfaceRoot13createSurfaceEP4taskP12OSDictionary'],
+            '_native_legacy_surface_allocate':surf_syms['__ZN9IOSurface8allocateEv'],
             '_native_legacy_surface_descriptor':surf_syms['__ZNK9IOSurface19getMemoryDescriptorEv'],
             '_native_legacy_surface_width':surf_syms['__ZNK9IOSurface8getWidthEv'],
             '_native_legacy_surface_height':surf_syms['__ZNK9IOSurface9getHeightEv'],
@@ -380,6 +397,51 @@ public:
         _cxx(probe_src,probe_o,extra=('-DNATIVE_LEGACY_MACOS=1',))
         objs.append(probe_o)
         src_hashes[str(probe_src.relative_to(ROOT))]=sha(probe_src)
+        # Default framebuffer IOSurface factory (NATIVE_LEGACY_DEFAULT_SURFACE=1)
+        defsurf_src=fp_dir/'LegacyDefaultSurface27.cpp'
+        defsurf_src.write_text('''// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+extern "C" OSObject *native_legacy_surface_create(OSObject *,void *,OSDictionary *);
+extern "C" IOReturn native_legacy_surface_allocate(OSObject *);
+extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
+    if(!root || !width || !height || width>16384 || height>16384)return nullptr;
+    const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
+    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    OSDictionary *properties=OSDictionary::withCapacity(6);
+    if(!properties)return nullptr;
+    const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
+                        "IOSurfaceBytesPerElement","IOSurfacePixelFormat","IOSurfaceAllocSize"};
+    const uint64_t values[]={width,height,stride,4,0x42475241,bytes};
+    bool valid=true;
+    for(unsigned i=0;i<6 && valid;++i) {
+        OSNumber *number=OSNumber::withNumber(values[i],64);
+        valid=number && properties->setObject(keys[i],number);
+        if(number)number->release();
+    }
+    OSObject *surface=valid?native_legacy_surface_create(root,nullptr,properties):nullptr;
+    properties->release();
+    if(!surface){printf("pipa-fb: default surface factory failed\\n");return nullptr;}
+    IOReturn status=native_legacy_surface_allocate(surface);
+    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+    valid=status==kIOReturnSuccess && memory && memory->getLength()>=bytes &&
+          native_legacy_surface_width(surface)==width && native_legacy_surface_height(surface)==height &&
+          native_legacy_surface_stride(surface)==stride && native_legacy_surface_format(surface)==0x42475241 &&
+          native_legacy_surface_planes(surface)==0;
+    printf("pipa-fb: default surface %p status 0x%x valid %u %ux%u stride %llu bytes %llu\\n",
+           surface,status,valid,width,height,stride,bytes);
+    if(!valid){surface->release();return nullptr;}
+    return surface;
+}
+''')
+        defsurf_o=fp_dir/'LegacyDefaultSurface27.o'
+        _cxx(defsurf_src,defsurf_o)
+        objs.append(defsurf_o)
         # Wire real Adreno 650 kernel driver (GpuProbe.cpp + GMU/SQE/zap firmware blobs)
         # when the proprietary firmware blobs are staged outside Git.
         _gmu_p=next((p for p in (
