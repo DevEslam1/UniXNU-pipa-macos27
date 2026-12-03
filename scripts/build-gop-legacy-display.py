@@ -715,6 +715,96 @@ public:
             objs.append(eth_lo)
             src_hashes[str(eth_src.relative_to(ROOT))]=sha(eth_src)
             print('PASS: 26C5035r PipaEthernetController (IONetworkingFamily::IOEthernetController, size 280, 400 slots, PAC diversities verified) staged')
+        # Wire macOS 27.3 (26C5035r) SoftwareAES (IOCryptoAcceleratorFamily::IOAESAccelerator, size 0x120, 285 slots)
+        # so AppleImage4's /defaults match completes and IOKit goes quiet for WindowServer/TimeSync.
+        _aes_candidates=[ROOT/'drivers/SoftwareAES']
+        if os.environ.get('UNIXNU_CORE'):
+            _aes_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/SoftwareAES')
+        _aes_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/SoftwareAES'))
+        _aes_dir=next((p for p in _aes_candidates if (p/'NativeAES.cpp').is_file() and (p/'OriginalAESABI.h').is_file()),None)
+        if _aes_dir and 'com.apple.iokit.IOCryptoAcceleratorFamily' in kc_ents and (ROOT/'kits/pipa/SoftwareAesProbe.cpp').is_file():
+            aes_syms=_entry_syms('com.apple.iokit.IOCryptoAcceleratorFamily')
+            aztv_va=aes_syms['__ZTV16IOAESAccelerator']
+            aslot_vas=[]; aslot_divs=[]
+            for si in range(286):
+                rw=struct.unpack_from('<Q',_kc_read(aztv_va+16+si*8,8),0)[0]
+                if si==285:
+                    require(rw==0,'26C5035r IOAESAccelerator vtable must terminate at slot 285')
+                    break
+                aslot_divs.append((rw>>32)&0xffff)
+                if rw==0: aslot_vas.append(0)
+                elif (rw>>63)&1: aslot_vas.append(kc_kbase+(rw&0x3fffffff))
+                else: aslot_vas.append(rw|0xfffffe0000000000 if rw<0xffff000000000000 else rw)
+            require(len(aslot_vas)==285,'26C5035r IOAESAccelerator must have 285 vtable slots')
+            aes_src=_aes_dir/'NativeAES.cpp'
+            aes_o=fp_dir/'NativeAES.o'; aes_lo=fp_dir/'NativeAES.late.o'
+            _cxx(aes_src,aes_o,extra=('-DNATIVE_AES_DARWIN26=1','-I',str(_aes_dir)))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',aes_o,aes_lo])
+            require(_text_bytes(aes_o)==_text_bytes(aes_lo),'NativeAES: text changed during late init staging')
+            araw=aes_o.read_bytes(); aimg=_macho_any(araw)
+            ast=next(p for c,p,_ in aimg['commands'] if c==2)
+            asy,ascnt,astrs,_=struct.unpack_from('<4I',araw,ast+8)
+            asyms=[]
+            for aidx in range(ascnt):
+                aix,akind,_,_,ava=struct.unpack_from('<IBBHQ',araw,asy+aidx*16)
+                asyms.append((araw[astrs+aix:araw.index(b'\0',astrs+aix)].decode(),ava,akind))
+            avtable=next(va for nm,va,_ in asyms if nm=='__ZTV9NativeAES')
+            arelocs={}; avsec=None
+            for seg in aimg['segments']:
+                for sec in seg['sections']:
+                    if sec['va']<=avtable<sec['va']+sec['size']:
+                        avsec=sec
+                        ro,rc=struct.unpack_from('<2I',araw,sec['command_offset']+56)
+                        for idx in range(rc):
+                            off,bits=struct.unpack_from('<2I',araw,ro+idx*8)
+                            rtype=bits>>28
+                            if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                arelocs[sec['va']+off]=asyms[bits&0xffffff][0]
+            acomp=[arelocs.get(avtable+16+i*8) for i in range(285)]
+            require(all(acomp) and (avtable+16+285*8) not in arelocs,
+                    f'Expected exact 285-slot NativeAES vtable (missing={[i for i,x in enumerate(acomp) if not x][:8]})')
+            for si in range(285):
+                w_off=avsec['fileoff']+(avtable+16+si*8-avsec['va'])
+                w_val=struct.unpack_from('<Q',araw,w_off)[0]
+                got_div=(w_val>>32)&0xffff
+                require(got_div==aslot_divs[si],
+                        f'NativeAES vtable slot {si} ({acomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {aslot_divs[si]:#06x}')
+            abind={
+                '__ZN16IOAESAcceleratorC2EPK11OSMetaClass':aes_syms['__ZN16IOAESAcceleratorC2EPK11OSMetaClass'],
+                '__ZN16IOAESAcceleratorD2Ev':aes_syms['__ZN16IOAESAcceleratorD2Ev'],
+                '__ZN16IOAESAccelerator10gMetaClassE':aes_syms['__ZN16IOAESAccelerator10gMetaClassE'],
+                '__ZTV16IOAESAccelerator':aztv_va,
+            }
+            for si,nm in enumerate(acomp):
+                if '16IOAESAccelerator' in nm or '19IOCryptoAccelerator' in nm:
+                    abind[nm]=aslot_vas[si]
+            aundef={nm for nm,_,k in asyms if k==1 and ('16IOAESAccelerator' in nm or '19IOCryptoAccelerator' in nm)}
+            for nm in list(aundef):
+                if nm not in abind and nm in aes_syms:
+                    abind[nm]=aes_syms[nm]
+            require(not (aundef-set(abind)),f'Unbound IOAESAccelerator symbols: {sorted(aundef-set(abind))}')
+            adata={'__ZN16IOAESAccelerator10gMetaClassE','__ZTV16IOAESAccelerator'}
+            atxt,aaddr='.text\n.p2align 2\n',''
+            for nm,va in sorted(abind.items()):
+                if nm not in aundef: continue
+                if nm in adata:
+                    aaddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                else:
+                    aaddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                    atxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+            abind_s=fp_dir/'aes-bindings.S'; aaddr_s=fp_dir/'aes-addresses.S'
+            abind_s.write_text(atxt); aaddr_s.write_text(aaddr)
+            for s_in,o_out in ((abind_s,fp_dir/'aes-bindings.o'),(aaddr_s,fp_dir/'aes-addresses.o')):
+                run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                objs.append(o_out)
+            objs.append(aes_lo)
+            aes_probe_src=ROOT/'kits/pipa/SoftwareAesProbe.cpp'
+            aes_probe_o=fp_dir/'SoftwareAesProbe.o'
+            _cxx(aes_probe_src,aes_probe_o)
+            objs.append(aes_probe_o)
+            src_hashes[str(aes_probe_src.relative_to(ROOT))]=sha(aes_probe_src)
+            print('PASS: 26C5035r NativeAES (IOCryptoAcceleratorFamily::IOAESAccelerator, size 0x120, 285 slots, PAC diversities verified) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False

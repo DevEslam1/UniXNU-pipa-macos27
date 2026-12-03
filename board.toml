@@ -251,6 +251,7 @@ include = [
   "VirtioMmioBlock",
   "RamBlock",
   "GopFramebuffer",
+  "SoftwareAES",
   "AppleKeyStoreState",
   "ShengHidInput",
   "QcomGeniSpi",
@@ -299,6 +300,7 @@ archives = [
 ArmCpu = "build-pipa-armcpu.py"
 RamBlock = "build-pipa-ufs.py"
 VirtioMmioBlock = "build-pipa-ufs.py"
+SoftwareAES = "build-gop-legacy-display.py"
 
 [os_overrides."macos-27.3-26C5035r".payload]
 timeout = 1
@@ -365,6 +367,7 @@ kernel_args = [
   "pipa-thermal=1",
   "pipa-gpu=12",
   "gpu-addon=1",
+  "gpu-bundle-system=1",
   "fb-gpu=1",
   "pipa-restart-after=360",
   "sheng-disable-watchdogd=1",

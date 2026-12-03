@@ -580,6 +580,7 @@ extern void pipa_camera_probe(void);
 extern void native_wifi_probe(void);
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 extern void pipa_ethernet_probe(void);
+extern "C" void pipa_software_aes_probe(void);
 #endif
 extern void pipa_backlight_probe(void);
 extern void pipa_bt_probe(void);
@@ -623,6 +624,9 @@ static void attachAppleDisplayObject(void *context,wait_result_t) {
 }
 #endif
 void native_legacy_display_late_probe(void) {
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    pipa_software_aes_probe();
+#endif
     native_keystore_probe();
     native_hid_input_probe();
     native_touch_probe();
