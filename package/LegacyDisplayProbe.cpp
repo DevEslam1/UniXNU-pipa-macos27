@@ -727,6 +727,15 @@ void native_legacy_display_late_probe(void) {
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                        {
+                            unsigned char *base=reinterpret_cast<unsigned char *>(display);
+                            uint32_t req=*reinterpret_cast<volatile uint32_t *>(base+8652);
+                            uint32_t pow=*reinterpret_cast<volatile uint32_t *>(base+8656);
+                            if(!req)*reinterpret_cast<volatile uint32_t *>(base+8652)=1;
+                            if(!pow)*reinterpret_cast<volatile uint32_t *>(base+8656)=1;
+                            __asm__ volatile("dsb ishst" ::: "memory");
+                            IOLog("pipa-fb: power state req=%u->1 pow=%u (26C5035r +8652/+8656)\n",req,pow);
+                        }
                         display->retain();
                         thread_t dt=nullptr;
                         if(kernel_thread_start(attachAppleDisplayObject,display,&dt)==KERN_SUCCESS)thread_deallocate(dt);
