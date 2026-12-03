@@ -366,6 +366,7 @@ kernel_args = [
   "pipa-gpu=12",
   "gpu-addon=1",
   "sheng-fb-gpu=1",
+  "fb-gpu=1",
   "pipa-restart-after=360",
   "sheng-disable-watchdogd=1",
   "wdt=-1",
