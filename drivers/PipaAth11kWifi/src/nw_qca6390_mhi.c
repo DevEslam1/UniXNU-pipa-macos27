@@ -20,7 +20,6 @@ static const struct mhi_channel_config qca6390_mhi_channels[] = {
         .dir = DMA_TO_DEVICE,
         .ee_mask = 0x4,
         .doorbell = MHI_DB_BRST_DISABLE,
-        .auto_queue = false,
     },
     {
         .num = PIPA_QCA6390_MHI_CH_RX,
@@ -30,7 +29,6 @@ static const struct mhi_channel_config qca6390_mhi_channels[] = {
         .dir = DMA_FROM_DEVICE,
         .ee_mask = 0x4,
         .doorbell = MHI_DB_BRST_DISABLE,
-        .auto_queue = true,
     },
 };
 

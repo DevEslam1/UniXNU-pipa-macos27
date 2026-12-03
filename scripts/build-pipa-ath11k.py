@@ -3,13 +3,14 @@
 """UniXNU tree scripts/ wrapper invoking drivers/PipaAth11kWifi/tools/build-pipa-ath11k.py.
 
 When invoked with --check, delegates directly to the driver manifest/ABI verifier.
-When invoked by `unixnu build kernel`, runs the full driver build when pinned Linux ath11k
-sources are staged under Ath12kWifi/deps/linux/, or validates manifest+ABI and archives a
-first-pass stub `build/pipa-ath11k-wifi/libPipaAth11kWifi.a` so CI kernel builds link cleanly
-without external Linux source tarballs.
+When invoked by `unixnu build kernel`, runs the real arm64e driver + __DATA firmware build
+when pinned Linux ath11k sources are staged under Ath12kWifi/deps/linux/, or falls back to
+validating manifest+ABI and archiving a first-pass stub `build/pipa-ath11k-wifi/libPipaAth11kWifi.a`
+so CI kernel builds link cleanly without external Linux source tarballs.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,20 +32,33 @@ out_dir = HERE / "build/pipa-ath11k-wifi"
 out_dir.mkdir(parents=True, exist_ok=True)
 archive = out_dir / "libPipaAth11kWifi.a"
 
+# Locate Ath12kWifi checkout (works whether HERE is device repo or staged unixnu-out/.../tree).
+ath12k_candidates = []
+if os.environ.get("UNIXNU_ATH12K_DIR"):
+    ath12k_candidates.append(Path(os.environ["UNIXNU_ATH12K_DIR"]).expanduser())
+if os.environ.get("UNIXNU_DEVICE"):
+    dev = Path(os.environ["UNIXNU_DEVICE"]).expanduser()
+    ath12k_candidates.extend([dev.parent / "unixnu-deps/Ath12kWifi", dev / "drivers/Ath12kWifi"])
+ath12k_candidates.extend([
+    target.parents[3].parent / "unixnu-deps/Ath12kWifi",
+    HERE.parent / "unixnu-deps/Ath12kWifi",
+    HERE / "drivers/Ath12kWifi",
+    Path("/run/media/eslam/linux/mac/unixnu-deps/Ath12kWifi"),
+])
+ath12k_dir = next((c for c in ath12k_candidates if (c / "deps/linux/drivers/net/wireless/ath/ath11k").is_dir()), None)
+
 # Always verify manifest & ABI parity first.
-check_rc = subprocess.call([sys.executable, str(target), "--check"])
+check_cmd = [sys.executable, str(target), "--check"]
+if ath12k_dir:
+    check_cmd.extend(["--ath12k", str(ath12k_dir)])
+check_rc = subprocess.call(check_cmd)
 if check_rc != 0:
     raise SystemExit(check_rc)
 
-# Attempt real driver build if pinned Linux ath11k sources are present.
-ath12k_env = os.environ.get("UNIXNU_ATH12K_DIR")
-ath12k_candidates = [Path(ath12k_env)] if ath12k_env else []
-ath12k_candidates.extend([HERE.parent / "unixnu-deps/Ath12kWifi", HERE / "drivers/Ath12kWifi"])
-has_linux_ath11k = any(
-    (c / "deps/linux/drivers/net/wireless/ath/ath11k").is_dir() for c in ath12k_candidates
-)
-if has_linux_ath11k:
-    raise SystemExit(subprocess.call([sys.executable, str(target), "--out", str(out_dir), *sys.argv[1:]]))
+# Build real arm64e libPipaAth11kWifi.a (+ __DATA firmware blobs) when pinned Linux ath11k sources are present.
+if ath12k_dir is not None:
+    build_cmd = [sys.executable, str(target), "--ath12k", str(ath12k_dir), "--out", str(out_dir), *sys.argv[1:]]
+    raise SystemExit(subprocess.call(build_cmd))
 
 # First-pass / CI stub archive matching active XNU target architecture.
 stub_c = out_dir / "PipaAth11kStub.c"
@@ -74,8 +88,12 @@ if c_recipe.is_file():
         j += 1
     subprocess.run(cmd, cwd=rec["directory"], check=True)
 else:
-    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-arch", "arm64", "-mkernel", "-Os", "-c", str(stub_c), "-o", str(stub_o)], check=True)
+    tc_clang = Path(os.environ.get("UNIXNU_TOOLCHAIN", "/run/media/eslam/linux/mac/unixnu-linux-toolchain")) / "llvm/bin/clang"
+    cc = str(tc_clang) if tc_clang.is_file() else (shutil.which("clang") or "clang")
+    subprocess.run([cc, "--target=arm64e-apple-ios27.0", "-mkernel", "-Os", "-c", str(stub_c), "-o", str(stub_o)], check=True)
 
+ar_cand = Path(os.environ.get("UNIXNU_TOOLCHAIN", "/run/media/eslam/linux/mac/unixnu-linux-toolchain")) / "CommandLineTools/usr/bin/ar"
+ar = str(ar_cand) if ar_cand.is_file() else (shutil.which("llvm-ar") or shutil.which("ar") or "ar")
 archive.unlink(missing_ok=True)
-subprocess.run(["xcrun", "ar", "rcs", str(archive), str(stub_o)], check=True)
+subprocess.run([ar, "rcs", str(archive), str(stub_o)], check=True)
 print(f"PipaAth11kWifi: manifest/ABI verified; archived first-pass stub {archive}")

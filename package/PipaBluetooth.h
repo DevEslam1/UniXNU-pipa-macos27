@@ -17,6 +17,9 @@ extern volatile uint32_t pipa_bt_stage_done;
 extern volatile uint32_t pipa_bt_soc_ver;
 extern volatile uint32_t pipa_bt_rom_ver;
 extern volatile uint32_t pipa_bt_baud;
+extern volatile uint32_t pipa_bt_serial_ready;
+extern volatile uint32_t pipa_bt_tx_bytes;
+extern volatile uint32_t pipa_bt_rx_bytes;
 extern volatile int pipa_bt_error;
 
 // Weak-linked optional QCA6390 firmware payloads (staged from .cache/firmware/bt/ during build if enabled).
@@ -31,6 +34,7 @@ void pipa_bt_probe(void);
 // Raw H4 HCI transport helpers callable once stage >= 3 is active.
 int pipa_bt_h4_write(const uint8_t *data, size_t len);
 int pipa_bt_h4_read(uint8_t *buf, size_t cap, unsigned timeout_ms);
+int pipa_bt_reset_controller(void);
 
 #ifdef __cplusplus
 }

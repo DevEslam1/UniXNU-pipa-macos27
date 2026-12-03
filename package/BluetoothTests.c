@@ -103,6 +103,32 @@ int main(void) {
           seg_cmd[3] == 6u && seg_cmd[4] == 0x1Eu && seg_cmd[5] == 4u &&
           seg_cmd[6] == 0xDEu && seg_cmd[9] == 0xEFu);
 
-    puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI clocks, H4/EDL QCA6390 TLV)");
+    // 8. Verify GENI UART TX/RX packing config (bpw=8, pack=4, LSB-first) matches geni_se_config_packing.
+    uint32_t pack0 = 0u, pack1 = 0u;
+    CHECK(bt_geni_pack_cfg(8u, 4u, 0, &pack0, &pack1) == 0);
+    CHECK(pack0 == 0x0004380Eu && pack1 == 0x000C3E0Eu);
+    // Reject invalid packing parameters.
+    CHECK(bt_geni_pack_cfg(0u, 4u, 0, &pack0, &pack1) != 0);
+    CHECK(bt_geni_pack_cfg(8u, 5u, 0, &pack0, &pack1) != 0);
+
+    // 9. Verify H4 RX ring buffer wrap-around, overflow accounting, and IOSerial state bits.
+    static struct bt_rx_ring ring;
+    bt_rx_ring_reset(&ring);
+    CHECK(bt_rx_ring_count(&ring) == 0u && bt_rx_ring_free(&ring) == BT_RX_RING_SIZE);
+    const uint8_t hci_cc[7] = {0x04u, 0x0Eu, 0x04u, 0x01u, 0x03u, 0x0Cu, 0x00u};
+    CHECK(bt_rx_ring_push(&ring, hci_cc, sizeof hci_cc) == 7u);
+    CHECK(bt_rx_ring_count(&ring) == 7u);
+    uint32_t st = bt_serial_update_rx_state(BT_PD_S_ACQUIRED | BT_PD_S_ACTIVE, bt_rx_ring_count(&ring));
+    CHECK((st & BT_PD_S_RX_EVENT) != 0u && (st & BT_PD_S_RXQ_EMPTY) == 0u);
+    uint8_t popped[7] = {0};
+    CHECK(bt_rx_ring_pop(&ring, popped, sizeof popped) == 7u);
+    CHECK(memcmp(popped, hci_cc, sizeof hci_cc) == 0);
+    CHECK(bt_rx_ring_count(&ring) == 0u);
+    st = bt_serial_update_rx_state(st, 0u);
+    CHECK((st & BT_PD_S_RX_EVENT) == 0u && (st & BT_PD_S_RXQ_EMPTY) != 0u);
+    // Verify macOS 27.3 IORS232SerialStreamSync ABI constants.
+    CHECK(BT_MACOS27_SERIAL_CLASS_SIZE == 0x98u && BT_MACOS27_SERIAL_VTABLE_SLOTS == 301u);
+
+    puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI)");
     return 0;
 }

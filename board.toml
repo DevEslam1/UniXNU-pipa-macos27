@@ -348,8 +348,6 @@ kernel_args = [
   "offline-key-events=1",
   "sheng-aks=1",
   "offline-hid-input=1",
-  "offline-hid-home=1",
-  "sheng-touch-hid=1",
   "vsync=60",
   "vsync-fixed=1",
   "smp=1",
@@ -359,7 +357,8 @@ kernel_args = [
   "pipa-touch=5",
   "pipa-buttons=1",
   "pipa-battery=1",
-  "pipa-wifi=1",
+  "pipa-wifi=5",
+  "pipa-display=4",
   "pipa-backlight=1",
   "pipa-bt=4",
   "pipa-audio=1",
@@ -381,7 +380,7 @@ kernel_args = [
 title = "Initialize macOS Data and boot"
 confirm = "Erase macOS Data and initialize it from this installation seed?"
 confirm_titles = ["Initialize Data and boot"]
-confirm_args = ["data-reset=1 sheng-data-reset=1"]
+confirm_args = ["data-reset=1"]
 
 [os_overrides."macos-27.3-26C5035r".adt.defaults.u32]
 # Required by macOS 27.3 watchdogd/AMFI (backs kern.hv_vmm_present; without it watchdogd SIGTRAPs 3x and panics).

@@ -691,12 +691,14 @@ public:
                 '__ZTV20IOEthernetController':eztv_va,
                 '__ZN19IONetworkController5startEP9IOService':net_syms['__ZN19IONetworkController5startEP9IOService'],
                 '__ZN20IOEthernetController4freeEv':net_syms['__ZN20IOEthernetController4freeEv'],
+                '__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv':net_syms['__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv'],
+                '__ZN18IONetworkInterface15flushInputQueueEv':net_syms['__ZN18IONetworkInterface15flushInputQueueEv'],
             }
             for si,nm in enumerate(ecomp):
                 if '20IOEthernetController' in nm or '19IONetworkController' in nm:
                     require(si!=362,f'Pure virtual slot 362 left unbound: {nm}')
                     ebind[nm]=eslot_vas[si]
-            eundef={nm for nm,_,k in esyms if k==1 and ('20IOEthernetController' in nm or '19IONetworkController' in nm)}
+            eundef={nm for nm,_,k in esyms if k==1 and ('20IOEthernetController' in nm or '19IONetworkController' in nm or '18IONetworkInterface' in nm)}
             require(not (eundef-set(ebind)),f'Unbound IOEthernetController symbols: {sorted(eundef-set(ebind))}')
             edata={'__ZN20IOEthernetController10gMetaClassE','__ZTV20IOEthernetController'}
             etxt,eaddr='.text\n.p2align 2\n',''
@@ -1174,6 +1176,126 @@ public:
             objs.append(usb_lo)
             src_hashes[str(usb_src.relative_to(ROOT))]=sha(usb_src)
             print('PASS: 26C5035r PipaUsbXhci (AppleUSBXHCI, size 0xf88, 427 slots, PAC diversities verified) staged')
+        # Wire real macOS 27.3 (26C5035r) IOSerialFamily::IORS232SerialStreamSync subclass (PipaBluetoothSerial)
+        # so IOSerialBSDClient publishes /dev/cu.BLTH & /dev/tty.BLTH bridged to QCA6390 H4 UART6.
+        _use_macos27_bt=bool(
+            'com.apple.iokit.IOSerialFamily' in kc_ents
+            and (ROOT/'kits/pipa/PipaBluetooth.cpp').is_file()
+        )
+        if _use_macos27_bt:
+            ser_syms=_entry_syms('com.apple.iokit.IOSerialFamily')
+            sztv_va=ser_syms['__ZTV23IORS232SerialStreamSync']
+            sslot_vas=[];sslot_divs=[]
+            for si in range(302):
+                rw=struct.unpack_from('<Q',_kc_read(sztv_va+16+si*8,8),0)[0]
+                if si==301:
+                    require(rw==0,'26C5035r IORS232SerialStreamSync vtable must terminate at slot 301')
+                    break
+                sslot_divs.append((rw>>32)&0xffff)
+                if rw==0:sslot_vas.append(0)
+                elif (rw>>63)&1:sslot_vas.append(kc_kbase+(rw&0x3fffffff))
+                else:sslot_vas.append(rw|0xfffffe0000000000 if rw<0xffff000000000000 else rw)
+            require(len(sslot_vas)==301,'26C5035r IORS232SerialStreamSync must have 301 vtable slots')
+            ser_abi='''// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated statically from macOS 27.3 (26C5035r) IOSerialFamily IORS232SerialStreamSync.
+#pragma once
+#include <IOKit/IOService.h>
+class IOSerialStreamSync : public IOService {
+    OSDeclareDefaultStructors(IOSerialStreamSync)
+    unsigned char originalSerialPrivate[0x98 - sizeof(IOService)];
+public:
+    using IOService::init;
+    bool attach(IOService *provider) override;
+    virtual IOReturn acquirePort(bool sleep);
+    virtual IOReturn releasePort();
+    virtual IOReturn setState(UInt32 state, UInt32 mask);
+    virtual UInt32 getState();
+    virtual IOReturn watchState(UInt32 *state, UInt32 mask);
+    virtual UInt32 nextEvent();
+    virtual IOReturn executeEvent(UInt32 event, UInt32 data);
+    virtual IOReturn requestEvent(UInt32 event, UInt32 *data);
+    virtual IOReturn enqueueEvent(UInt32 event, UInt32 data, bool sleep);
+    virtual IOReturn dequeueEvent(UInt32 *event, UInt32 *data, bool sleep);
+    virtual IOReturn enqueueData(UInt8 *buffer, UInt32 size, UInt32 *count, bool sleep);
+    virtual IOReturn dequeueData(UInt8 *buffer, UInt32 size, UInt32 *count, UInt32 min);
+    virtual bool init(OSDictionary *dictionary, void *refCon);
+'''
+            for si in range(16):
+                ser_abi+=f'    virtual void _RESERVEDIOSerialStreamSync{si}();\n'
+            ser_abi+='''};
+static_assert(sizeof(IOSerialStreamSync) == 0x98, "26C5035r IOSerialStreamSync size");
+class IORS232SerialStreamSync : public IOSerialStreamSync {
+    OSDeclareDefaultStructors(IORS232SerialStreamSync)
+};
+static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialStreamSync size");
+'''
+            (fp_dir/'OriginalSerialStreamABI.h').write_text(ser_abi)
+            objs=[o for o in objs if o!=fp_dir/'PipaBluetooth.o']
+            bt_src=ROOT/'kits/pipa/PipaBluetooth.cpp'
+            bt_o=fp_dir/'PipaBluetooth.o';bt_lo=fp_dir/'PipaBluetooth.late.o'
+            _cxx(bt_src,bt_o,extra=('-DPIPA_BT_HAVE_MACOS27_SERIAL_ABI=1','-I',str(fp_dir),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_PipaBluetooth.cpp',bt_o,bt_lo])
+            require(_text_bytes(bt_o)==_text_bytes(bt_lo),'PipaBluetooth: text changed during late init staging')
+            braw=bt_o.read_bytes();bimg=_macho_any(braw)
+            bst=next(p for c,p,_ in bimg['commands'] if c==2)
+            bsy,bscnt,bstrs,_=struct.unpack_from('<4I',braw,bst+8)
+            bsyms=[]
+            for bidx in range(bscnt):
+                bix,bkind,_,_,bva=struct.unpack_from('<IBBHQ',braw,bsy+bidx*16)
+                bsyms.append((braw[bstrs+bix:braw.index(b'\0',bstrs+bix)].decode(),bva,bkind))
+            bvtable=next(va for nm,va,_ in bsyms if nm=='__ZTV19PipaBluetoothSerial')
+            brelocs={};bvsec=None
+            for seg in bimg['segments']:
+                for sec in seg['sections']:
+                    if sec['va']<=bvtable<sec['va']+sec['size']:
+                        bvsec=sec
+                        ro,rc=struct.unpack_from('<2I',braw,sec['command_offset']+56)
+                        for idx in range(rc):
+                            off,bits=struct.unpack_from('<2I',braw,ro+idx*8)
+                            rtype=bits>>28
+                            if (bits>>27)&1 and rtype in (0,11) and ((bits>>25)&3)==3:
+                                brelocs[sec['va']+off]=bsyms[bits&0xffffff][0]
+            bcomp=[brelocs.get(bvtable+16+i*8) for i in range(301)]
+            require(all(bcomp) and (bvtable+16+301*8) not in brelocs,
+                    f'Expected exact 301-slot PipaBluetoothSerial vtable (missing={[i for i,x in enumerate(bcomp) if not x][:8]})')
+            for si in range(301):
+                w_off=bvsec['fileoff']+(bvtable+16+si*8-bvsec['va'])
+                w_val=struct.unpack_from('<Q',braw,w_off)[0]
+                got_div=(w_val>>32)&0xffff
+                require(got_div==sslot_divs[si],
+                        f'PipaBluetoothSerial vtable slot {si} ({bcomp[si]}) PAC diversity mismatch: got {got_div:#06x} != expected {sslot_divs[si]:#06x}')
+            bbind={
+                '__ZN23IORS232SerialStreamSyncC2EPK11OSMetaClass':ser_syms['__ZN23IORS232SerialStreamSyncC2EPK11OSMetaClass'],
+                '__ZN23IORS232SerialStreamSyncD2Ev':ser_syms['__ZN23IORS232SerialStreamSyncD2Ev'],
+                '__ZN23IORS232SerialStreamSync10gMetaClassE':ser_syms['__ZN23IORS232SerialStreamSync10gMetaClassE'],
+                '__ZTV23IORS232SerialStreamSync':sztv_va,
+            }
+            for si,nm in enumerate(bcomp):
+                if '18IOSerialStreamSync' in nm or '23IORS232SerialStreamSync' in nm:
+                    bbind[nm]=sslot_vas[si]
+            bundef={nm for nm,_,k in bsyms if k==1 and ('18IOSerialStreamSync' in nm or '23IORS232SerialStreamSync' in nm)}
+            for nm in list(bundef):
+                if nm not in bbind and nm in ser_syms:
+                    bbind[nm]=ser_syms[nm]
+            require(not (bundef-set(bbind)),f'Unbound IOSerialStreamSync symbols: {sorted(bundef-set(bbind))}')
+            bdata={'__ZN23IORS232SerialStreamSync10gMetaClassE','__ZTV23IORS232SerialStreamSync'}
+            btxt,baddr='.text\n.p2align 2\n',''
+            for nm,va in sorted(bbind.items()):
+                if nm not in bundef:continue
+                if nm in bdata:
+                    baddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                else:
+                    baddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                    btxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+            bbind_s=fp_dir/'bt-serial-bindings.S';baddr_s=fp_dir/'bt-serial-addresses.S'
+            bbind_s.write_text(btxt);baddr_s.write_text(baddr)
+            for s_in,o_out in ((bbind_s,fp_dir/'bt-serial-bindings.o'),(baddr_s,fp_dir/'bt-serial-addresses.o')):
+                run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                objs.append(o_out)
+            objs.append(bt_lo)
+            src_hashes[str(bt_src.relative_to(ROOT))]=sha(bt_src)
+            print('PASS: 26C5035r PipaBluetoothSerial (IOSerialFamily::IORS232SerialStreamSync, size 0x98, 301/301 PAC diversities verified) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False
@@ -1183,6 +1305,7 @@ public:
         _use_macos27_hid=False
         _use_macos27_kbd=False
         _use_macos27_usb=False
+        _use_macos27_bt=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -1269,7 +1392,14 @@ public:
                 'F void native_mdss_surface_offered(void *m) { (void)m; }\n'
             )
         if not _use_macos27_eth:
-            weak_lines.append('F void pipa_ethernet_probe(void) {}\n')
+            weak_lines.append(
+                'F void pipa_ethernet_probe(void) {}\n'
+                'F void pipa_eth_rx_frame(const uint8_t *eth, size_t len) { (void)eth; (void)len; }\n'
+                'F void pipa_eth_rx_packet(void *ctx, size_t len, int (*rd)(void *, void *, size_t)) { (void)ctx; (void)len; (void)rd; }\n'
+                'F void pipa_eth_rx_flush(void) {}\n'
+                'F void pipa_eth_set_link(int up, uint64_t speed) { (void)up; (void)speed; }\n'
+                'F void pipa_eth_set_mac(const uint8_t mac[6]) { (void)mac; }\n'
+            )
     if not _use_macos27_touch:
         weak_lines.append(
             'W volatile unsigned native_touch_stage_req = 0;\n'
@@ -1316,16 +1446,35 @@ public:
         'F _Bool ml_static_mfree_prepare(uintptr_t a, uintptr_t b) { (void)a; (void)b; return 0; }\n'
         '#endif\n'
         'W int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return 0; }\n'
-        'struct lx_platform; struct nw_board;\n'
-        'F int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
-        'F void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
-        'F int nw_wifi_step(void) { return 0; }\n'
-        'F void nw_wifi_irq_mode(int d) { (void)d; }\n'
-        'F void nw_wifi_irq_pending(uint32_t v) { (void)v; }\n'
-        'F void nw_wifi_poll(void) {}\n'
-        'F unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
-        'F void nw_wifi_stop(void) {}\n'
     )
+    _ath11k_a=ROOT/'build/pipa-ath11k-wifi/libPipaAth11kWifi.a'
+    _use_pipa_ath11k=bool(_ath11k_a.is_file() and _ath11k_a.stat().st_size>65536)
+    if not _use_pipa_ath11k:
+        weak_lines.append(
+            'struct lx_platform; struct nw_board; struct nw_wifi_events; struct nw_wifi_status; struct nw_control_transport;\n'
+            'F int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) { (void)p; (void)b; return -19; }\n'
+            'F void nw_wifi_set_platform(const struct lx_platform *p) { (void)p; }\n'
+            'F int nw_wifi_step(void) { return 0; }\n'
+            'F void nw_wifi_irq_mode(int d) { (void)d; }\n'
+            'F void nw_wifi_irq_pending(uint32_t v) { (void)v; }\n'
+            'F void nw_wifi_poll(void) {}\n'
+            'F unsigned nw_wifi_wait_ms(unsigned m) { return m; }\n'
+            'F void nw_wifi_stop(void) {}\n'
+            'F void nw_wifi_set_events(const struct nw_wifi_events *ev) { (void)ev; }\n'
+            'F void nw_wifi_status_get(struct nw_wifi_status *st) { (void)st; }\n'
+            'F int nw_wifi_bss_count(void) { return 0; }\n'
+            'F int nw_wifi_tx_packet(void *c, size_t l, int (*r)(void *, void *, size_t), void (*f)(void *)) { (void)c; (void)l; (void)r; (void)f; return -19; }\n'
+            'F int nw_wifi_control_transport_set(const struct nw_control_transport *t) { (void)t; return -19; }\n'
+            'F int nw_wifi_control_attach(uint64_t *s) { (void)s; return -19; }\n'
+            'F void nw_wifi_control_detach(uint64_t s) { (void)s; }\n'
+            'F int nw_wifi_control_receive(uint64_t s, size_t l, int (*r)(void *, void *, size_t), void *c) { (void)s; (void)l; (void)r; (void)c; return -19; }\n'
+            'F void nw_wifi_control_writable(uint64_t s) { (void)s; }\n'
+            'W uint8_t pipa_wifi_fw_amss[1] = {0}; W uint32_t pipa_wifi_fw_amss_size = 0;\n'
+            'W uint8_t pipa_wifi_fw_m3[1] = {0}; W uint32_t pipa_wifi_fw_m3_size = 0;\n'
+            'W uint8_t pipa_wifi_fw_board2[1] = {0}; W uint32_t pipa_wifi_fw_board2_size = 0;\n'
+            'W uint8_t pipa_wifi_fw_board[1] = {0}; W uint32_t pipa_wifi_fw_board_size = 0;\n'
+            'W uint8_t pipa_wifi_fw_mac[1] = {0}; W uint32_t pipa_wifi_fw_mac_size = 0;\n'
+        )
     if not _use_macos27_gpu:
         weak_lines.append(
             'W char native_gpu_rows[31][120];\n'
@@ -1370,7 +1519,7 @@ public:
             fw_c=fp_dir/f'{stem}.c';fw_o=fp_dir/f'{stem}.o'
             fw_c.write_text(
                 f'// {fw_path.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
-                f'const uint8_t {sym}[] __attribute__((aligned(16))) = {{{",".join(map(str,blob))}}};\n'
+                f'uint8_t {sym}[] __attribute__((aligned(16))) = {{{",".join(map(str,blob))}}};\n'
                 f'const uint32_t {sym}_size = {len(blob)};\n'
             )
             _cc(fw_c,fw_o)

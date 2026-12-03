@@ -208,14 +208,18 @@ extern "C" {
 #define DISP_DSI_VID_CFG0_RGB888        (3u << 4)   // VID_DST_FORMAT_RGB888
 #define DISP_DSI_VID_CFG0_SYNC_EVENTS   (1u << 8)   // non_burst_sync_event (dtbo_16.dts L10739)
 #define DISP_DSI_VID_CFG0_BLLP_STOP     ((1u << 12) | (1u << 15))
-#define DISP_DSI_VID_CFG0_DATABUS_WIDEN (1u << 25)
+#define DISP_DSI_VID_CFG0_DATABUS_WIDEN (1u << 25)  // CMD mode only on SM8250 (dsi_host.c L981)
 
 #define DISP_DSI_CMD_DMA_BROADCAST      (1u << 31)
 #define DISP_DSI_CMD_DMA_LOW_POWER      (1u << 26)
+#define DISP_DSI_INTR_CMD_DMA_DONE      (1u << 0)
+#define DISP_DSI_INTR_MASK_CMD_DMA_DONE (1u << 1)
+#define DISP_DSI_INTR_ERROR             (1u << 24)
+#define DISP_DSI_TRIG_DMA_SW            (4u << 0)   // TRIGGER_SW (dsi.xml L31)
 
 #define DISP_DSI_CLK_CTRL_ENABLE_ALL    0x0000023fu  // AHBS/AHBM/PCLK/DSICLK/BYTECLK/ESCCLK/DYN_AHBM
 
-// 7nm DSI PHYs (sm8250.dtsi L4944-4961, L5021-5038; dsi_phy_7nm.xml)
+// 7nm DSI PHYs (sm8250.dtsi L4944-4961, L5021-5038; dsi_phy_7nm.xml, dsi_phy_7nm.c)
 #define DISP_DSI0_PHY_BASE              0x0ae94400ULL
 #define DISP_DSI1_PHY_BASE              0x0ae96400ULL
 #define DISP_DSI_PHY_CMN_OFF            0x000u  // 0x200
@@ -228,14 +232,36 @@ extern "C" {
 #define DISP_PHY_CMN_CLK_CFG1           0x014u
 #define DISP_PHY_CMN_GLBL_CTRL          0x018u
 #define DISP_PHY_CMN_RBUF_CTRL          0x01cu
+#define DISP_PHY_CMN_VREG_CTRL_0        0x020u
 #define DISP_PHY_CMN_CTRL_0             0x024u
+#define DISP_PHY_CMN_CTRL_2             0x02cu
+#define DISP_PHY_CMN_CTRL_3             0x030u
 #define DISP_PHY_CMN_LANE_CFG0          0x034u
 #define DISP_PHY_CMN_LANE_CFG1          0x038u
 #define DISP_PHY_CMN_PLL_CNTRL          0x03cu
+#define DISP_PHY_CMN_LANE_CTRL0         0x0a0u
+#define DISP_PHY_CMN_LANE_CTRL1         0x0a4u
 #define DISP_PHY_CMN_TIMING_CTRL_0      0x0b4u  // 14 consecutive 32-bit regs (0xb4..0xe8)
+#define DISP_PHY_CMN_GLBL_HSTX_STR0     0x0ecu
+#define DISP_PHY_CMN_GLBL_RESCODE_TOP   0x0f4u
+#define DISP_PHY_CMN_GLBL_RESCODE_BOT   0x0f8u
+#define DISP_PHY_CMN_GLBL_LPTX_STR      0x100u
+#define DISP_PHY_CMN_GLBL_PEMPH0        0x104u
+#define DISP_PHY_CMN_GLBL_STR_SWI_CAL   0x10cu
+#define DISP_PHY_CMN_VREG_CTRL_1        0x110u
+#define DISP_PHY_CMN_CTRL_4             0x114u
 #define DISP_PHY_CMN_PHY_STATUS         0x140u
 #define DISP_PHY_CMN_LANE_STATUS0       0x148u
 #define DISP_PHY_CMN_LANE_STATUS1       0x14cu
+
+// Per-lane offsets relative to DISP_DSI_PHY_LANE_OFF (5 lanes x 0x80; dsi_phy_7nm.xml L63-71)
+#define DISP_PHY_LN_STRIDE              0x080u
+#define DISP_PHY_LN_CFG0                0x000u
+#define DISP_PHY_LN_CFG1                0x004u
+#define DISP_PHY_LN_CFG2                0x008u
+#define DISP_PHY_LN_PIN_SWAP            0x010u
+#define DISP_PHY_LN_LPRX_CTRL           0x014u
+#define DISP_PHY_LN_TX_DCTRL            0x018u
 
 // ============================================================================
 // 5. Panel Power, Reset, TE & KTZ8866 Backlight — pipamainline.dts, dtbo_16.dts, pinctrl-sm8250.c
@@ -358,12 +384,18 @@ static inline uint32_t pipa_disp_tlmm_off(uint32_t gpio) {
     return pipa_disp_tlmm_tile(gpio) + gpio * DISP_TLMM_GPIO_STRIDE;
 }
 
-// SError guard: NEVER touch MDSS/DPU/DSI/DSI_PHY MMIO unless GCC DISP AHB + HF AXI +
-// DISPCC MDSS_GDSC (PWR_ON) + DISP_CC_MDSS_AHB_CLK are all verified live.
+// Two-phase SError guard:
+//   Phase A: NEVER read or write DISPCC (0x0af00000) unless GCC_DISP_AHB_CLK is live (CLK_OFF == 0).
+//   Phase B: NEVER touch MDSS/DPU/DSI/DSI_PHY (0x0ae00000..0x0ae97000) unless GCC DISP AHB +
+//            HF AXI + DISPCC MDSS_GDSC (PWR_ON) + DISP_CC_MDSS_AHB_CLK are all verified live.
 // Prevents the asynchronous SError panic documented in package/MdssProbe.cpp (2026-10-25).
+static inline int pipa_disp_gcc_safe_for_dispcc(uint32_t gcc_ahb) {
+    return (gcc_ahb & DISP_CBCR_CLK_OFF) == 0u ? 1 : 0;
+}
+
 static inline int pipa_disp_clocks_safe_for_mdss(uint32_t gcc_ahb, uint32_t gcc_hf_axi,
                                                  uint32_t mdss_gdsc, uint32_t dispcc_ahb) {
-    if ((gcc_ahb & DISP_CBCR_CLK_OFF) != 0u) return 0;
+    if (!pipa_disp_gcc_safe_for_dispcc(gcc_ahb)) return 0;
     if ((gcc_hf_axi & DISP_CBCR_CLK_OFF) != 0u) return 0;
     if ((mdss_gdsc & DISP_GDSC_PWR_ON) == 0u) return 0;
     if ((dispcc_ahb & DISP_CBCR_CLK_OFF) != 0u) return 0;
@@ -416,9 +448,12 @@ typedef struct pipa_intf_timing_regs {
     uint32_t display_hctl;
     uint32_t display_v_start_f0;
     uint32_t display_v_end_f0;
+    uint32_t intf_panel_format;
     uint32_t dsi_active_h;
     uint32_t dsi_active_v;
     uint32_t dsi_total;
+    uint32_t dsi_active_hsync;
+    uint32_t dsi_active_vsync_vpos;
     uint32_t dsi_vid_comp_ctrl;
 } pipa_intf_timing_regs_t;
 
@@ -428,10 +463,10 @@ static inline void pipa_disp_compute_link_regs(const pipa_disp_mode_t *m,
     uint32_t hfp  = (uint32_t)m->hfp / 2u;         // 100
     uint32_t hsw  = (uint32_t)m->hsw / 2u;         // 2
     uint32_t hbp  = (uint32_t)m->hbp / 2u;         // 46
-    uint32_t htot = hact + hfp + hsw + hbp;        // 1048
     uint32_t vtot = pipa_disp_mode_vtotal(m);      // 3122 @ 120/144 Hz, 6244 @ 60 Hz
 
     // Compressed horizontal active pixels per link: 900 * 8bpp / 24bpp = 300 pclk cycles
+    // (dsi_host.c L980-989: h_total is adjusted using compressed hdisplay in DSC video mode).
     uint32_t dsc_hact = (hact * DISP_DSC_BPP) / 24u;
     uint32_t dsc_htot = dsc_hact + hfp + hsw + hbp;
 
@@ -446,11 +481,15 @@ static inline void pipa_disp_compute_link_regs(const pipa_disp_mode_t *m,
     out->display_hctl         = (hend << 16) | (hstart & 0xffffu);
     out->display_v_start_f0   = vstart * dsc_htot;
     out->display_v_end_f0     = (vend + 1u) * dsc_htot - 1u;
+    // RGB888 8bpc panel format: BPC8(3) | (BPC8<<2) | (BPC8<<4) | (0x21<<8) (dpu_hw_intf.c L219)
+    out->intf_panel_format    = 0x0000213fu;
 
-    // DSI controller timing registers (dsi.xml L161-172)
-    out->dsi_active_h = ((hstart + dsc_hact) << 16) | (hstart & 0xfffu);
-    out->dsi_active_v = ((vstart + m->vactive) << 16) | (vstart & 0xfffu);
-    out->dsi_total    = ((vtot - 1u) << 16) | ((htot - 1u) & 0xfffu);
+    // DSI controller timing registers (dsi.xml L161-184, dsi_host.c L996-1012)
+    out->dsi_active_h          = ((hstart + dsc_hact) << 16) | (hstart & 0xfffu);
+    out->dsi_active_v          = ((vstart + m->vactive) << 16) | (vstart & 0xfffu);
+    out->dsi_total             = ((vtot - 1u) << 16) | ((dsc_htot - 1u) & 0xfffu);
+    out->dsi_active_hsync      = (hsw << 16) | 0u;
+    out->dsi_active_vsync_vpos = ((uint32_t)m->vsw << 16) | 0u;
 
     // VIDEO_COMPRESSION_MODE_CTRL (dsi.xml L366-372):
     // 2 slices/pkt * 450 B/slice = 900 B word count, datatype = 0x0b, pkt_per_line = 1, en = 1.
@@ -517,6 +556,18 @@ static inline void pipa_disp_pack_nt36532_pps(uint8_t pps[DISP_DSC_PPS_BYTES]) {
         0x69u, 0x70u, 0x77u, 0x79u, 0x7bu, 0x7du, 0x7eu
     };
     for (size_t i = 0; i < 14u; ++i) pps[44u + i] = rc_buf_thresh[i];
+
+    // Standard VESA DSC v1.1 Table E-5 15-entry rc_range_parameters for 8bpc / 8bpp (bytes 58..87).
+    // Packed big-endian 16-bit: [15:11]=min_qp, [10:6]=max_qp, [5:0]=bpg_offset (6-bit signed).
+    static const uint16_t rc_range_params[15] = {
+        0x0102u, 0x0100u, 0x0940u, 0x09beu, 0x19fcu,
+        0x19fau, 0x19f8u, 0x1a38u, 0x1a78u, 0x1ab6u,
+        0x2af6u, 0x2b34u, 0x2b74u, 0x3b74u, 0x6bf4u
+    };
+    for (size_t i = 0; i < 15u; ++i) {
+        pps[58u + i * 2u]      = (uint8_t)(rc_range_params[i] >> 8);
+        pps[58u + i * 2u + 1u] = (uint8_t)(rc_range_params[i] & 0xffu);
+    }
 }
 
 // ============================================================================
@@ -618,10 +669,19 @@ typedef struct pipa_disp_state {
     uint32_t dpu_hw_ver;
     uint32_t dsi0_ver;
     uint32_t dsi1_ver;
+    uint32_t dsi0_ctrl;
+    uint32_t dsi1_ctrl;
+    uint32_t phy0_status;
+    uint32_t phy1_status;
     uint32_t intf1_frame_count;
     uint32_t intf2_frame_count;
     uint32_t intf1_timing_en;
+    uint32_t intf2_timing_en;
+    uint32_t live_hsync_ctl;
+    uint32_t live_vsync_period;
+    uint32_t te_gpio_cfg;
     uint32_t active_hz;
+    uint32_t measured_hz;
     uint32_t active_vfp;
     uint64_t scanout_fb_pa;
     uint32_t scanout_width;
@@ -630,6 +690,7 @@ typedef struct pipa_disp_state {
     uint32_t scanout_flushes;
     uint8_t  panel_maker;
     uint8_t  clocks_safe;
+    uint8_t  handoff_active;   // 1 when UEFI continuous splash (INTF1/2 + DSI0/1 video) is already live
     uint8_t  dsc_enabled;
     uint8_t  perf_preset_120hz;
     uint8_t  gpio_power_mask;  // bit0=dvdd_ldo, bit1=dvdd_buck, bit2=enp, bit3=enn, bit4=rst, bit5=hwen
@@ -646,6 +707,28 @@ static inline uint8_t pipa_disp_sample_gpios(const pipa_disp_ops_t *ops) {
         if ((v & (DISP_TLMM_OUT_BIT | DISP_TLMM_IN_BIT)) != 0u) mask |= (uint8_t)(1u << i);
     }
     return mask;
+}
+
+// Read panel vendor strapping pin (GPIO 30 NORTH, dtbo_16.dts ktz8866,panelid-gpio):
+// LOW -> CSOT (0x36), HIGH -> Tianma (0x42). 100% SError-safe (TLMM only, zero DSI traffic).
+static inline uint8_t pipa_disp_read_panel_id_gpio(const pipa_disp_ops_t *ops) {
+    if (!ops || !ops->rd32) return DISP_PANEL_MAKER_CSOT_36;
+    uint32_t v = ops->rd32(ops->ctx, DISP_BLK_TLMM,
+                           pipa_disp_tlmm_off(DISP_GPIO_PANEL_ID) + DISP_TLMM_GPIO_IN_OUT);
+    return (v & DISP_TLMM_IN_BIT) ? DISP_PANEL_MAKER_TIANMA_42 : DISP_PANEL_MAKER_CSOT_36;
+}
+
+// Infer active refresh rate from live DPU INTF timing registers during continuous-splash handoff.
+// Vtotal = vsync_period_f0 / (hsync_ctl >> 16): ~6244 -> 60 Hz, ~4163 -> 90 Hz, ~3122 -> 120 Hz.
+static inline uint32_t pipa_disp_infer_hz_from_intf(uint32_t hsync_ctl, uint32_t vsync_period_f0,
+                                                    uint32_t fallback_hz) {
+    uint32_t htot = hsync_ctl >> 16;
+    if (htot == 0u || vsync_period_f0 == 0u) return fallback_hz;
+    uint32_t vtot = vsync_period_f0 / htot;
+    if (vtot >= 5200u) return 60u;
+    if (vtot >= 3600u) return 90u;
+    if (vtot >= 2900u) return (fallback_hz == 144u) ? 144u : 120u;
+    return fallback_hz;
 }
 
 static inline int pipa_disp_enable_cbcr(const pipa_disp_ops_t *ops, int blk, uint32_t off) {
@@ -673,6 +756,81 @@ static inline int pipa_disp_enable_gdsc(const pipa_disp_ops_t *ops) {
     return -110;
 }
 
+// Cold-init SM8250 7nm v4.1 D-PHY (dsi_phy_7nm.c L824-1065).
+// MUST ONLY be called when handoff_active == 0 (never clobber a live UEFI continuous-splash PHY/PLL!).
+static inline uint32_t pipa_disp_init_phy_7nm(const pipa_disp_ops_t *ops, int phy_blk, int is_slave) {
+    uint32_t status = 0u;
+    for (int i = 0; i < 100; ++i) {
+        status = ops->rd32(ops->ctx, phy_blk, DISP_PHY_CMN_PHY_STATUS);
+        if ((status & 1u) != 0u) break;
+        if (ops->udelay) ops->udelay(ops->ctx, 5u);
+    }
+
+    // De-assert digital + PLL power-down, hold PLL core reset, disable resync FIFO (dsi_phy_7nm.c L975-983)
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0, 0x60u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_PLL_CNTRL, 0x00u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_RBUF_CTRL, 0x00u);
+
+    // Physical lane swap map (0,1,2,3 + clk) and SM8250 v4.1 <1.5 GHz D-PHY LDO/strength settings
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_LANE_CFG0, 0x21u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_LANE_CFG1, 0x84u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_VREG_CTRL_0, 0x53u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_VREG_CTRL_1, 0x5cu);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_3, 0x00u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_STR_SWI_CAL, 0x00u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_HSTX_STR0, 0x88u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_PEMPH0, 0x00u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_RESCODE_TOP, 0x3du);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_RESCODE_BOT, 0x39u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_GLBL_LPTX_STR, 0x55u);
+
+    // Power up all PHY blocks, enable all 5 lanes (4 data + 1 clk), select full-rate D-PHY
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0, 0x7fu);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_LANE_CTRL0, 0x1fu);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_2, 0x40u);
+
+    // Dual-DSI clock source mux: master uses internal PLL0 (0<<2), slave uses external PLL0 (1<<2)
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CLK_CFG1, is_slave ? (1u << 2) : 0u);
+
+    // Stock Xiaomi Pad 6 14-byte 7nm D-PHY timing table (dtbo_16.dts L10881)
+    for (uint32_t t = 0; t < 14u; ++t) {
+        ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_TIMING_CTRL_0 + t * 4u,
+                  pipa_dsi_7nm_phy_timings[t]);
+    }
+
+    // Per-lane settings (dsi_phy_7nm.c L824-855, SM8250 v4.1 tx_dctrl_1)
+    static const uint8_t tx_dctrl[5] = { 0x40u, 0x40u, 0x40u, 0x46u, 0x41u };
+    for (uint32_t ln = 0; ln < 5u; ++ln) {
+        uint32_t lb = DISP_DSI_PHY_LANE_OFF + ln * DISP_PHY_LN_STRIDE;
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_LPRX_CTRL, (ln == 0u) ? 0x03u : 0x00u);
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_PIN_SWAP, 0x00u);
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_CFG0, 0x00u);
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_CFG1, 0x00u);
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_CFG2, (ln == 4u) ? 0x8au : 0x0au);
+        ops->wr32(ops->ctx, phy_blk, lb + DISP_PHY_LN_TX_DCTRL, tx_dctrl[ln]);
+    }
+
+    // Re-enable resync FIFO and release PLL control
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_RBUF_CTRL, 0x01u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_PLL_CNTRL, 0x01u);
+    return status;
+}
+
+// Poll DPU INTF1_FRAME_COUNT until the next VSync boundary (bounded; zero SError risk if clocks_safe).
+static inline int pipa_disp_wait_vsync(const pipa_disp_ops_t *ops, const pipa_disp_state_t *st,
+                                       uint32_t timeout_us) {
+    if (!ops || !ops->rd32 || !st || !st->clocks_safe) return -13;
+    uint32_t start_fc = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+    uint32_t step_us = 200u;
+    uint32_t iters = (timeout_us > 0u) ? ((timeout_us + step_us - 1u) / step_us) : 1u;
+    for (uint32_t i = 0; i < iters; ++i) {
+        if (ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT) != start_fc)
+            return 0;
+        if (ops->udelay) ops->udelay(ops->ctx, step_us);
+    }
+    return -110;  // ETIMEDOUT
+}
+
 // Program NT36532 refresh rate (60/90/120/144 Hz) into DPU INTF1/2 + DSI0/1 + panel DCS.
 static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_state_t *st, uint32_t hz) {
     if (!ops || !st || !st->clocks_safe) return -13;  // EACCES (clock gate closed)
@@ -690,18 +848,25 @@ static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_sta
         ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_DISPLAY_HCTL, regs.display_hctl);
         ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_DISPLAY_V_START_F0, regs.display_v_start_f0);
         ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_DISPLAY_V_END_F0, regs.display_v_end_f0);
-        ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_FRAME_LINE_COUNT_EN, 1u);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_POLARITY_CTL, 0u);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_PANEL_FORMAT, regs.intf_panel_format);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, b + DISP_INTF_FRAME_LINE_COUNT_EN, 0x3u);
     }
 
     // Program both DSI0 (master) and DSI1 (slave) video timing + DSC compression control
+    // Note: DATABUS_WIDEN is CMD-mode only on SM8250 (dsi_host.c L981), omitted in video mode.
     const int dsi_blks[2] = { DISP_BLK_DSI0, DISP_BLK_DSI1 };
     for (int i = 0; i < 2; ++i) {
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_VID_CFG0,
                   DISP_DSI_VID_CFG0_RGB888 | DISP_DSI_VID_CFG0_SYNC_EVENTS |
-                  DISP_DSI_VID_CFG0_BLLP_STOP | DISP_DSI_VID_CFG0_DATABUS_WIDEN);
+                  DISP_DSI_VID_CFG0_BLLP_STOP);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_VID_CFG1, 0u);
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_ACTIVE_H, regs.dsi_active_h);
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_ACTIVE_V, regs.dsi_active_v);
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_TOTAL, regs.dsi_total);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_ACTIVE_HSYNC, regs.dsi_active_hsync);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_ACTIVE_VSYNC_HPOS, 0u);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_ACTIVE_VSYNC_VPOS, regs.dsi_active_vsync_vpos);
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_VID_COMP_MODE_CTRL, regs.dsi_vid_comp_ctrl);
     }
 
@@ -714,6 +879,18 @@ static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_sta
         uint8_t comp_on[2] = { 0x01u, 0x00u };
         rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_COMPRESSION_MODE, comp_on, 2u);
         if (rc != 0) return rc;
+
+        // Cold-init panel wake sequence (Sleep Out 0x11 + Display On 0x29) when panel was not live
+        if (!st->handoff_active && st->stage_done < 4u) {
+            uint8_t sleep_out[1] = { 0x11u };
+            rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, sleep_out, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 120000u);
+            uint8_t disp_on[1] = { 0x29u };
+            rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, disp_on, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 20000u);
+        }
 
         // Stock Xiaomi M82 DFPS pen/refresh DCS sequence (dtbo_16.dts L10835-10841)
         const uint8_t cmds[4][2] = {
@@ -790,77 +967,151 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
     st->last_error = 0;
     if (target_stage == 0u) return 0;
 
-    // Stage 1: Safe read-only snapshot of GCC DISP clocks, DISPCC GDSC/AHB/MDP, and TLMM panel GPIOs.
-    // Touches ZERO MDSS/DPU/DSI MMIO registers (100% SError-proof).
+    // Stage 1: Safe read-only snapshot of GCC DISP clocks, TLMM panel/TE GPIOs, and (ONLY if
+    // GCC_DISP_AHB_CLK is already live!) DISPCC GDSC/AHB/MDP. Zero MDSS/DPU/DSI MMIO accesses.
     st->gcc_disp_ahb    = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_AHB_CLK);
     st->gcc_disp_hf_axi = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_HF_AXI_CLK);
-    st->mdss_gdsc       = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_GDSC);
-    st->dispcc_ahb      = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_AHB_CBCR);
-    st->dispcc_mdp      = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_MDP_CBCR);
+    if (pipa_disp_gcc_safe_for_dispcc(st->gcc_disp_ahb)) {
+        st->mdss_gdsc  = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_GDSC);
+        st->dispcc_ahb = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_AHB_CBCR);
+        st->dispcc_mdp = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_MDP_CBCR);
+    } else {
+        st->mdss_gdsc  = 0u;
+        st->dispcc_ahb = DISP_CBCR_CLK_OFF;
+        st->dispcc_mdp = DISP_CBCR_CLK_OFF;
+    }
     st->gpio_power_mask = pipa_disp_sample_gpios(ops);
+    st->te_gpio_cfg     = ops->rd32(ops->ctx, DISP_BLK_TLMM,
+                                    pipa_disp_tlmm_off(DISP_GPIO_TE_VSYNC) + DISP_TLMM_GPIO_CFG);
     st->clocks_safe     = (uint8_t)pipa_disp_clocks_safe_for_mdss(
         st->gcc_disp_ahb, st->gcc_disp_hf_axi, st->mdss_gdsc, st->dispcc_ahb);
     st->stage_done = 1u;
     if (target_stage < 2u) return 0;
 
-    // Stage 2: Vote GCC DISP clocks + DISPCC MDSS_GDSC + DISPCC core/DSI clocks, then
-    // verify the SError gate before reading MDSS_HW_VERSION, DPU HW_VERSION, and DSI0/1 VERSION.
+    // Stage 2: Phase-A vote GCC DISP clocks FIRST, verify DISPCC bus clock is live, then
+    // Phase-B vote DISPCC MDSS_GDSC + core/DSI CBCRs before reading MDSS/DPU/DSI hardware IDs.
     int rc = pipa_disp_enable_cbcr(ops, DISP_BLK_GCC, DISP_GCC_DISP_AHB_CLK);
+    if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_GCC, DISP_GCC_DISP_XO_CLK);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_GCC, DISP_GCC_DISP_HF_AXI_CLK);
-    if (rc == 0) rc = pipa_disp_enable_gdsc(ops);
+    if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_GCC, DISP_GCC_DISP_SF_AXI_CLK);
+    st->gcc_disp_ahb    = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_AHB_CLK);
+    st->gcc_disp_hf_axi = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_HF_AXI_CLK);
+    if (rc != 0 || !pipa_disp_gcc_safe_for_dispcc(st->gcc_disp_ahb)) {
+        st->clocks_safe = 0u;
+        st->last_error  = (rc != 0) ? rc : -13;
+        return st->last_error;
+    }
+
+    rc = pipa_disp_enable_gdsc(ops);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_XO_CBCR);
+    if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_NON_GDSC_AHB_CBCR);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_AHB_CBCR);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_MDP_CBCR);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_VSYNC_CBCR);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_ESC0_CBCR);
     if (rc == 0) rc = pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_ESC1_CBCR);
 
-    st->gcc_disp_ahb    = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_AHB_CLK);
-    st->gcc_disp_hf_axi = ops->rd32(ops->ctx, DISP_BLK_GCC, DISP_GCC_DISP_HF_AXI_CLK);
-    st->mdss_gdsc       = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_GDSC);
-    st->dispcc_ahb      = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_AHB_CBCR);
-    st->dispcc_mdp      = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_MDP_CBCR);
-    st->clocks_safe     = (uint8_t)pipa_disp_clocks_safe_for_mdss(
+    st->mdss_gdsc   = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_GDSC);
+    st->dispcc_ahb  = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_AHB_CBCR);
+    st->dispcc_mdp  = ops->rd32(ops->ctx, DISP_BLK_DISPCC, DISP_CC_MDSS_MDP_CBCR);
+    st->clocks_safe = (uint8_t)pipa_disp_clocks_safe_for_mdss(
         st->gcc_disp_ahb, st->gcc_disp_hf_axi, st->mdss_gdsc, st->dispcc_ahb);
     if (rc != 0 || !st->clocks_safe) {
         st->last_error = (rc != 0) ? rc : -13;
         return st->last_error;
     }
 
-    // Safe to touch MDSS / DPU / DSI0 / DSI1 now!
+    // Safe to read MDSS / DPU / DSI0 / DSI1 now!
     st->mdss_hw_ver = ops->rd32(ops->ctx, DISP_BLK_MDSS, DISP_MDSS_HW_VERSION);
     st->dpu_hw_ver  = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_HW_VERSION);
     if (((st->dpu_hw_ver >> 28) & 0xfu) != DISP_DPU_SDE_6_0_MAJOR) {
         st->last_error = -19;  // ENODEV (not SDE 6.0)
         return st->last_error;
     }
-    st->dsi0_ver = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_VERSION);
-    st->dsi1_ver = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_VERSION);
+    st->dsi0_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_VERSION);
+    st->dsi1_ver        = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_VERSION);
+    st->dsi0_ctrl       = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_CTRL);
+    st->dsi1_ctrl       = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_CTRL);
+    st->intf1_timing_en = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN);
+    st->intf2_timing_en = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN);
+    st->phy0_status     = ops->rd32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PHY_STATUS);
+    st->phy1_status     = ops->rd32(ops->ctx, DISP_BLK_DSI1_PHY, DISP_PHY_CMN_PHY_STATUS);
+
+    // Detect live UEFI continuous-splash handoff (both INTF1/2 + both DSI0/1 video engines live).
+    const uint32_t dsi_live_mask = DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN;
+    st->handoff_active = ((st->intf1_timing_en & 1u) != 0u &&
+                          (st->intf2_timing_en & 1u) != 0u &&
+                          (st->dsi0_ctrl & dsi_live_mask) == dsi_live_mask &&
+                          (st->dsi1_ctrl & dsi_live_mask) == dsi_live_mask) ? 1u : 0u;
     st->stage_done = 2u;
     if (target_stage < 3u) return 0;
 
-    // Stage 3: Program 7nm Dual-DSI PHYs (stock 14-byte timings), enable DSI0/1 clocks +
-    // broadcast mode, probe panel maker ID, and apply target 60/90/120/144 Hz + DSC v1.1 mode.
-    const int phy_blks[2] = { DISP_BLK_DSI0_PHY, DISP_BLK_DSI1_PHY };
-    for (int p = 0; p < 2; ++p) {
-        for (uint32_t t = 0; t < 14u; ++t) {
-            ops->wr32(ops->ctx, phy_blks[p], DISP_PHY_CMN_TIMING_CTRL_0 + t * 4u,
-                      pipa_dsi_7nm_phy_timings[t]);
-        }
-        ops->wr32(ops->ctx, phy_blks[p], DISP_PHY_CMN_GLBL_CTRL, 0x01u);
-    }
-
-    const int dsi_blks[2] = { DISP_BLK_DSI0, DISP_BLK_DSI1 };
-    for (int i = 0; i < 2; ++i) {
-        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_CLK_CTRL, DISP_DSI_CLK_CTRL_ENABLE_ALL);
-        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_EOT_PACKET_CTRL, 0x11u);  // tx_eot_append | rx_eot_ignore
-        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_CMD_DMA_CTRL,
-                  DISP_DSI_CMD_DMA_BROADCAST | DISP_DSI_CMD_DMA_LOW_POWER);
-    }
-
+    // Stage 3: Probe panel maker ID, then either preserve UEFI continuous-splash handoff
+    // (ZERO disruption to live GOP/GPU scanout!) OR execute cold-init of Dual-DSI PHYs + NT36532.
     if (ops->read_maker) {
         uint8_t maker = 0u;
         if (ops->read_maker(ops->ctx, &maker) == 0) st->panel_maker = maker;
+    } else {
+        st->panel_maker = pipa_disp_read_panel_id_gpio(ops);
+    }
+
+    const int dsi_blks[2] = { DISP_BLK_DSI0, DISP_BLK_DSI1 };
+    if (st->handoff_active) {
+        // Continuous-splash handoff path: keep live 7nm PHYs, PLLs, DSI video engines, and panel
+        // completely undisturbed; hold DSI PCLK/BYTE CBCRs, enable non-disruptive INTF frame/line
+        // counters, and capture live DPU/DSI/VIG0 scanout state.
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_PCLK0_CBCR);
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_PCLK1_CBCR);
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_BYTE0_CBCR);
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_BYTE0_INTF_CBCR);
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_BYTE1_CBCR);
+        (void)pipa_disp_enable_cbcr(ops, DISP_BLK_DISPCC, DISP_CC_MDSS_BYTE1_INTF_CBCR);
+
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_LINE_COUNT_EN, 0x3u);
+        ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_FRAME_LINE_COUNT_EN, 0x3u);
+
+        st->live_hsync_ctl    = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_HSYNC_CTL);
+        st->live_vsync_period = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_VSYNC_PERIOD_F0);
+        uint32_t vid_comp     = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_VID_COMP_MODE_CTRL);
+        uint32_t vig0_addr    = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC0_ADDR);
+        uint32_t vig0_stride  = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_VIG0_OFF + DISP_SSPP_SRC_YSTRIDE0);
+
+        uint32_t live_hz      = pipa_disp_infer_hz_from_intf(st->live_hsync_ctl, st->live_vsync_period, target_hz);
+        const pipa_disp_mode_t *lm = pipa_disp_select_mode(live_hz);
+        st->active_hz         = lm->refresh_hz;
+        st->active_vfp        = lm->vfp;
+        st->dsc_enabled       = (vid_comp & 1u) ? 1u : 0u;
+        st->perf_preset_120hz = (st->active_hz == DISP_PERF_PRESET_HZ) ? 1u : 0u;
+        if (vig0_addr != 0u && vig0_addr != 0xffffffffu) {
+            st->scanout_fb_pa  = (uint64_t)vig0_addr;
+            st->scanout_width  = DISP_PANEL_WIDTH;
+            st->scanout_height = DISP_PANEL_HEIGHT;
+            st->scanout_stride = vig0_stride & 0xffffu;
+        }
+        st->stage_done = 3u;
+        if (target_stage < 4u) return 0;
+
+        // Stage 4 (handoff): sample live dual-INTF frame counters without toggling DSI_CTRL/TIMING_EN.
+        st->intf1_timing_en   = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN);
+        st->intf2_timing_en   = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN);
+        st->intf1_frame_count = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+        st->intf2_frame_count = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_FRAME_COUNT);
+        st->stage_done = 4u;
+        return 0;
+    }
+
+    // Cold-init path (handoff_active == 0): initialize 7nm Dual-DSI PHYs, DSI0/1 controllers,
+    // NT36532 DCS/PPS/mode registers, and enable video + INTF1/2 timing engines.
+    st->phy0_status = pipa_disp_init_phy_7nm(ops, DISP_BLK_DSI0_PHY, 0);
+    st->phy1_status = pipa_disp_init_phy_7nm(ops, DISP_BLK_DSI1_PHY, 1);
+
+    for (int i = 0; i < 2; ++i) {
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_CLK_CTRL, DISP_DSI_CLK_CTRL_ENABLE_ALL);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_EOT_PACKET_CTRL, 0x11u);  // tx_eot_append | rx_eot_ignore
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_LANE_SWAP_CTRL, 0u);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_TRIG_CTRL, DISP_DSI_TRIG_DMA_SW);
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_CMD_DMA_CTRL,
+                  DISP_DSI_CMD_DMA_BROADCAST | DISP_DSI_CMD_DMA_LOW_POWER);
     }
 
     rc = pipa_disp_apply_mode(ops, st, target_hz);
@@ -871,7 +1122,7 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
     st->stage_done = 3u;
     if (target_stage < 4u) return 0;
 
-    // Stage 4: Enable Dual-DSI video engine & DPU INTF1/INTF2 timing engine, sample frame counters.
+    // Stage 4 (cold-init): Enable Dual-DSI video engine & DPU INTF1/INTF2 timing engine, sample counters.
     for (int i = 0; i < 2; ++i) {
         ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_CTRL,
                   DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN |
@@ -880,7 +1131,10 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
     ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN, 1u);
     ops->wr32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN, 1u);
 
+    st->dsi0_ctrl         = ops->rd32(ops->ctx, DISP_BLK_DSI0, DISP_DSI_CTRL);
+    st->dsi1_ctrl         = ops->rd32(ops->ctx, DISP_BLK_DSI1, DISP_DSI_CTRL);
     st->intf1_timing_en   = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_TIMING_ENGINE_EN);
+    st->intf2_timing_en   = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_TIMING_ENGINE_EN);
     st->intf1_frame_count = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
     st->intf2_frame_count = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF2_OFF + DISP_INTF_FRAME_COUNT);
     st->stage_done = 4u;

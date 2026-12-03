@@ -101,6 +101,17 @@ struct nw_wifi_events {
 #define NW_WIFI_SCAN_FREQUENCIES_MAX 32
 #endif // NW_ABI_H
 
+// Exact layout match to UniXNU/Ath12kWifi include/nw_control_endpoint.h (guarded so both headers can coexist).
+#ifndef NW_CONTROL_ENDPOINT_H
+#define NW_CONTROL_ENDPOINT_H
+enum nw_control_send_result { NW_CONTROL_SEND_OK, NW_CONTROL_SEND_AGAIN, NW_CONTROL_SEND_CLOSED };
+struct nw_control_transport {
+    void *context;
+    int (*send)(void *context, uint64_t session, const void *bytes, size_t length);
+    void (*wake)(void *context);
+};
+#endif // NW_CONTROL_ENDPOINT_H
+
 // QCA6390 hw2.0 (ath11k_pci) protocol & board-2.bin TLV constants (Linux v6.12 ath11k/{hw.h,pci.h,mhi.c,core.c}).
 #define PIPA_QCA6390_VENDOR_ID          0x17cbu
 #define PIPA_QCA6390_DEVICE_ID          0x1101u

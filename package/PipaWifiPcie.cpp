@@ -36,6 +36,10 @@
 #include <string.h>
 
 extern "C" {
+#include <libkern/zlib.h>
+#include <sys/errno.h>
+#include <sys/kern_control.h>
+#include <sys/kpi_mbuf.h>
 #include "GpuPowerBoard.h"
 #include "PipaWifiPcie.h"
 #include "SmmuBypass.h"
@@ -43,16 +47,40 @@ extern "C" {
 #include "pipa_ath11k_abi.h"
 
 extern uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+extern int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes) __attribute__((weak_import));
 
 // Weak imports for PipaAth11kWifi / Ath12kWifi core symbols so stages 1-4 link even without the Wi-Fi archive.
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) __attribute__((weak_import));
 void nw_wifi_set_platform(const struct lx_platform *p) __attribute__((weak_import));
+void nw_wifi_set_events(const struct nw_wifi_events *ev) __attribute__((weak_import));
+void nw_wifi_status_get(struct nw_wifi_status *st) __attribute__((weak_import));
+int nw_wifi_bss_count(void) __attribute__((weak_import));
+int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) __attribute__((weak_import));
 int nw_wifi_step(void) __attribute__((weak_import));
 void nw_wifi_irq_mode(int delivered) __attribute__((weak_import));
 void nw_wifi_irq_pending(uint32_t vectors) __attribute__((weak_import));
 void nw_wifi_poll(void) __attribute__((weak_import));
 unsigned nw_wifi_wait_ms(unsigned maximum) __attribute__((weak_import));
 void nw_wifi_stop(void) __attribute__((weak_import));
+
+// Native kernel control endpoint hooks (org.unixnu.wifi.control, Ath12kWifi src/nw_control.c).
+int nw_wifi_control_transport_set(const struct nw_control_transport *transport) __attribute__((weak_import));
+int nw_wifi_control_attach(uint64_t *session) __attribute__((weak_import));
+void nw_wifi_control_detach(uint64_t session) __attribute__((weak_import));
+int nw_wifi_control_receive(uint64_t session, size_t length, int (*reader)(void *, void *, size_t), void *context) __attribute__((weak_import));
+void nw_wifi_control_writable(uint64_t session) __attribute__((weak_import));
+
+// Embedded QCA6390 hw2.0 firmware blobs assembled in non-const __DATA,__data by build-pipa-ath11k.py.
+extern uint8_t pipa_wifi_fw_amss[] __attribute__((weak_import));
+extern uint32_t pipa_wifi_fw_amss_size __attribute__((weak_import));
+extern uint8_t pipa_wifi_fw_m3[] __attribute__((weak_import));
+extern uint32_t pipa_wifi_fw_m3_size __attribute__((weak_import));
+extern uint8_t pipa_wifi_fw_board2[] __attribute__((weak_import));
+extern uint32_t pipa_wifi_fw_board2_size __attribute__((weak_import));
+extern uint8_t pipa_wifi_fw_board[] __attribute__((weak_import));
+extern uint32_t pipa_wifi_fw_board_size __attribute__((weak_import));
+extern uint8_t pipa_wifi_fw_mac[] __attribute__((weak_import));
+extern uint32_t pipa_wifi_fw_mac_size __attribute__((weak_import));
 
 char native_wifi_rows[6][120];
 volatile uint32_t native_wifi_stage_req;
@@ -295,11 +323,240 @@ struct WifiSession {
     unsigned blockCount = 0;
     IOLock *dmaLock = nullptr;
     bool ready = false;
+    bool running = false;
+    bool linkUp = false;
+    bool hasMac = false;
+    uint8_t mac[6] = {};
     bool diagnostics = false;
+    volatile uint32_t wakePending = 0;
+    volatile uint32_t txQueued = 0;
+    volatile uint32_t txDropped = 0;
+    volatile uint32_t rxFrames = 0;
+    volatile uint32_t ctlConnects = 0;
+    volatile uint32_t fwServedMask = 0;
 };
 
 WifiSession gWifi;
 pipa_wifi_fw_loader_fn gFwLoader = nullptr;
+
+// ---- org.unixnu.wifi.control kernel control socket transport ----
+constexpr unsigned kMaxCtrlClients = 8u;
+struct CtrlClient {
+    uint32_t unit;
+    uint64_t session;
+    bool active;
+};
+IOLock *gCtrlLock = nullptr;
+kern_ctl_ref gCtrlRef = nullptr;
+CtrlClient gCtrlClients[kMaxCtrlClients] = {};
+
+int ctrlMbufRead(void *ctx, void *dst, size_t len) {
+    mbuf_t m = static_cast<mbuf_t>(ctx);
+    if (!m || !dst) return -EINVAL;
+    return mbuf_copydata(m, 0, len, dst) == 0 ? 0 : -EIO;
+}
+
+errno_t ctrlOnConnect(kern_ctl_ref kctlref, struct sockaddr_ctl *sac, void **unitinfo) {
+    (void)kctlref;
+    if (!sac || !unitinfo || !&nw_wifi_control_attach || !gCtrlLock) return ENOTSUP;
+    uint64_t session = 0;
+    int rc = nw_wifi_control_attach(&session);
+    if (rc != 0) return (rc < 0) ? static_cast<errno_t>(0u - static_cast<uint32_t>(rc)) : static_cast<errno_t>(rc);
+
+    IOLockLock(gCtrlLock);
+    int slot = -1;
+    for (unsigned i = 0; i < kMaxCtrlClients; ++i) {
+        if (!gCtrlClients[i].active) {
+            gCtrlClients[i] = { sac->sc_unit, session, true };
+            slot = static_cast<int>(i);
+            break;
+        }
+    }
+    IOLockUnlock(gCtrlLock);
+
+    if (slot < 0) {
+        if (&nw_wifi_control_detach) nw_wifi_control_detach(session);
+        return ENOBUFS;
+    }
+    *unitinfo = reinterpret_cast<void *>(static_cast<uintptr_t>(session));
+    __atomic_fetch_add(&gWifi.ctlConnects, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWifi.wakePending, 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+errno_t ctrlOnDisconnect(kern_ctl_ref kctlref, u_int32_t unit, void *unitinfo) {
+    (void)kctlref;
+    uint64_t session = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(unitinfo));
+    if (gCtrlLock) {
+        IOLockLock(gCtrlLock);
+        for (unsigned i = 0; i < kMaxCtrlClients; ++i) {
+            if (gCtrlClients[i].active && gCtrlClients[i].unit == unit) {
+                if (!session) session = gCtrlClients[i].session;
+                gCtrlClients[i].active = false;
+                break;
+            }
+        }
+        IOLockUnlock(gCtrlLock);
+    }
+    if (session && &nw_wifi_control_detach) nw_wifi_control_detach(session);
+    __atomic_store_n(&gWifi.wakePending, 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+errno_t ctrlOnSend(kern_ctl_ref kctlref, u_int32_t unit, void *unitinfo, mbuf_t m, int flags) {
+    (void)kctlref;
+    (void)unit;
+    (void)flags;
+    uint64_t session = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(unitinfo));
+    if (!m) return EINVAL;
+    size_t len = mbuf_pkthdr_len(m);
+    errno_t err = 0;
+    if (!session || !&nw_wifi_control_receive) {
+        err = ENOTCONN;
+    } else {
+        int rc = nw_wifi_control_receive(session, len, ctrlMbufRead, m);
+        if (rc != 0) err = (rc < 0) ? static_cast<errno_t>(0u - static_cast<uint32_t>(rc)) : static_cast<errno_t>(rc);
+    }
+    mbuf_freem(m);
+    __atomic_store_n(&gWifi.wakePending, 1u, __ATOMIC_RELEASE);
+    return err;
+}
+
+int ctrlTransportSend(void *ctx, uint64_t session, const void *bytes, size_t length) {
+    (void)ctx;
+    if (!gCtrlRef || !gCtrlLock || !bytes || !length) return NW_CONTROL_SEND_CLOSED;
+    uint32_t unit = 0;
+    bool found = false;
+    IOLockLock(gCtrlLock);
+    for (unsigned i = 0; i < kMaxCtrlClients; ++i) {
+        if (gCtrlClients[i].active && gCtrlClients[i].session == session) {
+            unit = gCtrlClients[i].unit;
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(gCtrlLock);
+    if (!found) return NW_CONTROL_SEND_CLOSED;
+    errno_t err = ctl_enqueuedata(gCtrlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+    if (err == 0) return NW_CONTROL_SEND_OK;
+    if (err == ENOBUFS || err == EAGAIN) return NW_CONTROL_SEND_AGAIN;
+    return NW_CONTROL_SEND_CLOSED;
+}
+
+void ctrlTransportWake(void *ctx) {
+    (void)ctx;
+    __atomic_store_n(&gWifi.wakePending, 1u, __ATOMIC_RELEASE);
+}
+
+bool registerWifiControlSocket() {
+    if (gCtrlRef) return true;
+    if (!gCtrlLock) gCtrlLock = IOLockAlloc();
+    if (!gCtrlLock) return false;
+    if (&nw_wifi_control_transport_set) {
+        const nw_control_transport transport = { nullptr, ctrlTransportSend, ctrlTransportWake };
+        (void)nw_wifi_control_transport_set(&transport);
+    }
+    struct kern_ctl_reg reg = {};
+    strlcpy(reg.ctl_name, PIPA_WIFI_CONTROL_NAME, sizeof reg.ctl_name);
+    reg.ctl_flags = CTL_FLAG_PRIVILEGED;
+    reg.ctl_sendsize = 64u * 1024u;
+    reg.ctl_recvsize = 64u * 1024u;
+    reg.ctl_connect = ctrlOnConnect;
+    reg.ctl_disconnect = ctrlOnDisconnect;
+    reg.ctl_send = ctrlOnSend;
+    errno_t err = ctl_register(&reg, &gCtrlRef);
+    if (err != 0) {
+        IOLog("PipaWifiPcie: ctl_register(%s) failed: %d\n", PIPA_WIFI_CONTROL_NAME, err);
+        gCtrlRef = nullptr;
+        return false;
+    }
+    IOLog("PipaWifiPcie: registered kernel control socket %s\n", PIPA_WIFI_CONTROL_NAME);
+    return true;
+}
+
+// ---- ath11k/mac80211 -> PipaEthernet (en0) RX & link events ----
+void wifiEvScanDone(void) {
+    int n = (&nw_wifi_bss_count) ? nw_wifi_bss_count() : 0;
+    IOLog("PipaWifiPcie: scan complete (%d BSS seen)\n", n);
+}
+
+void wifiEvConnectDone(int result) {
+    bool up = (result == NW_RES_OK);
+    gWifi.linkUp = up;
+    uint64_t speedBps = up ? 150000000ULL : 0ULL;
+    if (&nw_wifi_status_get) {
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        if (wpb_wlan_mac_valid(st.mac)) {
+            memcpy(gWifi.mac, st.mac, 6u);
+            gWifi.hasMac = true;
+            if (&pipa_eth_set_mac) pipa_eth_set_mac(st.mac);
+        }
+        if (up && st.tx_rate_100kbps > 0u) {
+            speedBps = static_cast<uint64_t>(st.tx_rate_100kbps) * 100000ULL;
+        }
+    }
+    if (&pipa_eth_set_link) pipa_eth_set_link(up ? 1 : 0, speedBps);
+    IOLog("PipaWifiPcie: connect_done result=%d link=%d speed=%llu\n",
+          result, up ? 1 : 0, static_cast<unsigned long long>(speedBps));
+}
+
+void wifiEvLinkLost(int reason) {
+    gWifi.linkUp = false;
+    if (&pipa_eth_set_link) pipa_eth_set_link(0, 0ULL);
+    IOLog("PipaWifiPcie: link_lost reason=%d\n", reason);
+}
+
+void wifiEvRx(const uint8_t *eth, size_t len) {
+    if (!eth || len < 14u) return;
+    __atomic_fetch_add(&gWifi.rxFrames, 1u, __ATOMIC_RELAXED);
+    if (&pipa_eth_rx_frame) pipa_eth_rx_frame(eth, len);
+}
+
+void wifiEvRxFlush(void) {
+    if (&pipa_eth_rx_flush) pipa_eth_rx_flush();
+}
+
+void wifiEvRxPacket(void *context, size_t length, nw_packet_reader reader) {
+    if (!reader || length < 14u) return;
+    __atomic_fetch_add(&gWifi.rxFrames, 1u, __ATOMIC_RELAXED);
+    if (&pipa_eth_rx_packet) pipa_eth_rx_packet(context, length, reader);
+}
+
+void wifiEvLinkUpdate(const struct nw_wifi_status *st) {
+    if (!st) return;
+    if (wpb_wlan_mac_valid(st->mac)) {
+        memcpy(gWifi.mac, st->mac, 6u);
+        gWifi.hasMac = true;
+        if (&pipa_eth_set_mac) pipa_eth_set_mac(st->mac);
+    }
+    if (st->state == NW_STA_UP) {
+        gWifi.linkUp = true;
+        uint64_t speedBps = st->tx_rate_100kbps ? static_cast<uint64_t>(st->tx_rate_100kbps) * 100000ULL : 150000000ULL;
+        if (&pipa_eth_set_link) pipa_eth_set_link(1, speedBps);
+    }
+}
+
+const nw_wifi_events kWifiEvents = {
+    wifiEvScanDone,
+    wifiEvConnectDone,
+    wifiEvLinkLost,
+    wifiEvRx,
+    wifiEvRxFlush,
+    wifiEvRxPacket,
+    wifiEvLinkUpdate,
+};
+
+int txMbufRead(void *context, size_t offset, void *destination, size_t length) {
+    mbuf_t m = static_cast<mbuf_t>(context);
+    if (!m || !destination) return -EINVAL;
+    return mbuf_copydata(m, offset, length, destination) == 0 ? 0 : -EIO;
+}
+
+void txMbufRelease(void *context) {
+    mbuf_t m = static_cast<mbuf_t>(context);
+    if (m) mbuf_freem(m);
+}
 
 uintptr_t winBase(const WifiSession &s, unsigned win) {
     switch (win) {
@@ -537,10 +794,183 @@ void platDmaSync(uint64_t bus, size_t n, int dir) {
     cacheRange(va, n, dir == 2 ? 2 : (dir == 1 ? 0 : 1));
 }
 
+// ---- NGPUADD2 GpuAddon zlib firmware cache (preloaded before boot-payload-release=1 frees GpuAddon) ----
+struct CachedFwSlot {
+    const char *fname;
+    uint8_t *buf;
+    size_t size;
+    uint32_t bit;
+};
+
+CachedFwSlot gAddonFwCache[] = {
+    { WPB_QCA6390_FW_AMSS,   nullptr, 0, 1u << 0 },
+    { WPB_QCA6390_FW_M3,     nullptr, 0, 1u << 1 },
+    { WPB_QCA6390_FW_BOARD2, nullptr, 0, 1u << 2 },
+    { WPB_QCA6390_FW_BOARD,  nullptr, 0, 1u << 3 },
+    { "wlan_mac.bin",        nullptr, 0, 1u << 4 },
+};
+bool gAddonFwPreloaded = false;
+
+voidpf wifiZalloc(voidpf opaque, uInt items, uInt size) {
+    (void)opaque;
+    size_t payload = static_cast<size_t>(items) * static_cast<size_t>(size);
+    size_t total = payload + 16u;
+    uint8_t *block = static_cast<uint8_t *>(IOMallocZero(total));
+    if (!block) return Z_NULL;
+    memcpy(block, &total, sizeof total);
+    return block + 16u;
+}
+
+void wifiZfree(voidpf opaque, voidpf address) {
+    (void)opaque;
+    if (!address) return;
+    uint8_t *block = static_cast<uint8_t *>(address) - 16u;
+    size_t total = 0;
+    memcpy(&total, block, sizeof total);
+    if (total) IOFree(block, total);
+}
+
+uint32_t addonRd32(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+uint64_t addonRd64(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+bool inflateAddonBlob(const uint8_t *packed, size_t packedSize, uint8_t *out, size_t rawSize) {
+    z_stream zs = {};
+    zs.zalloc = wifiZalloc;
+    zs.zfree = wifiZfree;
+    zs.next_in = const_cast<Bytef *>(packed);
+    zs.avail_in = static_cast<uInt>(packedSize);
+    zs.next_out = out;
+    zs.avail_out = static_cast<uInt>(rawSize);
+    if (inflateInit(&zs) != Z_OK) return false;
+    int zr = inflate(&zs, Z_FINISH);
+    size_t produced = zs.total_out;
+    inflateEnd(&zs);
+    return (zr == Z_STREAM_END) && (produced == rawSize);
+}
+
+void preloadWifiFwFromAddon() {
+    if (gAddonFwPreloaded) return;
+    gAddonFwPreloaded = true;
+    if (!&native_ram_block_gpu_addon) return;
+    const uint8_t *addon = nullptr;
+    uint64_t bytes = 0;
+    if (!native_ram_block_gpu_addon(&addon, &bytes) || !addon || bytes < 24u) return;
+    if (memcmp(addon, "NGPUADD2", 8u) != 0) return;
+    uint32_t count = addonRd32(addon + 8u);
+    uint32_t zero = addonRd32(addon + 12u);
+    uint64_t total = addonRd64(addon + 16u);
+    if (zero != 0u || total != bytes || count > 256u) return;
+
+    uint64_t off = 24u;
+    unsigned loaded = 0;
+    for (uint32_t idx = 0; idx < count && off + 24u <= total; ++idx) {
+        uint32_t plen = addonRd32(addon + off);
+        uint64_t rawSize = addonRd64(addon + off + 8u);
+        uint64_t packedSize = addonRd64(addon + off + 16u);
+        off += 24u;
+        uint64_t namePad = (static_cast<uint64_t>(plen) + 7u) & ~7ULL;
+        uint64_t packPad = (packedSize + 7u) & ~7ULL;
+        if (!plen || plen > 256u || off + namePad > total || off + namePad + packPad > total) break;
+
+        const char *entryName = reinterpret_cast<const char *>(addon + off);
+        const uint8_t *packed = addon + off + namePad;
+        off += namePad + packPad;
+        if (entryName[plen - 1u] != '\0') continue;
+
+        static constexpr const char kPrefix1[] = "firmware/wifi/QCA6390/hw2.0/";
+        static constexpr const char kPrefix2[] = "ath11k/QCA6390/hw2.0/";
+        const char *base = nullptr;
+        if (strncmp(entryName, kPrefix1, sizeof(kPrefix1) - 1u) == 0) {
+            base = entryName + (sizeof(kPrefix1) - 1u);
+        } else if (strncmp(entryName, kPrefix2, sizeof(kPrefix2) - 1u) == 0) {
+            base = entryName + (sizeof(kPrefix2) - 1u);
+        } else {
+            continue;
+        }
+
+        for (unsigned s = 0; s < sizeof(gAddonFwCache) / sizeof(gAddonFwCache[0]); ++s) {
+            if (gAddonFwCache[s].buf || strcmp(base, gAddonFwCache[s].fname) != 0) continue;
+            if (rawSize == 0u || rawSize > (8ULL * 1024ULL * 1024ULL) || packedSize > (8ULL * 1024ULL * 1024ULL)) break;
+            uint8_t *buf = static_cast<uint8_t *>(IOMalloc(static_cast<size_t>(rawSize)));
+            if (!buf) {
+                IOLog("PipaWifiPcie: addon fw %s alloc %llu failed\n", base, static_cast<unsigned long long>(rawSize));
+                break;
+            }
+            if (!inflateAddonBlob(packed, static_cast<size_t>(packedSize), buf, static_cast<size_t>(rawSize))) {
+                IOFree(buf, static_cast<size_t>(rawSize));
+                IOLog("PipaWifiPcie: addon fw %s inflate failed\n", base);
+                break;
+            }
+            gAddonFwCache[s].buf = buf;
+            gAddonFwCache[s].size = static_cast<size_t>(rawSize);
+            ++loaded;
+            IOLog("PipaWifiPcie: preloaded addon fw %s -> %zu bytes\n", base, gAddonFwCache[s].size);
+            break;
+        }
+    }
+    if (loaded) {
+        IOLog("PipaWifiPcie: cached %u QCA6390 firmware blobs from NGPUADD2 GpuAddon\n", loaded);
+    }
+}
+
 int platFwGet(const char *name, const uint8_t **data, size_t *size) {
     if (!name || !data || !size) return -22;
-    if (gFwLoader) return gFwLoader(name, data, size);
-    return -2; // -ENOENT until VFS or embedded firmware loader is registered
+    if (gFwLoader && gFwLoader(name, data, size) == 0) return 0;
+
+    // Match by basename so both "amss.bin" and "ath11k/QCA6390/hw2.0/amss.bin" resolve cleanly.
+    const char *slash = strrchr(name, '/');
+    const char *base = slash ? (slash + 1) : name;
+
+    struct EmbeddedFw {
+        const char *fname;
+        const uint8_t *ptr;
+        const uint32_t *lenPtr;
+        uint32_t bit;
+    };
+    const EmbeddedFw table[] = {
+        { WPB_QCA6390_FW_AMSS,   &pipa_wifi_fw_amss   ? pipa_wifi_fw_amss   : nullptr, &pipa_wifi_fw_amss_size,   1u << 0 },
+        { WPB_QCA6390_FW_M3,     &pipa_wifi_fw_m3     ? pipa_wifi_fw_m3     : nullptr, &pipa_wifi_fw_m3_size,     1u << 1 },
+        { WPB_QCA6390_FW_BOARD2, &pipa_wifi_fw_board2 ? pipa_wifi_fw_board2 : nullptr, &pipa_wifi_fw_board2_size, 1u << 2 },
+        { WPB_QCA6390_FW_BOARD,  &pipa_wifi_fw_board  ? pipa_wifi_fw_board  : nullptr, &pipa_wifi_fw_board_size,  1u << 3 },
+        { "wlan_mac.bin",        &pipa_wifi_fw_mac    ? pipa_wifi_fw_mac    : nullptr, &pipa_wifi_fw_mac_size,    1u << 4 },
+    };
+    for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
+        if (strcmp(base, table[i].fname) == 0) {
+            uint32_t sz = (table[i].ptr && table[i].lenPtr) ? *table[i].lenPtr : 0u;
+            if (sz > 0u) {
+                *data = table[i].ptr;
+                *size = sz;
+                if ((__atomic_fetch_or(&gWifi.fwServedMask, table[i].bit, __ATOMIC_RELAXED) & table[i].bit) == 0u) {
+                    IOLog("PipaWifiPcie: fw %s -> %u bytes (embedded __DATA)\n", base, sz);
+                }
+                return 0;
+            }
+            break;
+        }
+    }
+
+    // Fall back to NGPUADD2 GpuAddon inflated cache (primary path on macOS 27.3).
+    if (!gAddonFwPreloaded) preloadWifiFwFromAddon();
+    for (unsigned i = 0; i < sizeof(gAddonFwCache) / sizeof(gAddonFwCache[0]); ++i) {
+        if (strcmp(base, gAddonFwCache[i].fname) == 0 && gAddonFwCache[i].buf && gAddonFwCache[i].size > 0u) {
+            *data = gAddonFwCache[i].buf;
+            *size = gAddonFwCache[i].size;
+            if ((__atomic_fetch_or(&gWifi.fwServedMask, gAddonFwCache[i].bit, __ATOMIC_RELAXED) & gAddonFwCache[i].bit) == 0u) {
+                IOLog("PipaWifiPcie: fw %s -> %zu bytes (GpuAddon)\n", base, gAddonFwCache[i].size);
+            }
+            return 0;
+        }
+    }
+    return -2; // -ENOENT (e.g. optional firmware-2.bin -> ath11k falls back to amss.bin + m3.bin)
 }
 
 void platPreemptDisable(void) {}
@@ -655,9 +1085,10 @@ void formatRows(unsigned phyPolls, const char *status) {
              gWifi.smmuSlotRc, gWifi.smmuSlotEp, gWifi.smmuBank,
              static_cast<unsigned long long>(gWifi.msiTargetPhys));
     snprintf(native_wifi_rows[5], sizeof native_wifi_rows[5],
-             "ath11k ready=%d msi_irqs=%u netstack=%u wlan=%u diag=%d",
-             gWifi.ready ? 1 : 0, native_wifi_msi_count,
-             native_wifi_netstack_ready, native_wifi_wlan_published, gWifi.diagnostics ? 1 : 0);
+             "ath11k rdy=%d run=%d lnk=%d msi=%u fw=%02x ctl=%u tx=%u/%u rx=%u",
+             gWifi.ready ? 1 : 0, gWifi.running ? 1 : 0, gWifi.linkUp ? 1 : 0,
+             native_wifi_msi_count, gWifi.fwServedMask, gWifi.ctlConnects,
+             gWifi.txQueued, gWifi.txDropped, gWifi.rxFrames);
 }
 
 void wifiThread(void *, wait_result_t) {
@@ -665,6 +1096,8 @@ void wifiThread(void *, wait_result_t) {
     const unsigned req = native_wifi_stage_req;
     unsigned diag = 0;
     if (PE_parse_boot_argn("log-wifi", &diag, sizeof diag) && diag) gWifi.diagnostics = true;
+    // Preload QCA6390 firmware from NGPUADD2 GpuAddon right away before boot-payload-release=1 frees it.
+    if (req >= WPB_STAGE_ATH11K_HANDOFF) preloadWifiFwFromAddon();
 
     // Map all required MMIO regions.
     if (!mapRegion(WPB_GCC_BASE, WPB_GCC_SIZE, gWifi.gcc) ||
@@ -769,6 +1202,8 @@ void wifiThread(void *, wait_result_t) {
         return;
     }
     if (&nw_wifi_set_platform) nw_wifi_set_platform(&gPlat);
+    if (&nw_wifi_set_events) nw_wifi_set_events(&kWifiEvents);
+    (void)registerWifiControlSocket();
     if (&nw_wifi_irq_mode) nw_wifi_irq_mode(0); // board poll delivers observed DWC MSI bits
     rc = nw_wifi_start(&gPlat, &gBoard);
     if (rc != 0) {
@@ -776,21 +1211,38 @@ void wifiThread(void *, wait_result_t) {
         formatRows(phyPolls, "stage5-nw-start-failed");
         return;
     }
+    gWifi.running = true;
     native_wifi_stage_done = WPB_STAGE_ATH11K_HANDOFF;
     // Publish IONetworkStack + IO80211Controller/IONetworkInterface registry entries so configd InterfaceNamer,
     // wifid, SystemConfiguration, and MobileGestalt find en0 without 5-minute / 5-second timeouts.
     pipa_wifi_publish_netstack();
-    uint8_t fallbackMac[WPB_WLAN_MAC_LEN];
-    wpb_wlan_derive_fallback_mac(gWifi.dmaPhys ^ (static_cast<uint64_t>(gWifi.ep.device_id) << 16), fallbackMac);
-    (void)pipa_wifi_publish_wlan_registry("en0", fallbackMac);
+    uint8_t activeMac[WPB_WLAN_MAC_LEN];
+    if (&nw_wifi_status_get) {
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        if (wpb_wlan_mac_valid(st.mac)) {
+            memcpy(gWifi.mac, st.mac, WPB_WLAN_MAC_LEN);
+            gWifi.hasMac = true;
+        }
+    }
+    if (gWifi.hasMac) {
+        memcpy(activeMac, gWifi.mac, WPB_WLAN_MAC_LEN);
+    } else {
+        wpb_wlan_derive_fallback_mac(gWifi.dmaPhys ^ (static_cast<uint64_t>(gWifi.ep.device_id) << 16), activeMac);
+    }
+    if (&pipa_eth_set_mac) pipa_eth_set_mac(activeMac);
+    (void)pipa_wifi_publish_wlan_registry("en0", activeMac);
     formatRows(phyPolls, "stage5-ath11k-running");
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
+    uint32_t rowTicks = 0;
     for (;;) {
         platPoll();
         int active = nw_wifi_step();
-        if (active) continue;
-        unsigned waitMs = (&nw_wifi_wait_ms) ? nw_wifi_wait_ms(20u) : 5u;
+        if ((++rowTicks & 0xffu) == 0u) formatRows(phyPolls, "stage5-ath11k-running");
+        if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) continue;
+        unsigned waitMs = (&nw_wifi_wait_ms) ? nw_wifi_wait_ms(10u) : 5u;
+        if (waitMs > 10u) waitMs = 10u;
         if (waitMs > 0u) IOSleep(waitMs);
     }
 }
@@ -931,4 +1383,31 @@ extern "C" const struct lx_platform *pipa_wifi_platform(void) {
 
 extern "C" void pipa_wifi_set_fw_loader(pipa_wifi_fw_loader_fn loader) {
     gFwLoader = loader;
+}
+
+extern "C" int pipa_wifi_tx_active(void) {
+    return (gWifi.running && gWifi.linkUp && &nw_wifi_tx_packet) ? 1 : 0;
+}
+
+extern "C" int pipa_wifi_tx_mbuf(struct __mbuf *m) {
+    if (!m || !gWifi.running || !gWifi.linkUp || !&nw_wifi_tx_packet) return -ENETDOWN;
+    size_t len = mbuf_pkthdr_len(m);
+    if (len < 14u || len > 2048u) {
+        __atomic_fetch_add(&gWifi.txDropped, 1u, __ATOMIC_RELAXED);
+        return -EINVAL;
+    }
+    int rc = nw_wifi_tx_packet(m, len, txMbufRead, txMbufRelease);
+    if (rc == 0) {
+        __atomic_fetch_add(&gWifi.txQueued, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gWifi.wakePending, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_fetch_add(&gWifi.txDropped, 1u, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
+extern "C" int pipa_wifi_get_mac(uint8_t mac_out[6]) {
+    if (!mac_out || !gWifi.hasMac) return -ENOENT;
+    memcpy(mac_out, gWifi.mac, 6u);
+    return 0;
 }

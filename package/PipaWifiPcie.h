@@ -5,7 +5,7 @@
 //   2  RPMh VRM rails + GCC clocks/GDSC/resets + TLMM pins + SM8250 QMP Gen3x1 PCIe0 PHY init
 //   3  PERST# deassert + DWC RC/LTSSM training + QCA6390 (0x17cb:0x1101) PCIe enumeration
 //   4  BAR0 map + DWC MSI target + PARF BDF->SID + apps_smmu pass-through (0x1c00/0x1c01) + 64 MiB DMA pool
-//   5  handoff to PipaAth11kWifi (nw_wifi_set_platform, nw_wifi_start, worker loop & org.unixnu.wifi.control)
+//   5  handoff to PipaAth11kWifi (nw_wifi_set_platform, org.unixnu.wifi.control, nw_wifi_start, en0 TX/RX bridge)
 #ifndef PIPA_WIFI_PCIE_H
 #define PIPA_WIFI_PCIE_H
 
@@ -19,6 +19,7 @@ extern "C" {
 // Forward declarations matching UniXNU/Ath12kWifi include/nw_abi.h without requiring its include path for pure board callers.
 struct lx_platform;
 struct nw_board;
+struct __mbuf;
 
 // Diagnostic state exported for BootRamoops.c / kernel log telemetry (mirrors TouchProbe.cpp / GpuProbe.cpp).
 extern char native_wifi_rows[6][120];
@@ -49,6 +50,19 @@ const struct lx_platform *pipa_wifi_platform(void);
 // Firmware provider registration: allows VFS/embedded loader to supply QCA6390 blobs (amss.bin, m3.bin, board-2.bin, wlan_mac.bin).
 typedef int (*pipa_wifi_fw_loader_fn)(const char *name, const uint8_t **data, size_t *size);
 void pipa_wifi_set_fw_loader(pipa_wifi_fw_loader_fn loader);
+
+// Data-plane & link-state bridge between PipaWifiPcie (ath11k/mac80211) and PipaEthernet (en0 IOEthernetController).
+typedef int (*pipa_wifi_pkt_reader_fn)(void *context, size_t offset, void *destination, size_t length);
+int pipa_wifi_tx_active(void);
+int pipa_wifi_tx_mbuf(struct __mbuf *m);
+int pipa_wifi_get_mac(uint8_t mac_out[6]);
+
+// Implemented by PipaEthernet.cpp (weakly referenced by PipaWifiPcie.cpp when PipaEthernet is not linked).
+void pipa_eth_rx_frame(const uint8_t *eth, size_t len) __attribute__((weak_import));
+void pipa_eth_rx_packet(void *context, size_t length, pipa_wifi_pkt_reader_fn reader) __attribute__((weak_import));
+void pipa_eth_rx_flush(void) __attribute__((weak_import));
+void pipa_eth_set_link(int up, uint64_t speed_bps) __attribute__((weak_import));
+void pipa_eth_set_mac(const uint8_t mac[6]) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

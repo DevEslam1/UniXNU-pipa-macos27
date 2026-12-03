@@ -254,6 +254,74 @@ int configureUsbSmmuBypass() {
     // covering physical DRAM up to 0xA00000000 (40 GiB > pipa's 16 GiB top bank at 0x9FFFFFFFF).
     struct smmu_plan plan = smmu_plan_bypass(&sio, USBH_SMMU_SID, 0x80000000ULL, 0x980000000ULL);
     if (plan.error) {
+        // UEFI (XhciDxe.efi) may leave an exact unmasked SMR for SID 0x0000 pointing to a firmware context bank
+        // (e.g. slot 5: 0x0000+0 -> type 0 bank 5). Inspect the existing mapping: reuse it if it is already a
+        // 64-bit stage-1 pass-through bank, otherwise reclaim the exact unmasked SMR slot and re-plan onto the
+        // shared bypass bank.
+        uint32_t idr0 = smmuRd(sio.ctx, 0x20u);
+        uint32_t idr1 = smmuRd(sio.ctx, 0x24u);
+        unsigned count = idr0 & 255u;
+        if (count > 128u) count = 128u;
+        unsigned banks = idr1 & 255u;
+        unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+        if (plan.slot < count && banks >= 2u && banks <= 128u && pages <= 128u &&
+            (pages + banks) * 4096u <= 0xd0000u) {
+            uint32_t smr = smmuRd(sio.ctx, 0x800u + 4u * plan.slot);
+            uint32_t s2cr = smmuRd(sio.ctx, 0xc00u + 4u * plan.slot);
+            unsigned valid = (smr >> 31) & 1u;
+            unsigned mask = (smr >> 16) & 0x7fffu;
+            unsigned id = smr & 0xffffu;
+            unsigned s2crType = (s2cr >> 16) & 3u;
+            unsigned existingBank = s2cr & 0xffu;
+            unsigned matches = 0u;
+            for (unsigned i = 0; i < count; ++i) {
+                uint32_t cur = smmuRd(sio.ctx, 0x800u + 4u * i);
+                if (!(cur & 0x80000000u)) continue;
+                uint32_t cmask = (cur >> 16) & 0x7fffu;
+                if (((cur ^ USBH_SMMU_SID) & 0xffffu & ~cmask) == 0u) ++matches;
+            }
+            if (valid && mask == 0u && id == USBH_SMMU_SID && matches == 1u) {
+                uint32_t sctlr = 0xffffffffu, cbar = 0u, cba2r = 0u;
+                if (existingBank < banks) {
+                    sctlr = smmuRd(sio.ctx, (pages + existingBank) * 4096u);
+                    cbar = smmuRd(sio.ctx, 0x1000u + 4u * existingBank);
+                    cba2r = smmuRd(sio.ctx, 0x1800u + 4u * existingBank);
+                }
+                IOLog("PipaUsbHost: existing SID 0x%04x slot %u smr=%08x s2cr=%08x bank=%u sctlr=%08x cbar=%08x cba2r=%08x\n",
+                      USBH_SMMU_SID, plan.slot, smr, s2cr, existingBank, sctlr, cbar, cba2r);
+                // Case A: firmware context bank is already 64-bit stage-1 pass-through (SCTLR.M=0, VA64=1, S1_TRANS_S2_BYPASS).
+                if (s2crType == 0u && existingBank < banks &&
+                    (sctlr & 1u) == 0u && (cba2r & 1u) == 1u && ((cbar >> 16) & 3u) == 1u) {
+                    gCtx.smmuSlot = static_cast<int>(plan.slot);
+                    gCtx.smmuBank = static_cast<int>(existingBank);
+                    IOLog("PipaUsbHost: SMMU SID 0x%04x -> slot %d bank %d (reused firmware pass-through)\n",
+                          USBH_SMMU_SID, gCtx.smmuSlot, gCtx.smmuBank);
+                    return 0;
+                }
+                // Case B: reclaim this exact unmasked SMR slot and re-plan onto shared 64-bit bypass bank.
+                smmuWr(sio.ctx, 0x800u + 4u * plan.slot, 0u);
+                uint32_t cleared = smmuRd(sio.ctx, 0x800u + 4u * plan.slot);
+                if ((cleared & 0x80000000u) == 0u) {
+                    plan = smmu_plan_bypass(&sio, USBH_SMMU_SID, 0x80000000ULL, 0x980000000ULL);
+                    if (!plan.error) {
+                        const char *err = smmu_configure_bypass(&sio, &plan, USBH_SMMU_SID);
+                        if (err) {
+                            IOLog("PipaUsbHost: SMMU configure failed after reclaim for SID 0x%04x: %s\n",
+                                  USBH_SMMU_SID, err);
+                            return -252;
+                        }
+                        gCtx.smmuSlot = static_cast<int>(plan.slot);
+                        gCtx.smmuBank = static_cast<int>(plan.bank);
+                        IOLog("PipaUsbHost: SMMU SID 0x%04x -> slot %d bank %d (reclaimed firmware slot)\n",
+                              USBH_SMMU_SID, gCtx.smmuSlot, gCtx.smmuBank);
+                        return 0;
+                    }
+                } else {
+                    IOLog("PipaUsbHost: SMMU SID 0x%04x slot %u is write-protected (readback=%08x)\n",
+                          USBH_SMMU_SID, plan.slot, cleared);
+                }
+            }
+        }
         IOLog("PipaUsbHost: SMMU plan failed for SID 0x%04x: %s\n", USBH_SMMU_SID, plan.error);
         return -251;
     }

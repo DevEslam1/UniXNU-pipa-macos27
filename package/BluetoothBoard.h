@@ -76,14 +76,17 @@
 #define BT_PULL_NONE            0u
 #define BT_PULL_UP              3u
 
-// GENI SE common and UART registers (geni-se.h & qcom_geni_serial.c).
+// GENI SE common and UART registers (geni-se.h, GeniSpi.h & qcom_geni_serial.c).
 #define BT_GENI_FORCE_DEFAULT   0x020u
 #define BT_GENI_OUTPUT_CTRL     0x024u
+#define BT_GENI_CGC_CTRL        0x028u
 #define BT_GENI_STATUS          0x040u
 #define BT_GENI_SER_M_CLK_CFG   0x048u
 #define BT_GENI_SER_S_CLK_CFG   0x04cu
+#define BT_GENI_IF_DISABLE_RO   0x064u
 #define BT_GENI_FW_REVISION_RO  0x068u
 #define BT_GENI_CLK_SEL         0x07cu
+#define BT_GENI_DFS_IF_CFG      0x080u
 #define BT_UART_LOOPBACK_CFG    0x22cu
 #define BT_UART_IO_MACRO_CTRL   0x240u
 #define BT_GENI_BYTE_GRAN       0x254u
@@ -105,32 +108,127 @@
 #define BT_GENI_M_CMD0          0x600u
 #define BT_GENI_M_CMD_CTRL      0x604u
 #define BT_GENI_M_IRQ_STATUS    0x610u
+#define BT_GENI_M_IRQ_EN        0x614u
 #define BT_GENI_M_IRQ_CLEAR     0x618u
 #define BT_GENI_S_CMD0          0x630u
 #define BT_GENI_S_CMD_CTRL      0x634u
 #define BT_GENI_S_IRQ_STATUS    0x640u
+#define BT_GENI_S_IRQ_EN        0x644u
 #define BT_GENI_S_IRQ_CLEAR     0x648u
 #define BT_GENI_TX_FIFO0        0x700u
 #define BT_GENI_RX_FIFO0        0x780u
 #define BT_GENI_TX_FIFO_STATUS  0x800u
 #define BT_GENI_RX_FIFO_STATUS  0x804u
+#define BT_GENI_TX_WATERMARK    0x80cu
+#define BT_GENI_RX_WATERMARK    0x810u
 #define BT_GENI_RX_RFR_WM       0x814u
+#define BT_GENI_GSI_EVENT_EN    0xe18u
+#define BT_GENI_SE_IRQ_EN       0xe1cu
+#define BT_GENI_HW_PARAM_0      0xe24u
+#define BT_GENI_HW_PARAM_1      0xe28u
+#define BT_GENI_DMA_GENERAL_CFG 0xe30u
 
 #define BT_GENI_PROTO_UART      2u          // enum geni_se_protocol_type GENI_SE_UART
 #define BT_GENI_FW_PROTO_SHIFT  8u
 #define BT_GENI_FW_PROTO_MASK   0xFFu
+#define BT_GENI_FORCE_DEF_BIT   (1u << 0)
+#define BT_GENI_DEFAULT_IO_CTRL 0x7Fu
+#define BT_GENI_DEFAULT_CGC_EN  0x7Fu
+#define BT_GENI_DMA_CGC_DEFAULT 0x0Fu       // DMA_RX|DMA_TX|DMA_AHB_SLV|AHB_SEC_SLV
+#define BT_GENI_FIFO_IF_DISABLE (1u << 0)
 #define BT_GENI_M_CMD_ACTIVE    (1u << 0)
 #define BT_GENI_S_CMD_ACTIVE    (1u << 12)
 #define BT_GENI_SER_CLK_EN      (1u << 0)
 #define BT_GENI_CLK_DIV_SHIFT   4u
 #define BT_GENI_M_CMD_DONE      (1u << 0)
+#define BT_GENI_M_CMD_OVERRUN   (1u << 1)
+#define BT_GENI_M_ILLEGAL_CMD   (1u << 2)
+#define BT_GENI_M_CMD_FAILURE   (1u << 3)
+#define BT_GENI_M_CMD_CANCEL_DONE (1u << 4)
+#define BT_GENI_M_CMD_ABORT_DONE  (1u << 5)
+#define BT_GENI_M_CMD_ABORT     (1u << 1)
 #define BT_GENI_M_CMD_CANCEL    (1u << 2)
+#define BT_GENI_M_TX_WM_IRQ     (1u << 30)
+#define BT_GENI_M_ERRORS        (BT_GENI_M_CMD_OVERRUN | BT_GENI_M_ILLEGAL_CMD | BT_GENI_M_CMD_FAILURE | \
+                                 (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
+#define BT_GENI_M_IRQ_POLL_MASK (BT_GENI_M_CMD_DONE | BT_GENI_M_CMD_CANCEL_DONE | BT_GENI_M_CMD_ABORT_DONE | \
+                                 BT_GENI_M_ERRORS)
+#define BT_GENI_S_CMD_DONE      (1u << 0)
+#define BT_GENI_S_CMD_ABORT     (1u << 1)
 #define BT_GENI_S_CMD_CANCEL    (1u << 2)
+#define BT_GENI_S_CMD_CANCEL_DONE (1u << 4)
+#define BT_GENI_S_CMD_ABORT_DONE  (1u << 5)
 #define BT_GENI_S_RX_WM_IRQ     (1u << 26)
 #define BT_GENI_S_RX_LAST_IRQ   (1u << 27)
+#define BT_GENI_S_IRQ_POLL_MASK (BT_GENI_S_CMD_DONE | BT_GENI_S_CMD_CANCEL_DONE | BT_GENI_S_CMD_ABORT_DONE | \
+                                 BT_GENI_S_RX_WM_IRQ | BT_GENI_S_RX_LAST_IRQ | (1u << 24) | (1u << 25))
 #define BT_GENI_RX_WC_MASK      0x01FFFFFFu
 #define BT_GENI_RX_LAST_BIT     (1u << 31)
 #define BT_GENI_RX_LAST_VALID_SHIFT 28u
+
+// GENI packing vector field positions (geni-se.h / GeniSpi.h).
+#define BT_GENI_PACK_START_SHIFT  5u
+#define BT_GENI_PACK_DIR_SHIFT    4u
+#define BT_GENI_PACK_LEN_SHIFT    1u
+#define BT_GENI_PACK_STOP_BIT     (1u << 0)
+#define BT_GENI_PACK_VEC_SHIFT    10u
+
+// IOSerialFamily / IORS232SerialStreamSync state & event constants (verified against 26C5035r IOSerialBSDClient).
+#define BT_PD_S_ACQUIRED          0x80000000u
+#define BT_PD_S_ACTIVE            0x40000000u
+#define BT_PD_S_TX_ENABLE         0x20000000u
+#define BT_PD_S_TX_BUSY           0x10000000u
+#define BT_PD_S_TXQ_EMPTY         0x08000000u
+#define BT_PD_S_TXQ_LOW_WATER     0x04000000u
+#define BT_PD_S_TXQ_HIGH_WATER    0x02000000u
+#define BT_PD_S_TXQ_FULL          0x01000000u
+#define BT_PD_S_TX_EVENT          0x00800000u
+#define BT_PD_S_RX_ENABLE         0x00400000u
+#define BT_PD_S_RX_BUSY           0x00200000u
+#define BT_PD_S_RX_EVENT          0x00100000u
+#define BT_PD_S_RXQ_EMPTY         0x00080000u
+#define BT_PD_S_RXQ_LOW_WATER     0x00040000u
+#define BT_PD_S_RXQ_HIGH_WATER    0x00020000u
+#define BT_PD_S_RXQ_FULL          0x00010000u
+#define BT_PD_RS232_S_CTS         0x00000080u
+#define BT_PD_RS232_S_RFR         0x00000040u
+#define BT_PD_RS232_S_RTS         0x00000040u
+#define BT_PD_RS232_S_DTR         0x00000020u
+#define BT_PD_RS232_S_CAR         0x00000010u
+#define BT_PD_RS232_S_RNG         0x00000008u
+#define BT_PD_RS232_S_DSR         0x00000004u
+#define BT_PD_RS232_S_TXO         0x00000002u
+#define BT_PD_RS232_S_RXO         0x00000001u
+
+#define BT_PD_E_EOQ               0x00u
+#define BT_PD_E_ACTIVE            0x03u
+#define BT_PD_E_DATA_LATENCY      0x13u
+#define BT_PD_E_DATA_SIZE         0x23u
+#define BT_PD_E_DATA_RATE         0x33u
+#define BT_PD_E_DATA_INTEGRITY    0x43u
+#define BT_PD_E_RXQ_SIZE          0x53u
+#define BT_PD_E_TXQ_SIZE          0x63u
+#define BT_PD_E_FLOW_CONTROL      0x73u
+#define BT_PD_E_RXQ_HIGH_WATER    0x83u
+#define BT_PD_E_RXQ_LOW_WATER     0x93u
+#define BT_PD_E_TXQ_HIGH_WATER    0xa3u
+#define BT_PD_E_TXQ_LOW_WATER     0xb3u
+#define BT_PD_E_RXQ_FLUSH         0xc3u
+#define BT_PD_E_TXQ_FLUSH         0xd3u
+#define BT_PD_E_DELAY             0x4bu
+#define BT_PD_RS232_E_STOP_BITS   0x07u
+#define BT_PD_RS232_E_XON_BYTE    0x17u
+#define BT_PD_RS232_E_XOFF_BYTE   0x27u
+#define BT_PD_RS232_E_LINE_BREAK  0xf9u
+#define BT_PD_RS232_A_CTS         0x00000008u
+#define BT_PD_RS232_A_RFR         0x00000004u
+
+// macOS 27.3 (26C5035r) IORS232SerialStreamSync ABI constants (verified from kernelcache.decompressed).
+#define BT_MACOS27_SERIAL_CLASS_SIZE    0x98u
+#define BT_MACOS27_SERIAL_VTABLE_SLOTS  301u
+#define BT_RX_RING_SIZE                 16384u
+#define BT_RX_RING_MASK                 (BT_RX_RING_SIZE - 1u)
+#define BT_GENI_MAX_TX_CHUNK            1024u
 
 // GENI UART bitfields (qcom_geni_serial.c lines 50-97).
 #define BT_UART_TX_PAR_EN       (1u << 0)
@@ -442,6 +540,105 @@ static inline size_t bt_build_qca_tlv_seg_cmd(uint8_t *buf, size_t cap, const ui
         buf[6u + i] = seg[i];
     }
     return total;
+}
+
+// Compute Qualcomm GENI TX/RX packing CFG0 & CFG1 registers (matches geni_se_config_packing / GeniSpi.c).
+// For HS-UART (bpw=8, pack_words=4, msb_first=0): cfg0=0x0004380Eu, cfg1=0x000C3E0Eu.
+static inline int bt_geni_pack_cfg(unsigned bpw, unsigned pack_words, int msb_first,
+                                   uint32_t *cfg0_out, uint32_t *cfg1_out) {
+    if (!cfg0_out || !cfg1_out || bpw == 0u || bpw > 32u || pack_words == 0u) return -1;
+    unsigned ceil_bpw = (bpw + 7u) & ~7u;
+    unsigned iter = (ceil_bpw * pack_words) / 8u;
+    if (iter == 0u || iter > 4u) return -1;
+
+    uint32_t vec[4] = {0u, 0u, 0u, 0u};
+    int idx_start = msb_first ? ((int)bpw - 1) : 0;
+    int idx = idx_start;
+    int idx_delta = msb_first ? -8 : 8;
+    int temp_bpw = (int)bpw;
+
+    for (unsigned i = 0; i < iter; ++i) {
+        int len = (temp_bpw < 8 ? temp_bpw : 8) - 1;
+        vec[i] = ((uint32_t)idx << BT_GENI_PACK_START_SHIFT) |
+                 ((uint32_t)(msb_first ? 1u : 0u) << BT_GENI_PACK_DIR_SHIFT) |
+                 ((uint32_t)len << BT_GENI_PACK_LEN_SHIFT);
+        if (temp_bpw <= 8) {
+            idx = (int)(i + 1u) * 8 + idx_start;
+            temp_bpw = (int)bpw;
+        } else {
+            idx += idx_delta;
+            temp_bpw -= 8;
+        }
+    }
+    vec[iter - 1u] |= BT_GENI_PACK_STOP_BIT;
+    *cfg0_out = vec[0] | (vec[1] << BT_GENI_PACK_VEC_SHIFT);
+    *cfg1_out = vec[2] | (vec[3] << BT_GENI_PACK_VEC_SHIFT);
+    return 0;
+}
+
+// Bounded power-of-two ring buffer for H4 UART RX bridging into IORS232SerialStreamSync.
+struct bt_rx_ring {
+    uint8_t  data[BT_RX_RING_SIZE];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t dropped;
+};
+
+static inline void bt_rx_ring_reset(struct bt_rx_ring *r) {
+    if (!r) return;
+    r->head = 0u;
+    r->tail = 0u;
+}
+
+static inline uint32_t bt_rx_ring_count(const struct bt_rx_ring *r) {
+    return r ? (uint32_t)(r->head - r->tail) : 0u;
+}
+
+static inline uint32_t bt_rx_ring_free(const struct bt_rx_ring *r) {
+    if (!r) return 0u;
+    uint32_t used = bt_rx_ring_count(r);
+    return (used >= BT_RX_RING_SIZE) ? 0u : (BT_RX_RING_SIZE - used);
+}
+
+static inline uint32_t bt_rx_ring_push(struct bt_rx_ring *r, const uint8_t *src, uint32_t len) {
+    if (!r || !src || len == 0u) return 0u;
+    uint32_t pushed = 0u;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (bt_rx_ring_count(r) >= BT_RX_RING_SIZE) {
+            r->dropped += (len - i);
+            break;
+        }
+        r->data[r->head & BT_RX_RING_MASK] = src[i];
+        r->head++;
+        pushed++;
+    }
+    return pushed;
+}
+
+static inline uint32_t bt_rx_ring_pop(struct bt_rx_ring *r, uint8_t *dst, uint32_t cap) {
+    if (!r || !dst || cap == 0u) return 0u;
+    uint32_t avail = bt_rx_ring_count(r);
+    uint32_t n = (avail < cap) ? avail : cap;
+    for (uint32_t i = 0; i < n; ++i) {
+        dst[i] = r->data[r->tail & BT_RX_RING_MASK];
+        r->tail++;
+    }
+    return n;
+}
+
+// Compute derived RX queue flags for IOSerialStreamSync state word.
+static inline uint32_t bt_serial_update_rx_state(uint32_t state, uint32_t rx_count) {
+    state &= ~(BT_PD_S_RXQ_EMPTY | BT_PD_S_RXQ_LOW_WATER | BT_PD_S_RXQ_HIGH_WATER | BT_PD_S_RXQ_FULL);
+    if (rx_count == 0u) {
+        state |= BT_PD_S_RXQ_EMPTY | BT_PD_S_RXQ_LOW_WATER;
+        state &= ~BT_PD_S_RX_EVENT;
+    } else {
+        state |= BT_PD_S_RX_EVENT;
+        if (rx_count <= (BT_RX_RING_SIZE / 4u)) state |= BT_PD_S_RXQ_LOW_WATER;
+        if (rx_count >= ((BT_RX_RING_SIZE * 3u) / 4u)) state |= BT_PD_S_RXQ_HIGH_WATER;
+        if (rx_count >= BT_RX_RING_SIZE) state |= BT_PD_S_RXQ_FULL;
+    }
+    return state;
 }
 
 #endif
