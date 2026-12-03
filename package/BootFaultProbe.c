@@ -178,5 +178,51 @@ void boot_progress_exit_reason(int pid,unsigned signal,char *out,unsigned long c
    }
   }
  }
+ {
+  char comm[32]={0};
+  proc_selfname(comm,sizeof comm);
+  if(strncmp(comm,"WindowServer",12)==0) {
+   uint64_t slide=current_task()->task_shared_region_slide;
+   static const struct { const char *tag; uint64_t base; unsigned len; } ddirty[]={
+    {"SkyLight",0x1ED947CF0ULL,0xce0u},
+    {"libsystem_c",0x1ED910058ULL,0x2e8cu},
+   };
+   for(unsigned d=0;d<2;++d) {
+    unsigned n=ddirty[d].len<REASON_CHUNK?ddirty[d].len:REASON_CHUNK;
+    if(copyin((user_addr_t)(ddirty[d].base+slide),reason_chunk,n)==0) {
+     for(unsigned off=0;off+40<=n;off+=8) {
+      uint64_t ver=0,m1=0,m2=0;
+      memcpy(&ver,reason_chunk+off,8);
+      if(ver!=5ULL)continue;
+      memcpy(&m1,reason_chunk+off+8,8);
+      memcpy(&m2,reason_chunk+off+32,8);
+      m1&=0x0000ffffffffffffULL;
+      m2&=0x0000ffffffffffffULL;
+      char s1[161]={0},s2[161]={0};
+      if(m1>=0x100000000ULL && copyin((user_addr_t)m1,s1,160)==0) {
+       for(unsigned k=0;k<160 && s1[k];++k)if((unsigned char)s1[k]<0x20 || (unsigned char)s1[k]>=0x7f)s1[k]=' ';
+       s1[160]=0;
+      }
+      if(m2>=0x100000000ULL && copyin((user_addr_t)m2,s2,160)==0) {
+       for(unsigned k=0;k<160 && s2[k];++k)if((unsigned char)s2[k]<0x20 || (unsigned char)s2[k]>=0x7f)s2[k]=' ';
+       s2[160]=0;
+      }
+      if(s1[0] || s2[0]) {
+       printf("[ws-crashinfo] pid=%d tag=%s off=0x%x msg=%.160s | msg2=%.160s\n",pid,ddirty[d].tag,off,s1,s2);
+      }
+     }
+    }
+   }
+   static const uint64_t sites[2]={0x182886a18ULL,0x182ad21b8ULL};
+   for(unsigned s=0;s<2;++s) {
+    uint32_t insns[12]={0};
+    if(copyin((user_addr_t)(sites[s]+slide),insns,sizeof insns)==0) {
+     printf("[ws-insns] %llx: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+      (unsigned long long)sites[s],insns[0],insns[1],insns[2],insns[3],insns[4],insns[5],
+      insns[6],insns[7],insns[8],insns[9],insns[10],insns[11]);
+    }
+   }
+  }
+ }
  __atomic_store_n(&reason_busy,0,__ATOMIC_RELEASE);
 }

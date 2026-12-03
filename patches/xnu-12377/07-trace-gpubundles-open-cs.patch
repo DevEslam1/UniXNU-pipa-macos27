@@ -503,3 +503,30 @@ frames, and dyld Diagnostics error string).
  	if (error == EAGAIN) {
  		/*
  		 * See above:  error is EAGAIN if we were asked
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -700,6 +700,24 @@
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
++	if (uap->fd == 2 && uap->nbyte > 0 && p != NULL) {
++		char ws_comm[17] = {0};
++		proc_selfname(ws_comm, sizeof(ws_comm));
++		if (strncmp(ws_comm, "WindowServer", 12) == 0) {
++			static volatile uint32_t ws_stderr_count = 0;
++			uint32_t idx = __atomic_fetch_add(&ws_stderr_count, 1, __ATOMIC_RELAXED);
++			if (idx < 24) {
++				char ws_buf[161] = {0};
++				size_t ws_len = uap->nbyte < 160 ? (size_t)uap->nbyte : 160;
++				if (copyin(uap->cbuf, ws_buf, ws_len) == 0) {
++					for (size_t k = 0; k < ws_len; ++k) {
++						if ((unsigned char)ws_buf[k] < 0x20 || (unsigned char)ws_buf[k] >= 0x7f) ws_buf[k] = ' ';
++					}
++					printf("[ws-stderr %u/24] pid=%d %s\n", idx + 1, proc_pid(p), ws_buf);
++				}
++			}
++		}
++	}
+ 	return write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0,
+ 	           NULL, retval);
+ }

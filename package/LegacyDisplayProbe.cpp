@@ -122,10 +122,13 @@ bool native_legacy_prepare_scanout(void) {
 __attribute__((noinline)) void native_legacy_display_checkpoint(void) {__asm__ volatile("" ::: "memory");}
 __attribute__((noinline)) void native_legacy_gop_mapping_checkpoint(void) {__asm__ volatile("" ::: "memory");}
 __attribute__((noinline)) void native_legacy_client_checkpoint(void) {__asm__ volatile("" ::: "memory");}
+static volatile uint32_t ws_fb_trace_count;
 void native_legacy_pm_observed(unsigned stage,IOReturn status,unsigned long ordinal) {
     native_legacy_pm_stage=stage;native_legacy_pm_status=status;native_legacy_pm_ordinal=(uint32_t)ordinal;
     native_legacy_pm_calls=native_legacy_pm_calls+1;
     if(stage==3)native_legacy_pm_callbacks=native_legacy_pm_callbacks+1;
+    uint32_t n=__atomic_fetch_add(&ws_fb_trace_count,1,__ATOMIC_RELAXED);
+    if(n<40)IOLog("[ws-fb %u/40] pm stage=%u ord=%lu ret=0x%x\n",n+1,stage,ordinal,(unsigned)status);
 }
 __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool,unsigned,const void *,const void *) {__asm__ volatile("" ::: "memory");}
 // Last rejected swap request, copied from the original request layout the validator reads (offsets
@@ -295,6 +298,8 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
+    uint32_t n=__atomic_fetch_add(&ws_fb_trace_count,1,__ATOMIC_RELAXED);
+    if(n<40)IOLog("[ws-fb %u/40] validateSwap accepted=%u reason=%u surf=%p\n",n+1,accepted?1u:0u,reason,surface);
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
