@@ -705,7 +705,7 @@ bool publishXhciHostNub() {
         nub->setProperty("built-in", kOSBooleanTrue);
         IOService *platform = IOService::getPlatform();
         if (platform && nub->attach(platform)) {
-            nub->registerService();
+            nub->registerService(kIOServiceSynchronous);
             ok = true;
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
             PipaUsbXhci *xhci = OSTypeAlloc(PipaUsbXhci);
