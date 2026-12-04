@@ -766,13 +766,22 @@ static inline int wpb_stage3_link_enum(const struct wpb_io *io, unsigned max_lin
     io->wr32(io->ctx, WPB_WIN_TLMM, wpb_tlmm_io_off(WPB_GPIO_PCIE0_PERST), WPB_TLMM_IO_OUT);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
 
-    // 2. Program Root Port bus numbers (pri=0, sec=1, sub=0xff) and memory aperture (0x60300000..0x63ffffff).
+    // 2. Configure DWC Root Port (dw_pcie_setup_rc / PcieInitDxe.c): clear RP BAR0/BAR1 so inbound EP DMA
+    // never aliases RC BAR0, set bridge class (0x0604), bus numbers (pri=0, sec=1, sub=0xff), MEM aperture, BM+MEM+SERR.
+    uint32_t dbi_ro = io->rd32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1, dbi_ro | WPB_DBI_RO_WR_EN);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_BAR0, 0x00000004u);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_BAR0 + 4u, 0u);
+    uint32_t cls_rev = io->rd32(io->ctx, WPB_WIN_DBI, WPB_PCI_CLASS_REV);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_CLASS_REV, (cls_rev & 0xffffu) | 0x06040000u);
     io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_PRIMARY_BUS, 0x00ff0100u);
     uint32_t mem_base = (uint32_t)((WPB_PCIE0_MEM_BASE >> 16) & 0xfff0u);
     uint32_t mem_lim  = (uint32_t)(((WPB_PCIE0_MEM_BASE + WPB_PCIE0_MEM_SIZE - 1ULL) >> 16) & 0xfff0u);
     io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_MEM_BASE_LIMIT, mem_base | (mem_lim << 16));
     uint32_t rc_cmd = io->rd32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND, rc_cmd | WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND,
+             rc_cmd | WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER | (1u << 8));
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1, dbi_ro & ~WPB_DBI_RO_WR_EN);
 
     // 3. Enable LTSSM in PARF_LTSSM (qcom_pcie_2_3_2_ltssm_enable, pcie-qcom.c:620).
     uint32_t ltssm = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_LTSSM);

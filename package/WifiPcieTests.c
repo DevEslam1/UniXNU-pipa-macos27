@@ -256,6 +256,8 @@ int main(void) {
     CHECK(bm.bar0_size == 0x200000ULL && bm.bar0_is_64bit == 1);
     CHECK(bm.bar0_phys == 0x60400000ULL); // 2 MiB aligned >= 0x60300000
     CHECK(g_hw.cfg[WPB_PCI_BAR0 / 4u] == 0x60400000u && g_hw.cfg[(WPB_PCI_BAR0 + 4u) / 4u] == 0u);
+    CHECK(g_hw.dbi[WPB_PCI_BAR0 / 4u] == 0x00000004u && g_hw.dbi[(WPB_PCI_BAR0 + 4u) / 4u] == 0u);
+    CHECK((g_hw.dbi[WPB_PCI_CLASS_REV / 4u] >> 16) == 0x0604u);
     CHECK((g_hw.cfg[WPB_PCI_COMMAND / 4u] & (WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER)) ==
           (WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER));
     CHECK(g_hw.parf[WPB_PARF_BDF_TO_SID_TABLE / 4u + 0x00u] == 0x00000000u);

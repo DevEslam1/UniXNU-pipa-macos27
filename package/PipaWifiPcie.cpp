@@ -1200,12 +1200,16 @@ void wifiThread(void *, wait_result_t) {
     // XNU on SM8250 pipa holds virtually all usable DRAM at 0x10866C000..0x27866C000 (above 4 GiB, inside 36-bit
     // < 64 GiB); QCA6390 supports 36-bit DMA (ATH11K_PCI_DMA_MASK = 36) and 64-bit MSI LO/HI, so try <4 GiB first
     // and fall back to page-aligned 36-bit mask 0xffffff000ULL.
-    auto allocContig = [](size_t bytes) -> IOBufferMemoryDescriptor * {
+    // Map coherent DMA pool as Normal Non-Cacheable (kIOMapWriteCombineCache) so dma_alloc_coherent()
+    // buffers written by memcpy (BHI/BHIe firmware, MHI contexts/TREs, CE/DP rings) are immediately
+    // visible to QCA6390 over PCIe/SMMU bypass without CPU D-cache snooping.
+    auto allocContig = [](size_t bytes, IOOptionBits cacheOpt) -> IOBufferMemoryDescriptor * {
         static const mach_vm_address_t kMasks[] = { 0xfffff000ULL, 0xffffff000ULL };
         for (unsigned m = 0; m < sizeof(kMasks) / sizeof(kMasks[0]); ++m) {
             IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
                 kernel_task,
-                static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+                static_cast<IOOptionBits>(kIODirectionInOut) |
+                    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | cacheOpt,
                 bytes, kMasks[m]);
             if (cand && cand->prepare() == kIOReturnSuccess) return cand;
             if (cand) cand->release();
@@ -1223,7 +1227,7 @@ void wifiThread(void *, wait_result_t) {
     };
 
     gWifi.dmaLock = IOLockAlloc();
-    gWifi.msiDesc = allocContig(4096ULL);
+    gWifi.msiDesc = allocContig(4096ULL, 0);
     if (gWifi.msiDesc) {
         gWifi.msiTargetPhys = gWifi.msiDesc->getPhysicalAddress();
     }
@@ -1234,7 +1238,7 @@ void wifiThread(void *, wait_result_t) {
         8u  * 1024u * 1024u,
     };
     for (unsigned t = 0; t < sizeof(kDmaTiers) / sizeof(kDmaTiers[0]); ++t) {
-        gWifi.dmaDesc = allocContig(kDmaTiers[t]);
+        gWifi.dmaDesc = allocContig(kDmaTiers[t], kIOMapWriteCombineCache);
         if (gWifi.dmaDesc) {
             gWifi.dmaTotal = kDmaTiers[t];
             break;
@@ -1319,7 +1323,16 @@ void wifiThread(void *, wait_result_t) {
     if (rc != 0) {
         native_wifi_error = rc;
         formatRows(phyPolls, "stage5-nw-start-failed");
-        IOLog("PipaWifiPcie: stage5 nw_wifi_start failed rc=%d\n", rc);
+        uint32_t bhiOff = gWifi.bar0.va ? rd32(gWifi.bar0.va, 0xf4u) : 0u;
+        uint32_t bhiSt = (bhiOff && bhiOff + 0x40u < gWifi.bar0.len) ? rd32(gWifi.bar0.va, bhiOff + 0x2cu) : 0xffffffffu;
+        uint32_t bhiErr = (bhiOff && bhiOff + 0x40u < gWifi.bar0.len) ? rd32(gWifi.bar0.va, bhiOff + 0x30u) : 0xffffffffu;
+        uint32_t mhiSt = gWifi.bar0.va ? rd32(gWifi.bar0.va, 0x48u) : 0xffffffffu;
+        uint32_t cbFsr = (gWifi.smmu.va && gWifi.smmuBank >= 0) ? rd32(gWifi.smmu.va, (128u + static_cast<unsigned>(gWifi.smmuBank)) * 4096u + 0x58u) : 0u;
+        IOLog("PipaWifiPcie: stage5 nw_wifi_start failed rc=%d mhi=%08x bhi=%08x err=%08x gfsr=%08x cbfsr=%08x ltssm=%08x dbg1=%08x\n",
+              rc, mhiSt, bhiSt, bhiErr,
+              gWifi.smmu.va ? rd32(gWifi.smmu.va, 0x48u) : 0u, cbFsr,
+              gWifi.parf.va ? rd32(gWifi.parf.va, WPB_PARF_LTSSM) : 0u,
+              gWifi.dbi.va ? rd32(gWifi.dbi.va, WPB_DBI_PORT_DEBUG1) : 0u);
         return;
     }
     gWifi.running = true;

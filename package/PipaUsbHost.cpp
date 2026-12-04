@@ -876,6 +876,7 @@ void usbHostThread(void *, wait_result_t) {
     int lastOtgErr = 0;
     uint32_t lastLogPm = 0xffffffffu, lastLogCmd = 0xffffffffu, lastLogSts = 0xffffffffu;
     uint32_t lastLogP0 = 0xffffffffu, lastLogP1 = 0xffffffffu, lastLogDevs = 0xffffffffu;
+    int lastLogPwr = -1;
     bool smmuFaultLogged = false;
     for (;;) {
         if (gCtx.stageReq >= 4u && gCtx.spmi.ready && gCtx.vbusPolicy != 0) {
@@ -944,8 +945,12 @@ void usbHostThread(void *, wait_result_t) {
         }
         uint32_t devs = (gCtx.result.stage_done >= 5u) ? countEnumeratedUsbDevices() : 0u;
         uint32_t pmState = 0;
+        int pwrPlane = 0;
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
-        if (gHostXhci) pmState = static_cast<uint32_t>(gHostXhci->getPowerState());
+        if (gHostXhci) {
+            pmState = static_cast<uint32_t>(gHostXhci->getPowerState());
+            pwrPlane = gHostXhci->inPlane(gIOPowerPlane) ? 1 : 0;
+        }
 #endif
         uint32_t irqs = gHostNub ? gHostNub->irqCount() : 0u;
         native_usb_stats[14] = irqs;
@@ -962,17 +967,18 @@ void usbHostThread(void *, wait_result_t) {
                       gfsr, gCtx.smmuBank, fsr, static_cast<unsigned long long>(far));
             }
         }
-        if (pmState != lastLogPm || gCtx.result.xhci_usbcmd != lastLogCmd ||
+        if (pmState != lastLogPm || pwrPlane != lastLogPwr || gCtx.result.xhci_usbcmd != lastLogCmd ||
             gCtx.result.xhci_usbsts != lastLogSts || portsc0 != lastLogP0 ||
             portsc1 != lastLogP1 || devs != lastLogDevs) {
             lastLogPm = pmState;
+            lastLogPwr = pwrPlane;
             lastLogCmd = gCtx.result.xhci_usbcmd;
             lastLogSts = gCtx.result.xhci_usbsts;
             lastLogP0 = portsc0;
             lastLogP1 = portsc1;
             lastLogDevs = devs;
-            IOLog("PipaUsbHost: pm=%u cmd=%04x sts=%04x p0=%08x p1=%08x irq=%u dev=%u\n",
-                  pmState, lastLogCmd, lastLogSts, portsc0, portsc1, irqs, devs);
+            IOLog("PipaUsbHost: pm=%u pwr=%d cmd=%04x sts=%04x p0=%08x p1=%08x irq=%u dev=%u\n",
+                  pmState, lastLogPwr, lastLogCmd, lastLogSts, portsc0, portsc1, irqs, devs);
         }
         updateStatusRow(portsc0, portsc1, devs);
         if (gCtx.stageReq < 4u) break;
