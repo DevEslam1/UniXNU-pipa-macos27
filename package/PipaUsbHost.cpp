@@ -622,6 +622,12 @@ public:
         IOLog("PipaUsbHost: PipaUsbXhci::registerService(0x%x)\n", static_cast<unsigned>(options));
         AppleUSBXHCI::registerService(options);
     }
+    IOReturn registerPowerDriver(IOService *controllingDriver, IOPMPowerState *powerStates, unsigned long numberOfStates) override {
+        IOReturn rc = AppleUSBXHCI::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
+        IOLog("PipaUsbHost: PipaUsbXhci::registerPowerDriver(n=%lu, ver=%lu) -> 0x%x\n",
+              numberOfStates, powerStates ? powerStates[0].version : 999ul, static_cast<unsigned>(rc));
+        return rc;
+    }
     UInt32 defaultPowerState() const override { return 3u; }
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override {
         unsigned long cap = AppleUSBXHCI::maxCapabilityForDomainState(domainState);

@@ -311,10 +311,13 @@ struct WifiSession {
     Region gcc, tlmm, parf, phy, dbi, atu, cfg, smmu, bar0;
     IOBufferMemoryDescriptor *dmaDesc = nullptr;
     IOBufferMemoryDescriptor *msiDesc = nullptr;
+    IOBufferMemoryDescriptor *smmuTableDesc = nullptr;
     uint8_t *dmaVirt = nullptr;
     uint64_t dmaPhys = 0;
+    uint64_t dmaIova = 0;
     size_t dmaTotal = 0;
     uint64_t msiTargetPhys = 0;
+    uint64_t msiIova = 0;
     uint32_t vregsVoted = 0;
     int smmuSlotRc = -1, smmuSlotEp = -1, smmuBank = -1;
     wpb_snapshot snap = {};
@@ -588,14 +591,6 @@ void wpbDelayUs(void *, unsigned us) {
     else IODelay(us);
 }
 
-uint32_t smmuRd(void *ctx, unsigned off) {
-    return rd32(reinterpret_cast<uintptr_t>(ctx), off);
-}
-
-void smmuWr(void *ctx, unsigned off, uint32_t val) {
-    wr32(reinterpret_cast<uintptr_t>(ctx), off, val);
-}
-
 // Send an active-only 3-command VRM regulator vote (voltage, mode, enable) via SM8250 apps_rsc DRV2 (0x18220000),
 // matching the exact RPMh RSC sequence verified on pipa in GpuProbe.cpp:377-428.
 int rpmhVoteVreg(volatile uint32_t *drv, uint32_t baseAddr, uint32_t mv, uint32_t mode) {
@@ -758,7 +753,7 @@ void *platDmaAlloc(size_t n, uint64_t *bus) {
             void *va = gWifi.dmaVirt + off;
             memset(va, 0, aligned);
             cacheRange(va, aligned, 1);
-            *bus = gWifi.dmaPhys + off;
+            *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + off;
             return va;
         }
     }
@@ -777,7 +772,7 @@ void *platDmaAlloc(size_t n, uint64_t *bus) {
     void *va = gWifi.dmaVirt + top;
     memset(va, 0, aligned);
     cacheRange(va, aligned, 1);
-    *bus = gWifi.dmaPhys + top;
+    *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + top;
     return va;
 }
 
@@ -805,12 +800,14 @@ uint64_t platDmaMap(void *p, size_t n, int dir) {
     uintptr_t ptr = reinterpret_cast<uintptr_t>(p);
     if (ptr < base || ptr + n > base + gWifi.dmaTotal) return 0ULL;
     cacheRange(p, n, dir == 1 ? 0 : 1);
-    return gWifi.dmaPhys + static_cast<uint64_t>(ptr - base);
+    uint64_t busBase = gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys;
+    return busBase + static_cast<uint64_t>(ptr - base);
 }
 
 void platDmaSync(uint64_t bus, size_t n, int dir) {
-    if (!gWifi.dmaVirt || bus < gWifi.dmaPhys || bus + n > gWifi.dmaPhys + gWifi.dmaTotal) return;
-    void *va = gWifi.dmaVirt + static_cast<size_t>(bus - gWifi.dmaPhys);
+    uint64_t busBase = gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys;
+    if (!gWifi.dmaVirt || bus < busBase || bus + n > busBase + gWifi.dmaTotal) return;
+    void *va = gWifi.dmaVirt + static_cast<size_t>(bus - busBase);
     cacheRange(va, n, dir == 2 ? 2 : (dir == 1 ? 0 : 1));
 }
 
@@ -1035,9 +1032,10 @@ int boardCfgWrite(int off, int size, uint32_t v) {
 }
 
 int boardMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data) {
-    if (!lo || !hi || !data || !gWifi.msiTargetPhys) return -19;
-    *lo = static_cast<uint32_t>(gWifi.msiTargetPhys & 0xffffffffULL);
-    *hi = static_cast<uint32_t>(gWifi.msiTargetPhys >> 32);
+    uint64_t addr = gWifi.msiIova ? gWifi.msiIova : gWifi.msiTargetPhys;
+    if (!lo || !hi || !data || !addr) return -19;
+    *lo = static_cast<uint32_t>(addr & 0xffffffffULL);
+    *hi = static_cast<uint32_t>(addr >> 32);
     *data = gWifi.barMsi.msi_data_base;
     return 0;
 }
@@ -1098,12 +1096,13 @@ void formatRows(unsigned phyPolls, const char *status) {
              gWifi.ep.vendor_id, gWifi.ep.device_id, gWifi.ep.subsys_vendor_id, gWifi.ep.subsys_device_id,
              gWifi.ep.msi_cap, gWifi.ep.pcie_cap, gWifi.ep.debug1, gWifi.ep.link_polls);
     snprintf(native_wifi_rows[4], sizeof native_wifi_rows[4],
-             "bar0=%llx+%llx(64=%d) dma=%llx+%zx smmu=rc:%d/ep:%d/cb:%d msi=%llx",
+             "bar0=%llx+%llx(64=%d) dma=%llx->%llx+%zx smmu=rc:%d/ep:%d/cb:%d msi=%llx",
              static_cast<unsigned long long>(gWifi.barMsi.bar0_phys),
              static_cast<unsigned long long>(gWifi.barMsi.bar0_size), gWifi.barMsi.bar0_is_64bit,
+             static_cast<unsigned long long>(gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys),
              static_cast<unsigned long long>(gWifi.dmaPhys), gWifi.dmaTotal,
              gWifi.smmuSlotRc, gWifi.smmuSlotEp, gWifi.smmuBank,
-             static_cast<unsigned long long>(gWifi.msiTargetPhys));
+             static_cast<unsigned long long>(gWifi.msiIova ? gWifi.msiIova : gWifi.msiTargetPhys));
     snprintf(native_wifi_rows[5], sizeof native_wifi_rows[5],
              "ath11k rdy=%d run=%d lnk=%d msi=%u fw=%02x ctl=%u tx=%u/%u rx=%u",
              gWifi.ready ? 1 : 0, gWifi.running ? 1 : 0, gWifi.linkUp ? 1 : 0,
@@ -1217,13 +1216,16 @@ void wifiThread(void *, wait_result_t) {
         return nullptr;
     };
     auto releaseDmaAlloc = [&]() {
+        if (gWifi.smmuTableDesc) { gWifi.smmuTableDesc->complete(); gWifi.smmuTableDesc->release(); gWifi.smmuTableDesc = nullptr; }
         if (gWifi.dmaDesc) { gWifi.dmaDesc->complete(); gWifi.dmaDesc->release(); gWifi.dmaDesc = nullptr; }
         if (gWifi.msiDesc) { gWifi.msiDesc->complete(); gWifi.msiDesc->release(); gWifi.msiDesc = nullptr; }
         if (gWifi.dmaLock) { IOLockFree(gWifi.dmaLock); gWifi.dmaLock = nullptr; }
         gWifi.dmaVirt = nullptr;
         gWifi.dmaPhys = 0;
+        gWifi.dmaIova = 0;
         gWifi.dmaTotal = 0;
         gWifi.msiTargetPhys = 0;
+        gWifi.msiIova = 0;
     };
 
     gWifi.dmaLock = IOLockAlloc();
@@ -1255,38 +1257,49 @@ void wifiThread(void *, wait_result_t) {
     gWifi.dmaVirt = static_cast<uint8_t *>(gWifi.dmaDesc->getBytesNoCopy());
     gWifi.dmaPhys = gWifi.dmaDesc->getPhysicalAddress();
 
-    // Map apps_smmu bypass for both PCIe0 RC (0x1c00) and QCA6390 EP (0x1c01) using shared SmmuBypass.h,
-    // verifying both the DMA pool and MSI target page sit within the SMMU 36-bit physical window.
-    smmu_io sio = { reinterpret_cast<void *>(gWifi.smmu.va), smmuRd, smmuWr };
-    smmu_plan planRc = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_RC, gWifi.dmaPhys, gWifi.dmaTotal);
-    if (!planRc.error) {
-        smmu_plan msiChk = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_RC, gWifi.msiTargetPhys, 4096ULL);
-        if (msiChk.error) planRc.error = msiChk.error;
-    }
-    const char *smmuErrRc = planRc.error ? planRc.error : smmu_configure_bypass(&sio, &planRc, WPB_PCIE0_SMMU_SID_RC);
-    if (smmuErrRc != nullptr) {
+    // Map PCIe0 RC (0x1c00) and QCA6390 EP (0x1c01) through a dedicated apps_smmu Stage-1 bank mapping 32-bit
+    // IOVAs (0xa0000000 -> dmaPhys, 0xa2000000 -> msiTargetPhys) so QCA6390 coherent DMA stays < 4 GiB and uses
+    // Normal Non-Cacheable Attr0=0x44 matching kIOMapWriteCombineCache.
+    gWifi.smmuTableDesc = allocContig(WPB_WIFI_SMMU_TABLE_BYTES, 0);
+    if (!gWifi.smmuTableDesc) {
         native_wifi_error = -32;
-        formatRows(phyPolls, "stage4-smmu-rc-failed");
-        IOLog("PipaWifiPcie: stage4 SMMU RC (0x%x) failed: %s\n", WPB_PCIE0_SMMU_SID_RC, smmuErrRc);
+        formatRows(phyPolls, "stage4-smmu-tbl-failed");
+        IOLog("PipaWifiPcie: stage4 SMMU page table alloc failed (%u B)\n",
+              static_cast<unsigned>(WPB_WIFI_SMMU_TABLE_BYTES));
+        releaseDmaAlloc();
         return;
     }
-    smmu_plan planEp = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, gWifi.dmaPhys, gWifi.dmaTotal);
-    if (!planEp.error) {
-        smmu_plan msiChk = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, gWifi.msiTargetPhys, 4096ULL);
-        if (msiChk.error) planEp.error = msiChk.error;
-    }
-    const char *smmuErrEp = planEp.error ? planEp.error : smmu_configure_bypass(&sio, &planEp, WPB_PCIE0_SMMU_SID_EP);
-    if (smmuErrEp != nullptr) {
-        native_wifi_error = -33;
-        formatRows(phyPolls, "stage4-smmu-ep-failed");
-        IOLog("PipaWifiPcie: stage4 SMMU EP (0x%x) failed: %s\n", WPB_PCIE0_SMMU_SID_EP, smmuErrEp);
+    uint8_t *tblVirt = static_cast<uint8_t *>(gWifi.smmuTableDesc->getBytesNoCopy());
+    uint64_t tblPhys = gWifi.smmuTableDesc->getPhysicalAddress();
+    if (wpb_smmu_build_dma_tables(tblVirt, WPB_WIFI_SMMU_TABLE_BYTES, tblPhys,
+                                  gWifi.dmaPhys, gWifi.dmaTotal, gWifi.msiTargetPhys) != 0) {
+        native_wifi_error = -32;
+        formatRows(phyPolls, "stage4-smmu-tbl-build-failed");
+        IOLog("PipaWifiPcie: stage4 SMMU table build failed (tbl=%llx dma=%llx+%zx msi=%llx)\n",
+              static_cast<unsigned long long>(tblPhys), static_cast<unsigned long long>(gWifi.dmaPhys),
+              gWifi.dmaTotal, static_cast<unsigned long long>(gWifi.msiTargetPhys));
+        releaseDmaAlloc();
         return;
     }
-    gWifi.smmuSlotRc = static_cast<int>(planRc.slot);
-    gWifi.smmuSlotEp = static_cast<int>(planEp.slot);
-    gWifi.smmuBank = static_cast<int>(planEp.bank);
+    cacheRange(tblVirt, WPB_WIFI_SMMU_TABLE_BYTES, 0);
 
-    rc = wpb_stage4_bar_msi_sid(&io, gWifi.msiTargetPhys, &gWifi.barMsi);
+    static const uint16_t kPcieSids[2] = { WPB_PCIE0_SMMU_SID_RC, WPB_PCIE0_SMMU_SID_EP };
+    wpb_smmu_stage1_plan s1 = wpb_smmu_configure_stage1(&io, kPcieSids, tblPhys,
+                                                        gWifi.dmaPhys, gWifi.dmaTotal, gWifi.msiTargetPhys);
+    if (s1.error != nullptr) {
+        native_wifi_error = -33;
+        formatRows(phyPolls, "stage4-smmu-stage1-failed");
+        IOLog("PipaWifiPcie: stage4 SMMU Stage-1 failed: %s\n", s1.error);
+        releaseDmaAlloc();
+        return;
+    }
+    gWifi.dmaIova = WPB_WIFI_DMA_IOVA_BASE;
+    gWifi.msiIova = WPB_WIFI_MSI_IOVA_BASE;
+    gWifi.smmuSlotRc = static_cast<int>(s1.slots[0]);
+    gWifi.smmuSlotEp = static_cast<int>(s1.slots[1]);
+    gWifi.smmuBank = static_cast<int>(s1.bank);
+
+    rc = wpb_stage4_bar_msi_sid(&io, gWifi.msiIova, &gWifi.barMsi);
     if (rc != 0 || !mapRegion(gWifi.barMsi.bar0_phys, gWifi.barMsi.bar0_size, gWifi.bar0)) {
         native_wifi_error = rc ? (rc - 40) : -49;
         formatRows(phyPolls, "stage4-bar-msi-failed");

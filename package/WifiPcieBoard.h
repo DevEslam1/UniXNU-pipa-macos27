@@ -682,10 +682,13 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
         io->wr32(io->ctx, WPB_WIN_GCC, direct_clks[i], v | WPB_CBCR_ENABLE);
     }
 
-    // Wait for non-hwcg controller and PHY branches to unhalt before resetting/programming controller and QMP PHY.
+    // Wait for non-hwcg controller, TBU, and PHY branches to unhalt before resetting/programming controller and QMP PHY.
     for (unsigned i = 0; i < 2000u; ++i) {
         if (wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_MSTR_AXI_CBCR)) &&
             wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_AUX_CBCR)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_SLV_Q2A_CBCR)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_AGGRE_PCIE_TBU)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_DDRSS_PCIE_SF_TBU)) &&
             wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_PHY_AUX_CBCR)) &&
             wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_REFGEN_CBCR)) &&
             wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_WIFI_CLKREF))) break;
@@ -1079,6 +1082,198 @@ static inline int wpb_netstack_publish_wlan(struct wpb_netstack_state *st, const
 static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
     if (st) st->wlan_uc_refused++;
     return -1;
+}
+
+// ============================================================================================================================
+// 11. Stage-1 AArch64 4K SMMU Translation for QCA6390 32-bit Coherent DMA Mask (vendor_boot_00.dts 0xa0000000 pool)
+// ============================================================================================================================
+// QCA6390 sets ATH11K_PCI_COHERENT_DMA_MASK=32 (ath11k/pci.c:25) while XNU physical RAM starts >= 4 GiB (0x100000000+),
+// and stock vendor_boot_00.dts:7661 places QCA6390's IOMMU DMA pool at 0xa0000000. Mapping IOVA 0xa0000000..0xa1ffffff
+// (+ MSI doorbell IOVA 0xa2000000) via a dedicated apps_smmu Stage-1 bank keeps all device DMA strictly 32-bit, uses
+// Normal Non-Cacheable Attr0=0x44 matching kIOMapWriteCombineCache, and leaves every other IOVA unmapped.
+#define WPB_WIFI_DMA_IOVA_BASE      0xa0000000ULL
+#define WPB_WIFI_MSI_IOVA_BASE      0xa2000000ULL
+#define WPB_WIFI_SMMU_MAX_BYTES     (32ULL * 1024ULL * 1024ULL)
+#define WPB_WIFI_SMMU_TABLE_BYTES   (19u * 4096u) // 1 L1 + 1 L2 + up to 16 DMA L3s + 1 MSI L3
+
+#define WPB_SMMU_GFSR               0x048u
+#define WPB_SMMU_CB_SCTLR           0x000u
+#define WPB_SMMU_CB_TCR2            0x010u
+#define WPB_SMMU_CB_TTBR0_LO        0x020u
+#define WPB_SMMU_CB_TTBR0_HI        0x024u
+#define WPB_SMMU_CB_TTBR1_LO        0x028u
+#define WPB_SMMU_CB_TTBR1_HI        0x02cu
+#define WPB_SMMU_CB_TCR             0x030u
+#define WPB_SMMU_CB_MAIR0           0x038u
+#define WPB_SMMU_CB_MAIR1           0x03cu
+#define WPB_SMMU_CB_FSR             0x058u
+#define WPB_SMMU_CB_FAR_LO          0x060u
+#define WPB_SMMU_CB_FAR_HI          0x064u
+#define WPB_SMMU_CB_TLBIASID        0x610u
+#define WPB_SMMU_CB_TLBSYNC         0x7f0u
+#define WPB_SMMU_CB_TLBSTATUS       0x7f4u
+
+#define WPB_SMMU_CBAR_S1_BYPASS_S2  ((1u << 16) | (0xfu << 12) | (3u << 8))
+#define WPB_SMMU_CB_TCR_64G_WB_ISH  (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23))
+#define WPB_SMMU_CB_SCTLR_S1        (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12))
+#define WPB_SMMU_MAIR0_NORMAL_NC    0x44u
+
+struct wpb_smmu_stage1_plan {
+    unsigned slots[2];
+    unsigned bank;
+    unsigned pages;
+    unsigned oas;
+    const char *error;
+};
+
+static inline int wpb_smmu_build_dma_tables(uint8_t *table_virt, size_t table_bytes, uint64_t table_pa,
+                                            uint64_t dma_pa, uint64_t dma_bytes, uint64_t msi_pa) {
+    if (!table_virt || table_bytes < WPB_WIFI_SMMU_TABLE_BYTES || (table_pa & 0xfffULL)) return -1;
+    if (!dma_bytes || dma_bytes > WPB_WIFI_SMMU_MAX_BYTES || (dma_bytes & 0xfffULL)) return -2;
+    if ((dma_pa & 0xfffULL) || (msi_pa & 0xfffULL)) return -3;
+
+    __builtin_memset(table_virt, 0, WPB_WIFI_SMMU_TABLE_BYTES);
+    uint64_t *l1 = (uint64_t *)(table_virt + 0u);
+    uint64_t *l2 = (uint64_t *)(table_virt + 4096u);
+    l1[(unsigned)(WPB_WIFI_DMA_IOVA_BASE >> 30)] = ((table_pa + 4096ULL) & 0xfffffffff000ULL) | 0x3ULL;
+
+    const uint64_t page_flags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL; // AF=1, ISH, AP_RW, L3 page, AttrIdx=0
+    unsigned l3_count = (unsigned)((dma_bytes + (2ULL * 1024ULL * 1024ULL) - 1ULL) / (2ULL * 1024ULL * 1024ULL));
+    unsigned l2_dma_base = (unsigned)((WPB_WIFI_DMA_IOVA_BASE & 0x3fffffffULL) >> 21);
+    for (unsigned k = 0; k < l3_count; ++k) {
+        uint64_t l3_pa = table_pa + (2ULL + (uint64_t)k) * 4096ULL;
+        l2[l2_dma_base + k] = (l3_pa & 0xfffffffff000ULL) | 0x3ULL;
+        uint64_t *l3 = (uint64_t *)(table_virt + (2u + k) * 4096u);
+        for (unsigned p = 0; p < 512u; ++p) {
+            uint64_t off = ((uint64_t)k * 512ULL + (uint64_t)p) * 4096ULL;
+            if (off >= dma_bytes) break;
+            l3[p] = ((dma_pa + off) & 0xfffffffff000ULL) | page_flags;
+        }
+    }
+
+    unsigned l2_msi_idx = (unsigned)((WPB_WIFI_MSI_IOVA_BASE & 0x3fffffffULL) >> 21);
+    uint64_t msi_l3_pa = table_pa + 18ULL * 4096ULL;
+    l2[l2_msi_idx] = (msi_l3_pa & 0xfffffffff000ULL) | 0x3ULL;
+    uint64_t *msi_l3 = (uint64_t *)(table_virt + 18u * 4096u);
+    msi_l3[(unsigned)((WPB_WIFI_MSI_IOVA_BASE >> 12) & 0x1ffu)] = (msi_pa & 0xfffffffff000ULL) | page_flags;
+    return 0;
+}
+
+static inline struct wpb_smmu_stage1_plan wpb_smmu_configure_stage1(
+    const struct wpb_io *io, const uint16_t streams[2], uint64_t table_pa, uint64_t dma_pa,
+    uint64_t dma_bytes, uint64_t msi_pa) {
+    struct wpb_smmu_stage1_plan p;
+    __builtin_memset(&p, 0, sizeof p);
+    p.slots[0] = 0xffffffffu;
+    p.slots[1] = 0xffffffffu;
+    p.bank = 0xffffffffu;
+
+    if (!io || !io->rd32 || !io->wr32 || !streams || (table_pa & 0xfffULL)) {
+        p.error = "invalid SMMU Stage-1 args";
+        return p;
+    }
+    uint32_t idr0 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x20u);
+    uint32_t idr1 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x24u);
+    uint32_t idr2 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x28u);
+    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12))) {
+        p.error = "SMMU AArch64 4K stage 1 unsupported";
+        return p;
+    }
+    unsigned ias = idr2 & 15u;
+    unsigned oas = (idr2 >> 4) & 15u;
+    if (ias < 1u || oas < 1u || oas > 5u) {
+        p.error = "SMMU address width unsupported";
+        return p;
+    }
+    static const unsigned kWidthBits[6] = { 32u, 36u, 40u, 42u, 44u, 48u };
+    uint64_t max_pa = 1ULL << kWidthBits[oas];
+    if (table_pa >= max_pa || dma_pa >= max_pa || dma_bytes > max_pa - dma_pa || msi_pa >= max_pa) {
+        p.error = "PA exceeds SMMU OAS";
+        return p;
+    }
+    p.oas = oas;
+
+    unsigned groups = idr0 & 255u;
+    if (groups > 128u) groups = 128u;
+    unsigned banks = idr1 & 255u;
+    p.pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    if ((idr1 >> 31) || !groups || p.pages > 128u || banks < 2u || banks > 128u ||
+        (p.pages + banks) * 4096u > 0xd0000u) {
+        p.error = "unsupported SMMU geometry";
+        return p;
+    }
+
+    uint64_t used_banks[2] = { 0ULL, 0ULL };
+    for (unsigned i = 0; i < groups; ++i) {
+        uint32_t smr = io->rd32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * i);
+        if (!(smr & 0x80000000u)) {
+            if (p.slots[0] == 0xffffffffu) p.slots[0] = i;
+            else if (p.slots[1] == 0xffffffffu) p.slots[1] = i;
+            continue;
+        }
+        uint32_t s2cr = io->rd32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * i);
+        uint32_t mask = (smr >> 16) & 0x7fffu;
+        for (unsigned k = 0; k < 2u; ++k) {
+            if (((smr ^ streams[k]) & 0xffffu & ~mask) == 0u) {
+                p.error = "conflicting PCIe SMMU stream";
+                return p;
+            }
+        }
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
+            unsigned b = s2cr & 255u;
+            used_banks[b / 64u] |= 1ULL << (b % 64u);
+        }
+    }
+    if (p.slots[0] == 0xffffffffu || p.slots[1] == 0xffffffffu) {
+        p.error = "no free SMMU SMR slots";
+        return p;
+    }
+
+    // Reserve bank (banks - 1) as shared bypass; pick highest free unused bank below it.
+    for (unsigned b = banks - 1u; b-- > 0u;) {
+        if ((used_banks[b / 64u] >> (b % 64u)) & 1ULL) continue;
+        if (io->rd32(io->ctx, WPB_WIN_SMMU, (p.pages + b) * 4096u) & 1u) continue;
+        p.bank = b;
+        break;
+    }
+    if (p.bank == 0xffffffffu) {
+        p.error = "no free SMMU Stage-1 bank";
+        return p;
+    }
+
+    unsigned cb = (p.pages + p.bank) * 4096u;
+    io->wr32(io->ctx, WPB_WIN_SMMU, 0x1800u + 4u * p.bank, 1u);
+    io->wr32(io->ctx, WPB_WIN_SMMU, 0x1000u + 4u * p.bank, WPB_SMMU_CBAR_S1_BYPASS_S2);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TCR2, oas | (7u << 15));
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TCR, WPB_SMMU_CB_TCR_64G_WB_ISH);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR0_LO, (uint32_t)(table_pa & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR0_HI, (uint32_t)(table_pa >> 32));
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR1_LO, 0u);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR1_HI, 0u);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_MAIR0, WPB_SMMU_MAIR0_NORMAL_NC);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_MAIR1, 0u);
+
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBIASID, 0u);
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBSYNC, 0u);
+    for (unsigned i = 0; i < 1000u && (io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBSTATUS) & 1u); ++i) {
+        if (io->delay_us) io->delay_us(io->ctx, 10u);
+    }
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_FSR, io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_FSR));
+    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_SCTLR, WPB_SMMU_CB_SCTLR_S1);
+
+    for (unsigned k = 0; k < 2u; ++k) {
+        io->wr32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * p.slots[k], p.bank);
+        io->wr32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * p.slots[k], 0x80000000u | (uint32_t)streams[k]);
+        if ((io->rd32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * p.slots[k]) & 255u) != p.bank ||
+            io->rd32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * p.slots[k]) != (0x80000000u | (uint32_t)streams[k])) {
+            p.error = "SMMU stream readback mismatch";
+            return p;
+        }
+    }
+    if ((io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_SCTLR) & 1u) == 0u) {
+        p.error = "SMMU Stage-1 enable readback mismatch";
+    }
+    return p;
 }
 
 #ifdef __cplusplus
