@@ -297,15 +297,18 @@ void cacheRange(void *p, size_t len, int op) { // 0 clean, 1 clean+invalidate, 2
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-// Simple lock-guarded block allocator over the 64 MiB physically contiguous DMA pool.
+// Lock-guarded O(1) size-classed block allocator over the up-to-64 MiB SMMU-mapped DMA pool.
 // Every allocation is 4 KiB-aligned for MHI/CE/DP descriptor rings and packet buffers.
 struct DmaBlock {
     uint32_t offset;
     uint32_t size;
+    int32_t nextFree;
     bool used;
 };
 
-constexpr unsigned kMaxDmaBlocks = 2048;
+constexpr unsigned kMaxDmaBlocks = 16384u;
+constexpr unsigned kDmaMaxPages = static_cast<unsigned>(WPB_WIFI_SMMU_MAX_BYTES / 4096ULL);
+constexpr unsigned kDmaBins = 15u; // bins 0..13: 4KiB..32MiB pow2; bin 14: misc
 
 struct WifiSession {
     Region gcc, tlmm, parf, phy, dbi, atu, cfg, smmu, bar0;
@@ -323,8 +326,11 @@ struct WifiSession {
     wpb_snapshot snap = {};
     wpb_enum_info ep = {};
     wpb_bar_msi_info barMsi = {};
-    DmaBlock blocks[kMaxDmaBlocks];
+    DmaBlock *blocks = nullptr;
+    uint16_t *pageToBlock = nullptr;
+    int32_t freeHead[kDmaBins] = {};
     unsigned blockCount = 0;
+    uint32_t bumpTop = 0;
     IOLock *dmaLock = nullptr;
     bool ready = false;
     bool running = false;
@@ -738,57 +744,121 @@ void platFree(void *p) {
     IOFree(raw, total);
 }
 
+inline unsigned dmaSizeBin(size_t size) {
+    size_t pages = size >> 12;
+    if (pages != 0 && (pages & (pages - 1u)) == 0) {
+        unsigned b = static_cast<unsigned>(__builtin_ctzll(pages));
+        if (b < kDmaBins - 1u) return b;
+    }
+    return kDmaBins - 1u;
+}
+
+inline void dmaPushFreeLocked(int32_t idx) {
+    unsigned bin = dmaSizeBin(gWifi.blocks[idx].size);
+    gWifi.blocks[idx].used = false;
+    gWifi.blocks[idx].nextFree = gWifi.freeHead[bin];
+    gWifi.freeHead[bin] = idx;
+}
+
 void *platDmaAlloc(size_t n, uint64_t *bus) {
-    if (!gWifi.dmaVirt || !n || !bus) return nullptr;
+    if (!gWifi.dmaVirt || !gWifi.blocks || !gWifi.pageToBlock || !n || !bus) return nullptr;
     size_t aligned = (n + 4095u) & ~size_t(4095u);
     if (aligned > gWifi.dmaTotal) return nullptr;
 
     IOLockLock(gWifi.dmaLock);
-    // Reuse a free block of sufficient size first.
-    for (unsigned i = 0; i < gWifi.blockCount; ++i) {
-        if (!gWifi.blocks[i].used && gWifi.blocks[i].size >= aligned) {
-            gWifi.blocks[i].used = true;
-            uint32_t off = gWifi.blocks[i].offset;
-            IOLockUnlock(gWifi.dmaLock);
-            void *va = gWifi.dmaVirt + off;
-            memset(va, 0, aligned);
-            cacheRange(va, aligned, 1);
-            *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + off;
-            return va;
+    int32_t reuseIdx = -1;
+    unsigned targetBin = dmaSizeBin(aligned);
+
+    // 1. O(1) exact size-class free list hit.
+    if (targetBin < kDmaBins - 1u && gWifi.freeHead[targetBin] >= 0) {
+        reuseIdx = gWifi.freeHead[targetBin];
+        gWifi.freeHead[targetBin] = gWifi.blocks[reuseIdx].nextFree;
+    } else {
+        // 2. Check misc bin then larger power-of-two bins (and split remainder if larger).
+        auto takeFromBin = [&](unsigned b) -> int32_t {
+            int32_t prev = -1;
+            int32_t cur = gWifi.freeHead[b];
+            while (cur >= 0) {
+                if (gWifi.blocks[cur].size >= aligned) {
+                    if (prev < 0) gWifi.freeHead[b] = gWifi.blocks[cur].nextFree;
+                    else gWifi.blocks[prev].nextFree = gWifi.blocks[cur].nextFree;
+                    return cur;
+                }
+                prev = cur;
+                cur = gWifi.blocks[cur].nextFree;
+            }
+            return -1;
+        };
+        reuseIdx = takeFromBin(kDmaBins - 1u);
+        if (reuseIdx < 0) {
+            unsigned startBin = (targetBin < kDmaBins - 1u) ? (targetBin + 1u) : 0u;
+            for (unsigned b = startBin; b < kDmaBins - 1u && reuseIdx < 0; ++b) {
+                reuseIdx = takeFromBin(b);
+            }
         }
     }
-    uint32_t top = 0;
-    if (gWifi.blockCount > 0) {
-        const DmaBlock &last = gWifi.blocks[gWifi.blockCount - 1u];
-        top = last.offset + last.size;
-    }
-    if (gWifi.blockCount >= kMaxDmaBlocks || (uint64_t)top + aligned > gWifi.dmaTotal) {
+
+    if (reuseIdx >= 0) {
+        if (gWifi.blocks[reuseIdx].size > aligned && gWifi.blockCount < kMaxDmaBlocks) {
+            uint32_t remOff = gWifi.blocks[reuseIdx].offset + static_cast<uint32_t>(aligned);
+            uint32_t remSize = gWifi.blocks[reuseIdx].size - static_cast<uint32_t>(aligned);
+            int32_t remIdx = static_cast<int32_t>(gWifi.blockCount++);
+            gWifi.blocks[remIdx] = { remOff, remSize, -1, false };
+            gWifi.pageToBlock[remOff >> 12] = static_cast<uint16_t>(remIdx + 1u);
+            dmaPushFreeLocked(remIdx);
+            gWifi.blocks[reuseIdx].size = static_cast<uint32_t>(aligned);
+        }
+        gWifi.blocks[reuseIdx].used = true;
+        gWifi.blocks[reuseIdx].nextFree = -1;
+        uint32_t off = gWifi.blocks[reuseIdx].offset;
         IOLockUnlock(gWifi.dmaLock);
+        void *va = gWifi.dmaVirt + off;
+        memset(va, 0, aligned);
+        cacheRange(va, aligned, 1);
+        *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + off;
+        return va;
+    }
+
+    if (gWifi.blockCount >= kMaxDmaBlocks || (uint64_t)gWifi.bumpTop + aligned > gWifi.dmaTotal) {
+        uint32_t topSnap = gWifi.bumpTop;
+        unsigned cntSnap = gWifi.blockCount;
+        IOLockUnlock(gWifi.dmaLock);
+        static volatile uint32_t oomLog = 0;
+        if (__atomic_fetch_add(&oomLog, 1u, __ATOMIC_RELAXED) < 4u) {
+            IOLog("PipaWifiPcie: platDmaAlloc OOM n=%zu aligned=%zu top=%u/%zu blocks=%u/%u\n",
+                  n, aligned, topSnap, gWifi.dmaTotal, cntSnap, kMaxDmaBlocks);
+        }
         return nullptr;
     }
-    gWifi.blocks[gWifi.blockCount++] = { top, static_cast<uint32_t>(aligned), true };
+    uint32_t off = gWifi.bumpTop;
+    int32_t newIdx = static_cast<int32_t>(gWifi.blockCount++);
+    gWifi.blocks[newIdx] = { off, static_cast<uint32_t>(aligned), -1, true };
+    gWifi.pageToBlock[off >> 12] = static_cast<uint16_t>(newIdx + 1u);
+    gWifi.bumpTop += static_cast<uint32_t>(aligned);
     IOLockUnlock(gWifi.dmaLock);
 
-    void *va = gWifi.dmaVirt + top;
+    void *va = gWifi.dmaVirt + off;
     memset(va, 0, aligned);
     cacheRange(va, aligned, 1);
-    *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + top;
+    *bus = (gWifi.dmaIova ? gWifi.dmaIova : gWifi.dmaPhys) + off;
     return va;
 }
 
 void platDmaFree(size_t n, void *p, uint64_t bus) {
     (void)n;
     (void)bus;
-    if (!gWifi.dmaVirt || !p) return;
+    if (!gWifi.dmaVirt || !gWifi.blocks || !gWifi.pageToBlock || !p) return;
     uintptr_t base = reinterpret_cast<uintptr_t>(gWifi.dmaVirt);
     uintptr_t ptr = reinterpret_cast<uintptr_t>(p);
     if (ptr < base || ptr >= base + gWifi.dmaTotal) return;
     uint32_t off = static_cast<uint32_t>(ptr - base);
+    if ((off & 0xfffu) != 0u || (off >> 12) >= kDmaMaxPages) return;
     IOLockLock(gWifi.dmaLock);
-    for (unsigned i = 0; i < gWifi.blockCount; ++i) {
-        if (gWifi.blocks[i].offset == off) {
-            gWifi.blocks[i].used = false;
-            break;
+    uint16_t slot = gWifi.pageToBlock[off >> 12];
+    if (slot != 0u) {
+        uint32_t idx = static_cast<uint32_t>(slot - 1u);
+        if (idx < gWifi.blockCount && gWifi.blocks[idx].offset == off && gWifi.blocks[idx].used) {
+            dmaPushFreeLocked(static_cast<int32_t>(idx));
         }
     }
     IOLockUnlock(gWifi.dmaLock);
@@ -1195,24 +1265,28 @@ void wifiThread(void *, wait_result_t) {
     IOLog("PipaWifiPcie: stage3 OK %s\n", native_wifi_rows[3]);
     if (req < WPB_STAGE_BAR_MSI_SMMU) return;
 
-    // Stage 4: allocate separate 4 KiB MSI target page + tiered contiguous DMA pool (32/24/16/8 MiB).
-    // XNU on SM8250 pipa holds virtually all usable DRAM at 0x10866C000..0x27866C000 (above 4 GiB, inside 36-bit
-    // < 64 GiB); QCA6390 supports 36-bit DMA (ATH11K_PCI_DMA_MASK = 36) and 64-bit MSI LO/HI, so try <4 GiB first
-    // and fall back to page-aligned 36-bit mask 0xffffff000ULL.
-    // Map coherent DMA pool as Normal Non-Cacheable (kIOMapWriteCombineCache) so dma_alloc_coherent()
-    // buffers written by memcpy (BHI/BHIe firmware, MHI contexts/TREs, CE/DP rings) are immediately
-    // visible to QCA6390 over PCIe/SMMU bypass without CPU D-cache snooping.
+    // Stage 4: allocate separate 4 KiB MSI target page, scatter-gather 64 MiB DMA pool (tiered 64/48/32 MiB),
+    // and Stage-1 SMMU page tables (140 KiB physically contiguous below 64 GiB).
+    // XNU on SM8250 pipa holds usable DRAM at 0x10866C000..0x27866C000 (above 4 GiB, < 64 GiB), so using
+    // mask 0xffffff000ULL directly avoids pointless <4 GiB vm_page_find_contiguous scans/warnings. Mapping
+    // kIOMapWriteCombineCache matches Normal Non-Cacheable Attr0=0x44 in SMMU CB MAIR0.
     auto allocContig = [](size_t bytes, IOOptionBits cacheOpt) -> IOBufferMemoryDescriptor * {
-        static const mach_vm_address_t kMasks[] = { 0xfffff000ULL, 0xffffff000ULL };
-        for (unsigned m = 0; m < sizeof(kMasks) / sizeof(kMasks[0]); ++m) {
-            IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task,
-                static_cast<IOOptionBits>(kIODirectionInOut) |
-                    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | cacheOpt,
-                bytes, kMasks[m]);
-            if (cand && cand->prepare() == kIOReturnSuccess) return cand;
-            if (cand) cand->release();
-        }
+        IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) |
+                static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | cacheOpt,
+            bytes, 0xffffff000ULL);
+        if (cand && cand->prepare() == kIOReturnSuccess) return cand;
+        if (cand) cand->release();
+        return nullptr;
+    };
+    auto allocDmaPool = [](size_t bytes) -> IOBufferMemoryDescriptor * {
+        IOBufferMemoryDescriptor *cand = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | kIOMapWriteCombineCache,
+            bytes, 0xffffff000ULL);
+        if (cand && cand->prepare() == kIOReturnSuccess) return cand;
+        if (cand) cand->release();
         return nullptr;
     };
     auto releaseDmaAlloc = [&]() {
@@ -1220,48 +1294,83 @@ void wifiThread(void *, wait_result_t) {
         if (gWifi.dmaDesc) { gWifi.dmaDesc->complete(); gWifi.dmaDesc->release(); gWifi.dmaDesc = nullptr; }
         if (gWifi.msiDesc) { gWifi.msiDesc->complete(); gWifi.msiDesc->release(); gWifi.msiDesc = nullptr; }
         if (gWifi.dmaLock) { IOLockFree(gWifi.dmaLock); gWifi.dmaLock = nullptr; }
+        if (gWifi.blocks) { IOFree(gWifi.blocks, kMaxDmaBlocks * sizeof(DmaBlock)); gWifi.blocks = nullptr; }
+        if (gWifi.pageToBlock) { IOFree(gWifi.pageToBlock, kDmaMaxPages * sizeof(uint16_t)); gWifi.pageToBlock = nullptr; }
         gWifi.dmaVirt = nullptr;
         gWifi.dmaPhys = 0;
         gWifi.dmaIova = 0;
         gWifi.dmaTotal = 0;
         gWifi.msiTargetPhys = 0;
         gWifi.msiIova = 0;
+        gWifi.blockCount = 0;
+        gWifi.bumpTop = 0;
     };
 
+    for (unsigned b = 0; b < kDmaBins; ++b) gWifi.freeHead[b] = -1;
+    gWifi.blockCount = 0;
+    gWifi.bumpTop = 0;
+    gWifi.blocks = static_cast<DmaBlock *>(IOMallocZero(kMaxDmaBlocks * sizeof(DmaBlock)));
+    gWifi.pageToBlock = static_cast<uint16_t *>(IOMallocZero(kDmaMaxPages * sizeof(uint16_t)));
     gWifi.dmaLock = IOLockAlloc();
     gWifi.msiDesc = allocContig(4096ULL, 0);
     if (gWifi.msiDesc) {
         gWifi.msiTargetPhys = gWifi.msiDesc->getPhysicalAddress();
     }
     static const size_t kDmaTiers[] = {
+        64u * 1024u * 1024u,
+        48u * 1024u * 1024u,
         32u * 1024u * 1024u,
-        24u * 1024u * 1024u,
-        16u * 1024u * 1024u,
-        8u  * 1024u * 1024u,
     };
     for (unsigned t = 0; t < sizeof(kDmaTiers) / sizeof(kDmaTiers[0]); ++t) {
-        gWifi.dmaDesc = allocContig(kDmaTiers[t], kIOMapWriteCombineCache);
+        gWifi.dmaDesc = allocDmaPool(kDmaTiers[t]);
         if (gWifi.dmaDesc) {
             gWifi.dmaTotal = kDmaTiers[t];
             break;
         }
     }
-    if (!gWifi.dmaLock || !gWifi.dmaDesc || !gWifi.msiTargetPhys) {
+    if (gWifi.dmaDesc) {
+        gWifi.dmaVirt = static_cast<uint8_t *>(gWifi.dmaDesc->getBytesNoCopy());
+    }
+    if (!gWifi.blocks || !gWifi.pageToBlock || !gWifi.dmaLock || !gWifi.dmaDesc || !gWifi.dmaVirt || !gWifi.msiTargetPhys) {
         native_wifi_error = -31;
-        IOLog("PipaWifiPcie: stage4 DMA alloc failed (lock=%p dmaDesc=%p msiPhys=%llx)\n",
-              gWifi.dmaLock, gWifi.dmaDesc, static_cast<unsigned long long>(gWifi.msiTargetPhys));
+        IOLog("PipaWifiPcie: stage4 DMA alloc failed (blocks=%p ptb=%p lock=%p dmaDesc=%p virt=%p msiPhys=%llx)\n",
+              gWifi.blocks, gWifi.pageToBlock, gWifi.dmaLock, gWifi.dmaDesc, gWifi.dmaVirt,
+              static_cast<unsigned long long>(gWifi.msiTargetPhys));
         releaseDmaAlloc();
         formatRows(phyPolls, "stage4-dma-alloc-failed");
         return;
     }
-    gWifi.dmaVirt = static_cast<uint8_t *>(gWifi.dmaDesc->getBytesNoCopy());
-    gWifi.dmaPhys = gWifi.dmaDesc->getPhysicalAddress();
+
+    const size_t dmaPagesCount = gWifi.dmaTotal / 4096u;
+    uint64_t *dmaPages = static_cast<uint64_t *>(IOMallocZero(dmaPagesCount * sizeof(uint64_t)));
+    bool badSeg = (dmaPages == nullptr);
+    if (!badSeg) {
+        for (size_t off = 0; off < gWifi.dmaTotal; off += 4096u) {
+            IOByteCount segLen = 0;
+            addr64_t pa = gWifi.dmaDesc->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfffULL) || segLen < 4096u) {
+                badSeg = true;
+                break;
+            }
+            dmaPages[off >> 12] = static_cast<uint64_t>(pa);
+        }
+    }
+    if (badSeg) {
+        if (dmaPages) IOFree(dmaPages, dmaPagesCount * sizeof(uint64_t));
+        native_wifi_error = -31;
+        IOLog("PipaWifiPcie: stage4 DMA page walk failed (total=%zu)\n", gWifi.dmaTotal);
+        releaseDmaAlloc();
+        formatRows(phyPolls, "stage4-dma-walk-failed");
+        return;
+    }
+    gWifi.dmaPhys = dmaPages[0];
 
     // Map PCIe0 RC (0x1c00) and QCA6390 EP (0x1c01) through a dedicated apps_smmu Stage-1 bank mapping 32-bit
-    // IOVAs (0xa0000000 -> dmaPhys, 0xa2000000 -> msiTargetPhys) so QCA6390 coherent DMA stays < 4 GiB and uses
-    // Normal Non-Cacheable Attr0=0x44 matching kIOMapWriteCombineCache.
+    // IOVAs (0xa0000000 -> scatter-gather dmaPages, 0xa4000000 -> msiTargetPhys) so QCA6390 coherent DMA stays < 4 GiB
+    // and uses Normal Non-Cacheable Attr0=0x44 matching kIOMapWriteCombineCache.
     gWifi.smmuTableDesc = allocContig(WPB_WIFI_SMMU_TABLE_BYTES, 0);
     if (!gWifi.smmuTableDesc) {
+        IOFree(dmaPages, dmaPagesCount * sizeof(uint64_t));
         native_wifi_error = -32;
         formatRows(phyPolls, "stage4-smmu-tbl-failed");
         IOLog("PipaWifiPcie: stage4 SMMU page table alloc failed (%u B)\n",
@@ -1271,12 +1380,14 @@ void wifiThread(void *, wait_result_t) {
     }
     uint8_t *tblVirt = static_cast<uint8_t *>(gWifi.smmuTableDesc->getBytesNoCopy());
     uint64_t tblPhys = gWifi.smmuTableDesc->getPhysicalAddress();
-    if (wpb_smmu_build_dma_tables(tblVirt, WPB_WIFI_SMMU_TABLE_BYTES, tblPhys,
-                                  gWifi.dmaPhys, gWifi.dmaTotal, gWifi.msiTargetPhys) != 0) {
+    int ptRc = wpb_smmu_build_dma_tables_pages(tblVirt, WPB_WIFI_SMMU_TABLE_BYTES, tblPhys,
+                                               dmaPages, dmaPagesCount, gWifi.msiTargetPhys);
+    IOFree(dmaPages, dmaPagesCount * sizeof(uint64_t));
+    if (ptRc != 0) {
         native_wifi_error = -32;
         formatRows(phyPolls, "stage4-smmu-tbl-build-failed");
-        IOLog("PipaWifiPcie: stage4 SMMU table build failed (tbl=%llx dma=%llx+%zx msi=%llx)\n",
-              static_cast<unsigned long long>(tblPhys), static_cast<unsigned long long>(gWifi.dmaPhys),
+        IOLog("PipaWifiPcie: stage4 SMMU table build failed (rc=%d tbl=%llx dma=%llx+%zx msi=%llx)\n",
+              ptRc, static_cast<unsigned long long>(tblPhys), static_cast<unsigned long long>(gWifi.dmaPhys),
               gWifi.dmaTotal, static_cast<unsigned long long>(gWifi.msiTargetPhys));
         releaseDmaAlloc();
         return;

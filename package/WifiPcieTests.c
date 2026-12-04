@@ -283,26 +283,39 @@ int main(void) {
     p_ep = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, 0x100000000ULL, WPB_WIFI_DMA_WINDOW_BYTES);
     CHECK(!p_ep.error && p_ep.reuse && p_ep.slot == 8u);
 
-    // 10b. Verify Stage-1 AArch64 4K SMMU remap maps 32-bit IOVAs (0xa0000000/0xa2000000) to >4 GiB PA
-    // matching exact 47c37ce dma=0x12576c000+32MiB and avoids bank 72 (USB) & bank 73 (shared bypass).
+    // 10b. Verify Stage-1 AArch64 4K SMMU remap maps 32-bit IOVAs (0xa0000000/0xa4000000) to >4 GiB PA
+    // up to 64 MiB (matching scatter-gather DMA + QCA6390 DP RX rings) and avoids bank 72 (USB) & bank 73 (bypass).
     g_hw.smmu[0x800u / 4u + 5u] = 0x80000000u; // slot 5: USB SID 0x0000 -> bank 72
     g_hw.smmu[0xc00u / 4u + 5u] = 72u;
     g_hw.smmu[(128u + 72u) * 1024u] = 1u;
     static uint8_t pt_buf[WPB_WIFI_SMMU_TABLE_BYTES] __attribute__((aligned(4096)));
     CHECK(wpb_smmu_build_dma_tables(pt_buf, sizeof pt_buf, 0x120000000ULL,
-                                    0x12576c000ULL, 32ULL * 1024ULL * 1024ULL, 0x11e407000ULL) == 0);
+                                    0x12576c000ULL, WPB_WIFI_SMMU_MAX_BYTES, 0x11e407000ULL) == 0);
     const uint64_t *l1 = (const uint64_t *)(pt_buf + 0u);
     CHECK(l1[2] == (0x120001000ULL | 0x3ULL));
     const uint64_t *l2 = (const uint64_t *)(pt_buf + 4096u);
     CHECK(l2[256] == (0x120002000ULL | 0x3ULL));
-    CHECK(l2[256 + 15] == (0x120011000ULL | 0x3ULL));
-    CHECK(l2[256 + 16] == (0x120012000ULL | 0x3ULL));
+    CHECK(l2[256 + 31] == (0x120021000ULL | 0x3ULL));
+    CHECK(l2[256 + 32] == ((0x120000000ULL + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL) | 0x3ULL));
     const uint64_t *l3_0 = (const uint64_t *)(pt_buf + 2u * 4096u);
-    const uint64_t *l3_end = (const uint64_t *)(pt_buf + 17u * 4096u);
-    const uint64_t *l3_msi = (const uint64_t *)(pt_buf + 18u * 4096u);
+    const uint64_t *l3_end = (const uint64_t *)(pt_buf + 33u * 4096u);
+    const uint64_t *l3_msi = (const uint64_t *)(pt_buf + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
     const uint64_t pflags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL;
     CHECK(l3_0[0] == (0x12576c000ULL | pflags));
-    CHECK(l3_end[511] == ((0x12576c000ULL + 32ULL * 1024ULL * 1024ULL - 4096ULL) | pflags));
+    CHECK(l3_end[511] == ((0x12576c000ULL + WPB_WIFI_SMMU_MAX_BYTES - 4096ULL) | pflags));
+    CHECK(l3_msi[0] == (0x11e407000ULL | pflags));
+
+    // Also verify scatter-gather page array build for 64 MiB (16384 non-contiguous >4 GiB physical pages).
+    static uint64_t sg_pages[WPB_WIFI_SMMU_MAX_BYTES / 4096ULL];
+    const size_t sg_count = sizeof sg_pages / sizeof sg_pages[0];
+    for (size_t i = 0; i < sg_count; ++i) {
+        sg_pages[i] = 0x130000000ULL + ((i ^ 3u) * 8192ULL);
+    }
+    CHECK(wpb_smmu_build_dma_tables_pages(pt_buf, sizeof pt_buf, 0x120000000ULL,
+                                          sg_pages, sg_count, 0x11e407000ULL) == 0);
+    CHECK(l3_0[0] == (sg_pages[0] | pflags));
+    CHECK(l3_0[1] == (sg_pages[1] | pflags));
+    CHECK(l3_end[511] == (sg_pages[sg_count - 1u] | pflags));
     CHECK(l3_msi[0] == (0x11e407000ULL | pflags));
 
     // Re-initialize fixture cleanly without legacy bypass SIDs 7/8 to test Stage-1 bank/slot assignment.
@@ -312,7 +325,7 @@ int main(void) {
     g_hw.smmu[(128u + 72u) * 1024u] = 1u;
     static const uint16_t pcie_sids[2] = { WPB_PCIE0_SMMU_SID_RC, WPB_PCIE0_SMMU_SID_EP };
     struct wpb_smmu_stage1_plan s1 = wpb_smmu_configure_stage1(
-        &io, pcie_sids, 0x120000000ULL, 0x12576c000ULL, 32ULL * 1024ULL * 1024ULL, 0x11e407000ULL);
+        &io, pcie_sids, 0x120000000ULL, 0x12576c000ULL, WPB_WIFI_SMMU_MAX_BYTES, 0x11e407000ULL);
     CHECK(!s1.error && s1.slots[0] == 7u && s1.slots[1] == 8u && s1.bank == 71u);
     CHECK(g_hw.smmu[0x800u / 4u + 7u] == (0x80000000u | 0x1c00u) && g_hw.smmu[0xc00u / 4u + 7u] == 71u);
     CHECK(g_hw.smmu[0x800u / 4u + 8u] == (0x80000000u | 0x1c01u) && g_hw.smmu[0xc00u / 4u + 8u] == 71u);

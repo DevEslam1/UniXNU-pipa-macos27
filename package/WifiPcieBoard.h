@@ -1088,13 +1088,16 @@ static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
 // 11. Stage-1 AArch64 4K SMMU Translation for QCA6390 32-bit Coherent DMA Mask (vendor_boot_00.dts 0xa0000000 pool)
 // ============================================================================================================================
 // QCA6390 sets ATH11K_PCI_COHERENT_DMA_MASK=32 (ath11k/pci.c:25) while XNU physical RAM starts >= 4 GiB (0x100000000+),
-// and stock vendor_boot_00.dts:7661 places QCA6390's IOMMU DMA pool at 0xa0000000. Mapping IOVA 0xa0000000..0xa1ffffff
-// (+ MSI doorbell IOVA 0xa2000000) via a dedicated apps_smmu Stage-1 bank keeps all device DMA strictly 32-bit, uses
-// Normal Non-Cacheable Attr0=0x44 matching kIOMapWriteCombineCache, and leaves every other IOVA unmapped.
+// and stock vendor_boot_00.dts:7661 places QCA6390's IOMMU DMA pool at 0xa0000000. Mapping up to 64 MiB at
+// IOVA 0xa0000000..0xa3ffffff (+ MSI doorbell IOVA 0xa4000000) via a dedicated apps_smmu Stage-1 bank keeps all
+// device DMA strictly 32-bit (supporting scatter-gather physical pages >= 4 GiB), uses Normal Non-Cacheable Attr0=0x44
+// matching kIOMapWriteCombineCache, and accommodates full QCA6390 DP RX refill rings (4096+1024*2 SKBs) + QMI/CE/MHI.
 #define WPB_WIFI_DMA_IOVA_BASE      0xa0000000ULL
-#define WPB_WIFI_MSI_IOVA_BASE      0xa2000000ULL
-#define WPB_WIFI_SMMU_MAX_BYTES     (32ULL * 1024ULL * 1024ULL)
-#define WPB_WIFI_SMMU_TABLE_BYTES   (19u * 4096u) // 1 L1 + 1 L2 + up to 16 DMA L3s + 1 MSI L3
+#define WPB_WIFI_MSI_IOVA_BASE      0xa4000000ULL
+#define WPB_WIFI_SMMU_MAX_BYTES     (64ULL * 1024ULL * 1024ULL)
+#define WPB_WIFI_SMMU_MAX_L3        32u
+#define WPB_WIFI_SMMU_MSI_L3_IDX    (2u + WPB_WIFI_SMMU_MAX_L3)
+#define WPB_WIFI_SMMU_TABLE_BYTES   ((WPB_WIFI_SMMU_MSI_L3_IDX + 1u) * 4096u) // 1 L1 + 1 L2 + 32 DMA L3s + 1 MSI L3
 
 #define WPB_SMMU_GFSR               0x048u
 #define WPB_SMMU_CB_SCTLR           0x000u
@@ -1126,6 +1129,41 @@ struct wpb_smmu_stage1_plan {
     const char *error;
 };
 
+static inline int wpb_smmu_build_dma_tables_pages(uint8_t *table_virt, size_t table_bytes, uint64_t table_pa,
+                                                  const uint64_t *dma_pages, size_t page_count, uint64_t msi_pa) {
+    if (!table_virt || table_bytes < WPB_WIFI_SMMU_TABLE_BYTES || (table_pa & 0xfffULL)) return -1;
+    if (!dma_pages || !page_count || page_count > (size_t)(WPB_WIFI_SMMU_MAX_BYTES / 4096ULL)) return -2;
+    if (msi_pa & 0xfffULL) return -3;
+
+    __builtin_memset(table_virt, 0, WPB_WIFI_SMMU_TABLE_BYTES);
+    uint64_t *l1 = (uint64_t *)(table_virt + 0u);
+    uint64_t *l2 = (uint64_t *)(table_virt + 4096u);
+    l1[(unsigned)(WPB_WIFI_DMA_IOVA_BASE >> 30)] = ((table_pa + 4096ULL) & 0xfffffffff000ULL) | 0x3ULL;
+
+    const uint64_t page_flags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL; // AF=1, ISH, AP_RW, L3 page, AttrIdx=0
+    unsigned l3_count = (unsigned)((page_count + 511u) / 512u);
+    unsigned l2_dma_base = (unsigned)((WPB_WIFI_DMA_IOVA_BASE & 0x3fffffffULL) >> 21);
+    for (unsigned k = 0; k < l3_count; ++k) {
+        uint64_t l3_pa = table_pa + (2ULL + (uint64_t)k) * 4096ULL;
+        l2[l2_dma_base + k] = (l3_pa & 0xfffffffff000ULL) | 0x3ULL;
+        uint64_t *l3 = (uint64_t *)(table_virt + (2u + k) * 4096u);
+        for (unsigned p = 0; p < 512u; ++p) {
+            size_t idx = (size_t)k * 512u + (size_t)p;
+            if (idx >= page_count) break;
+            uint64_t pa = dma_pages[idx];
+            if (!pa || (pa & 0xfffULL)) return -4;
+            l3[p] = (pa & 0xfffffffff000ULL) | page_flags;
+        }
+    }
+
+    unsigned l2_msi_idx = (unsigned)((WPB_WIFI_MSI_IOVA_BASE & 0x3fffffffULL) >> 21);
+    uint64_t msi_l3_pa = table_pa + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL;
+    l2[l2_msi_idx] = (msi_l3_pa & 0xfffffffff000ULL) | 0x3ULL;
+    uint64_t *msi_l3 = (uint64_t *)(table_virt + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
+    msi_l3[(unsigned)((WPB_WIFI_MSI_IOVA_BASE >> 12) & 0x1ffu)] = (msi_pa & 0xfffffffff000ULL) | page_flags;
+    return 0;
+}
+
 static inline int wpb_smmu_build_dma_tables(uint8_t *table_virt, size_t table_bytes, uint64_t table_pa,
                                             uint64_t dma_pa, uint64_t dma_bytes, uint64_t msi_pa) {
     if (!table_virt || table_bytes < WPB_WIFI_SMMU_TABLE_BYTES || (table_pa & 0xfffULL)) return -1;
@@ -1152,9 +1190,9 @@ static inline int wpb_smmu_build_dma_tables(uint8_t *table_virt, size_t table_by
     }
 
     unsigned l2_msi_idx = (unsigned)((WPB_WIFI_MSI_IOVA_BASE & 0x3fffffffULL) >> 21);
-    uint64_t msi_l3_pa = table_pa + 18ULL * 4096ULL;
+    uint64_t msi_l3_pa = table_pa + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL;
     l2[l2_msi_idx] = (msi_l3_pa & 0xfffffffff000ULL) | 0x3ULL;
-    uint64_t *msi_l3 = (uint64_t *)(table_virt + 18u * 4096u);
+    uint64_t *msi_l3 = (uint64_t *)(table_virt + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
     msi_l3[(unsigned)((WPB_WIFI_MSI_IOVA_BASE >> 12) & 0x1ffu)] = (msi_pa & 0xfffffffff000ULL) | page_flags;
     return 0;
 }

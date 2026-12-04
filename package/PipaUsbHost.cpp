@@ -519,6 +519,7 @@ private:
     void *fIrqRefCon = nullptr;
     bool fIrqAttached = false;
     bool fFirstIrqLogged = false;
+    bool fPmJoined = false;
     volatile uint32_t fIrqCount = 0;
 
     static void dwc3SpiTrampoline(void *ctx) {
@@ -535,7 +536,11 @@ private:
         }
     }
 public:
+    bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override;
+    unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override;
     uint32_t irqCount() const { return fIrqCount; }
     IOReturn getInterruptType(int source, int *interruptType) override;
     IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon = nullptr) override;
@@ -546,8 +551,46 @@ public:
 
 OSDefineMetaClassAndStructors(PipaUsbHostNub, IOService)
 
+bool PipaUsbHostNub::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    static IOPMPowerState kNubPmStates[2] = {};
+    kNubPmStates[0].version = kIOPMPowerStateVersion1;
+    kNubPmStates[1].version = kIOPMPowerStateVersion1;
+    kNubPmStates[1].capabilityFlags = kIOPMDeviceUsable | kIOPMPreventIdleSleep;
+    kNubPmStates[1].outputPowerCharacter = kIOPMPowerOn;
+    kNubPmStates[1].inputPowerRequirement = kIOPMPowerOn;
+    PMinit();
+    if (provider) provider->joinPMtree(this);
+    IOReturn pmRc = registerPowerDriver(this, kNubPmStates, 2);
+    IOLog("PipaUsbHost: PipaUsbHostNub::registerPowerDriver -> 0x%x\n", static_cast<unsigned>(pmRc));
+    if (pmRc == kIOReturnSuccess) {
+        (void)changePowerStateToPriv(1);
+        fPmJoined = true;
+    } else {
+        PMstop();
+    }
+    return true;
+}
+
+IOReturn PipaUsbHostNub::setPowerState(unsigned long powerStateOrdinal, IOService *) {
+    IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(%lu)\n", powerStateOrdinal);
+    return kIOPMAckImplied;
+}
+
+unsigned long PipaUsbHostNub::maxCapabilityForDomainState(IOPMPowerFlags domainState) {
+    return (domainState & kIOPMPowerOn) ? 1ul : 0ul;
+}
+
+unsigned long PipaUsbHostNub::initialPowerStateForDomainState(IOPMPowerFlags domainState) {
+    return (domainState & kIOPMPowerOn) ? 1ul : 0ul;
+}
+
 void PipaUsbHostNub::stop(IOService *provider) {
     (void)unregisterInterrupt(0);
+    if (fPmJoined) {
+        PMstop();
+        fPmJoined = false;
+    }
     IOService::stop(provider);
 }
 
@@ -711,29 +754,34 @@ bool publishXhciHostNub() {
         nub->setProperty("built-in", kOSBooleanTrue);
         IOService *platform = IOService::getPlatform();
         if (platform && nub->attach(platform)) {
-            nub->registerService(kIOServiceSynchronous);
-            ok = true;
+            if (!nub->start(platform)) {
+                IOLog("PipaUsbHost: PipaUsbHostNub::start failed\n");
+                nub->detach(platform);
+            } else {
+                nub->registerService(kIOServiceSynchronous);
+                ok = true;
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
-            PipaUsbXhci *xhci = OSTypeAlloc(PipaUsbXhci);
-            if (xhci && xhci->init() && xhci->attach(nub)) {
-                if (!xhci->start(nub)) {
-                    IOLog("PipaUsbHost: PipaUsbXhci::start failed\n");
-                    xhci->detach(nub);
-                    ok = false;
-                } else {
-                    xhci->retain();
-                    gHostXhci = xhci;
-                    IOLog("PipaUsbHost: PipaUsbXhci started on usb-host0 (pm=%lu svc=%d pwr=%d)\n",
-                          static_cast<unsigned long>(xhci->getPowerState()),
-                          xhci->inPlane(gIOServicePlane) ? 1 : 0,
-                          xhci->inPlane(gIOPowerPlane) ? 1 : 0);
+                PipaUsbXhci *xhci = OSTypeAlloc(PipaUsbXhci);
+                if (xhci && xhci->init() && xhci->attach(nub)) {
+                    if (!xhci->start(nub)) {
+                        IOLog("PipaUsbHost: PipaUsbXhci::start failed\n");
+                        xhci->detach(nub);
+                        ok = false;
+                    } else {
+                        xhci->retain();
+                        gHostXhci = xhci;
+                        IOLog("PipaUsbHost: PipaUsbXhci started on usb-host0 (pm=%lu svc=%d pwr=%d)\n",
+                              static_cast<unsigned long>(xhci->getPowerState()),
+                              xhci->inPlane(gIOServicePlane) ? 1 : 0,
+                              xhci->inPlane(gIOPowerPlane) ? 1 : 0);
+                    }
                 }
-            }
-            OSSafeReleaseNULL(xhci);
+                OSSafeReleaseNULL(xhci);
 #else
-            IOLog("PipaUsbHost: usb-host0 nub published (MMIO 0x%llx+0x%llx, INTID %u; AppleUSBXHCI ABI bridge ready)\n",
-                  USBH_XHCI_WINDOW_BASE, USBH_XHCI_WINDOW_SIZE, USBH_IRQ_DWC3_INTID);
+                IOLog("PipaUsbHost: usb-host0 nub published (MMIO 0x%llx+0x%llx, INTID %u; AppleUSBXHCI ABI bridge ready)\n",
+                      USBH_XHCI_WINDOW_BASE, USBH_XHCI_WINDOW_SIZE, USBH_IRQ_DWC3_INTID);
 #endif
+            }
         }
     }
 
