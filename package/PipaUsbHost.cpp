@@ -518,7 +518,6 @@ private:
     IOInterruptAction fIrqHandler = nullptr;
     void *fIrqRefCon = nullptr;
     bool fIrqAttached = false;
-    bool fPmJoined = false;
     bool fFirstIrqLogged = false;
     volatile uint32_t fIrqCount = 0;
 
@@ -536,7 +535,6 @@ private:
         }
     }
 public:
-    bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     uint32_t irqCount() const { return fIrqCount; }
     IOReturn getInterruptType(int source, int *interruptType) override;
@@ -548,28 +546,8 @@ public:
 
 OSDefineMetaClassAndStructors(PipaUsbHostNub, IOService)
 
-bool PipaUsbHostNub::start(IOService *provider) {
-    if (!IOService::start(provider)) return false;
-    static IOPMPowerState kNubPmStates[2] = {};
-    kNubPmStates[0].version = kNubPmStates[1].version = 1;
-    kNubPmStates[1].capabilityFlags = kIOPMDeviceUsable;
-    PMinit();
-    if (provider) provider->joinPMtree(this);
-    if (registerPowerDriver(this, kNubPmStates, 2) == kIOReturnSuccess) {
-        (void)changePowerStateToPriv(1);
-        fPmJoined = true;
-    } else {
-        PMstop();
-    }
-    return true;
-}
-
 void PipaUsbHostNub::stop(IOService *provider) {
     (void)unregisterInterrupt(0);
-    if (fPmJoined) {
-        PMstop();
-        fPmJoined = false;
-    }
     IOService::stop(provider);
 }
 
@@ -710,8 +688,8 @@ bool publishXhciHostNub() {
         nub->setProperty("interrupts", irqProp);
         nub->setProperty("built-in", kOSBooleanTrue);
         IOService *platform = IOService::getPlatform();
-        if (platform && nub->attach(platform) && nub->start(platform)) {
-            nub->registerService(kIOServiceSynchronous);
+        if (platform && nub->attach(platform)) {
+            nub->registerService();
             ok = true;
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
             PipaUsbXhci *xhci = OSTypeAlloc(PipaUsbXhci);
@@ -721,7 +699,6 @@ bool publishXhciHostNub() {
                     xhci->detach(nub);
                     ok = false;
                 } else {
-                    xhci->registerService(kIOServiceSynchronous);
                     xhci->retain();
                     gHostXhci = xhci;
                     IOLog("PipaUsbHost: PipaUsbXhci started on usb-host0 (pm=%lu)\n",

@@ -168,6 +168,9 @@
 #define USBH_QSCRATCH_UTMI_OTG_VBUS_VLD (1u << 20)
 #define USBH_QSCRATCH_SW_SESSVLD_SEL    (1u << 28)
 
+#define USBH_QSCRATCH_RAM1_REG          0x28u
+#define USBH_QSCRATCH_RAM1_RAM13_EN     (1u << 1)
+
 #define USBH_QSCRATCH_SS_PHY_CTRL       0x30u
 #define USBH_QSCRATCH_LANE0_PWR_PRESENT (1u << 24)
 
@@ -178,6 +181,9 @@
 // ============================================================================
 
 // DWC3 Global registers (offsets relative to USBH_DWC3_GLOBALS_BASE = 0x0a60c000):
+#define USBH_DWC3_GSBUSCFG0             0x100u    // 0xc100
+#define USBH_DWC3_GSBUSCFG1             0x104u    // 0xc104
+#define USBH_DWC3_GRXTHRCFG             0x10cu    // 0xc10c
 #define USBH_DWC3_GCTL                  0x110u    // 0xc110
 #define USBH_DWC3_GSTS                  0x118u    // 0xc118
 #define USBH_DWC3_GUCTL1                0x11cu    // 0xc11c
@@ -191,7 +197,11 @@
 #define USBH_DWC3_GUSB3PIPECTL0         0x2c0u    // 0xc2c0
 #define USBH_DWC3_GFLADJ                0x630u    // 0xc630
 
+#define USBH_DWC3_GSBUSCFG1_HOST_INIT   0x00001e00u  // pipa UsbConfigDxe SynopsysInitHostConfig
+#define USBH_DWC3_GRXTHRCFG_HOST_INIT   0x04630000u  // pipa UsbConfigDxe SynopsysInitHostConfig
+
 #define USBH_DWC3_GCTL_DSBLCLKGTNG      (1u << 0)
+#define USBH_DWC3_GCTL_U2EXIT_LFPS      (1u << 2)
 #define USBH_DWC3_GCTL_CORESOFTRESET    (1u << 11)
 #define USBH_DWC3_GCTL_PRTCAP_SHIFT     12u
 #define USBH_DWC3_GCTL_PRTCAP_MASK      (3u << 12)
@@ -206,6 +216,10 @@
 
 #define USBH_DWC3_GUCTL1_PARK_DIS_HS    (1u << 16)
 #define USBH_DWC3_GUCTL1_PARK_DIS_SS    (1u << 17)
+#define USBH_DWC3_GUCTL1_IP_GAP_MASK    (0x7u << 21)
+#define USBH_DWC3_GUCTL1_IP_GAP_3       (0x3u << 21)
+#define USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW (1u << 24)
+#define USBH_DWC3_GUCTL1_DEV_DECOUPLE   (1u << 31)
 
 #define USBH_DWC3_GUSB2PHYCFG_SUSPHY    (1u << 6)
 #define USBH_DWC3_GUSB2PHYCFG_ENBLSLPM  (1u << 8)
@@ -251,8 +265,10 @@
 #define USBH_HS_UTMI_CTRL0_SLEEPM       (1u << 0)
 #define USBH_HS_UTMI_CTRL1              0x40u
 #define USBH_HS_UTMI_CTRL5              0x50u
+#define USBH_HS_UTMI_CTRL5_SLEEP        (1u << 0)
 #define USBH_HS_UTMI_CTRL5_POR          (1u << 1)
 #define USBH_HS_CTRL_COMMON0            0x54u
+#define USBH_HS_CTRL_COMMON0_LOW_MASK   0x3u
 #define USBH_HS_CTRL_COMMON0_SIDDQ      (1u << 2)
 #define USBH_HS_CTRL_COMMON0_RETENABLEN (1u << 3)
 #define USBH_HS_CTRL_COMMON0_FSEL_MASK  (0x7u << 4)
@@ -271,11 +287,17 @@
 #define USBH_HS_OVERRIDE_X1             0x70u
 #define USBH_HS_OVERRIDE_X2             0x74u
 #define USBH_HS_OVERRIDE_X3             0x78u
+#define USBH_HS_MISC_REG0               0x80u
+#define USBH_HS_MISC_REG0_CLEAR_MASK    0xffu
+#define USBH_HS_MISC_REG1               0x84u
+#define USBH_HS_MISC_REG1_CLEAR_MASK    ((1u << 4) | (1u << 6))
 #define USBH_HS_CFG0                    0x94u
 #define USBH_HS_CFG0_CMN_CTRL_OVRD_EN   (1u << 1)
 #define USBH_HS_REFCLK_CTRL             0xa0u
 #define USBH_HS_REFCLK_SEL_MASK         0x3u
 #define USBH_HS_REFCLK_SEL_DEFAULT      0x2u
+#define USBH_HS_PHY_CTRL_COMMON3        0xb4u
+#define USBH_HS_PHY_CTRL_COMMON3_BIT0   (1u << 0)
 
 // pipa.dts hsphy@88e3000 qcom,param-override-seq = <0x67 0x6c 0xc8 0x70 0x73 0x74>
 // (and global host-mode override qcom,global-param-override-seq = <0xfb 0x6c 0xc8 0x70 0x73 0x74>).
@@ -553,7 +575,7 @@ static inline int usbh_dwc3_id_valid(uint32_t id) {
 static inline uint32_t usbh_dwc3_gctl_set_host(uint32_t gctl) {
     gctl &= ~USBH_DWC3_GCTL_PRTCAP_MASK;
     gctl |= (USBH_DWC3_GCTL_PRTCAP_HOST << USBH_DWC3_GCTL_PRTCAP_SHIFT);
-    gctl |= USBH_DWC3_GCTL_DSBLCLKGTNG;
+    gctl |= USBH_DWC3_GCTL_DSBLCLKGTNG | USBH_DWC3_GCTL_U2EXIT_LFPS;
     return gctl;
 }
 
@@ -767,7 +789,7 @@ static inline int usbh_stage2_clocks_power(const struct usbh_io *io) {
     return 0;
 }
 
-// Stage 3a: Initialize SM8250 QUSB2 SNPS Femto v2 HS PHY (exact sequence of phy-qcom-snps-femto-v2.c).
+// Stage 3a: Initialize SM8250 QUSB2 SNPS Femto v2 HS PHY (exact sequence of phy-qcom-snps-femto-v2.c + pipa UsbConfigDxe).
 static inline int usbh_init_hsphy(const struct usbh_io *io, int host_tuning) {
     if (usbh_pulse_bcr(io, USBH_GCC_QUSB2PHY_PRIM_BCR, 120u)) return -301;
 
@@ -778,21 +800,29 @@ static inline int usbh_init_hsphy(const struct usbh_io *io, int host_tuning) {
     if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_REFCLK_CTRL, USBH_HS_REFCLK_SEL_MASK, USBH_HS_REFCLK_SEL_DEFAULT)) return -306;
     if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON1, USBH_HS_CTRL_COMMON1_VBUSVLDEXTSEL0, USBH_HS_CTRL_COMMON1_VBUSVLDEXTSEL0)) return -307;
     if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL1, USBH_HS_CTRL1_VBUSVLDEXT0, USBH_HS_CTRL1_VBUSVLDEXT0)) return -308;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_PHY_CTRL_COMMON3, USBH_HS_PHY_CTRL_COMMON3_BIT0, 0u)) return -309;
 
     // Apply Xiaomi Pad 6 (pipa.dts) HS PHY tuning overrides:
     uint32_t ovrd_x0 = host_tuning ? USBH_PIPA_HS_OVRD_X0_HOST : USBH_PIPA_HS_OVRD_X0_DEV;
-    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X0, ovrd_x0)) return -309;
-    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X1, USBH_PIPA_HS_OVRD_X1)) return -310;
-    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X2, USBH_PIPA_HS_OVRD_X2)) return -311;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X0, ovrd_x0)) return -310;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X1, USBH_PIPA_HS_OVRD_X1)) return -311;
+    if (usbh_wr(io, USBH_WIN_HSPHY, USBH_HS_OVERRIDE_X2, USBH_PIPA_HS_OVRD_X2)) return -312;
 
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON2, USBH_HS_CTRL_COMMON2_VREGBYPASS, USBH_HS_CTRL_COMMON2_VREGBYPASS)) return -312;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON2, USBH_HS_CTRL_COMMON2_VREGBYPASS, USBH_HS_CTRL_COMMON2_VREGBYPASS)) return -313;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL5, USBH_HS_UTMI_CTRL5_SLEEP, 0u)) return -314;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_MISC_REG1, USBH_HS_MISC_REG1_CLEAR_MASK, 0u)) return -315;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON0,
+                 USBH_HS_CTRL_COMMON0_LOW_MASK | USBH_HS_CTRL_COMMON0_SIDDQ | USBH_HS_CTRL_COMMON0_RETENABLEN,
+                 USBH_HS_CTRL_COMMON0_RETENABLEN)) return -316;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_MISC_REG0, USBH_HS_MISC_REG0_CLEAR_MASK, 0u)) return -317;
     if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL2, USBH_HS_CTRL2_SUSPEND_N_SEL | USBH_HS_CTRL2_SUSPEND_N,
-                 USBH_HS_CTRL2_SUSPEND_N_SEL | USBH_HS_CTRL2_SUSPEND_N)) return -313;
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL0, USBH_HS_UTMI_CTRL0_SLEEPM, USBH_HS_UTMI_CTRL0_SLEEPM)) return -314;
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL_COMMON0, USBH_HS_CTRL_COMMON0_SIDDQ, 0u)) return -315;
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL5, USBH_HS_UTMI_CTRL5_POR, 0u)) return -316;
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL2, USBH_HS_CTRL2_SUSPEND_N_SEL, 0u)) return -317;
-    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CFG0, USBH_HS_CFG0_CMN_CTRL_OVRD_EN, 0u)) return -318;
+                 USBH_HS_CTRL2_SUSPEND_N_SEL | USBH_HS_CTRL2_SUSPEND_N)) return -318;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL0, USBH_HS_UTMI_CTRL0_SLEEPM, USBH_HS_UTMI_CTRL0_SLEEPM)) return -319;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_UTMI_CTRL5, USBH_HS_UTMI_CTRL5_POR, 0u)) return -320;
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CTRL2, USBH_HS_CTRL2_SUSPEND_N_SEL, 0u)) return -321;
+    usbh_delay(io, 20u);
+    if (usbh_rmw(io, USBH_WIN_HSPHY, USBH_HS_CFG0, USBH_HS_CFG0_CMN_CTRL_OVRD_EN, 0u)) return -322;
+    usbh_delay(io, 20u);
     usbh_delay(io, 1000u);
     return 0;
 }
@@ -922,10 +952,12 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS1, &res->ghwparams1);
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS3, &res->ghwparams3);
 
-    // Clear QSCRATCH device-mode VBUS override so DWC3 does not think a USB host is supplying VBUS in host mode.
+    // Clear QSCRATCH device-mode VBUS override and enable QSCRATCH RAM1 (pipa UsbConfigDxe SSUsb1InitCommon).
     (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_SS_PHY_CTRL, USBH_QSCRATCH_LANE0_PWR_PRESENT, 0u);
     (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_HS_PHY_CTRL,
                    USBH_QSCRATCH_UTMI_OTG_VBUS_VLD | USBH_QSCRATCH_SW_SESSVLD_SEL, 0u);
+    (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_RAM1_REG,
+                   USBH_QSCRATCH_RAM1_RAM13_EN, USBH_QSCRATCH_RAM1_RAM13_EN);
 
     // Core + PHY soft reset sequence (dwc3 core.c dwc3_core_soft_reset):
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, USBH_DWC3_GCTL_CORESOFTRESET, USBH_DWC3_GCTL_CORESOFTRESET)) return -403;
@@ -937,20 +969,28 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
     usbh_delay(io, 1000u);
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, USBH_DWC3_GCTL_CORESOFTRESET, 0u)) return -408;
 
-    // Set PRTCAPDIR = HOST (1) + disable clock gating (pipa.dts snps,disable-clk-gating).
+    // Set PRTCAPDIR = HOST (1) + U2EXIT_LFPS + disable clock gating (pipa.dts + UsbConfigDxe SynopsysInitHostConfig).
     uint32_t gctl = 0;
     if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &gctl)) return -409;
     gctl = usbh_dwc3_gctl_set_host(gctl);
     if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, gctl)) return -410;
 
-    // SM8250 quirks from sm8250.dtsi (dis_u2_susphy, dis_enblslpm, dis_u1/u2_entry) + host park mode disable:
+    // SM8250 quirks (sm8250.dtsi + pipa UsbConfigDxe SynopsysInitHostConfig / SSUsb1InitCommon):
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG1,
+                 USBH_DWC3_GSBUSCFG1_HOST_INIT, USBH_DWC3_GSBUSCFG1_HOST_INIT)) return -420;
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GRXTHRCFG,
+                 USBH_DWC3_GRXTHRCFG_HOST_INIT, USBH_DWC3_GRXTHRCFG_HOST_INIT)) return -421;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0,
                  USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM, 0u)) return -411;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
                  USBH_DWC3_GUSB3PIPECTL_SUSPHY, 0u)) return -412;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL1,
-                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS,
-                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS)) return -413;
+                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS |
+                 USBH_DWC3_GUCTL1_IP_GAP_MASK | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW |
+                 USBH_DWC3_GUCTL1_DEV_DECOUPLE,
+                 USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS |
+                 USBH_DWC3_GUCTL1_IP_GAP_3 | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW |
+                 USBH_DWC3_GUCTL1_DEV_DECOUPLE)) return -413;
 
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &res->gctl_after);
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSTS, &res->gsts_after);

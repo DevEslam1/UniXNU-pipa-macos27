@@ -281,6 +281,7 @@ int main(void) {
     uint32_t gctl = usbh_dwc3_gctl_set_host(USBH_DWC3_GCTL_PRTCAP_DEVICE << USBH_DWC3_GCTL_PRTCAP_SHIFT);
     CHECK(((gctl & USBH_DWC3_GCTL_PRTCAP_MASK) >> USBH_DWC3_GCTL_PRTCAP_SHIFT) == USBH_DWC3_GCTL_PRTCAP_HOST);
     CHECK((gctl & USBH_DWC3_GCTL_DSBLCLKGTNG) != 0u);
+    CHECK((gctl & USBH_DWC3_GCTL_U2EXIT_LFPS) != 0u);
 
     CHECK(usbh_qmp_typec_ctrl_val(USBH_ORIENT_NORMAL) == USBH_QMP_TYPEC_PORTSELECT_MUX);
     CHECK(usbh_qmp_typec_ctrl_val(USBH_ORIENT_REVERSE) == (USBH_QMP_TYPEC_PORTSELECT_MUX | USBH_QMP_TYPEC_PORTSELECT_VAL));
@@ -327,6 +328,13 @@ int main(void) {
     CHECK(res.snap.typec.role == USBH_ROLE_HOST);
     CHECK(res.snap.typec.orientation == USBH_ORIENT_REVERSE);
 
+    // Pre-seed HS PHY retention/sleep/misc bits to prove usbh_init_hsphy clears them and sets RETENABLEN:
+    hw->hsphy[USBH_HS_UTMI_CTRL5 / 4u] = USBH_HS_UTMI_CTRL5_SLEEP;
+    hw->hsphy[USBH_HS_CTRL_COMMON0 / 4u] = USBH_HS_CTRL_COMMON0_LOW_MASK | USBH_HS_CTRL_COMMON0_SIDDQ | USBH_HS_CTRL_COMMON0_FSEL_MASK;
+    hw->hsphy[USBH_HS_MISC_REG0 / 4u] = 0xffu;
+    hw->hsphy[USBH_HS_MISC_REG1 / 4u] = USBH_HS_MISC_REG1_CLEAR_MASK;
+    hw->hsphy[USBH_HS_PHY_CTRL_COMMON3 / 4u] = USBH_HS_PHY_CTRL_COMMON3_BIT0;
+
     // 6. Full Stages 1..4 bring-up with SuperSpeed QMP PHY + 5V OTG VBUS:
     CHECK(usbh_run_stages(&io, 4u, 1, 1, &res) == 0);
     CHECK(res.stage_done == 4u);
@@ -337,14 +345,31 @@ int main(void) {
     CHECK(hw->hs_bcr_pulses == 1);
     CHECK(hw->dwc3_soft_resets == 1);
     CHECK(hw->qmp_init_writes == (int)USBH_PIPA_QMP_INIT_COUNT);
-    // Check pipa HS PHY tuning overrides written:
+    // Check pipa HS PHY tuning overrides + RETENABLEN + UsbConfigDxe clears:
     CHECK(hw->hsphy[USBH_HS_OVERRIDE_X0 / 4u] == USBH_PIPA_HS_OVRD_X0_HOST);
     CHECK(hw->hsphy[USBH_HS_OVERRIDE_X1 / 4u] == USBH_PIPA_HS_OVRD_X1);
     CHECK(hw->hsphy[USBH_HS_OVERRIDE_X2 / 4u] == USBH_PIPA_HS_OVRD_X2);
+    CHECK((hw->hsphy[USBH_HS_CTRL_COMMON0 / 4u] &
+           (USBH_HS_CTRL_COMMON0_RETENABLEN | USBH_HS_CTRL_COMMON0_SIDDQ |
+            USBH_HS_CTRL_COMMON0_LOW_MASK | USBH_HS_CTRL_COMMON0_FSEL_MASK)) == USBH_HS_CTRL_COMMON0_RETENABLEN);
+    CHECK((hw->hsphy[USBH_HS_UTMI_CTRL5 / 4u] & (USBH_HS_UTMI_CTRL5_POR | USBH_HS_UTMI_CTRL5_SLEEP)) == 0u);
+    CHECK((hw->hsphy[USBH_HS_UTMI_CTRL0 / 4u] & USBH_HS_UTMI_CTRL0_SLEEPM) != 0u);
+    CHECK((hw->hsphy[USBH_HS_MISC_REG0 / 4u] & USBH_HS_MISC_REG0_CLEAR_MASK) == 0u);
+    CHECK((hw->hsphy[USBH_HS_MISC_REG1 / 4u] & USBH_HS_MISC_REG1_CLEAR_MASK) == 0u);
+    CHECK((hw->hsphy[USBH_HS_PHY_CTRL_COMMON3 / 4u] & USBH_HS_PHY_CTRL_COMMON3_BIT0) == 0u);
     // Check QMP reverse orientation applied from PM8150B CC2 status:
     CHECK(hw->qmpphy[USBH_QMP_DP_COM_TYPEC_CTRL / 4u] == (USBH_QMP_TYPEC_PORTSELECT_MUX | USBH_QMP_TYPEC_PORTSELECT_VAL));
-    // Check DWC3 host mode + quirks + 5V OTG VBUS enabled:
+    // Check QSCRATCH RAM1 + DWC3 host mode + quirks + 5V OTG VBUS enabled:
+    CHECK((hw->qscratch[USBH_QSCRATCH_RAM1_REG / 4u] & USBH_QSCRATCH_RAM1_RAM13_EN) != 0u);
     CHECK((res.gsts_after & USBH_DWC3_GSTS_CURMOD_MASK) == USBH_DWC3_GSTS_CURMOD_HOST);
+    CHECK((res.gctl_after & USBH_DWC3_GCTL_U2EXIT_LFPS) != 0u);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GSBUSCFG1 / 4u] & USBH_DWC3_GSBUSCFG1_HOST_INIT) == USBH_DWC3_GSBUSCFG1_HOST_INIT);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GRXTHRCFG / 4u] & USBH_DWC3_GRXTHRCFG_HOST_INIT) == USBH_DWC3_GRXTHRCFG_HOST_INIT);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUCTL1 / 4u] &
+           (USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS |
+            USBH_DWC3_GUCTL1_IP_GAP_MASK | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW | USBH_DWC3_GUCTL1_DEV_DECOUPLE)) ==
+          (USBH_DWC3_GUCTL1_PARK_DIS_HS | USBH_DWC3_GUCTL1_PARK_DIS_SS |
+           USBH_DWC3_GUCTL1_IP_GAP_3 | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW | USBH_DWC3_GUCTL1_DEV_DECOUPLE));
     CHECK((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & (USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM)) == 0u);
     CHECK((hw->dwc3_globals[USBH_DWC3_GUSB3PIPECTL0 / 4u] & USBH_DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
     CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == USBH_SMB_DCDC_OTG_EN);
