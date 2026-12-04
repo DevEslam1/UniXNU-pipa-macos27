@@ -235,6 +235,8 @@ static const struct wpb_vreg_spec wpb_wifi_vregs[] = {
 #define WPB_PARF_DBI_BASE_V2_HI     0x0354u
 #define WPB_PARF_SLV_ADDR_SZ_V2     0x0358u
 #define WPB_PARF_SLV_ADDR_SZ_V2_HI  0x035cu
+#define WPB_PARF_ECAM_BASE          0x0380u
+#define WPB_PARF_ECAM_BASE_HI       0x0384u
 #define WPB_PARF_NO_SNOOP_OVERIDE   0x03d4u
 #define WPB_PARF_ATU_BASE_ADDR      0x0634u
 #define WPB_PARF_ATU_BASE_ADDR_HI   0x0638u
@@ -513,13 +515,15 @@ static inline int wpb_qmp_phy_init(const struct wpb_io *io, unsigned max_polls, 
             io->delay_us(io->ctx, wpb_sm8250_qmp_pcie0_seq[i].delay_us);
         }
     }
+    // Wait >= 1 ms after START_CONTROL (0x844 = 3) before polling PCS_STATUS1 (qmp_pcie_power_on / PcieInitDxe).
+    if (io->delay_us) io->delay_us(io->ctx, 1000u);
     for (unsigned p = 0; p < max_polls; ++p) {
         uint32_t st = io->rd32(io->ctx, WPB_WIN_PHY, WPB_QMP_PHY_STATUS_OFF);
         if ((st & WPB_QMP_PHY_STATUS_BIT) == 0u) {
             if (polls_out) *polls_out = p + 1u;
             return 0;
         }
-        if (io->delay_us) io->delay_us(io->ctx, 100u);
+        if (io->delay_us) io->delay_us(io->ctx, 200u);
     }
     if (polls_out) *polls_out = max_polls;
     return -1;
@@ -631,7 +635,8 @@ static inline int wpb_gcc_rcg_set(const struct wpb_io *io, uint32_t rcgr, uint32
         if (io->delay_us) io->delay_us(io->ctx, 1u);
     }
     uint32_t cfg = io->rd32(io->ctx, WPB_WIN_GCC, rcgr + 4u);
-    io->wr32(io->ctx, WPB_WIN_GCC, rcgr + 4u, (cfg & ~WPB_RCG_CFG_CLEAR) | ((src_sel & 7u) << 8) | (hid & 0x1fu));
+    io->wr32(io->ctx, WPB_WIN_GCC, rcgr + 4u,
+             (cfg & ~(WPB_RCG_CFG_CLEAR | (3u << 12))) | ((src_sel & 7u) << 8) | (hid & 0x1fu));
     cmd = io->rd32(io->ctx, WPB_WIN_GCC, rcgr);
     io->wr32(io->ctx, WPB_WIN_GCC, rcgr, cmd | WPB_RCG_CMD_UPDATE);
     int ok = 0;
@@ -677,10 +682,13 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
         io->wr32(io->ctx, WPB_WIN_GCC, direct_clks[i], v | WPB_CBCR_ENABLE);
     }
 
-    // Wait for non-hwcg core branches (mstr_axi & aux) to unhalt.
-    for (unsigned i = 0; i < 1000u; ++i) {
+    // Wait for non-hwcg controller and PHY branches to unhalt before resetting/programming controller and QMP PHY.
+    for (unsigned i = 0; i < 2000u; ++i) {
         if (wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_MSTR_AXI_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_AUX_CBCR))) break;
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_AUX_CBCR)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_PHY_AUX_CBCR)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_REFGEN_CBCR)) &&
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_WIFI_CLKREF))) break;
         if (io->delay_us) io->delay_us(io->ctx, 1u);
     }
 
@@ -696,15 +704,13 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
              wpb_pin_cfg(WPB_TLMM_PULL_UP, WPB_TLMM_FUNC_GPIO, WPB_TLMM_DRIVE_16MA, 1));
     io->wr32(io->ctx, WPB_WIN_TLMM, wpb_tlmm_io_off(WPB_GPIO_WLAN_EN), WPB_TLMM_IO_OUT);
 
-    // 5. Pulse GCC_PCIE_0_BCR and GCC_PCIE_0_PHY_BCR (pcie-qcom.c:950-965).
+    // 5. Pulse GCC_PCIE_0_BCR controller reset before PARF setup (pcie-qcom.c:950-965).
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_BCR, WPB_BCR_BLK_ARES);
-    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, WPB_BCR_BLK_ARES);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_BCR, 0u);
-    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, 0u);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
 
-    // 6. PARF RC mode + DBI/ATU base + PHY power-up (pcie-qcom.c:967-985).
+    // 6. PARF RC mode + DBI/ATU/ECAM base + PHY power-up (pcie-qcom.c:967-985 / qcom_pcie_init_2_7_0).
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_DEVICE_TYPE, WPB_PARF_DEVICE_TYPE_RC);
     uint32_t phy_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_PHY_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_PHY_CTRL, phy_ctrl & ~WPB_PARF_PHY_TEST_PWR_DOWN);
@@ -714,15 +720,26 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ATU_BASE_ADDR_HI, (uint32_t)(WPB_PCIE0_ATU_BASE >> 32));
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SLV_ADDR_SZ_V2, 0u);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SLV_ADDR_SZ_V2_HI, WPB_PARF_SLV_ADDR_SPACE_VAL);
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ECAM_BASE, (uint32_t)(WPB_PCIE0_DBI_BASE & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ECAM_BASE_HI, (uint32_t)(WPB_PCIE0_DBI_BASE >> 32));
     uint32_t sys_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_SYS_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SYS_CTRL, sys_ctrl & ~WPB_PARF_SYS_CTRL_MAC_PHY_PD_MUX);
     uint32_t mhi_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL, mhi_ctrl | WPB_PARF_MHI_BYPASS);
+    uint32_t pm_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_PM_CTRL);
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_PM_CTRL, pm_ctrl & ~WPB_PARF_PM_CTRL_REQ_NO_L1);
+    uint32_t wr_halt = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2);
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2, wr_halt | (1u << 31));
 
-    // 7. Run verbatim QMP Gen3x1 PHY sequence, then vote pipe clock.
-    if (wpb_qmp_phy_init(io, 1000u, phy_polls_out) != 0) return -5;
+    // 7. Reset QMP PHY (GCC_PCIE_0_PHY_BCR), vote GCC_PCIE_0_PIPE_CLK before PHY start/status poll
+    // (qmp_pcie_power_on / PcieInitDxe), then run verbatim QMP Gen3x1 PHY sequence to ready.
+    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, WPB_BCR_BLK_ARES);
+    if (io->delay_us) io->delay_us(io->ctx, 1000u);
+    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, 0u);
+    if (io->delay_us) io->delay_us(io->ctx, 1000u);
     vote = io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG);
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG, vote | WPB_VOTE_PCIE0_PIPE);
+    if (wpb_qmp_phy_init(io, 1000u, phy_polls_out) != 0) return -5;
     return 0;
 }
 

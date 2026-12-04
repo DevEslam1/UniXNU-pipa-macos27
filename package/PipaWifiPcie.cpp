@@ -1157,12 +1157,20 @@ void wifiThread(void *, wait_result_t) {
     if (rc != 0) {
         native_wifi_error = rc - 10;
         formatRows(phyPolls, "stage2-phy-failed");
-        IOLog("PipaWifiPcie: stage2 failed rc=%d err=%d vregs=%u/%u gdsc=%08x aux=%08x ref=%08x phy_st=%08x polls=%u\n",
+        IOLog("PipaWifiPcie: stage2 failed rc=%d err=%d vregs=%u/%u gdsc=%08x vote=%08x gpll0=%08x aux=%08x/%08x ref=%08x/%08x\n",
               rc, native_wifi_error, gWifi.vregsVoted, static_cast<unsigned>(WPB_WIFI_VREG_COUNT),
-              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_GDSCR),
-              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_AUX_RCGR),
-              rd32(gWifi.gcc.va, WPB_GCC_PCIE_REFGEN_RCGR),
-              rd32(gWifi.phy.va, WPB_QMP_PHY_STATUS_OFF), phyPolls);
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_GDSCR), rd32(gWifi.gcc.va, WPB_GCC_VOTE_REG),
+              rd32(gWifi.gcc.va, WPB_GCC_GPLL0_MODE_REG),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_AUX_RCGR), rd32(gWifi.gcc.va, WPB_GCC_PCIE0_AUX_RCGR + 4u),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE_REFGEN_RCGR), rd32(gWifi.gcc.va, WPB_GCC_PCIE_REFGEN_RCGR + 4u));
+        IOLog("PipaWifiPcie: stage2 diag phy_aux=%08x refgen=%08x clkref=%08x pipe=%08x bcr=%08x/%08x/%08x phy=%08x swr=%08x pwr=%08x str=%08x polls=%u\n",
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE_PHY_AUX_CBCR), rd32(gWifi.gcc.va, WPB_GCC_PCIE0_REFGEN_CBCR),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE_WIFI_CLKREF), rd32(gWifi.gcc.va, WPB_GCC_PCIE0_PIPE_CBCR),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE0_PHY_BCR), rd32(gWifi.gcc.va, WPB_GCC_PCIE0_NOCSR_PHY_BCR),
+              rd32(gWifi.gcc.va, WPB_GCC_PCIE_PHY_BCR),
+              rd32(gWifi.phy.va, WPB_QMP_PHY_STATUS_OFF), rd32(gWifi.phy.va, WPB_QMP_PHY_SW_RESET_OFF),
+              rd32(gWifi.phy.va, WPB_QMP_PHY_POWER_DOWN_OFF), rd32(gWifi.phy.va, WPB_QMP_PHY_START_CTRL_OFF),
+              phyPolls);
         return;
     }
     native_wifi_stage_done = WPB_STAGE_POWER_PHY;

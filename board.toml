@@ -239,6 +239,7 @@ remove = [
   "payload.trust_cache_sha256",
   "payload.adt.ipad_identity",
   "adt.buttons",
+  "adt.product.u32.partially-occluded-display",
 ]
 
 [os_overrides."macos-27.3-26C5035r".components]
@@ -391,8 +392,10 @@ vmm-present = 1
 "kern.maxvnodes" = 66560
 
 [os_overrides."macos-27.3-26C5035r".adt.product.u32]
-# Xiaomi Pad 6 has an unoccluded rectangular 1800x2880 panel (profile.toml inherits 1 from notched K114cAP).
-"partially-occluded-display" = 0
+# Xiaomi Pad 6 has an unoccluded rectangular 1800x2880 panel:
+#   - partially-occluded-display is presence-only in libMobileGestalt (removed above).
+#   - artwork-device-subtype=0 suppresses CoreUI Eraserhead_1986 SafeAperture/notch modes in SkyLight.
+"artwork-device-subtype" = 0
 "has-round-cornered-mac-display" = 0
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]

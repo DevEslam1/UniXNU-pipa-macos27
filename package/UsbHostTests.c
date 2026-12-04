@@ -430,6 +430,8 @@ int main(void) {
     // 9. Verify SMMU stream 0x0000 bypass planning and coherent Stage-1 identity setup:
     test_smmu_stream0();
     test_smmu_coherent_identity();
+    CHECK((0x00000400u & USBH_SMMU_CB_FSR_FAULT_MASK) == 0u);  // FORMAT=2 (AArch64) is read-only status, not a fault
+    CHECK((0x00000002u & USBH_SMMU_CB_FSR_FAULT_MASK) != 0u);  // TF (Translation Fault) is reported
 
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");

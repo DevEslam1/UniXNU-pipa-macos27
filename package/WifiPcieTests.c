@@ -53,6 +53,14 @@ static uint32_t fake_rd32(void *ctx, unsigned win, uint32_t off) {
     case WPB_WIN_PHY:
         if (off == WPB_QMP_PHY_STATUS_OFF) {
             h->phy_status_reads++;
+            // Hardware invariant (#542 live 0132417): if PIPE clock is not voted or PCS wasn't started/unreset,
+            // QMP PCS_STATUS1 stays stuck at 0x69 (BIT6 = PHYSTATUS).
+            if ((h->gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_PIPE) == 0u ||
+                (h->gcc[WPB_GCC_PCIE0_PHY_BCR / 4u] & WPB_BCR_BLK_ARES) != 0u ||
+                (h->phy[WPB_QMP_PHY_SW_RESET_OFF / 4u] & 1u) != 0u ||
+                (h->phy[WPB_QMP_PHY_START_CTRL_OFF / 4u] & 3u) != 3u) {
+                return 0x69u;
+            }
             // Simulate PHY busy for 2 polls, then ready (bit 6 cleared).
             return (h->phy_status_reads < 3u) ? WPB_QMP_PHY_STATUS_BIT : 0u;
         }
@@ -226,6 +234,11 @@ int main(void) {
     CHECK(g_hw.parf[WPB_PARF_DEVICE_TYPE / 4u] == WPB_PARF_DEVICE_TYPE_RC);
     CHECK(g_hw.parf[WPB_PARF_DBI_BASE_V2 / 4u] == 0x60000000u);
     CHECK(g_hw.parf[WPB_PARF_ATU_BASE_ADDR / 4u] == 0x60001000u);
+    CHECK(g_hw.parf[WPB_PARF_ECAM_BASE / 4u] == 0x60000000u);
+    CHECK((g_hw.parf[WPB_PARF_AXI_MSTR_WR_HALT2 / 4u] & (1u << 31)) != 0u);
+    CHECK(g_hw.phy[WPB_QMP_PHY_POWER_DOWN_OFF / 4u] == 0x03u);
+    CHECK(g_hw.phy[WPB_QMP_PHY_SW_RESET_OFF / 4u] == 0x00u);
+    CHECK(g_hw.phy[WPB_QMP_PHY_START_CTRL_OFF / 4u] == 0x03u);
 
     // 8. Verify Stage 3 deasserts PERST#, trains link, programs iATUs, and enumerates QCA6390 (0x17cb:0x1101).
     struct wpb_enum_info ep;

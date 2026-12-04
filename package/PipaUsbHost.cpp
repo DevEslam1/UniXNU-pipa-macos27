@@ -618,7 +618,23 @@ IOReturn PipaUsbHostNub::disableInterrupt(int source) {
 class PipaUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(PipaUsbXhci)
 public:
+    void registerService(IOOptionBits options = 0) override {
+        IOLog("PipaUsbHost: PipaUsbXhci::registerService(0x%x)\n", static_cast<unsigned>(options));
+        AppleUSBXHCI::registerService(options);
+    }
     UInt32 defaultPowerState() const override { return 3u; }
+    unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override {
+        unsigned long cap = AppleUSBXHCI::maxCapabilityForDomainState(domainState);
+        IOLog("PipaUsbHost: PipaUsbXhci::maxCapabilityForDomainState(0x%lx) -> %lu\n",
+              static_cast<unsigned long>(domainState), cap);
+        return cap;
+    }
+    unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override {
+        unsigned long st = AppleUSBXHCI::initialPowerStateForDomainState(domainState);
+        IOLog("PipaUsbHost: PipaUsbXhci::initialPowerStateForDomainState(0x%lx) -> %lu\n",
+              static_cast<unsigned long>(domainState), st);
+        return st;
+    }
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override {
         IOLog("PipaUsbHost: PipaUsbXhci::setPowerState(%lu)\n", powerStateOrdinal);
         return AppleUSBXHCI::setPowerState(powerStateOrdinal, whatDevice);
@@ -701,8 +717,10 @@ bool publishXhciHostNub() {
                 } else {
                     xhci->retain();
                     gHostXhci = xhci;
-                    IOLog("PipaUsbHost: PipaUsbXhci started on usb-host0 (pm=%lu)\n",
-                          static_cast<unsigned long>(xhci->getPowerState()));
+                    IOLog("PipaUsbHost: PipaUsbXhci started on usb-host0 (pm=%lu svc=%d pwr=%d)\n",
+                          static_cast<unsigned long>(xhci->getPowerState()),
+                          xhci->inPlane(gIOServicePlane) ? 1 : 0,
+                          xhci->inPlane(gIOPowerPlane) ? 1 : 0);
                 }
             }
             OSSafeReleaseNULL(xhci);
@@ -934,11 +952,14 @@ void usbHostThread(void *, wait_result_t) {
         native_usb_stats[15] = pmState;
         if (!smmuFaultLogged && gCtx.smmu.va && gCtx.smmuCoherent && gCtx.smmuBank >= 0) {
             uint32_t gfsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), USBH_SMMU_GFSR);
-            uint32_t fsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va),
-                                  (gCtx.smmuPages + static_cast<unsigned>(gCtx.smmuBank)) * 4096u + USBH_SMMU_CB_FSR);
-            if (gfsr || fsr) {
+            uint32_t cbOff = (gCtx.smmuPages + static_cast<unsigned>(gCtx.smmuBank)) * 4096u;
+            uint32_t fsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), cbOff + USBH_SMMU_CB_FSR);
+            if (gfsr || (fsr & USBH_SMMU_CB_FSR_FAULT_MASK)) {
                 smmuFaultLogged = true;
-                IOLog("PipaUsbHost: SMMU fault gfsr=%08x bank%d_fsr=%08x\n", gfsr, gCtx.smmuBank, fsr);
+                uint64_t far = static_cast<uint64_t>(smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), cbOff + USBH_SMMU_CB_FAR_LO)) |
+                               (static_cast<uint64_t>(smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), cbOff + USBH_SMMU_CB_FAR_HI)) << 32);
+                IOLog("PipaUsbHost: SMMU fault gfsr=%08x bank%d_fsr=%08x far=0x%llx\n",
+                      gfsr, gCtx.smmuBank, fsr, static_cast<unsigned long long>(far));
             }
         }
         if (pmState != lastLogPm || gCtx.result.xhci_usbcmd != lastLogCmd ||

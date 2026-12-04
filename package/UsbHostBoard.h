@@ -71,6 +71,9 @@
 #define USBH_SMMU_CB_MAIR0              0x038u
 #define USBH_SMMU_CB_MAIR1              0x03cu
 #define USBH_SMMU_CB_FSR                0x058u
+#define USBH_SMMU_CB_FAR_LO             0x060u
+#define USBH_SMMU_CB_FAR_HI             0x064u
+#define USBH_SMMU_CB_FSR_FAULT_MASK     0x1feu  // TF|AFF|PF|EF|TLBMCF|TLBLKF|IPM|UPM (excludes RO FORMAT[10:9]=2)
 #define USBH_SMMU_CB_TLBIASID           0x610u
 #define USBH_SMMU_CB_TLBSYNC            0x7f0u
 #define USBH_SMMU_CB_TLBSTATUS          0x7f4u
