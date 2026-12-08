@@ -518,18 +518,14 @@ private:
     IOInterruptAction fIrqHandler = nullptr;
     void *fIrqRefCon = nullptr;
     bool fIrqAttached = false;
-    bool fFirstIrqLogged = false;
+    bool fEnableIrqLogged = false;
     bool fPmJoined = false;
     volatile uint32_t fIrqCount = 0;
 
     static void dwc3SpiTrampoline(void *ctx) {
         PipaUsbHostNub *self = static_cast<PipaUsbHostNub *>(ctx);
         if (!self) return;
-        self->fIrqCount = self->fIrqCount + 1u;
-        if (!self->fFirstIrqLogged) {
-            self->fFirstIrqLogged = true;
-            IOLog("PipaUsbHost: first DWC3 IRQ (INTID %u)\n", USBH_IRQ_DWC3_INTID);
-        }
+        __atomic_add_fetch(&self->fIrqCount, 1u, __ATOMIC_RELAXED);
         IOInterruptAction fn = self->fIrqHandler;
         if (fn) {
             fn(self->fIrqTarget, self->fIrqRefCon, self, 0);
@@ -541,7 +537,7 @@ public:
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override;
     unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override;
-    uint32_t irqCount() const { return fIrqCount; }
+    uint32_t irqCount() const { return __atomic_load_n(&fIrqCount, __ATOMIC_RELAXED); }
     IOReturn getInterruptType(int source, int *interruptType) override;
     IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon = nullptr) override;
     IOReturn unregisterInterrupt(int source) override;
@@ -644,7 +640,10 @@ IOReturn PipaUsbHostNub::unregisterInterrupt(int source) {
 IOReturn PipaUsbHostNub::enableInterrupt(int source) {
     if (source != 0 || !fIrqAttached) return kIOReturnNoInterrupt;
     IOReturn rc = (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, false) : kIOReturnNotReady;
-    IOLog("PipaUsbHost: enableInterrupt(0) -> 0x%x\n", static_cast<unsigned>(rc));
+    if (!fEnableIrqLogged || rc != kIOReturnSuccess) {
+        fEnableIrqLogged = true;
+        IOLog("PipaUsbHost: enableInterrupt(0) -> 0x%x\n", static_cast<unsigned>(rc));
+    }
     return rc;
 }
 
@@ -1009,6 +1008,11 @@ void usbHostThread(void *, wait_result_t) {
         uint32_t irqs = gHostNub ? gHostNub->irqCount() : 0u;
         native_usb_stats[14] = irqs;
         native_usb_stats[15] = pmState;
+        static bool firstIrqLogged = false;
+        if (!firstIrqLogged && irqs > 0u) {
+            firstIrqLogged = true;
+            IOLog("PipaUsbHost: first DWC3 IRQ (INTID %u, count=%u)\n", USBH_IRQ_DWC3_INTID, irqs);
+        }
         if (!smmuFaultLogged && gCtx.smmu.va && gCtx.smmuCoherent && gCtx.smmuBank >= 0) {
             uint32_t gfsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), USBH_SMMU_GFSR);
             uint32_t cbOff = (gCtx.smmuPages + static_cast<unsigned>(gCtx.smmuBank)) * 4096u;
