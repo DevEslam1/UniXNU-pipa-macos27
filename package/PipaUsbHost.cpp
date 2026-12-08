@@ -662,7 +662,8 @@ struct PipaDmaCommandAccess : public IODMACommand {
 // Subclass of macOS 27.3 AppleUSBXHCI (ABI generated statically from kernelcache.decompressed).
 // Implements SM8250 DWC3 quirks:
 //   1. Non-coherent DMA: mark controller rings/DCBAA/contexts ([0x5ac]/[0x5b0]) Normal-NC via
-//      kIOMapRealTimeCache (0x700 -> MAIR_WRITECOMB 0x44 + PoC D-cache flush + prefetcher drain in pmap.c),
+//      kIOMapWriteCombineCache (0x400 -> MAIR_WRITECOMB 0x44, matching SMMU MAIR0=0x44; avoids
+//      kIOMapRealTimeCache 0x700 Device-GRE dc-zva alignment abort in bzero() on !HAS_UCNORMAL_MEM),
 //      force kNonCoherent (3) via "dma-noncoherent" (XNU IODMACommand) & getDMACommand() for caller WB buffers,
 //      and issue dsb sy around 32-bit MMIO writes.
 //   2. defaultPowerState() = 3 (kPowerStateOn) so idle root ports do not halt the controller without IOPort.
@@ -676,8 +677,8 @@ public:
         uint32_t *ctrlOpts = reinterpret_cast<uint32_t *>(raw + 0x5ac);
         uint32_t *bufOpts = reinterpret_cast<uint32_t *>(raw + 0x5b0);
         uint32_t oldCtrl = *ctrlOpts, oldBuf = *bufOpts;
-        *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapRealTimeCache;
-        *bufOpts = kIOMapRealTimeCache;
+        *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapWriteCombineCache;
+        *bufOpts = kIOMapWriteCombineCache;
         setProperty("dma-noncoherent", kOSBooleanTrue);
         IOLog("PipaUsbHost: PipaUsbXhci::start dmaOpts [0x5ac]=%03x->%03x [0x5b0]=%03x->%03x\n",
               oldCtrl, *ctrlOpts, oldBuf, *bufOpts);
