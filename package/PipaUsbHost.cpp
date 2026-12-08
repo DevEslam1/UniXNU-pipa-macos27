@@ -661,21 +661,24 @@ struct PipaDmaCommandAccess : public IODMACommand {
 
 // Subclass of macOS 27.3 AppleUSBXHCI (ABI generated statically from kernelcache.decompressed).
 // Implements SM8250 DWC3 quirks:
-//   1. Non-coherent DMA: mark controller rings/DCBAA/contexts ([0x5ac]/[0x5b0]) Normal-NC (kIOMapWriteCombineCache)
-//      matching SMMU MAIR0=0x44, force kNonCoherent (3) on getDMACommand() for caller WB buffers (dc cvac/civac),
-//      and issue dsb sy before every 32-bit doorbell write (AppleUSBXHCI::ringDoorbell only emits dmb ish).
+//   1. Non-coherent DMA: mark controller rings/DCBAA/contexts ([0x5ac]/[0x5b0]) Normal-NC via
+//      kIOMapRealTimeCache (0x700 -> MAIR_WRITECOMB 0x44 + PoC D-cache flush + prefetcher drain in pmap.c),
+//      force kNonCoherent (3) via "dma-noncoherent" (XNU IODMACommand) & getDMACommand() for caller WB buffers,
+//      and issue dsb sy around 32-bit MMIO writes.
 //   2. defaultPowerState() = 3 (kPowerStateOn) so idle root ports do not halt the controller without IOPort.
 //   3. regRead64 / regWrite64 write-64-hi-lo quirk (two 32-bit accesses, high word written first).
 class PipaUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(PipaUsbXhci)
+    uint32_t fPortWriteLogs = 0;
 public:
     bool start(IOService *provider) override {
         uint8_t *raw = reinterpret_cast<uint8_t *>(this);
         uint32_t *ctrlOpts = reinterpret_cast<uint32_t *>(raw + 0x5ac);
         uint32_t *bufOpts = reinterpret_cast<uint32_t *>(raw + 0x5b0);
         uint32_t oldCtrl = *ctrlOpts, oldBuf = *bufOpts;
-        *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapWriteCombineCache;
-        *bufOpts = kIOMapWriteCombineCache;
+        *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapRealTimeCache;
+        *bufOpts = kIOMapRealTimeCache;
+        setProperty("dma-noncoherent", kOSBooleanTrue);
         IOLog("PipaUsbHost: PipaUsbXhci::start dmaOpts [0x5ac]=%03x->%03x [0x5b0]=%03x->%03x\n",
               oldCtrl, *ctrlOpts, oldBuf, *bufOpts);
         return AppleUSBXHCI::start(provider);
@@ -720,6 +723,11 @@ public:
         return lo | (static_cast<uint64_t>(at[1]) << 32);
     }
     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override {
+        if ((offset == 0x420u || offset == 0x424u || offset == 0x430u || offset == 0x434u) &&
+            fPortWriteLogs < 24u) {
+            ++fPortWriteLogs;
+            IOLog("PipaUsbHost: regWrite32(+0x%03x, 0x%08x)\n", offset, value);
+        }
         dsbBarrier();
         *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset) = value;
         dsbBarrier();
@@ -784,6 +792,7 @@ bool publishXhciHostNub() {
         nub->setProperty("compatible", compatProp);
         nub->setProperty("interrupts", irqProp);
         nub->setProperty("built-in", kOSBooleanTrue);
+        nub->setProperty("dma-noncoherent", kOSBooleanTrue);
         IOService *platform = IOService::getPlatform();
         if (platform && nub->attach(platform)) {
             if (!nub->start(platform)) {

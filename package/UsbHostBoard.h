@@ -1028,7 +1028,7 @@ static inline uint32_t usbh_dwc3_guctl_host(uint32_t pre_guctl, uint32_t cur_guc
 }
 
 // Compute GFLADJ matching Linux dwc3_ref_clk_period() + dwc3_frame_length_adjustment(0x20):
-// For 19.2 MHz (period=52 ns): REFCLK_FLADJ=200 (0xc800), 240MHZDECR=12, PLS1=1 -> 0x8c00c8a0.
+// For 19.2 MHz (period=52 ns): REFCLK_FLADJ=200 (0xc800), REFCLK_LPM_SEL=1, 240MHZDECR=12, PLS1=1 -> 0x8c80c8a0.
 static inline uint32_t usbh_dwc3_gfladj_host(uint32_t pre_gfladj, uint32_t cur_gfladj, uint64_t ref_clk_hz) {
     uint32_t fladj_30m = pre_gfladj & USBH_DWC3_GFLADJ_30MHZ_MASK;
     if (!fladj_30m) fladj_30m = cur_gfladj & USBH_DWC3_GFLADJ_30MHZ_MASK;
@@ -1043,6 +1043,7 @@ static inline uint32_t usbh_dwc3_gfladj_host(uint32_t pre_gfladj, uint32_t cur_g
 
     return fladj_30m | USBH_DWC3_GFLADJ_30MHZ_SDBND_SEL |
            (((uint32_t)fladj_ref << USBH_DWC3_GFLADJ_REFCLK_FLADJ_SHIFT) & USBH_DWC3_GFLADJ_REFCLK_FLADJ_MASK) |
+           USBH_DWC3_GFLADJ_REFCLK_LPM_SEL |
            ((((uint32_t)(decr >> 1)) << USBH_DWC3_GFLADJ_240MHZDECR_SHIFT) & USBH_DWC3_GFLADJ_240MHZDECR_MASK) |
            ((decr & 1ULL) ? USBH_DWC3_GFLADJ_240MHZDECR_PLS1 : 0u);
 }

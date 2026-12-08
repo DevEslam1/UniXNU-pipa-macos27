@@ -1,0 +1,39 @@
+Promote IODMACommand kMapped to kNonCoherent for non-coherent devices.
+
+On SM8250 (e.g. Qcom DWC3 USB host `usb_1_dwc3`), peripherals sit behind
+a non-coherent interconnect (no `dma-coherent` in DT) without an XNU IOMapper.
+`AppleUSBXHCIRequestPool::allocateDMACommand` creates transfer commands via
+`AppleUSBHostControllerDMACommand::withService` -> `IODMACommand::initWithSpecification`
+with hardcoded `mappingOptions = kMapped (0)` and `mapper = controller->getProvider()`
+(`PipaUsbHostNub`), completely bypassing `AppleUSBXHCI::getDMACommand()`.
+Because `IOMapper::gSystem == NULL` and `IS_NONCOHERENT(kMapped)` is false,
+`IODMACommand::prepare()` / `complete()` never cleaned/invalidated D-cache for
+caller WB buffers (e.g. EP0 `GET_DESCRIPTOR`).
+
+When no `IOMapper` is active (`!mapper`), `MAPTYPE(mappingOptions) == kMapped`,
+and `device` advertises `"dma-noncoherent" = true`, promote `kMapped` to
+`kNonCoherent` so `IODMACommand::prepare()` and `complete()` execute
+`kIOMemoryIncoherentIOStore` / `kIOMemoryIncoherentIOFlush`.
+
+diff --git a/iokit/Kernel/IODMACommand.cpp b/iokit/Kernel/IODMACommand.cpp
+--- a/iokit/Kernel/IODMACommand.cpp
++++ b/iokit/Kernel/IODMACommand.cpp
+@@ -40,6 +40,7 @@
+ #include <IOKit/IOMapper.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSBoolean.h>
+ 
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_pageout_xnu.h>
+@@ -294,6 +295,10 @@
+ 		IOMapper::checkForSystemMapper();
+ 		mapper = IOMapper::gSystem;
+ 	}
++	if (!mapper && (kMapped == MAPTYPE(mappingOptions)) &&
++	    device && (device->getProperty("dma-noncoherent") == kOSBooleanTrue)) {
++		mappingOptions = (mappingOptions & ~kTypeMask) | kNonCoherent;
++	}
+ 
+ 	fNumSegments     = 0;
+ 	fOutSeg          = outSegFunc;
