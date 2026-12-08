@@ -1,0 +1,201 @@
+Fix arm64e IOKit event-source active classification and virtual OSMemberFunctionCast.
+
+Upstream clang-24 (--target=arm64e-apple-ios27.0) enables
+ptrauth_member_function_pointer_type_discrimination (emitting a virtual
+dispatch thunk for &Class::virtMethod), but does not implement Apple's
+__builtin_load_member_function_pointer. Without that builtin,
+OSMemberFunctionCast() falls back to OSMetaClassBase::_ptmf2ptf(self, func),
+which marked `self` unused and returned the shared thunk pointer regardless of
+the instance's runtime vtable.
+
+That caused every virtual override comparison using OSMemberFunctionCast() to
+compare identical thunk addresses:
+1. IOWorkLoop::eventSourcePerformsWork() placed IOPMRequestQueue,
+   IOPMWorkQueue, IOPMCompletionQueue, IOPMPowerStateQueue, and
+   IOInterruptEventSource/IOFilterInterruptEventSource onto passiveEventChain,
+   so gIOPMWorkLoop never executed any PM queues (stalling all IOPM power
+   transitions, including PipaUsbHostNub/PipaUsbXhci and display PM, and
+   blocking shutdown) or workloop interrupt delivery.
+2. IOService::PMinit() (fPCDFunctionOverride),
+   IOService::handleRegisterPowerDriver() (fInterestedDrivers auto-interest),
+   and IOPMrootDomain::notifySystemShutdown() (systemWillShutdown override check)
+   never detected overrides.
+
+Fix both:
+- Mark IOPMRequestQueue, IOPMWorkQueue, IOPMCompletionQueue,
+  IOPMPowerStateQueue, IOInterruptEventSource (including
+  IOFilterInterruptEventSource), IOCommandQueue, IODMAEventSource, and
+  IOServiceStateNotificationEventSource explicitly IOEventSource::kActive on
+  init/creation so IOWorkLoop never depends on vtable comparison to place them
+  on eventChain.
+- When ptrauth_member_function_pointer_type_discrimination is enabled without
+  __builtin_load_member_function_pointer, have OSMetaClassBase::_ptmf2ptf()
+  devirtualize Clang's arm64e dispatch thunk through `self`'s vtable so all
+  OSMemberFunctionCast() callers (including IOWorkLoop.cpp, IOServicePM.cpp,
+  and IOPMrootDomain.cpp) receive the concrete overridden method pointer.
+
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -201,7 +201,8 @@
+ 
+ OSMetaClassBase::_ptf_t
+ #if defined(HAS_APPLE_PAC) && \
+-        __has_feature(ptrauth_member_function_pointer_type_discrimination)
++        __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++        __has_builtin(__builtin_load_member_function_pointer)
+ OSMetaClassBase::_ptmf2ptf(const OSMetaClassBase *self __attribute__((unused)),
+     void (OSMetaClassBase::*func)(void))
+ #else
+@@ -233,6 +234,59 @@
+ 		    ptrauth_type_discriminator(__typeof__(func)),
+ 		    ptrauth_key_function_pointer,
+ 		    ptrauth_function_pointer_type_discriminator(_ptf_t));
++#if !__has_builtin(__builtin_load_member_function_pointer)
++		if (self) {
++			/*
++			 * Non-Apple Clang (arm64e) lacks __builtin_load_member_function_pointer,
++			 * so OSMemberFunctionCast() passes a virtual-dispatch thunk here:
++			 *   [bti]; ldr x16, [x0]; mov x17, x0; movk x17, #<disc>, lsl #48;
++			 *   ...(autda/xpacd or SW-PAC nops)...;
++			 *   ldr xT, [x16, #off]; movk x16, #<hash>, lsl #48; braa/br xT
++			 * Devirtualize through self's vtable so override comparisons
++			 * (e.g. IOWorkLoop::eventSourcePerformsWork, IOServicePM,
++			 * notifySystemShutdown) see concrete method pointers instead of
++			 * the shared thunk.
++			 */
++			const uint32_t *ins = (const uint32_t *)(uintptr_t)ptrauth_strip(pfn,
++			    ptrauth_key_function_pointer);
++			if ((ins[0] & 0xffffff3fU) == 0xd503241fU) {
++				ins++;
++			}
++			if (ins[0] == 0xf9400010U && ins[1] == 0xaa0003f1U &&
++			    (ins[2] & 0xffe0001fU) == 0xf2e00011U) {
++				uint32_t vtable_off = 0;
++				bool have_ldr = false;
++				for (unsigned i = 3; i < 16; i++) {
++					const uint32_t w = ins[i];
++					if (!have_ldr && (w & 0xffc003e0U) == 0xf9400200U) {
++						vtable_off = ((w >> 10) & 0xfffU) << 3;
++						have_ldr = true;
++					} else if (have_ldr && (w & 0xffe0001fU) == 0xf2e00010U &&
++					    i + 1 < 16 &&
++					    ((ins[i + 1] & 0xfffffc1fU) == 0xd71f0810U ||
++					    (ins[i + 1] & 0xfffffc1fU) == 0xd61f0000U)) {
++						const uint32_t entity_hash = (w >> 5) & 0xffffU;
++#if __has_builtin(__builtin_get_vtable_pointer)
++						const uintptr_t vtablep =
++						    (uintptr_t)__builtin_get_vtable_pointer(self);
++#else
++						const uintptr_t vtablep =
++						    (uintptr_t)ptrauth_auth_data(*(const _ptf_t * const *)self,
++						    ptrauth_key_cxx_vtable_pointer, 0);
++#endif
++						_ptf_t *vtentryp = (_ptf_t *)(vtablep + vtable_off);
++						_ptf_t target = *vtentryp;
++						uintptr_t auth_data = ptrauth_blend_discriminator(
++							vtentryp, entity_hash);
++						return ptrauth_auth_and_resign(target,
++						    ptrauth_key_function_pointer, auth_data,
++						    ptrauth_key_function_pointer,
++						    ptrauth_function_pointer_type_discriminator(_ptf_t));
++					}
++				}
++			}
++		}
++#endif /* !__has_builtin(__builtin_load_member_function_pointer) */
+ 	}
+ 	return pfn;
+ #else
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -507,7 +507,8 @@
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
+-		if (OSMemberFunctionCast(void (*)(void),
++		if (getResourceService() &&
++		    OSMemberFunctionCast(void (*)(void),
+ 		    getResourceService(), &IOService::powerChangeDone) !=
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+@@ -9035,6 +9036,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	queue_init(&fQueue);
+ 	fLock = IOLockAlloc();
+ 	return fLock != NULL;
+@@ -9148,6 +9150,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	queue_init(&fWorkQueue);
+ 
+ 	fInvokeAction  = invoke;
+@@ -9397,6 +9400,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	queue_init(&fQueue);
+ 	return true;
+ }
+diff --git a/iokit/Kernel/IOPMPowerStateQueue.cpp b/iokit/Kernel/IOPMPowerStateQueue.cpp
+--- a/iokit/Kernel/IOPMPowerStateQueue.cpp
++++ b/iokit/Kernel/IOPMPowerStateQueue.cpp
+@@ -51,6 +51,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	queue_init( &queueHead );
+ 
+ 	queueLock = IOLockAlloc();
+diff --git a/iokit/Kernel/IOInterruptEventSource.cpp b/iokit/Kernel/IOInterruptEventSource.cpp
+--- a/iokit/Kernel/IOInterruptEventSource.cpp
++++ b/iokit/Kernel/IOInterruptEventSource.cpp
+@@ -92,6 +92,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	reserved = IOMallocType(ExpansionData);
+ 
+ 	provider = inProvider;
+diff --git a/iokit/Kernel/IOCommandQueue.cpp b/iokit/Kernel/IOCommandQueue.cpp
+--- a/iokit/Kernel/IOCommandQueue.cpp
++++ b/iokit/Kernel/IOCommandQueue.cpp
+@@ -90,6 +90,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	if (KERN_SUCCESS
+ 	    != semaphore_create(kernel_task, &producerSema, SYNC_POLICY_FIFO, inSize)) {
+ 		return false;
+diff --git a/iokit/Kernel/IODMAEventSource.cpp b/iokit/Kernel/IODMAEventSource.cpp
+--- a/iokit/Kernel/IODMAEventSource.cpp
++++ b/iokit/Kernel/IODMAEventSource.cpp
+@@ -50,6 +50,7 @@
+ 		return false;
+ 	}
+ 
++	flags |= IOEventSource::kActive;
+ 	if (inProvider == NULL) {
+ 		return false;
+ 	}
+diff --git a/iokit/Kernel/IOUserServer.cpp b/iokit/Kernel/IOUserServer.cpp
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -7416,6 +7416,7 @@
+ 	}
+ 
+ 	if (source) {
++		source->flags |= IOEventSource::kActive;
+ 		source->setActionBlock((IOEventSource::ActionBlock) inAction);
+ 	}
+ 

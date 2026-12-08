@@ -1484,10 +1484,28 @@ void wifiThread(void *, wait_result_t) {
     IOLog("PipaWifiPcie: stage5 RUNNING %s\n", native_wifi_rows[5]);
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
+    bool loggedReady = false;
     uint32_t rowTicks = 0;
     for (;;) {
         platPoll();
         int active = nw_wifi_step();
+        if (!loggedReady && (&nw_wifi_status_get) && ((rowTicks & 0xfu) == 0u)) {
+            nw_wifi_status st = {};
+            nw_wifi_status_get(&st);
+            if (st.state >= NW_STA_IDLE) {
+                loggedReady = true;
+                if (wpb_wlan_mac_valid(st.mac)) {
+                    memcpy(gWifi.mac, st.mac, WPB_WLAN_MAC_LEN);
+                    gWifi.hasMac = true;
+                    if (&pipa_eth_set_mac) pipa_eth_set_mac(st.mac);
+                    (void)pipa_wifi_publish_wlan_registry("en0", st.mac);
+                }
+                formatRows(phyPolls, "stage5-ath11k-running");
+                IOLog("PipaWifiPcie: wlan ready state=%u mac=%02x:%02x:%02x:%02x:%02x:%02x channels=%u dma=%u/%zu blocks=%u msi=%u\n",
+                      st.state, st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+                      st.channels, gWifi.bumpTop, gWifi.dmaTotal, gWifi.blockCount, native_wifi_msi_count);
+            }
+        }
         if ((++rowTicks & 0xffu) == 0u) formatRows(phyPolls, "stage5-ath11k-running");
         if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) continue;
         unsigned waitMs = (&nw_wifi_wait_ms) ? nw_wifi_wait_ms(10u) : 5u;
