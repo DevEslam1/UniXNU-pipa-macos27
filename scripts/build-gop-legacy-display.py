@@ -1049,6 +1049,7 @@ public:
 // Generated statically from macOS 27.3 (26C5035r) IOUSBHostFamily::AppleUSBHostController + AppleUSBXHCI.
 #pragma once
 #include <IOKit/IOService.h>
+#include <IOKit/IODMACommand.h>
 class AppleUSBHostController : public IOService {
     OSDeclareAbstractStructors(AppleUSBHostController)
     unsigned char originalUsbHostPrivate[0x8b8 - sizeof(IOService)];
@@ -1086,6 +1087,7 @@ public:
 '''
             host_named={
                 292:'    virtual UInt32 defaultPowerState() const;\n',
+                336:'    virtual IODMACommand *getDMACommand(UInt32 options = 0, UInt32 alignment = 0);\n',
             }
             for si in range(272,385):
                 xhci_abi+=host_named.get(si,f'    virtual void opaqueHost{si}();\n')
@@ -1101,6 +1103,7 @@ public:
 '''
             xhci_named={
                 419:'    virtual uint64_t regRead64(uint64_t base, uint32_t offset);\n',
+                420:'    virtual void regWrite32(uint64_t base, uint32_t offset, uint32_t value);\n',
                 421:'    virtual void regWrite64(uint64_t base, uint32_t offset, uint64_t value);\n',
             }
             for si in range(385,427):
@@ -1136,7 +1139,7 @@ public:
             ucomp=[urelocs.get(uvtable+16+i*8) for i in range(427)]
             require(all(ucomp) and (uvtable+16+427*8) not in urelocs,
                     f'Expected exact 427-slot PipaUsbXhci vtable (missing={[i for i,x in enumerate(ucomp) if not x][:8]})')
-            for si in (22,77,190,292,419,421):
+            for si in (22,77,190,292,336,419,420,421):
                 w_off=uvsec['fileoff']+(uvtable+16+si*8-uvsec['va'])
                 w_val=struct.unpack_from('<Q',uraw,w_off)[0]
                 got_div=(w_val>>32)&0xffff

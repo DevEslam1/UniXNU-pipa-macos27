@@ -96,7 +96,15 @@ static int mock_write32(void *cookie, unsigned win, uint32_t off, uint32_t val) 
         }
     } else if (win == USBH_WIN_DWC3_GLOBALS) {
         if (off == USBH_DWC3_GCTL) {
-            if (val & USBH_DWC3_GCTL_CORESOFTRESET) hw->dwc3_soft_resets++;
+            if (val & USBH_DWC3_GCTL_CORESOFTRESET) {
+                hw->dwc3_soft_resets++;
+                // Model Synopsys RTL CORESOFTRESET wiping global registers to 24 MHz defaults:
+                hw->dwc3_globals[USBH_DWC3_GSBUSCFG0 / 4u] = 0x00000001u;
+                hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] = (41u << USBH_DWC3_GUCTL_REFCLKPER_SHIFT);
+                hw->dwc3_globals[USBH_DWC3_GFLADJ / 4u] = 0u;
+                hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] =
+                    USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM;
+            }
             unsigned prtcap = (val & USBH_DWC3_GCTL_PRTCAP_MASK) >> USBH_DWC3_GCTL_PRTCAP_SHIFT;
             if (prtcap == USBH_DWC3_GCTL_PRTCAP_HOST) {
                 hw->dwc3_globals[USBH_DWC3_GSTS / 4u] =
@@ -142,7 +150,11 @@ static void init_mock_hw(struct mock_usb_hw *hw) {
 
     // SM8250 DWC3.1 controller ID (0x3331370a) and realistic xHCI 1.10 caps (CAPLENGTH=0x20, 2 ports: HS + SS).
     hw->dwc3_globals[USBH_DWC3_GSNPSID / 4u] = 0x3331370au;
-    hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] = USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM;
+    hw->dwc3_globals[USBH_DWC3_GSBUSCFG0 / 4u] = 0x0000000eu;
+    hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] = (52u << USBH_DWC3_GUCTL_REFCLKPER_SHIFT) | 0x00008010u;
+    hw->dwc3_globals[USBH_DWC3_GFLADJ / 4u] = 0x000000a0u;
+    hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] =
+        USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM | (5u << USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT);
     hw->dwc3_globals[USBH_DWC3_GUSB3PIPECTL0 / 4u] = USBH_DWC3_GUSB3PIPECTL_SUSPHY;
     hw->dwc3_globals[USBH_DWC3_GCTL / 4u] = (USBH_DWC3_GCTL_PRTCAP_DEVICE << USBH_DWC3_GCTL_PRTCAP_SHIFT);
 
@@ -201,14 +213,14 @@ static void test_smmu_stream0(void) {
     free(s);
 }
 
-static void test_smmu_coherent_identity(void) {
+static void test_smmu_nc_identity(void) {
     struct mock_smmu *s = (struct mock_smmu *)calloc(1, sizeof(*s));
     CHECK(s != NULL);
     // Exact hardware IDRs observed on Xiaomi Pad 6 (pipa) in console-ramoops:
     s->regs[0x20 / 4u] = 0x4c017e57u;  // IDR0: S1TS=1, NUMSMRG=87
     s->regs[0x24 / 4u] = 0x6000004au;  // IDR1: NUMPAGENDXB=6 (128 pages), NUMCB=74
     s->regs[0x28 / 4u] = 0x00005111u;  // IDR2: PTFSv8_4K=1, 36-bit IAS/OAS/UBS (code 1)
-    // Pre-populate slot 0 -> UFS shared bypass bank 73, and slot 5 -> UEFI XhciDxe bank 5 (non-coherent SCTLR=0xe0):
+    // Pre-populate slot 0 -> UFS shared bypass bank 73, and slot 5 -> UEFI XhciDxe bank 5 (SCTLR=0xe0):
     s->regs[0x800 / 4u + 0u] = 0x80000000u | 0xe0u;
     s->regs[0xc00 / 4u + 0u] = 73u;
     s->regs[0x800 / 4u + 5u] = 0x80000000u | USBH_SMMU_SID;
@@ -224,9 +236,9 @@ static void test_smmu_coherent_identity(void) {
     CHECK(l1[63] == ((63ULL << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL));
     CHECK(l1[64] == 0ULL);
 
-    struct usbh_smmu_coherent_io io = { s, mock_smmu_rd, mock_smmu_wr, NULL };
+    struct usbh_smmu_nc_io io = { s, mock_smmu_rd, mock_smmu_wr, NULL };
     uint64_t table_pa = 0x108000000ULL;  // realistic XNU DRAM PA (>4 GiB, <64 GiB)
-    struct usbh_smmu_coherent_plan plan = usbh_smmu_configure_coherent(&io, USBH_SMMU_SID, table_pa);
+    struct usbh_smmu_nc_plan plan = usbh_smmu_configure_nc(&io, USBH_SMMU_SID, table_pa);
     CHECK(plan.error == NULL);
     CHECK(plan.reclaimed == 1);
     CHECK(plan.slot == 5u);
@@ -241,11 +253,11 @@ static void test_smmu_coherent_identity(void) {
     CHECK(s->regs[cb_w + USBH_SMMU_CB_TCR / 4u] == USBH_SMMU_CB_TCR_64G_WB_ISH);
     CHECK(s->regs[cb_w + USBH_SMMU_CB_TTBR0_LO / 4u] == (uint32_t)table_pa);
     CHECK(s->regs[cb_w + USBH_SMMU_CB_TTBR0_HI / 4u] == (uint32_t)(table_pa >> 32));
-    CHECK(s->regs[cb_w + USBH_SMMU_CB_MAIR0 / 4u] == 0xffu);
-    CHECK(s->regs[cb_w + USBH_SMMU_CB_SCTLR / 4u] == USBH_SMMU_CB_SCTLR_COHERENT);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_MAIR0 / 4u] == USBH_SMMU_MAIR0_NORMAL_NC);
+    CHECK(s->regs[cb_w + USBH_SMMU_CB_SCTLR / 4u] == USBH_SMMU_CB_SCTLR_S1);
 
     // Reject table PA outside 36-bit OAS (>= 64 GiB):
-    struct usbh_smmu_coherent_plan bad_pa = usbh_smmu_configure_coherent(&io, USBH_SMMU_SID, (1ULL << 36));
+    struct usbh_smmu_nc_plan bad_pa = usbh_smmu_configure_nc(&io, USBH_SMMU_SID, (1ULL << 36));
     CHECK(bad_pa.error != NULL);
     free(s);
 }
@@ -372,6 +384,21 @@ int main(void) {
            USBH_DWC3_GUCTL1_IP_GAP_3 | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW | USBH_DWC3_GUCTL1_DEV_DECOUPLE));
     CHECK((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & (USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM)) == 0u);
     CHECK((hw->dwc3_globals[USBH_DWC3_GUSB3PIPECTL0 / 4u] & USBH_DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    // Verify pre-reset DWC3 snapshot + SM8250 19.2 MHz host programming across CORESOFTRESET:
+    CHECK(res.dwc3_pre.gsbuscfg0 == 0x0000000eu);
+    CHECK(res.dwc3_pre.gfladj == 0x000000a0u);
+    CHECK(hw->dwc3_globals[USBH_DWC3_GSBUSCFG0 / 4u] == 0x0000000eu);
+    CHECK(((hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] & USBH_DWC3_GUCTL_REFCLKPER_MASK) >> USBH_DWC3_GUCTL_REFCLKPER_SHIFT) == 52u);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] & 0x00008010u) == 0x00008010u);
+    CHECK(hw->dwc3_globals[USBH_DWC3_GFLADJ / 4u] == 0x8c00c8a0u);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK) == 0u);
+    CHECK(((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_MASK) >>
+           USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT) == USBH_DWC3_USBTRDTIM_8BIT);
+    // Also verify 16-bit UTMI PHYIF preservation selects USBTRDTIM=5:
+    uint32_t phy16 = usbh_dwc3_gusb2phycfg_host(USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK, 0u);
+    CHECK((phy16 & USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK) != 0u);
+    CHECK(((phy16 & USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_MASK) >> USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT) ==
+          USBH_DWC3_USBTRDTIM_16BIT);
     CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == USBH_SMB_DCDC_OTG_EN);
     CHECK(res.xhci_caps.max_ports == 2u);
 
@@ -427,11 +454,20 @@ int main(void) {
     CHECK(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] == 0x00u);
     CHECK(usbh_otg_vbus_hw_on(hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG], hw->spmi_dcdc[USBH_SMB_DCDC_OTG_CFG]) == 0);
 
-    // 9. Verify SMMU stream 0x0000 bypass planning and coherent Stage-1 identity setup:
+    // 9. Verify SMMU stream 0x0000 bypass planning, Normal-NC Stage-1 identity setup, and cc=04 glitch hold:
     test_smmu_stream0();
-    test_smmu_coherent_identity();
+    test_smmu_nc_identity();
     CHECK((0x00000400u & USBH_SMMU_CB_FSR_FAULT_MASK) == 0u);  // FORMAT=2 (AArch64) is read-only status, not a fault
     CHECK((0x00000002u & USBH_SMMU_CB_FSR_FAULT_MASK) != 0u);  // TF (Translation Fault) is reported
+
+    struct usbh_typec_state glitch = usbh_decode_typec(0x04u, 0x00u, 0u, USBH_SMB_DCDC_OTG_EN, 0u);
+    unsigned otg_streak = 0u;
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch, &otg_streak, 3u) == 1 && otg_streak == 1u);
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch, &otg_streak, 3u) == 1 && otg_streak == 2u);
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch, &otg_streak, 3u) == 1 && otg_streak == 3u);
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch, &otg_streak, 3u) == 0);
+    CHECK(usbh_otg_hold_on_glitch(1, &tc_host, &otg_streak, 3u) == 1 && otg_streak == 0u);
+    CHECK(usbh_otg_hold_on_glitch(1, &tc_dev, &otg_streak, 3u) == 0 && otg_streak == 0u);
 
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");

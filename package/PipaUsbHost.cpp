@@ -23,6 +23,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -238,7 +239,7 @@ struct UsbHostContext {
     int smmuSlot = -1;
     int smmuBank = -1;
     unsigned smmuPages = 0;
-    bool smmuCoherent = false;
+    bool smmuNc = false;
     bool tlmmVbusInited = false;
     bool vbusDisWarned = false;
     int lastQmpOrient = -1;
@@ -295,9 +296,10 @@ void smmuDelayUs(void *, unsigned us) {
 int configureUsbSmmuBypass() {
     if (!mapRegion(USBH_APPS_SMMU_BASE, USBH_APPS_SMMU_SIZE, gCtx.smmu)) return -250;
 
-    // Preferred path (matches UniXNU QcomDwc3): SM8250 DWC3 is non-coherent, while AppleUSBXHCI performs no cache
-    // maintenance. Allocate a 4 KiB L1 identity page table (2..64 GiB, Normal WB-ISH) and bind SID 0x0000 to a
-    // dedicated Stage-1 coherent context bank so DWC3 snoops CPU caches cleanly.
+    // SM8250 usb_1_dwc3 (aggre1_noc MASTER_USB3) is non-dma-coherent in sm8250.dtsi and cannot snoop CPU D-cache.
+    // Allocate a 4 KiB L1 identity page table (2..64 GiB, MAIR0=0x44 Normal Non-Cacheable) and bind SID 0x0000 to a
+    // dedicated Stage-1 NC context bank, paired with kIOMapWriteCombineCache on AppleUSBXHCI rings/contexts and
+    // IODMACommand::kNonCoherent on caller transfer buffers.
     gCtx.smmuTable = OSSharedPtr<IOBufferMemoryDescriptor>(
         IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
@@ -316,29 +318,29 @@ int configureUsbSmmuBypass() {
             }
             dsbBarrier();
 
-            struct usbh_smmu_coherent_io cio = {
+            struct usbh_smmu_nc_io cio = {
                 reinterpret_cast<void *>(gCtx.smmu.va), smmuRd, smmuWr, smmuDelayUs
             };
-            struct usbh_smmu_coherent_plan cplan = usbh_smmu_configure_coherent(&cio, USBH_SMMU_SID, tablePa);
+            struct usbh_smmu_nc_plan cplan = usbh_smmu_configure_nc(&cio, USBH_SMMU_SID, tablePa);
             if (!cplan.error) {
                 gCtx.smmuSlot = static_cast<int>(cplan.slot);
                 gCtx.smmuBank = static_cast<int>(cplan.bank);
                 gCtx.smmuPages = cplan.pages;
-                gCtx.smmuCoherent = true;
+                gCtx.smmuNc = true;
                 if (cplan.reclaimed) {
                     IOLog("PipaUsbHost: reclaimed SID 0x%04x slot %u smr=%08x s2cr=%08x bank=%u sctlr=%08x cbar=%08x cba2r=%08x\n",
                           USBH_SMMU_SID, cplan.slot, cplan.old_smr, cplan.old_s2cr, cplan.old_s2cr & 0xffu,
                           cplan.old_sctlr, cplan.old_cbar, cplan.old_cba2r);
                 }
-                IOLog("PipaUsbHost: SMMU SID 0x%04x -> slot %d bank %d (coherent WB-ISH oas=%u table=0x%llx)\n",
-                      USBH_SMMU_SID, gCtx.smmuSlot, gCtx.smmuBank, cplan.oas, tablePa);
+                IOLog("PipaUsbHost: SMMU SID 0x%04x -> slot %d bank %d (Normal-NC mair0=0x%02x oas=%u table=0x%llx)\n",
+                      USBH_SMMU_SID, gCtx.smmuSlot, gCtx.smmuBank, USBH_SMMU_MAIR0_NORMAL_NC, cplan.oas, tablePa);
                 return 0;
             }
-            IOLog("PipaUsbHost: coherent SMMU setup failed (%s); falling back to bypass\n", cplan.error);
+            IOLog("PipaUsbHost: Normal-NC SMMU setup failed (%s); falling back to bypass\n", cplan.error);
         }
         gCtx.smmuTable->complete();
     } else {
-        IOLog("PipaUsbHost: coherent SMMU table alloc failed; falling back to bypass\n");
+        IOLog("PipaUsbHost: Normal-NC SMMU table alloc failed; falling back to bypass\n");
     }
     gCtx.smmuTable.reset();
 
@@ -653,13 +655,31 @@ IOReturn PipaUsbHostNub::disableInterrupt(int source) {
 }
 
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+struct PipaDmaCommandAccess : public IODMACommand {
+    void forceNonCoherent() { fMappingOptions = kNonCoherent; }
+};
+
 // Subclass of macOS 27.3 AppleUSBXHCI (ABI generated statically from kernelcache.decompressed).
-// Implements the two DWC3-on-Qualcomm overrides:
-//   1. defaultPowerState() = 3 (kPowerStateOn) so idle root ports do not halt the controller without IOPort.
-//   2. regRead64 / regWrite64 write-64-hi-lo quirk (two 32-bit accesses, high word written first).
+// Implements SM8250 DWC3 quirks:
+//   1. Non-coherent DMA: mark controller rings/DCBAA/contexts ([0x5ac]/[0x5b0]) Normal-NC (kIOMapWriteCombineCache)
+//      matching SMMU MAIR0=0x44, force kNonCoherent (3) on getDMACommand() for caller WB buffers (dc cvac/civac),
+//      and issue dsb sy before every 32-bit doorbell write (AppleUSBXHCI::ringDoorbell only emits dmb ish).
+//   2. defaultPowerState() = 3 (kPowerStateOn) so idle root ports do not halt the controller without IOPort.
+//   3. regRead64 / regWrite64 write-64-hi-lo quirk (two 32-bit accesses, high word written first).
 class PipaUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(PipaUsbXhci)
 public:
+    bool start(IOService *provider) override {
+        uint8_t *raw = reinterpret_cast<uint8_t *>(this);
+        uint32_t *ctrlOpts = reinterpret_cast<uint32_t *>(raw + 0x5ac);
+        uint32_t *bufOpts = reinterpret_cast<uint32_t *>(raw + 0x5b0);
+        uint32_t oldCtrl = *ctrlOpts, oldBuf = *bufOpts;
+        *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapWriteCombineCache;
+        *bufOpts = kIOMapWriteCombineCache;
+        IOLog("PipaUsbHost: PipaUsbXhci::start dmaOpts [0x5ac]=%03x->%03x [0x5b0]=%03x->%03x\n",
+              oldCtrl, *ctrlOpts, oldBuf, *bufOpts);
+        return AppleUSBXHCI::start(provider);
+    }
     void registerService(IOOptionBits options = 0) override {
         IOLog("PipaUsbHost: PipaUsbXhci::registerService(0x%x)\n", static_cast<unsigned>(options));
         AppleUSBXHCI::registerService(options);
@@ -671,6 +691,13 @@ public:
         return rc;
     }
     UInt32 defaultPowerState() const override { return 3u; }
+    IODMACommand *getDMACommand(UInt32 options = 0, UInt32 alignment = 0) override {
+        IODMACommand *cmd = AppleUSBXHCI::getDMACommand(options, alignment);
+        if (cmd) {
+            reinterpret_cast<PipaDmaCommandAccess *>(cmd)->forceNonCoherent();
+        }
+        return cmd;
+    }
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override {
         unsigned long cap = AppleUSBXHCI::maxCapabilityForDomainState(domainState);
         IOLog("PipaUsbHost: PipaUsbXhci::maxCapabilityForDomainState(0x%lx) -> %lu\n",
@@ -692,7 +719,13 @@ public:
         uint64_t lo = at[0];
         return lo | (static_cast<uint64_t>(at[1]) << 32);
     }
+    void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override {
+        dsbBarrier();
+        *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset) = value;
+        dsbBarrier();
+    }
     void regWrite64(uint64_t base, uint32_t offset, uint64_t value) override {
+        dsbBarrier();
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset);
         at[1] = static_cast<uint32_t>(value >> 32);
         dsbBarrier();
@@ -910,6 +943,15 @@ void usbHostThread(void *, wait_result_t) {
     }
     uint8_t initOtgIcl = 0;
     if (gCtx.spmi.ready) (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, &initOtgIcl);
+    if (gCtx.stageReq >= 4u) {
+        const struct usbh_dwc3_regs &pre = gCtx.result.dwc3_pre;
+        const struct usbh_dwc3_regs &post = gCtx.result.dwc3_post;
+        IOLog("PipaUsbHost: dwc3 pre  gsbus0=%08x guctl=%08x gfladj=%08x u2phy=%08x gctl=%08x hwp3=%08x\n",
+              pre.gsbuscfg0, pre.guctl, pre.gfladj, pre.gusb2phycfg0, pre.gctl, gCtx.result.ghwparams3);
+        IOLog("PipaUsbHost: dwc3 post gsbus0=%08x gsbus1=%08x grx=%08x guctl=%08x guctl1=%08x gfladj=%08x u2phy=%08x u3pipe=%08x\n",
+              post.gsbuscfg0, post.gsbuscfg1, post.grxthrcfg, post.guctl, post.guctl1, post.gfladj,
+              post.gusb2phycfg0, post.gusb3pipectl0);
+    }
     IOLog("PipaUsbHost: typec cc=%02x src=%02x snk=%02x usbin=%02x otg=%02x cfg=%02x icl=%02x mode=%02x role=%d\n",
           gCtx.result.snap.typec.misc_sts, gCtx.result.snap.typec.src_sts, gCtx.result.snap.typec.snk_sts,
           gCtx.result.snap.typec.usbin_sts, gCtx.result.snap.typec.otg_cmd, gCtx.result.snap.typec.otg_cfg,
@@ -927,6 +969,8 @@ void usbHostThread(void *, wait_result_t) {
     // Periodic root-port, Type-C OTG VBUS hotplug, & IOUSBHostDevice telemetry loop:
     int otgActive = -1;  // force reconciliation against actual hardware CMD_OTG + OTG_CFG
     int lastOtgErr = 0;
+    unsigned otgDetachStreak = 0u;
+    static constexpr unsigned kOtgDetachGlitchPolls = 3u;
     uint32_t lastLogPm = 0xffffffffu, lastLogCmd = 0xffffffffu, lastLogSts = 0xffffffffu;
     uint32_t lastLogP0 = 0xffffffffu, lastLogP1 = 0xffffffffu, lastLogDevs = 0xffffffffu;
     int lastLogPwr = -1;
@@ -959,9 +1003,19 @@ void usbHostThread(void *, wait_result_t) {
                     gCtx.lastQmpOrient = static_cast<int>(tc.orientation);
                 }
                 int allowed = vbusOutputAllowed() ? 1 : 0;
-                int needOtg = (gCtx.vbusPolicy == 1)
-                                  ? allowed
-                                  : ((tc.role == USBH_ROLE_HOST && allowed) ? 1 : 0);
+                int needOtg = 0;
+                if (gCtx.vbusPolicy == 1) {
+                    needOtg = allowed;
+                } else if (allowed) {
+                    unsigned prevStreak = otgDetachStreak;
+                    needOtg = usbh_otg_hold_on_glitch(otgActive == 1 ? 1 : 0, &tc, &otgDetachStreak, kOtgDetachGlitchPolls);
+                    if (needOtg && tc.role != USBH_ROLE_HOST && otgDetachStreak == 1u) {
+                        IOLog("PipaUsbHost: Type-C transient cc=%02x detach glitch; holding 5V OTG VBUS (%u/%u)\n",
+                              tc.misc_sts, otgDetachStreak, kOtgDetachGlitchPolls);
+                    } else if (prevStreak > 0u && tc.role == USBH_ROLE_HOST) {
+                        IOLog("PipaUsbHost: Type-C recovered from transient glitch (cc=%02x)\n", tc.misc_sts);
+                    }
+                }
                 int hwOtgOn = usbh_otg_vbus_hw_on(otg, otgCfg);
                 if (needOtg != hwOtgOn || needOtg != otgActive) {
                     int vrc = usbh_set_otg_vbus(&io, needOtg);
@@ -1013,7 +1067,7 @@ void usbHostThread(void *, wait_result_t) {
             firstIrqLogged = true;
             IOLog("PipaUsbHost: first DWC3 IRQ (INTID %u, count=%u)\n", USBH_IRQ_DWC3_INTID, irqs);
         }
-        if (!smmuFaultLogged && gCtx.smmu.va && gCtx.smmuCoherent && gCtx.smmuBank >= 0) {
+        if (!smmuFaultLogged && gCtx.smmu.va && gCtx.smmuNc && gCtx.smmuBank >= 0) {
             uint32_t gfsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), USBH_SMMU_GFSR);
             uint32_t cbOff = (gCtx.smmuPages + static_cast<unsigned>(gCtx.smmuBank)) * 4096u;
             uint32_t fsr = smmuRd(reinterpret_cast<void *>(gCtx.smmu.va), cbOff + USBH_SMMU_CB_FSR);
@@ -1035,8 +1089,15 @@ void usbHostThread(void *, wait_result_t) {
             lastLogP0 = portsc0;
             lastLogP1 = portsc1;
             lastLogDevs = devs;
-            IOLog("PipaUsbHost: pm=%u pwr=%d cmd=%04x sts=%04x p0=%08x p1=%08x irq=%u dev=%u\n",
-                  pmState, lastLogPwr, lastLogCmd, lastLogSts, portsc0, portsc1, irqs, devs);
+            unsigned p0Spd = (portsc0 >> USBH_XHCI_PORTSC_SPEED_SHIFT) & USBH_XHCI_PORTSC_SPEED_MASK;
+            unsigned p0Pls = (portsc0 >> USBH_XHCI_PORTSC_PLS_SHIFT) & USBH_XHCI_PORTSC_PLS_MASK;
+            unsigned p1Spd = (portsc1 >> USBH_XHCI_PORTSC_SPEED_SHIFT) & USBH_XHCI_PORTSC_SPEED_MASK;
+            unsigned p1Pls = (portsc1 >> USBH_XHCI_PORTSC_PLS_SHIFT) & USBH_XHCI_PORTSC_PLS_MASK;
+            IOLog("PipaUsbHost: pm=%u pwr=%d cmd=%04x sts=%04x p0=%08x(ccs=%u,ped=%u,pls=%u,spd=%u) p1=%08x(ccs=%u,ped=%u,pls=%u,spd=%u) irq=%u dev=%u\n",
+                  pmState, lastLogPwr, lastLogCmd, lastLogSts,
+                  portsc0, portsc0 & 1u, (portsc0 >> 1) & 1u, p0Pls, p0Spd,
+                  portsc1, portsc1 & 1u, (portsc1 >> 1) & 1u, p1Pls, p1Spd,
+                  irqs, devs);
         }
         updateStatusRow(portsc0, portsc1, devs);
         if (gCtx.stageReq < 4u) break;

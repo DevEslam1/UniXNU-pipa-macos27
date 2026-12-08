@@ -476,9 +476,22 @@ void usbcThread(void *, wait_result_t) {
 
     int lastVbus = -1;
     uint8_t lastMisc = 0xFFu;
+    int latchedAttached = gUsbC.port.attached ? 1 : 0;
+    unsigned detachStreak = 0u;
+    static constexpr unsigned kDetachGlitchPolls = 3u;
     for (;;) {
         IOLockLock(gUsbC.lock);
         readTypecPort(gUsbC.port);
+        if (usbc_absorb_detach_glitch(latchedAttached, &gUsbC.port, &detachStreak, kDetachGlitchPolls)) {
+            if (detachStreak == 1u) {
+                IOLog("PipaUsbC: transient cc=%02x detach glitch ignored (streak %u/%u)\n",
+                      gUsbC.port.misc_sts, detachStreak, kDetachGlitchPolls);
+            }
+            IOLockUnlock(gUsbC.lock);
+            IOSleep(500u);
+            continue;
+        }
+        latchedAttached = gUsbC.port.attached ? 1 : 0;
         if (gUsbC.port.misc_sts != lastMisc) {
             lastMisc = gUsbC.port.misc_sts;
             (void)syncFsa4480Locked();

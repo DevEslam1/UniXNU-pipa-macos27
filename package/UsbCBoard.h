@@ -444,4 +444,24 @@ static inline int usbc_pdphy_enable(const struct usbc_io *io, enum usbc_data_rol
     return 0;
 }
 
+// Debounce transient CC detach glitches (e.g. cc=04 with CC_ATTACHED=0 and DEBOUNCE_DONE=0 between valid
+// host/device states). Returns 1 if PD PHY / mux should stay latched as previously attached, 0 otherwise.
+static inline int usbc_absorb_detach_glitch(int was_attached, const struct usbc_port_state *cur,
+                                            unsigned *detach_streak, unsigned limit) {
+    if (!cur) return 0;
+    if (cur->attached) {
+        if (detach_streak) *detach_streak = 0u;
+        return 0;
+    }
+    if (!was_attached || cur->vbus_present || (cur->misc_sts & USBC_TC_MISC_DEBOUNCE_DONE)) {
+        if (detach_streak) *detach_streak = 0u;
+        return 0;
+    }
+    if (detach_streak && *detach_streak < limit) {
+        (*detach_streak)++;
+        return 1;
+    }
+    return 0;
+}
+
 #endif  // PIPA_USBC_BOARD_H

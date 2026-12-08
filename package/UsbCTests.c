@@ -158,6 +158,20 @@ int main(void) {
     CHECK(hw.spmi_pd[USBC_PD_FRAME_FILTER] == (USBC_PD_FILTER_EN_SOP | USBC_PD_FILTER_EN_HARD_RESET));
     CHECK(hw.spmi_pd[USBC_PD_EN_CONTROL] == USBC_PD_EN_CONTROL_ENABLE);
 
+    // 7. Verify transient cc=04 detach glitch debounce:
+    struct usbc_port_state glitch = usbc_decode_port_state(0x04u, 0x00u, 0x00u, 0x00u, 0x01u);
+    unsigned streak = 0u;
+    CHECK(usbc_absorb_detach_glitch(1, &glitch, &streak, 3u) == 1 && streak == 1u);
+    CHECK(usbc_absorb_detach_glitch(1, &glitch, &streak, 3u) == 1 && streak == 2u);
+    CHECK(usbc_absorb_detach_glitch(1, &glitch, &streak, 3u) == 1 && streak == 3u);
+    CHECK(usbc_absorb_detach_glitch(1, &glitch, &streak, 3u) == 0);
+    struct usbc_port_state reatt = usbc_decode_port_state(
+        USBC_TC_MISC_CC_ATTACHED | USBC_TC_MISC_DEBOUNCE_DONE | USBC_TC_MISC_SNK_SRC_MODE,
+        USBC_TC_SRC_RD_OPEN, 0u, 0u, 0x01u);
+    CHECK(usbc_absorb_detach_glitch(1, &reatt, &streak, 3u) == 0 && streak == 0u);
+    struct usbc_port_state vbus_chg = usbc_decode_port_state(0x04u, 0u, 0u, USBC_USBIN_PLUGIN, 0u);
+    CHECK(usbc_absorb_detach_glitch(1, &vbus_chg, &streak, 3u) == 0);
+
     puts("PASS: pipa USB-C (SM8250 i2c15, FSA4480 break-before-make mux/audio, PM8150B Type-C/PD PHY)");
     return 0;
 }

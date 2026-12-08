@@ -17,8 +17,12 @@
 #include <string.h>
 
 extern "C" {
+#include <net/if.h>
+#include <net/kpi_interface.h>
+#include <net/kpi_interfacefilter.h>
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sockio.h>
 #include "PipaWifiPcie.h"
 
 // Direct AAPCS64 bindings into 26C5035r IONetworkingFamily::IONetworkInterface (wired in build-gop-legacy-display.py ebind).
@@ -69,9 +73,60 @@ OSDefineMetaClassAndStructors(PipaEthernetController, IOEthernetController)
 
 namespace {
 PipaEthernetController *gEthCtrl = nullptr;
+interface_filter_t gEthIfFilter = nullptr;
 uint8_t gEthMac[6] = { 0x02, 0x50, 0x49, 0x50, 0x41, 0x00 };
 volatile uint32_t gEthRxEnqueued = 0;
 volatile uint32_t gEthRxDropped = 0;
+volatile uint32_t gEthExtIoctlLogs = 0;
+
+errno_t ethFilterIoctl(void *cookie, ifnet_t interface, protocol_family_t protocol,
+                       unsigned long ioctl_cmd, void *ioctl_arg) {
+    (void)cookie;
+    (void)interface;
+    (void)protocol;
+    (void)ioctl_arg;
+    // Handle SIOCADDMULTI (0x80206931) / SIOCDELMULTI cleanly so IOEthernetInterface does not
+    // fail with EOPNOTSUPP (102) on missing IOEthernetController::setMulticastList.
+    if (ioctl_cmd == SIOCADDMULTI || ioctl_cmd == SIOCDELMULTI) {
+        return EJUSTRETURN;
+    }
+    if ((((ioctl_cmd >> 8) & 0xffu) == 'i') && ((ioctl_cmd & 0xffu) >= 190u)) {
+        if (__atomic_fetch_add(&gEthExtIoctlLogs, 1u, __ATOMIC_RELAXED) < 8u) {
+            IOLog("PipaEthernet: en0 ext ioctl cmd=0x%lx proto=%u\n", ioctl_cmd,
+                  static_cast<unsigned>(protocol));
+        }
+    }
+    return EOPNOTSUPP;
+}
+
+void ethFilterDetached(void *cookie, ifnet_t interface) {
+    (void)cookie;
+    (void)interface;
+    gEthIfFilter = nullptr;
+}
+
+const struct iff_filter kEthFilter = {
+    nullptr,
+    "org.unixnu.pipa.ethfilter",
+    0,
+    nullptr,
+    nullptr,
+    nullptr,
+    ethFilterIoctl,
+    ethFilterDetached,
+};
+
+void attachEn0Filter() {
+    if (gEthIfFilter) return;
+    ifnet_t ifp = nullptr;
+    if (ifnet_find_by_name("en0", &ifp) != 0 || !ifp) return;
+    const errno_t rc = iflt_attach(ifp, &kEthFilter, &gEthIfFilter);
+    ifnet_release(ifp);
+    if (rc != 0) {
+        gEthIfFilter = nullptr;
+        IOLog("PipaEthernet: iflt_attach(en0) failed rc=%d\n", rc);
+    }
+}
 } // namespace
 
 bool PipaEthernetController::createWorkLoop() {
@@ -111,6 +166,10 @@ bool PipaEthernetController::start(IOService *provider) {
 
 void PipaEthernetController::free() {
     if (gEthCtrl == this) gEthCtrl = nullptr;
+    if (gEthIfFilter) {
+        iflt_detach(gEthIfFilter);
+        gEthIfFilter = nullptr;
+    }
     OSSafeReleaseNULL(fIface);
     OSSafeReleaseNULL(fWorkLoop);
     IOEthernetController::free();
@@ -138,6 +197,7 @@ const OSString *PipaEthernetController::newModelString() const {
 IOReturn PipaEthernetController::enable(IONetworkInterface *netif) {
     (void)netif;
     fEnabled = true;
+    attachEn0Filter();
     // Keep en0 link reported up (for TimeSync / configd) until Wi-Fi reports real link speed.
     UInt64 speed = fWifiLinkUp && fWifiSpeedBps ? fWifiSpeedBps : 1000000000ULL;
     setLinkStatus(0x3 /* kIONetworkLinkValid | kIONetworkLinkActive */, nullptr, speed, nullptr);
@@ -159,6 +219,7 @@ IOReturn PipaEthernetController::getHardwareAddress(IOEthernetAddress *addrP) {
 
 IOReturn PipaEthernetController::setMulticastMode(bool active) {
     (void)active;
+    attachEn0Filter();
     return kIOReturnSuccess;
 }
 

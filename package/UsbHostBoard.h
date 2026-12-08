@@ -60,7 +60,9 @@
 #define USBH_APPS_SMMU_SIZE             0x00100000ULL
 #define USBH_SMMU_SID                   0x0000u
 
-// Apps SMMUv2 stage-1 coherent identity context bank registers & attributes (arm-smmu.c / QcomDwc3.cpp):
+// Apps SMMUv2 stage-1 Normal Non-Cacheable identity context bank registers & attributes.
+// SM8250 usb_1_dwc3 (aggre1_noc MASTER_USB3) has NO dma-coherent in sm8250.dtsi; MAIR0=0x44 (Attr0 Normal NC)
+// matches kIOMapWriteCombineCache on CPU buffers and IODMACommand kNonCoherent for caller transfer buffers.
 #define USBH_SMMU_CB_SCTLR              0x000u
 #define USBH_SMMU_CB_TCR2               0x010u
 #define USBH_SMMU_CB_TTBR0_LO           0x020u
@@ -78,9 +80,10 @@
 #define USBH_SMMU_CB_TLBSYNC            0x7f0u
 #define USBH_SMMU_CB_TLBSTATUS          0x7f4u
 #define USBH_SMMU_GFSR                  0x048u
-#define USBH_SMMU_CB_SCTLR_COHERENT     (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12))  // M|TRE|AFE|CFRE|ASIDPNE
+#define USBH_SMMU_CB_SCTLR_S1           (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12))  // M|TRE|AFE|CFRE|ASIDPNE
 #define USBH_SMMU_CBAR_S1_BYPASS_S2     ((1u << 16) | (0xfu << 12) | (3u << 8))               // TYPE=S1_TRANS_S2_BYPASS
 #define USBH_SMMU_CB_TCR_64G_WB_ISH     (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23))
+#define USBH_SMMU_MAIR0_NORMAL_NC       0x44u
 
 // sm8250.dtsi: usb_1_dwc3 interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH> (pipa.dts: <0x00 0x85 0x04>)
 // GICv3 INTID = 32 + SPI = 165. QSCRATCH pwr_event = SPI 130 (INTID 162), hs_phy_irq = SPI 131 (INTID 163).
@@ -200,6 +203,8 @@
 #define USBH_DWC3_GUSB3PIPECTL0         0x2c0u    // 0xc2c0
 #define USBH_DWC3_GFLADJ                0x630u    // 0xc630
 
+#define USBH_DWC3_GSBUSCFG0_INCRBRST_MASK 0xffu
+#define USBH_DWC3_GSBUSCFG0_DEFAULT_HOST 0x0eu    // INCR4 | INCR8 | INCR16
 #define USBH_DWC3_GSBUSCFG1_HOST_INIT   0x00001e00u  // pipa UsbConfigDxe SynopsysInitHostConfig
 #define USBH_DWC3_GRXTHRCFG_HOST_INIT   0x04630000u  // pipa UsbConfigDxe SynopsysInitHostConfig
 
@@ -217,6 +222,11 @@
 #define USBH_DWC3_GSTS_CURMOD_DEVICE    0u
 #define USBH_DWC3_GSTS_CURMOD_HOST      1u
 
+#define USBH_DWC3_GUCTL_HOST_IN_AUTORETRY (1u << 14)
+#define USBH_DWC3_GUCTL_REFCLKPER_SHIFT 22u
+#define USBH_DWC3_GUCTL_REFCLKPER_MASK  (0x3ffu << 22)
+#define USBH_DWC3_REF_CLK_HZ            19200000ULL  // sm8250.dtsi mock_utmi / xo = 19.2 MHz (52 ns)
+
 #define USBH_DWC3_GUCTL1_PARK_DIS_HS    (1u << 16)
 #define USBH_DWC3_GUCTL1_PARK_DIS_SS    (1u << 17)
 #define USBH_DWC3_GUCTL1_IP_GAP_MASK    (0x7u << 21)
@@ -224,12 +234,29 @@
 #define USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW (1u << 24)
 #define USBH_DWC3_GUCTL1_DEV_DECOUPLE   (1u << 31)
 
+#define USBH_DWC3_GUSB2PHYCFG_PHYIF_SHIFT 3u
+#define USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK (1u << 3)
+#define USBH_DWC3_GUSB2PHYCFG_ULPI_UTMI (1u << 4)
 #define USBH_DWC3_GUSB2PHYCFG_SUSPHY    (1u << 6)
 #define USBH_DWC3_GUSB2PHYCFG_ENBLSLPM  (1u << 8)
+#define USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT 10u
+#define USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_MASK (0xfu << 10)
+#define USBH_DWC3_USBTRDTIM_8BIT        9u
+#define USBH_DWC3_USBTRDTIM_16BIT       5u
 #define USBH_DWC3_GUSB2PHYCFG_PHYSOFTRST (1u << 31)
 
 #define USBH_DWC3_GUSB3PIPECTL_SUSPHY   (1u << 17)
 #define USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
+
+#define USBH_DWC3_GFLADJ_30MHZ_MASK     0x3fu
+#define USBH_DWC3_GFLADJ_30MHZ_DEFAULT  0x20u
+#define USBH_DWC3_GFLADJ_30MHZ_SDBND_SEL (1u << 7)
+#define USBH_DWC3_GFLADJ_REFCLK_FLADJ_SHIFT 8u
+#define USBH_DWC3_GFLADJ_REFCLK_FLADJ_MASK (0x3fffu << 8)
+#define USBH_DWC3_GFLADJ_REFCLK_LPM_SEL (1u << 23)
+#define USBH_DWC3_GFLADJ_240MHZDECR_SHIFT 24u
+#define USBH_DWC3_GFLADJ_240MHZDECR_MASK (0x7fu << 24)
+#define USBH_DWC3_GFLADJ_240MHZDECR_PLS1 (1u << 31)
 
 // Valid Synopsys DWC3 / DWC3.1 / DWC3.2 ID upper 16 bits (dwc3/core.h & QcomDwc3.cpp):
 #define USBH_DWC3_ID_MASK               0xffff0000u
@@ -256,6 +283,8 @@
 #define USBH_XHCI_USBSTS_CNR            (1u << 11)
 #define USBH_XHCI_PORTSC_CCS            (1u << 0)
 #define USBH_XHCI_PORTSC_PED            (1u << 1)
+#define USBH_XHCI_PORTSC_PLS_SHIFT      5u
+#define USBH_XHCI_PORTSC_PLS_MASK       0xfu
 #define USBH_XHCI_PORTSC_PP             (1u << 9)
 #define USBH_XHCI_PORTSC_SPEED_SHIFT    10u
 #define USBH_XHCI_PORTSC_SPEED_MASK     0xfu
@@ -524,6 +553,18 @@ struct usbh_snapshot {
     struct usbh_typec_state typec;
 };
 
+struct usbh_dwc3_regs {
+    uint32_t gsbuscfg0;
+    uint32_t gsbuscfg1;
+    uint32_t grxthrcfg;
+    uint32_t gctl;
+    uint32_t guctl;
+    uint32_t guctl1;
+    uint32_t gusb2phycfg0;
+    uint32_t gusb3pipectl0;
+    uint32_t gfladj;
+};
+
 struct usbh_bringup_result {
     unsigned stage_req;
     unsigned stage_done;
@@ -540,6 +581,8 @@ struct usbh_bringup_result {
     uint32_t xhci_usbsts;
     struct usbh_xhci_caps xhci_caps;
     struct usbh_snapshot snap;
+    struct usbh_dwc3_regs dwc3_pre;
+    struct usbh_dwc3_regs dwc3_post;
 };
 
 // Pure helpers:
@@ -654,6 +697,27 @@ static inline uint8_t usbh_typec_drp_val(uint8_t mode_cfg) {
 static inline int usbh_otg_vbus_hw_on(uint8_t otg_cmd, uint8_t otg_cfg) {
     return ((otg_cmd & USBH_SMB_DCDC_OTG_EN) != 0u &&
             (otg_cfg & USBH_SMB_DCDC_OTG_EN_SRC_CFG) == 0u) ? 1 : 0;
+}
+
+// Debounce transient CC detach glitches (e.g. cc=04 with CC_ATTACHED=0, DEBOUNCE_DONE=0) so 5V OTG VBUS is not
+// dropped mid-enumeration on a brief Type-C debounce blip.
+static inline int usbh_otg_hold_on_glitch(int otg_was_on, const struct usbh_typec_state *tc,
+                                          unsigned *detach_streak, unsigned limit) {
+    if (!tc) return 0;
+    if (tc->role == USBH_ROLE_HOST) {
+        if (detach_streak) *detach_streak = 0u;
+        return 1;
+    }
+    if (!otg_was_on || tc->role == USBH_ROLE_DEVICE || tc->vbus_in ||
+        (tc->misc_sts & USBH_TYPEC_MISC_DEBOUNCE_DONE)) {
+        if (detach_streak) *detach_streak = 0u;
+        return 0;
+    }
+    if (detach_streak && *detach_streak < limit) {
+        (*detach_streak)++;
+        return 1;
+    }
+    return 0;
 }
 
 // Internal I/O helpers for staged bring-up:
@@ -945,6 +1009,70 @@ static inline int usbh_set_otg_vbus(const struct usbh_io *io, int enable) {
     return (usbh_otg_vbus_hw_on(rb_cmd, rb_cfg) == (enable ? 1 : 0)) ? 0 : -458;
 }
 
+// Compute GSBUSCFG0 for host mode: preserve upper bits (REQINFO) and burst bits from pre-reset if present.
+static inline uint32_t usbh_dwc3_gsbuscfg0_host(uint32_t pre_cfg0, uint32_t cur_cfg0) {
+    uint32_t burst = pre_cfg0 & USBH_DWC3_GSBUSCFG0_INCRBRST_MASK;
+    if (!burst) burst = cur_cfg0 & USBH_DWC3_GSBUSCFG0_INCRBRST_MASK;
+    if (!burst) burst = USBH_DWC3_GSBUSCFG0_DEFAULT_HOST;
+    uint32_t upper = pre_cfg0 & ~USBH_DWC3_GSBUSCFG0_INCRBRST_MASK;
+    if (!upper) upper = cur_cfg0 & ~USBH_DWC3_GSBUSCFG0_INCRBRST_MASK;
+    return upper | burst;
+}
+
+// Compute GUCTL with REFCLKPER set to floor(1e9 / ref_clk_hz) (52 ns for 19.2 MHz on SM8250).
+static inline uint32_t usbh_dwc3_guctl_host(uint32_t pre_guctl, uint32_t cur_guctl, uint64_t ref_clk_hz) {
+    uint32_t base = (pre_guctl != 0u) ? pre_guctl : cur_guctl;
+    uint32_t period_ns = ref_clk_hz ? (uint32_t)(1000000000ULL / ref_clk_hz) : 52u;
+    return (base & ~USBH_DWC3_GUCTL_REFCLKPER_MASK) |
+           ((period_ns & 0x3ffu) << USBH_DWC3_GUCTL_REFCLKPER_SHIFT);
+}
+
+// Compute GFLADJ matching Linux dwc3_ref_clk_period() + dwc3_frame_length_adjustment(0x20):
+// For 19.2 MHz (period=52 ns): REFCLK_FLADJ=200 (0xc800), 240MHZDECR=12, PLS1=1 -> 0x8c00c8a0.
+static inline uint32_t usbh_dwc3_gfladj_host(uint32_t pre_gfladj, uint32_t cur_gfladj, uint64_t ref_clk_hz) {
+    uint32_t fladj_30m = pre_gfladj & USBH_DWC3_GFLADJ_30MHZ_MASK;
+    if (!fladj_30m) fladj_30m = cur_gfladj & USBH_DWC3_GFLADJ_30MHZ_MASK;
+    if (!fladj_30m) fladj_30m = USBH_DWC3_GFLADJ_30MHZ_DEFAULT;
+    if (!ref_clk_hz) ref_clk_hz = USBH_DWC3_REF_CLK_HZ;
+
+    uint64_t period = 1000000000ULL / ref_clk_hz;
+    if (!period) period = 1ULL;
+    uint64_t fladj_ref = (125000ULL * 1000000000ULL) / (ref_clk_hz * period);
+    fladj_ref = (fladj_ref >= 125000ULL) ? (fladj_ref - 125000ULL) : 0ULL;
+    uint64_t decr = 480000000ULL / ref_clk_hz;
+
+    return fladj_30m | USBH_DWC3_GFLADJ_30MHZ_SDBND_SEL |
+           (((uint32_t)fladj_ref << USBH_DWC3_GFLADJ_REFCLK_FLADJ_SHIFT) & USBH_DWC3_GFLADJ_REFCLK_FLADJ_MASK) |
+           ((((uint32_t)(decr >> 1)) << USBH_DWC3_GFLADJ_240MHZDECR_SHIFT) & USBH_DWC3_GFLADJ_240MHZDECR_MASK) |
+           ((decr & 1ULL) ? USBH_DWC3_GFLADJ_240MHZDECR_PLS1 : 0u);
+}
+
+// Compute GUSB2PHYCFG0 for host mode: UTMI (ULPI_UTMI=0), clear SUSPHY & ENBLSLPM, keep PHYIF & match USBTRDTIM (5 vs 9).
+static inline uint32_t usbh_dwc3_gusb2phycfg_host(uint32_t pre_phycfg, uint32_t cur_phycfg) {
+    uint32_t phyif = (pre_phycfg & USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK) ? 1u
+                     : ((cur_phycfg & USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK) ? 1u : 0u);
+    uint32_t trdtim = phyif ? USBH_DWC3_USBTRDTIM_16BIT : USBH_DWC3_USBTRDTIM_8BIT;
+    uint32_t clear = USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM |
+                     USBH_DWC3_GUSB2PHYCFG_ULPI_UTMI | USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK |
+                     USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_MASK;
+    return (cur_phycfg & ~clear) |
+           (phyif << USBH_DWC3_GUSB2PHYCFG_PHYIF_SHIFT) |
+           (trdtim << USBH_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT);
+}
+
+static inline void usbh_dwc3_snapshot_regs(const struct usbh_io *io, struct usbh_dwc3_regs *out) {
+    __builtin_memset(out, 0, sizeof *out);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG0, &out->gsbuscfg0);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG1, &out->gsbuscfg1);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GRXTHRCFG, &out->grxthrcfg);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &out->gctl);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL, &out->guctl);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL1, &out->guctl1);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0, &out->gusb2phycfg0);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0, &out->gusb3pipectl0);
+    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GFLADJ, &out->gfladj);
+}
+
 // Stage 4: Configure DWC3 core into Host (xHCI) mode, apply SM8250 quirks, optionally enable PM8150B 5V OTG VBUS,
 // and verify xHCI capability/operational registers.
 static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enable_otg_vbus,
@@ -954,6 +1082,9 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS0, &res->ghwparams0);
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS1, &res->ghwparams1);
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GHWPARAMS3, &res->ghwparams3);
+
+    // Snapshot pre-reset DWC3 configuration left by firmware/XBL before CORESOFTRESET resets global registers.
+    usbh_dwc3_snapshot_regs(io, &res->dwc3_pre);
 
     // Clear QSCRATCH device-mode VBUS override and enable QSCRATCH RAM1 (pipa UsbConfigDxe SSUsb1InitCommon).
     (void)usbh_rmw(io, USBH_WIN_QSCRATCH, USBH_QSCRATCH_SS_PHY_CTRL, USBH_QSCRATCH_LANE0_PWR_PRESENT, 0u);
@@ -978,13 +1109,26 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
     gctl = usbh_dwc3_gctl_set_host(gctl);
     if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, gctl)) return -410;
 
+    // Restore/program SM8250 19.2 MHz refclk, SOF FLADJ, AXI bursts, and HS UTMI turnaround/PHYIF after reset:
+    uint32_t gsbuscfg0 = 0, guctl = 0, gfladj = 0, gusb2phycfg0 = 0;
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG0, &gsbuscfg0)) return -422;
+    if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG0,
+                usbh_dwc3_gsbuscfg0_host(res->dwc3_pre.gsbuscfg0, gsbuscfg0))) return -423;
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL, &guctl)) return -424;
+    if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL,
+                usbh_dwc3_guctl_host(res->dwc3_pre.guctl, guctl, USBH_DWC3_REF_CLK_HZ))) return -425;
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GFLADJ, &gfladj)) return -426;
+    if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GFLADJ,
+                usbh_dwc3_gfladj_host(res->dwc3_pre.gfladj, gfladj, USBH_DWC3_REF_CLK_HZ))) return -427;
+    if (usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0, &gusb2phycfg0)) return -411;
+    if (usbh_wr(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0,
+                usbh_dwc3_gusb2phycfg_host(res->dwc3_pre.gusb2phycfg0, gusb2phycfg0))) return -411;
+
     // SM8250 quirks (sm8250.dtsi + pipa UsbConfigDxe SynopsysInitHostConfig / SSUsb1InitCommon):
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSBUSCFG1,
                  USBH_DWC3_GSBUSCFG1_HOST_INIT, USBH_DWC3_GSBUSCFG1_HOST_INIT)) return -420;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GRXTHRCFG,
                  USBH_DWC3_GRXTHRCFG_HOST_INIT, USBH_DWC3_GRXTHRCFG_HOST_INIT)) return -421;
-    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB2PHYCFG0,
-                 USBH_DWC3_GUSB2PHYCFG_SUSPHY | USBH_DWC3_GUSB2PHYCFG_ENBLSLPM, 0u)) return -411;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
                  USBH_DWC3_GUSB3PIPECTL_SUSPHY, 0u)) return -412;
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUCTL1,
@@ -995,7 +1139,8 @@ static inline int usbh_stage4_dwc3_host_init(const struct usbh_io *io, int enabl
                  USBH_DWC3_GUCTL1_IP_GAP_3 | USBH_DWC3_GUCTL1_DEV_L1_EXIT_HW |
                  USBH_DWC3_GUCTL1_DEV_DECOUPLE)) return -413;
 
-    (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GCTL, &res->gctl_after);
+    usbh_dwc3_snapshot_regs(io, &res->dwc3_post);
+    res->gctl_after = res->dwc3_post.gctl;
     (void)usbh_rd(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GSTS, &res->gsts_after);
 
     // Optional PM8150B 5V OTG VBUS boost via SMB5 DCDC OTG_CFG + CMD_OTG for powering bus-powered USB peripherals.
@@ -1063,19 +1208,20 @@ static inline int usbh_run_stages(const struct usbh_io *io, unsigned stage_req, 
 }
 
 // ============================================================================
-// 10. Coherent Stage-1 WB-ISH Identity SMMU Setup for Non-Coherent DWC3 DMA
+// 10. Normal Non-Cacheable Stage-1 Identity SMMU Setup for SM8250 DWC3 DMA
 // ============================================================================
-// Matches UniXNU QcomDwc3::smmuIdentity(): SM8250 usb_1_dwc3 is not dma-coherent in sm8250.dtsi, while Apple's
-// AppleUSBXHCI driver performs no cache maintenance on TRBs/rings/DCBAA. Mapping SID 0x0000 through a dedicated
-// Stage-1 Normal WB-ISH identity context bank (covering 2 GiB .. 64 GiB in 1 GiB blocks) makes DWC3 snooped/coherent.
-struct usbh_smmu_coherent_io {
+// SM8250 usb_1_dwc3 (aggre1_noc MASTER_USB3) lacks `dma-coherent` in sm8250.dtsi and cannot snoop CPU caches.
+// Map SID 0x0000 through a dedicated Stage-1 Normal Non-Cacheable (MAIR0=0x44, matching WifiPcieBoard.h) identity
+// context bank (2..64 GiB in 1 GiB blocks), paired with kIOMapWriteCombineCache on AppleUSBXHCI rings/contexts and
+// IODMACommand::kNonCoherent on caller transfer buffers.
+struct usbh_smmu_nc_io {
     void *ctx;
     uint32_t (*rd)(void *ctx, unsigned offset);
     void (*wr)(void *ctx, unsigned offset, uint32_t value);
     void (*delay_us)(void *ctx, unsigned us);
 };
 
-struct usbh_smmu_coherent_plan {
+struct usbh_smmu_nc_plan {
     unsigned slot;
     unsigned bank;
     unsigned pages;
@@ -1091,22 +1237,22 @@ struct usbh_smmu_coherent_plan {
 
 static inline void usbh_smmu_fill_identity_l1(uint64_t *l1_512) {
     for (unsigned i = 0; i < 512u; ++i) l1_512[i] = 0ULL;
-    // T0SZ=28 (64 GiB L1 table): map 1 GiB blocks at 2 GiB .. 63 GiB with AF=1, SH=ISH(3), AP=RW(1), Attr=0 (MAIR0=0xff).
+    // T0SZ=28 (64 GiB L1 table): map 1 GiB blocks at 2 GiB .. 63 GiB with AF=1, SH=ISH(3), AP=RW(1), Attr=0 (MAIR0=0x44 NC).
     // Keep 0..2 GiB unmapped (fault) so null/low stray DMA addresses trap cleanly.
     for (uint64_t i = 2ULL; i < 64ULL; ++i) {
         l1_512[i] = (i << 30) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
     }
 }
 
-static inline struct usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
-    const struct usbh_smmu_coherent_io *io, uint16_t stream, uint64_t table_pa) {
-    struct usbh_smmu_coherent_plan p;
+static inline struct usbh_smmu_nc_plan usbh_smmu_configure_nc(
+    const struct usbh_smmu_nc_io *io, uint16_t stream, uint64_t table_pa) {
+    struct usbh_smmu_nc_plan p;
     __builtin_memset(&p, 0, sizeof p);
     p.slot = 0xffffffffu;
     p.bank = 0xffffffffu;
 
     if (!io || !io->rd || !io->wr || !table_pa || (table_pa & 0xfffULL)) {
-        p.error = "invalid SMMU coherent arguments";
+        p.error = "invalid SMMU arguments";
         return p;
     }
 
@@ -1220,7 +1366,7 @@ static inline struct usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
     io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR0_HI, (uint32_t)(table_pa >> 32));
     io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR1_LO, 0u);
     io->wr(io->ctx, cb + USBH_SMMU_CB_TTBR1_HI, 0u);
-    io->wr(io->ctx, cb + USBH_SMMU_CB_MAIR0, 0xffu);  // Attr0 = Normal Write-Back RA+WA
+    io->wr(io->ctx, cb + USBH_SMMU_CB_MAIR0, USBH_SMMU_MAIR0_NORMAL_NC);  // Attr0 = Normal Non-Cacheable
     io->wr(io->ctx, cb + USBH_SMMU_CB_MAIR1, 0u);
 
     io->wr(io->ctx, cb + USBH_SMMU_CB_TLBIASID, 0u);
@@ -1229,7 +1375,7 @@ static inline struct usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
         if (io->delay_us) io->delay_us(io->ctx, 10u);
     }
     io->wr(io->ctx, cb + USBH_SMMU_CB_FSR, io->rd(io->ctx, cb + USBH_SMMU_CB_FSR));
-    io->wr(io->ctx, cb + USBH_SMMU_CB_SCTLR, USBH_SMMU_CB_SCTLR_COHERENT);
+    io->wr(io->ctx, cb + USBH_SMMU_CB_SCTLR, USBH_SMMU_CB_SCTLR_S1);
 
     io->wr(io->ctx, 0xc00u + 4u * p.slot, p.bank);
     io->wr(io->ctx, 0x800u + 4u * p.slot, 0x80000000u | (uint32_t)stream);
@@ -1237,7 +1383,7 @@ static inline struct usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
     if ((io->rd(io->ctx, cb + USBH_SMMU_CB_SCTLR) & 1u) == 0u ||
         (io->rd(io->ctx, 0xc00u + 4u * p.slot) & 255u) != p.bank ||
         io->rd(io->ctx, 0x800u + 4u * p.slot) != (0x80000000u | (uint32_t)stream)) {
-        p.error = "SMMU coherent readback mismatch";
+        p.error = "SMMU NC readback mismatch";
     }
     return p;
 }
