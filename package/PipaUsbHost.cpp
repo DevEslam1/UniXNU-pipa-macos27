@@ -53,6 +53,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+uintptr_t phystokv(uint64_t pa);
 void IOSleep(unsigned milliseconds);
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
@@ -659,12 +660,127 @@ struct PipaDmaCommandAccess : public IODMACommand {
     void forceNonCoherent() { fMappingOptions = kNonCoherent; }
 };
 
+// ---------------------------------------------------------------------------
+// SM8250 DWC3 DMA cache maintenance at the xHCI doorbell.
+//
+// AppleUSBXHCI allocates rings/contexts/DCBAA through
+// AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptions with the
+// controller DMA options patched in PipaUsbXhci::start ([+0x5ac]/[+0x5b0] =
+// kIOMapWriteCombineCache), which should map them Normal-NC. Live logs
+// (macos-27.3-0d2b15d / ef755bd-desktop) nevertheless show enumeration
+// stalling: port reaches ccs=1/ped=1, EnableSlot assigns slot 1, then the
+// first endpoint-0 control transfer (GET_DESCRIPTOR) times out with
+// 0 bytes transferred forever. To make the ring hand-off coherent
+// regardless of which allocation path Apple used for a given ring, clean
+// (dc cvac) the ring/context/DCBAA pages through the kernel direct map
+// right before the doorbell MMIO write reaches the DWC3 xHCI. Doorbell
+// convention (verified from 26C5035r AppleUSBXHCI::ringDoorbell):
+//   regWrite32(this+0x668 /* doorbell base VA */, slot*4, value)
+// ---------------------------------------------------------------------------
+static uint32_t gPipaUsbDoorbellLogs = 0;
+static uint32_t gPipaUsbReg32Logs = 0;
+static uint32_t gPipaUsbReg64Logs = 0;
+static uint32_t gPipaUsbDmaCmdLogs = 0;
+static uint32_t gPipaUsbFlushLogs = 0;
+
+// pipa DRAM window (README verified params): base 0x80000000, span 0x980000000.
+static bool pipaUsbPhysInDram(uint64_t pa, uint64_t len) {
+    const uint64_t kLo = 0x80000000ULL;
+    const uint64_t kHi = kLo + 0x980000000ULL;
+    return pa >= kLo && pa < kHi && len <= (kHi - pa);
+}
+
+// Clean (clean=true: dc cvac, CPU->device) or invalidate (dc ivac,
+// device->CPU fresh read) a physical DRAM range via the WB direct map.
+static void pipaUsbCachePhys(uint64_t phys, size_t len, bool clean) {
+    if (!phys || !len || !pipaUsbPhysInDram(phys, len)) return;
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr) :: "memory");
+    size_t line = 4u << ((ctr >> 16) & 15u);
+    if (!line) line = 64u;
+    uint64_t base = phys & ~0xfffULL;
+    uint64_t end = phys + len;
+    uintptr_t va = phystokv(base);
+    if (!va) return;
+    for (uint64_t a = va; a < va + (end - base); a += line) {
+        if (clean) {
+            __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+        } else {
+            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+// Read a 64-bit xHCI operational register via our own mapped xHCI window.
+static uint64_t pipaUsbXhciOpRead64(uint32_t opOff, uint32_t regOff) {
+    uintptr_t xc = gCtx.wins[USBH_WIN_XHCI].va;
+    if (!xc) return 0;
+    volatile uint32_t *op32 = reinterpret_cast<volatile uint32_t *>(xc + opOff);
+    uint32_t lo = op32[regOff / 4u];
+    uint32_t hi = op32[regOff / 4u + 1u];
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+}
+
+static void pipaUsbFlushDoorbell(uint32_t slot) {
+    uintptr_t xc = gCtx.wins[USBH_WIN_XHCI].va;
+    if (!xc) return;
+    uint32_t capLen = *reinterpret_cast<volatile uint32_t *>(xc) & 0xffu;
+    if (capLen < 0x20u) return;
+    uint64_t dcbaa = pipaUsbXhciOpRead64(capLen, 0x30u) & ~0xfffULL;  // DCBAAP
+    if (slot == 0u) {
+        uint64_t cr = pipaUsbXhciOpRead64(capLen, 0x18u);  // CRCR (command ring)
+        uint64_t ring = cr & 0xffffffffffffffc0ULL;
+        pipaUsbCachePhys(ring, 0x8000u, true);
+        pipaUsbCachePhys(dcbaa, 0x1000u, true);
+        uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
+        if (n <= 24u) {
+            IOLog("PipaUsbHost: flush slot0 cmdRing=%llx dcbaa=%llx\n",
+                  static_cast<unsigned long long>(ring),
+                  static_cast<unsigned long long>(dcbaa));
+        }
+        return;
+    }
+    if (!pipaUsbPhysInDram(dcbaa, 0x1000u)) return;
+    // Fresh-read DCBAA[slot] (device context pointer) from DRAM.
+    pipaUsbCachePhys(dcbaa, 0x1000u, false);
+    uintptr_t dcbaaVa = phystokv(dcbaa);
+    if (!dcbaaVa) return;
+    uint64_t slotOff = static_cast<uint64_t>(slot) * 8u;
+    if (slotOff >= 0x1000u) return;
+    uint64_t devCtx = *reinterpret_cast<volatile uint64_t *>(dcbaaVa + slotOff);
+    if (!devCtx || !pipaUsbPhysInDram(devCtx, 0x1000u)) return;
+    // HCCPARAMS1.CSIZ: 64-byte contexts when set, else 32-byte.
+    uint32_t hcc = *reinterpret_cast<volatile uint32_t *>(xc + 0x10u);
+    uint32_t ctxSize = ((hcc >> 2) & 1u) ? 64u : 32u;  // EP0 ctx follows slot ctx
+    uint64_t ep0CtxOff = static_cast<uint64_t>(ctxSize);
+    uintptr_t ctxVa = phystokv(devCtx & ~0xfffULL);
+    if (!ctxVa) return;
+    pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, false);
+    uint64_t dq = *reinterpret_cast<volatile uint64_t *>(
+        ctxVa + (devCtx & 0xfffULL) + ep0CtxOff);
+    uint64_t ring = dq & 0xffffffffffffffc0ULL;  // TR dequeue ptr (DCS in bit0)
+    uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
+    if (n <= 24u) {
+        IOLog("PipaUsbHost: flush slot=%u dcbaa=%llx ctx=%llx ring=%llx dq=%llx ctxSize=%u\n",
+              slot, static_cast<unsigned long long>(dcbaa),
+              static_cast<unsigned long long>(devCtx),
+              static_cast<unsigned long long>(ring),
+              static_cast<unsigned long long>(dq), ctxSize);
+    }
+    if (ring) {
+        pipaUsbCachePhys(ring & ~0xfffULL, 0x9000u, true);
+    }
+    pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, true);
+    pipaUsbCachePhys(dcbaa, 0x1000u, true);
+}
+
 // Subclass of macOS 27.3 AppleUSBXHCI (ABI generated statically from kernelcache.decompressed).
 // Implements SM8250 DWC3 quirks:
 //   1. Non-coherent DMA: mark controller rings/DCBAA/contexts ([0x5ac]/[0x5b0]) Normal-NC via
 //      kIOMapWriteCombineCache (0x400 -> MAIR_WRITECOMB 0x44, matching SMMU MAIR0=0x44; avoids
 //      kIOMapRealTimeCache 0x700 Device-GRE dc-zva alignment abort in bzero() on !HAS_UCNORMAL_MEM),
-//      force kNonCoherent (3) via "dma-noncoherent" (XNU IODMACommand) & getDMACommand() for caller WB buffers,
+//      force kNonCoherent (2) via "dma-noncoherent" (XNU IODMACommand) & getDMACommand() for caller WB buffers,
 //      and issue dsb sy around 32-bit MMIO writes.
 //   2. defaultPowerState() = 3 (kPowerStateOn) so idle root ports do not halt the controller without IOPort.
 //   3. regRead64 / regWrite64 write-64-hi-lo quirk (two 32-bit accesses, high word written first).
@@ -700,6 +816,12 @@ public:
         if (cmd) {
             reinterpret_cast<PipaDmaCommandAccess *>(cmd)->forceNonCoherent();
         }
+        uint32_t n = __atomic_add_fetch(&gPipaUsbDmaCmdLogs, 1u, __ATOMIC_RELAXED);
+        if (n <= 24u) {
+            IOLog("PipaUsbHost: getDMACommand opts=0x%x align=%u cmd=%p\n",
+                  static_cast<unsigned>(options), static_cast<unsigned>(alignment),
+                  static_cast<void *>(cmd));
+        }
         return cmd;
     }
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override {
@@ -724,16 +846,41 @@ public:
         return lo | (static_cast<uint64_t>(at[1]) << 32);
     }
     void regWrite32(uint64_t base, uint32_t offset, uint32_t value) override {
-        if ((offset == 0x420u || offset == 0x424u || offset == 0x430u || offset == 0x434u) &&
-            fPortWriteLogs < 24u) {
-            ++fPortWriteLogs;
-            IOLog("PipaUsbHost: regWrite32(+0x%03x, 0x%08x)\n", offset, value);
+        // AppleUSBXHCI::ringDoorbell calls regWrite32(this+0x668 /* doorbell base VA */,
+        // slot*4, value) after a `dmb ish`. Detect that exact
+        // convention and clean the target ring/contexts to DRAM before the doorbell write
+        // so the non-snooping DWC3 DMA master fetches fresh TRBs (see helpers above).
+        uint64_t dbBase = *reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(this) + 0x668);
+        bool isDoorbell = (dbBase != 0 && base == dbBase && (offset & 3u) == 0u &&
+                           (offset / 4u) <= 255u);
+        if (isDoorbell) {
+            uint32_t slot = offset / 4u;
+            pipaUsbFlushDoorbell(slot);
+            uint32_t n = __atomic_add_fetch(&gPipaUsbDoorbellLogs, 1u, __ATOMIC_RELAXED);
+            if (n <= 200u) {
+                IOLog("PipaUsbHost: doorbell slot=%u value=0x%08x\n", slot, value);
+            }
+        } else {
+            uint32_t n = __atomic_add_fetch(&gPipaUsbReg32Logs, 1u, __ATOMIC_RELAXED);
+            if (n <= 120u) {
+                IOLog("PipaUsbHost: regWrite32 base=%llx off=0x%03x val=0x%08x dbBase=%llx\n",
+                      static_cast<unsigned long long>(base), offset, value,
+                      static_cast<unsigned long long>(dbBase));
+            }
+            if (fPortWriteLogs < 24u) {
+                ++fPortWriteLogs;
+            }
         }
         dsbBarrier();
         *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset) = value;
         dsbBarrier();
     }
     void regWrite64(uint64_t base, uint32_t offset, uint64_t value) override {
+        uint32_t n = __atomic_add_fetch(&gPipaUsbReg64Logs, 1u, __ATOMIC_RELAXED);
+        if (n <= 200u) {
+            IOLog("PipaUsbHost: regWrite64 off=0x%03x val=0x%016llx\n",
+                  offset, static_cast<unsigned long long>(value));
+        }
         dsbBarrier();
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset);
         at[1] = static_cast<uint32_t>(value >> 32);
