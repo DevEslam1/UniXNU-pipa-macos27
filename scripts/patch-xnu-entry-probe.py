@@ -375,6 +375,30 @@ def main():
     load_segments(data)
     kernel_names = rebase(args.kernel, data)
 
+    # Normalize the com.apple.kernel member cpusubtype to the outer fileset
+    # subtype. Upstream ld.lld no longer propagates the arm64e PAC feature
+    # bit (0x40000000) from the objects into the linked kernel, so the member
+    # reads 0x80000002 next to the wrapper's 0xc0000002 and DarwinBoot refuses
+    # the kernel at the boot menu (EFI_LOAD_ERROR, "returned: Load Error").
+    outer_subtype = struct.unpack_from('<I', data, 8)[0]
+    _off = 32
+    _end = 32 + struct.unpack_from('<I', data, 20)[0]
+    while _off < _end:
+        _length = struct.unpack_from('<I', data, _off + 4)[0]
+        if _length < 8:
+            break
+        if struct.unpack_from('<I', data, _off)[0] == 0x80000035 and _length >= 40:
+            _name_off = struct.unpack_from('<I', data, _off + 24)[0]
+            _name_end = data.index(b'\0', _off + _name_off)
+            if bytes(data[_off + _name_off:_name_end]) == b'com.apple.kernel':
+                _member = struct.unpack_from('<Q', data, _off + 16)[0]
+                _member_subtype = struct.unpack_from('<I', data, _member + 8)[0]
+                if _member_subtype != outer_subtype and (_member_subtype | 0x40000000) == outer_subtype:
+                    struct.pack_into('<I', data, _member + 8, outer_subtype)
+                    print(f'normalized com.apple.kernel cpusubtype {_member_subtype:#x} -> {outer_subtype:#x}')
+                break
+        _off += _length
+
     def word(va):
         return struct.unpack_from('<I', data, file_offset(va))[0]
 
