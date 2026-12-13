@@ -604,6 +604,7 @@ const nw_wifi_events kWifiEvents = {
     wifiEvRxFlush,
     wifiEvRxPacket,
     wifiEvLinkUpdate,
+    nullptr,  // rx_packet_ex: optional, no HW-checksum RX hook
 };
 
 int txMbufRead(void *context, size_t offset, void *destination, size_t length) {
@@ -1452,6 +1453,7 @@ nw_board gBoard = {
     boardMsiTarget,
     boardMapPhys,
     0,
+    0,  // pci_mrrs: 0 = default 512
 };
 
 void formatRows(unsigned phyPolls, const char *status) {
