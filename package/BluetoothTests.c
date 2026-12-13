@@ -93,6 +93,16 @@ int main(void) {
     CHECK(bt_parse_qca_ver_evt(ver_cc20, sizeof ver_cc20, &ver) == 0);
     CHECK(ver.product_id == 0x10u && ver.rom_ver == 0x0200u && ver.fw_rom_ver == 0x20u);
 
+    // QCA6390 unified reply includes an extra byte before the version fields.
+    uint8_t ver_cc21[21];
+    memcpy(ver_cc21, ver_cc20, 8);
+    ver_cc21[2] = 0x12u;
+    ver_cc21[8] = 0x0Cu;
+    memcpy(ver_cc21 + 9, ver_cc20 + 8, 12);
+    CHECK(bt_parse_qca_ver_evt(ver_cc21, sizeof ver_cc21 - 1, &ver) != 0);
+    CHECK(bt_parse_qca_ver_evt(ver_cc21, sizeof ver_cc21, &ver) == 0);
+    CHECK(ver.product_id == 0x10u && ver.rom_ver == 0x0200u && ver.fw_rom_ver == 0x20u);
+
     //    (c) 19-byte Command Complete without sub-event byte (0x04 0x0E 0x10 0x01 0x00 0xFC 0x00 <12B>)
     const uint8_t ver_cc19[19] = {
         0x04u, 0x0Eu, 0x10u, 0x01u, 0x00u, 0xFCu, 0x00u,
@@ -199,6 +209,36 @@ int main(void) {
     CHECK((st & BT_PD_S_RX_EVENT) == 0u && (st & BT_PD_S_RXQ_EMPTY) != 0u);
     // Verify macOS 27.3 IORS232SerialStreamSync ABI constants.
     CHECK(BT_MACOS27_SERIAL_CLASS_SIZE == 0x98u && BT_MACOS27_SERIAL_VTABLE_SLOTS == 301u);
+
+    // The NVM's HCI tag (17) gets the host's baud code and no in-band sleep; other tags stay.
+    uint8_t uart_nvm[4 + 12 + 4 + 12 + 2] = {
+        0x02u, 30u, 0x00u, 0x00u,
+        17u, 0x00u, 0x04u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0, 0x95u, 0x11u, 0x22u, 0x00u,
+        27u, 0x00u, 0x02u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0, 0x01u, 0x11u };
+    uint8_t old_code = 0;
+    CHECK(bt_patch_qca_nvm_uart(uart_nvm, sizeof uart_nvm, BT_OPER_BAUD, &old_code) == 1);
+    CHECK(old_code == 0x11u && uart_nvm[16] == 0x15u && uart_nvm[17] == 14u && uart_nvm[18] == 0x22u && uart_nvm[33] == 0x11u);
+    CHECK(bt_patch_qca_nvm_uart(uart_nvm, sizeof uart_nvm - 1u, BT_OPER_BAUD, NULL) < 0);
+    CHECK(bt_patch_qca_nvm_uart(uart_nvm, sizeof uart_nvm, 12345u, NULL) < 0);
+    // Command Complete is found behind another event, and only whole and for the right command.
+    const uint8_t events[12] = { 0x04u, 0xffu, 0x01u, 0x00u, 0x04u, 0x0eu, 0x04u, 0x01u, 0x03u, 0x0cu, 0x00u, 0x55u };
+    CHECK(bt_find_cmd_complete(events, 11u, BT_HCI_OP_RESET) == 0);
+    CHECK(bt_find_cmd_complete(events, 10u, BT_HCI_OP_RESET) == -1);
+    CHECK(bt_find_cmd_complete(events, 11u, 0x1009u) == -1);
+    {   // In-band sleep bytes go away between packets only, also when a packet arrives in pieces.
+        struct bt_h4_walk w = {0};
+        unsigned saw = 0;
+        uint8_t a[] = {0xFD, 0x04, 0x0E, 0x04, 0x01, 0xFD, 0xFE, 0xFC, 0xFE, 0x04, 0x13};
+        const uint8_t want[] = {0x04, 0x0E, 0x04, 0x01, 0xFD, 0xFE, 0xFC, 0x04, 0x13};
+        CHECK(bt_h4_pass(&w, a, sizeof a, &saw) == sizeof want && !memcmp(a, want, sizeof want));
+        CHECK(saw == (BT_IBS_SAW_WAKE | BT_IBS_SAW_SLEEP) && !bt_h4_between(&w));
+        uint8_t rest[] = {0x01, 0xFD, 0xFC, 0x02, 0x01, 0x20, 0x02, 0x00, 0xFE, 0xFD, 0xFD};
+        saw = 0;
+        CHECK(bt_h4_pass(&w, rest, sizeof rest, &saw) == 9u && rest[1] == 0xFD && rest[2] == 0x02 && rest[8] == 0xFD);
+        CHECK(saw == (BT_IBS_SAW_ACK | BT_IBS_SAW_WAKE) && bt_h4_between(&w));
+        uint8_t reset[] = {0x01, 0x03, 0x0C, 0x00};
+        CHECK(bt_h4_pass(&w, reset, sizeof reset, NULL) == 4u && bt_h4_between(&w));
+    }
 
     puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI)");
     return 0;

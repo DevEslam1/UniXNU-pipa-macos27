@@ -39,7 +39,10 @@ void ath11k_warn(struct ath11k_base *ab, const char *fmt, ...) {
 }
 
 #ifdef CONFIG_ATH11K_DEBUG
-void __ath11k_dbg(struct ath11k_base *ab, enum ath11k_debug_mask mask, const char *fmt, ...) {
+// "debug.h" here resolves to another copy on the include path, not ath11k's, so the mask is a plain unsigned int (the C
+// enum's ABI) and the variable is declared locally; ath11k core.c defines it.
+extern unsigned int ath11k_debug_mask;
+void __ath11k_dbg(struct ath11k_base *ab, unsigned int mask, const char *fmt, ...) {
     (void)ab;
     (void)mask;
     va_list ap;
@@ -48,7 +51,7 @@ void __ath11k_dbg(struct ath11k_base *ab, enum ath11k_debug_mask mask, const cha
     va_end(ap);
 }
 
-void ath11k_dbg_dump(struct ath11k_base *ab, enum ath11k_debug_mask mask, const char *msg,
+void ath11k_dbg_dump(struct ath11k_base *ab, unsigned int mask, const char *msg,
                      const char *prefix, const void *buf, size_t len) {
     (void)ab;
     (void)prefix;

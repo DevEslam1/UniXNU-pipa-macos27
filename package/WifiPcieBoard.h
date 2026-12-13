@@ -290,6 +290,12 @@ static const struct wpb_vreg_spec wpb_wifi_vregs[] = {
 #define WPB_ATU_TYPE_CFG0           0x4u
 #define WPB_ATU_TYPE_CFG1           0x5u
 #define WPB_ATU_ENABLE              (1u << 31)
+// Inbound viewports of the unrolled iATU: PCIE_ATU_UNROLL_BASE(dir = inbound, region) = (region << 9) | (1 << 8).
+#define WPB_ATU_IB_BASE(idx)        (((uint32_t)(idx) * 0x200u) | 0x100u)
+// ath11k drives QCA6390 with a 32-bit DMA mask (Linux v6.6 ath11k/pci.c ATH11K_PCI_DMA_MASK 32), but XNU on pipa has no RAM
+// below 4 GiB. Inbound iATU region 0 maps this 32-bit bus window onto the DMA pool. It sits below the 0x60000000 outbound
+// windows, and keeps the pool's low 16 bits, so any iATU region granularity up to 64 KiB translates offsets unchanged.
+#define WPB_PCIE0_DMA_BUS_WINDOW    0x10000000ULL
 
 // Standard PCI configuration space offsets
 #define WPB_PCI_VENDOR_ID           0x00u
@@ -477,6 +483,31 @@ static inline int wpb_program_bdf_to_sid(const struct wpb_io *io, uint16_t sid_b
     return 0;
 }
 
+static inline uint64_t wpb_dma_bus_base(uint64_t phys) {
+    return WPB_PCIE0_DMA_BUS_WINDOW | (phys & 0xffffULL);
+}
+
+// Program an unrolled DWC inbound iATU viewport in address-match mode (pcie-designware.c dw_pcie_prog_inbound_atu):
+// inbound memory TLPs to [pci_addr, pci_addr + size) are sent to cpu_addr + (addr - pci_addr).
+static inline int wpb_atu_program_ib(const struct wpb_io *io, unsigned index, uint64_t cpu_addr, uint64_t pci_addr, uint64_t size) {
+    if (!io || !size) return -1;
+    uint64_t limit = pci_addr + size - 1ULL;
+    uint32_t base = WPB_ATU_IB_BASE(index);
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_BASE, (uint32_t)(pci_addr & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_BASE, (uint32_t)(pci_addr >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_LIMIT, (uint32_t)(limit & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_LIMIT, (uint32_t)(limit >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_TARGET, (uint32_t)(cpu_addr & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_TARGET, (uint32_t)(cpu_addr >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL1, WPB_ATU_TYPE_MEM);
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL2, WPB_ATU_ENABLE);
+    for (unsigned retry = 0; retry < 50u; ++retry) {
+        if (io->rd32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL2) & WPB_ATU_ENABLE) return 0;
+        if (io->delay_us) io->delay_us(io->ctx, 10u);
+    }
+    return -2;
+}
+
 // Program an unrolled DWC outbound iATU viewport (pcie-designware.c dw_pcie_prog_outbound_atu).
 static inline int wpb_atu_program_ob(const struct wpb_io *io, unsigned index, uint32_t type,
                                      uint64_t cpu_addr, uint64_t pci_addr, uint64_t size) {
@@ -508,6 +539,12 @@ static inline uint64_t wpb_atu_cfg_target(uint8_t bus, uint8_t dev, uint8_t fn) 
 static inline int wpb_qmp_phy_init(const struct wpb_io *io, unsigned max_polls, unsigned *polls_out) {
     if (!io) return -1;
     for (unsigned i = 0; i < WPB_QMP_PCIE0_SEQ_LEN; ++i) {
+        // Linux v6.6 qmp_pcie_power_on enables the pipe clocks after the init tables and before it releases SW_RESET
+        // and starts SerDes/PCS (phy-qcom-qmp-pcie.c). gcc_pcie_0_pipe_clk is BRANCH_HALT_SKIP: vote, no halt wait.
+        if (wpb_sm8250_qmp_pcie0_seq[i].offset == WPB_QMP_PHY_SW_RESET_OFF) {
+            uint32_t vote = io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG);
+            io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG, vote | WPB_VOTE_PCIE0_PIPE);
+        }
         io->wr32(io->ctx, WPB_WIN_PHY, wpb_sm8250_qmp_pcie0_seq[i].offset, wpb_sm8250_qmp_pcie0_seq[i].value);
         if (wpb_sm8250_qmp_pcie0_seq[i].delay_us && io->delay_us) {
             io->delay_us(io->ctx, wpb_sm8250_qmp_pcie0_seq[i].delay_us);
@@ -718,6 +755,9 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SYS_CTRL, sys_ctrl & ~WPB_PARF_SYS_CTRL_MAC_PHY_PD_MUX);
     uint32_t mhi_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL, mhi_ctrl | WPB_PARF_MHI_BYPASS);
+    // Linux v6.6 qcom_pcie_init_2_7_0 (ops_1_9_0, sm8250): PARF_AXI_MSTR_WR_ADDR_HALT_V2 |= EN (BIT(31)).
+    uint32_t halt = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2);
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2, halt | (1u << 31));
 
     // 7. Run verbatim QMP Gen3x1 PHY sequence, then vote pipe clock.
     if (wpb_qmp_phy_init(io, 1000u, phy_polls_out) != 0) return -5;

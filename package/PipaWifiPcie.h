@@ -56,6 +56,7 @@ typedef int (*pipa_wifi_pkt_reader_fn)(void *context, size_t offset, void *desti
 int pipa_wifi_tx_active(void);
 int pipa_wifi_tx_mbuf(struct __mbuf *m);
 int pipa_wifi_get_mac(uint8_t mac_out[6]);
+const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
 
 // Implemented by PipaEthernet.cpp (weakly referenced by PipaWifiPcie.cpp when PipaEthernet is not linked).
 void pipa_eth_rx_frame(const uint8_t *eth, size_t len) __attribute__((weak_import));
@@ -63,6 +64,7 @@ void pipa_eth_rx_packet(void *context, size_t length, pipa_wifi_pkt_reader_fn re
 void pipa_eth_rx_flush(void) __attribute__((weak_import));
 void pipa_eth_set_link(int up, uint64_t speed_bps) __attribute__((weak_import));
 void pipa_eth_set_mac(const uint8_t mac[6]) __attribute__((weak_import));
+void pipa_eth_apply_mac(void) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

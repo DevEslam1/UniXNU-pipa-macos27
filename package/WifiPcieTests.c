@@ -34,6 +34,7 @@ struct fake_pcie0 {
     uint32_t ep_bar0_mask_hi;
     int bar0_probing_lo;
     int bar0_probing_hi;
+    int pipe_voted_at_sw_reset;
 };
 
 static struct fake_pcie0 g_hw;
@@ -106,6 +107,8 @@ static void fake_wr32(void *ctx, unsigned win, uint32_t off, uint32_t val) {
         h->parf[off / 4u] = val;
         break;
     case WPB_WIN_PHY:
+        if (off == WPB_QMP_PHY_SW_RESET_OFF)
+            h->pipe_voted_at_sw_reset = (h->gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_PIPE) ? 1 : 0;
         h->phy[off / 4u] = val;
         break;
     case WPB_WIN_DBI:
@@ -219,6 +222,7 @@ int main(void) {
     unsigned phy_polls = 0;
     CHECK(wpb_stage2_clocks_phy(&io, &phy_polls) == 0);
     CHECK(phy_polls == 3u);
+    CHECK(g_hw.pipe_voted_at_sw_reset == 1);   // Linux order: pipe clock on before PHY SW_RESET release
     CHECK(wpb_gdsc_on(g_hw.gcc[WPB_GCC_PCIE0_GDSCR / 4u]));
     CHECK((g_hw.gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_ALL) == WPB_VOTE_PCIE0_ALL);
     CHECK(g_hw.tlmm[wpb_tlmm_io_off(WPB_GPIO_WLAN_EN) / 4u] == WPB_TLMM_IO_OUT);
@@ -226,6 +230,7 @@ int main(void) {
     CHECK(g_hw.parf[WPB_PARF_DEVICE_TYPE / 4u] == WPB_PARF_DEVICE_TYPE_RC);
     CHECK(g_hw.parf[WPB_PARF_DBI_BASE_V2 / 4u] == 0x60000000u);
     CHECK(g_hw.parf[WPB_PARF_ATU_BASE_ADDR / 4u] == 0x60001000u);
+    CHECK(g_hw.parf[WPB_PARF_AXI_MSTR_WR_HALT2 / 4u] & (1u << 31));   // Linux init_2_7_0 AXI master write halt EN
 
     // 8. Verify Stage 3 deasserts PERST#, trains link, programs iATUs, and enumerates QCA6390 (0x17cb:0x1101).
     struct wpb_enum_info ep;
@@ -319,6 +324,20 @@ int main(void) {
     CHECK(ns.wlan_reattach_ignored == 1u && strcmp(ns.primary_iface.ifname, "en0") == 0);
     CHECK(wpb_netstack_wlan_uc_refuse(&ns) == -1 && ns.wlan_uc_refused == 1u);
 
+    // Inbound iATU for the 32-bit DMA window: device-measured pool address 0x11e73f000.
+    init_pipa_fixture();
+    {
+        struct wpb_io iio = { &g_hw, fake_rd32, fake_wr32, NULL };
+        const uint64_t phys = 0x11e73f000ULL, bus = wpb_dma_bus_base(phys);
+        CHECK(bus == 0x1000f000ULL && bus + 0x2000000ULL <= 0x60000000ULL && (bus & 0xffffULL) == (phys & 0xffffULL));
+        CHECK(WPB_ATU_IB_BASE(0) == 0x100u && WPB_ATU_IB_BASE(1) == 0x300u);
+        CHECK(wpb_atu_program_ib(&iio, 0, phys, bus, 0x2000000ULL) == 0);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_BASE) / 4u] == 0x1000f000u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_LIMIT) / 4u] == 0x1200efffu);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_TARGET) / 4u] == 0x1e73f000u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_UPPER_TARGET) / 4u] == 0x1u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_CTRL2) / 4u] == WPB_ATU_ENABLE);
+    }
     puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)");
     return 0;
 }

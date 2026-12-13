@@ -20,10 +20,11 @@
 //   - Runs on a dedicated kernel thread from stage 3 onward so BT_EN power-up delays never stall boot.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #ifdef PIPA_BT_HAVE_MACOS27_SERIAL_ABI
 #include "OriginalSerialStreamABI.h"
-#include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -36,6 +37,10 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/errno.h>
+#include "PipaBluetoothTty.h"
+#include "PipaWifiPcie.h"
+extern "C" int qbt_transport_init(const struct qbt_transport_ops *) __attribute__((weak_import));
 #include "BluetoothBoard.h"
 #include "PipaBluetooth.h"
 
@@ -76,6 +81,7 @@ struct BtState {
     IOLock *serialLock = nullptr;
     bool uartReady = false;
     bool flowEnabled = true;
+    unsigned rxBytesPerWord = 4;
     bool seInited = false;
     uint32_t fwRev = 0;
     uint32_t ifDisable = 0;
@@ -86,6 +92,7 @@ struct BtState {
     struct bt_qca_version ver = {};
     bool patchLoaded = false;
     bool nvmLoaded = false;
+    bool controllerReady = false; // the reset after the NVM was answered at the operating baud rate
     uint32_t loopbackOk = 0;
 
     // Serial stream state & RX ring buffer (guarded by serialLock).
@@ -242,7 +249,7 @@ int programS6Rcg(unsigned freqIdx) {
     return -14;
 }
 
-int geniUartConfigure(uintptr_t se, uint32_t baud, bool flowControl, bool loopback) {
+int geniUartConfigure(uintptr_t se, uint32_t baud, bool flowControl, bool loopback, bool byteRx = false) {
     uint64_t freqs[BT_S6_FREQ_COUNT];
     for (unsigned i = 0; i < BT_S6_FREQ_COUNT; ++i) freqs[i] = kBtS6FreqTable[i].freq_hz;
 
@@ -267,6 +274,8 @@ int geniUartConfigure(uintptr_t se, uint32_t baud, bool flowControl, bool loopba
     wr32(se, BT_GENI_BYTE_GRAN, 0u);
     wr32(se, BT_GENI_TX_PACKING_CFG0, pack0);
     wr32(se, BT_GENI_TX_PACKING_CFG1, pack1);
+    gBt.rxBytesPerWord = byteRx ? 1u : 4u;
+    if (byteRx) (void)bt_geni_pack_cfg(8u, 1u, 0, &pack0, &pack1);
     wr32(se, BT_GENI_RX_PACKING_CFG0, pack0);
     wr32(se, BT_GENI_RX_PACKING_CFG1, pack1);
 
@@ -281,7 +290,9 @@ int geniUartConfigure(uintptr_t se, uint32_t baud, bool flowControl, bool loopba
     wr32(se, BT_UART_LOOPBACK_CFG, loopback ? BT_UART_LOOPBACK_BOTH : 0u);
     wr32(se, BT_GENI_TX_WATERMARK, 0u);
     wr32(se, BT_GENI_RX_WATERMARK, 1u);
-    uint32_t rfrWm = (gBt.rxFifoDepth > 4u) ? (gBt.rxFifoDepth - 2u) : 12u;
+    // One character per word: half the FIFO stays free for what the controller still sends after RTS goes up.
+    uint32_t rfrWm = byteRx ? ((gBt.rxFifoDepth >= 8u) ? gBt.rxFifoDepth / 2u : 8u)
+                            : (gBt.rxFifoDepth > 4u) ? (gBt.rxFifoDepth - 2u) : 12u;
     wr32(se, BT_GENI_RX_RFR_WM, rfrWm);
     wr32(se, BT_UART_MANUAL_RFR, 0u); // hardware-controlled RFR/RTS
 
@@ -361,8 +372,17 @@ int uartWriteLocked(const uint8_t *data, size_t len) {
     return 0;
 }
 
+struct VersionRxTrace {
+    struct Sample {
+        uint32_t fifo;
+        uint32_t irq;
+    };
+    Sample samples[8];
+    unsigned count;
+};
+
 // Non-blocking drain of all currently available bytes from the GENI SE6 RX FIFO.
-size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap) {
+size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap, VersionRxTrace *trace = nullptr) {
     if (!gBt.se.va || !buf || cap == 0) return 0u;
     uintptr_t se = gBt.se.va;
     size_t got = 0u;
@@ -373,11 +393,14 @@ size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap) {
         uint32_t lastValid = (rxStat >> BT_GENI_RX_LAST_VALID_SHIFT) & 0x7u;
         bool hasLast = (rxStat & BT_GENI_RX_LAST_BIT) != 0;
         if (wc == 0u) break;
+        if (trace && trace->count < sizeof trace->samples / sizeof trace->samples[0]) {
+            trace->samples[trace->count++] = {rxStat, rd32(se, BT_GENI_S_IRQ_STATUS)};
+        }
 
         for (uint32_t w = 0; w < wc && got < cap; ++w) {
             uint32_t word = rd32(se, BT_GENI_RX_FIFO0);
-            uint32_t nbytes = 4u;
-            if (hasLast && (w + 1u == wc) && lastValid > 0u && lastValid < 4u) {
+            unsigned nbytes = gBt.rxBytesPerWord;
+            if (hasLast && (w + 1u == wc) && lastValid > 0u && lastValid < nbytes) {
                 nbytes = lastValid;
             }
             for (uint32_t b = 0; b < nbytes && got < cap; ++b) {
@@ -389,7 +412,7 @@ size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap) {
     return got;
 }
 
-int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs) {
+int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs, VersionRxTrace *trace = nullptr) {
     if (!gBt.se.va || !buf || cap == 0) return -20;
     uintptr_t se = gBt.se.va;
     size_t got = 0;
@@ -397,7 +420,7 @@ int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs) {
     const unsigned limitUs = timeoutMs * 1000u;
 
     while (got < cap && elapsedUs < limitUs) {
-        size_t n = uartDrainRxNowLocked(buf + got, cap - got);
+        size_t n = uartDrainRxNowLocked(buf + got, cap - got, trace);
         if (n > 0u) {
             got += n;
             continue;
@@ -895,6 +918,147 @@ IOReturn PipaBluetoothSerial::dequeueData(UInt8 *buffer, UInt32 size, UInt32 *co
 
 namespace {
 
+const uint8_t kBtAddressLe[6] = { 0xB7, 0x41, 0x50, 0x49, 0x50, 0x02 };
+
+// What bluetoothd reads to choose its transport (as UniXNU-sheng package/BluetoothProbe.cpp address(), 632d260): a service named
+// "bluetooth" with transport-encoding 1 (H4 on a serial line); without it the daemon assumes Apple's PCIe part and looks for that
+// part's firmware. local-mac-address is in network order.
+void publishRadio() {
+    uint8_t address[6];
+    for (unsigned i = 0; i < 6; ++i) address[i] = kBtAddressLe[5 - i];
+    const uint32_t encoding = 1, speed = BT_OPER_BAUD;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        chosen->setProperty("mac-address-bluetooth0", address, sizeof address);
+        chosen->release();
+    }
+    IOService *radio = new IOService, *provider = IOService::getPlatform();
+    bool ok = radio && provider && radio->init();
+    if (ok) {
+        radio->setName("bluetooth");
+        ok = radio->setProperty("device_type", "bluetooth") &&
+             radio->setProperty("transport-encoding", const_cast<uint32_t *>(&encoding), sizeof encoding) &&
+             radio->setProperty("transport-speed", const_cast<uint32_t *>(&speed), sizeof speed) &&
+             radio->setProperty("local-mac-address", address, sizeof address) && radio->attach(provider);
+    }
+    if (ok) radio->registerService(); else if (radio) radio->release();
+    IOLog("PipaBluetooth: radio service %s\n", ok ? "published" : "NOT published");
+}
+
+// Collect a command's reply until its Command Complete is there or the controller has been quiet for 500 ms.
+int commandReplyLocked(uint8_t *rx, size_t cap, uint16_t opcode) {
+    int got = 0;
+    while (static_cast<size_t>(got) < cap) {
+        const int n = uartReadLocked(rx + got, cap - static_cast<size_t>(got), 500u);
+        if (n <= 0) break;
+        got += n;
+        if (bt_find_cmd_complete(rx, static_cast<size_t>(got), opcode) >= 0) break;
+    }
+    return got;
+}
+
+// The serial device /dev/cu.BLTH (PipaBluetoothTty.c): this thread owns the UART and moves the bytes of both directions.
+volatile uint32_t gTtyWake, gTtyPower; // gTtyPower: 1 on requested, 2 off requested
+volatile uint64_t gTtyRx, gTtyTx;
+volatile uint32_t gTtyTxErrors;
+void ttyWake(void *) {
+    __atomic_store_n(&gTtyWake, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTtyWake);
+}
+int ttyPower(void *, bool on) {
+    __atomic_store_n(&gTtyPower, on ? 1u : 2u, __ATOMIC_RELEASE);
+    ttyWake(nullptr);
+    return 0;
+}
+// In-band sleep (BluetoothBoard.h): answer the controller's wake bytes, wake it before our first packet, and never tell it that we sleep,
+// so it stays awake for what we send. [0] its wakes, [1] its sleeps, [2] its answers, [3] our wakes without an answer
+volatile uint32_t gTtyIbs[4];
+void btTtyThread(void *, int) {
+    static uint8_t rx[512], tx[512];
+    static bt_h4_walk rxWalk, txWalk;
+    bool answerWake = false, hostAwake = false, askedWake = false;
+    uint64_t wakeAt = 0;
+    unsigned wakeTries = 0;
+    size_t held = 0;
+    unsigned quiet = 0;
+    const int error = gBt.controllerReady ? 0 : EIO;
+    qbt_transport_boot_result(error, "htbtfw20", gBt.currentBaud);
+    for (;;) {
+        if (__atomic_exchange_n(&gTtyPower, 0u, __ATOMIC_ACQ_REL)) // the controller stays on: a start answers what the bring-up gave
+            qbt_transport_power_result(true, error, "htbtfw20", gBt.currentBaud);
+        bool moved = false;
+        IOLockLock(gBt.lock);
+        const size_t got = held < sizeof rx ? uartDrainRxNowLocked(rx + held, sizeof rx - held) : 0u;
+        IOLockUnlock(gBt.lock);
+        unsigned saw = 0;
+        held += bt_h4_pass(&rxWalk, rx + held, got, &saw);
+        if (saw & BT_IBS_SAW_WAKE) {answerWake = true; gTtyIbs[0] = gTtyIbs[0] + 1u;}
+        if (saw & BT_IBS_SAW_SLEEP) gTtyIbs[1] = gTtyIbs[1] + 1u;
+        if (saw & BT_IBS_SAW_ACK) {
+            gTtyIbs[2] = gTtyIbs[2] + 1u;
+            if (!hostAwake) IOLog("PipaBluetooth: the controller answered our wake byte (try %u)\n", wakeTries);
+            hostAwake = true;
+        }
+        if (answerWake && bt_h4_between(&txWalk)) {   // never inside a packet of ours
+            const uint8_t ack = BT_IBS_WAKE_ACK;
+            IOLockLock(gBt.lock);
+            (void)uartWriteLocked(&ack, 1u);
+            IOLockUnlock(gBt.lock);
+            answerWake = false;
+            moved = true;
+        }
+        if (!hostAwake && qbt_transport_tx_pending()) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            if (!askedWake || ns - wakeAt > 20000000ull) {
+                if (wakeTries == 10u) {
+                    gTtyIbs[3] = gTtyIbs[3] + 1u;
+                    IOLog("PipaBluetooth: no answer to our wake byte, sending anyway\n");
+                    hostAwake = true;
+                } else {
+                    const uint8_t wake = BT_IBS_WAKE_IND;
+                    IOLockLock(gBt.lock);
+                    (void)uartWriteLocked(&wake, 1u);
+                    IOLockUnlock(gBt.lock);
+                    askedWake = true;
+                    wakeAt = ns;
+                    ++wakeTries;
+                }
+            }
+        }
+        gTtyRx = gTtyRx + got;
+        if (held) {
+            const uint32_t taken = qbt_transport_receive(rx, static_cast<uint32_t>(held));
+            if (taken) {
+                held -= taken;
+                memmove(rx, rx + taken, held);
+                moved = true;
+            }
+        }
+        if (const uint32_t n = hostAwake ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
+            (void)bt_h4_pass(&txWalk, tx, n, nullptr);
+            IOLockLock(gBt.lock);
+            const int rc = uartWriteLocked(tx, n);
+            IOLockUnlock(gBt.lock);
+            gTtyTx = gTtyTx + n;
+            if (rc) {
+                gTtyTxErrors = gTtyTxErrors + 1u;
+                if (gTtyTxErrors <= 8u) IOLog("PipaBluetooth: UART write of %u bytes failed: %d\n", n, rc);
+            }
+            moved = true;
+        }
+        pipa_bt_rx_bytes = static_cast<uint32_t>(gTtyRx);
+        pipa_bt_tx_bytes = static_cast<uint32_t>(gTtyTx);
+        if (moved) { quiet = 0; continue; }
+        // A packet's bytes come 3 us apart: stay for 200 us after the last one, then look once a millisecond (20 ms while nobody has it open).
+        if (++quiet < 10u) { IODelay(20); continue; }
+        uint64_t deadline;
+        clock_interval_to_deadline(qbt_transport_active() ? 1u : 20u, kMillisecondScale, &deadline);
+        assert_wait_deadline((event_t)&gTtyWake, THREAD_UNINT, deadline);
+        if (__atomic_exchange_n(&gTtyWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
 void btBringupThread(void *arg, int waitResult) {
     (void)arg;
     (void)waitResult;
@@ -902,7 +1066,8 @@ void btBringupThread(void *arg, int waitResult) {
 
     // Stage 3: power-cycle QCA6390 via BT_EN (GPIO 21), issue HCI_Reset and EDL_PATCH_VER_REQ.
     IOLockLock(gBt.lock);
-    int rc = geniUartConfigure(gBt.se.va, BT_INIT_BAUD, true, false);
+    // Use one character per RX FIFO word during the low-speed version exchange.
+    int rc = geniUartConfigure(gBt.se.va, BT_INIT_BAUD, true, false, true);
     if (rc) {
         IOLockUnlock(gBt.lock);
         pipa_bt_error = rc;
@@ -922,7 +1087,7 @@ void btBringupThread(void *arg, int waitResult) {
     int got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u);
     if (got <= 0) {
         // Fallback without CTS flow control in case CTS has not asserted yet.
-        (void)geniUartConfigure(gBt.se.va, BT_INIT_BAUD, false, false);
+        (void)geniUartConfigure(gBt.se.va, BT_INIT_BAUD, false, false, true);
         rc = uartWriteLocked(cmd, cmdLen);
         got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u);
     }
@@ -937,16 +1102,30 @@ void btBringupThread(void *arg, int waitResult) {
     // Drain any trailing bytes from HCI_Reset before sending EDL_PATCH_VER_REQ.
     (void)uartDrainRxNowLocked(rx, sizeof rx);
 
+    VersionRxTrace versionRx = {};
     cmdLen = bt_build_qca_ver_req(cmd, sizeof cmd);
     rc = uartWriteLocked(cmd, cmdLen);
-    got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u);
-    if (!rc && got > 0 && got < 17 && static_cast<size_t>(got) < sizeof rx) {
-        // Handle split Command Status/Complete (6-7 B) + Vendor Specific Event (17 B) replies.
-        int more = uartReadLocked(rx + got, sizeof rx - static_cast<size_t>(got), 300u);
-        if (more > 0) got += more;
+    got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u, &versionRx);
+    int firstGot = got;
+    int more = 0;
+    bool versionReady = got > 0 && bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) == 0;
+    if (!rc && !versionReady && got > 0 && static_cast<size_t>(got) < sizeof rx) {
+        // GENI can end a read before the whole HCI event arrives, even at 17 or more bytes.
+        more = uartReadLocked(rx + got, sizeof rx - static_cast<size_t>(got), 300u, &versionRx);
+        if (more > 0) {
+            got += more;
+            versionReady = bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) == 0;
+        }
+    }
+    IOLog("PipaBluetooth: version RX first=%d follow=%d fifo=%08x irq=%08x geni=%08x\n",
+          firstGot, more, rd32(gBt.se.va, BT_GENI_RX_FIFO_STATUS),
+          rd32(gBt.se.va, BT_GENI_S_IRQ_STATUS), rd32(gBt.se.va, BT_GENI_STATUS));
+    for (unsigned i = 0; i < versionRx.count; ++i) {
+        IOLog("PipaBluetooth: version RX sample %u fifo=%08x irq=%08x\n",
+              i, versionRx.samples[i].fifo, versionRx.samples[i].irq);
     }
     logHexBytes("QCA ver rx", rx, got);
-    if (got < 17 || bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) != 0) {
+    if (!versionReady) {
         IOLockUnlock(gBt.lock);
         pipa_bt_error = -31;
         updateRow("ver-fail");
@@ -967,8 +1146,16 @@ void btBringupThread(void *arg, int waitResult) {
     }
 
     // Stage 4: download embedded QCA6390 rampatch + NVM, switch to 3.0 Mbps, and publish IOKit + macOS serial transport.
-    if (gBt.ver.fw_rom_ver == 0x20u &&
-        &pipa_bt_rampatch_fw != nullptr && &pipa_bt_rampatch_size != nullptr && pipa_bt_rampatch_size > 4u) {
+    const uint8_t *patchFw = &pipa_bt_rampatch_fw != nullptr ? pipa_bt_rampatch_fw : nullptr;
+    const uint8_t *nvmFw = &pipa_bt_nvm_fw != nullptr ? pipa_bt_nvm_fw : nullptr;
+    size_t patchSize = patchFw && &pipa_bt_rampatch_size != nullptr ? pipa_bt_rampatch_size : 0u;
+    size_t nvmFwSize = nvmFw && &pipa_bt_nvm_size != nullptr ? pipa_bt_nvm_size : 0u;
+    if (patchSize <= 4u && &pipa_addon_firmware) {
+        for (unsigned waited = 0; waited < 100u && !(patchFw = pipa_addon_firmware("htbtfw20.tlv", &patchSize)); ++waited) IOSleep(100);
+        nvmFw = pipa_addon_firmware("htnv20.bin", &nvmFwSize);
+        IOLog("PipaBluetooth: addon firmware: patch %zu bytes, NVM %zu bytes\n", patchSize, nvmFwSize);
+    }
+    if (gBt.ver.fw_rom_ver == 0x20u && patchFw && patchSize > 4u) {
         // Switch to operating baud before large TLV upload (Linux hci_qca.c qca_set_baudrate).
         (void)uartDrainRxNowLocked(rx, sizeof rx);
         cmdLen = bt_build_qca_set_baud(cmd, sizeof cmd, BT_OPER_BAUD);
@@ -976,21 +1163,26 @@ void btBringupThread(void *arg, int waitResult) {
             int baudGot = uartReadLocked(rx, sizeof rx, 250u);
             logHexBytes("QCA set_baud rx", rx, baudGot);
             IOSleep(25);
-            if (geniUartConfigure(gBt.se.va, BT_OPER_BAUD, true, false) == 0) {
-                if (downloadTlvBlobLocked(pipa_bt_rampatch_fw, pipa_bt_rampatch_size, "rampatch") == 0) {
+            // One character per RX word here as well: the polled FIFO can hold the ends of two packets, and the status register gives
+            // the valid bytes of the last word only.
+            if (geniUartConfigure(gBt.se.va, BT_OPER_BAUD, true, false, true) == 0) {
+                if (downloadTlvBlobLocked(patchFw, patchSize, "rampatch") == 0) {
                     gBt.patchLoaded = true;
                 }
             }
         }
-        if (gBt.patchLoaded && &pipa_bt_nvm_fw != nullptr && &pipa_bt_nvm_size != nullptr && pipa_bt_nvm_size > 4u) {
+        if (gBt.patchLoaded && nvmFw && nvmFwSize > 4u) {
             // Patch a mutable copy of htnv20.bin to disable QCA IBS sleep (tag 27 bit 0) for pure H4 mode.
-            size_t nvmSize = pipa_bt_nvm_size;
+            size_t nvmSize = nvmFwSize;
             uint8_t *nvmCopy = static_cast<uint8_t *>(IOMalloc(nvmSize));
-            const uint8_t *nvmSrc = pipa_bt_nvm_fw;
+            const uint8_t *nvmSrc = nvmFw;
             if (nvmCopy) {
-                memcpy(nvmCopy, pipa_bt_nvm_fw, nvmSize);
+                memcpy(nvmCopy, nvmFw, nvmSize);
                 int ibsPatched = bt_patch_qca_nvm_disable_ibs(nvmCopy, nvmSize);
-                IOLog("PipaBluetooth: NVM IBS tag27 disable patched=%d\n", ibsPatched);
+                uint8_t nvmBaud = 0;
+                int uartPatched = bt_patch_qca_nvm_uart(nvmCopy, nvmSize, BT_OPER_BAUD, &nvmBaud);
+                IOLog("PipaBluetooth: NVM IBS tag27 disable patched=%d, UART tag17 patched=%d (baud code %u -> %d)\n",
+                      ibsPatched, uartPatched, nvmBaud, bt_qca_baud_code(BT_OPER_BAUD));
                 nvmSrc = nvmCopy;
             }
             if (downloadTlvBlobLocked(nvmSrc, nvmSize, "nvm") == 0) {
@@ -999,8 +1191,33 @@ void btBringupThread(void *arg, int waitResult) {
                 (void)uartDrainRxNowLocked(rx, sizeof rx);
                 cmdLen = bt_build_hci_reset(cmd, sizeof cmd);
                 (void)uartWriteLocked(cmd, cmdLen);
-                int rstGot = uartReadLocked(rx, sizeof rx, 500u);
+                int rstGot = commandReplyLocked(rx, sizeof rx, BT_HCI_OP_RESET);
                 logHexBytes("post-NVM HCI_Reset rx", rx, rstGot);
+                const int resetStatus = bt_find_cmd_complete(rx, rstGot > 0 ? static_cast<size_t>(rstGot) : 0u, BT_HCI_OP_RESET);
+                IOLog("PipaBluetooth: post-NVM HCI_Reset %s (status %d)\n", resetStatus == 0 ? "ok" : "FAILED", resetStatus);
+                if (resetStatus == 0) {
+                    gBt.controllerReady = true;
+                    const uint8_t quiet[2] = { 0x14u, 0x00u };
+                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, BT_QCA_OP_DISABLE_LOG, quiet, sizeof quiet);
+                    (void)uartWriteLocked(cmd, cmdLen);
+                    rstGot = commandReplyLocked(rx, sizeof rx, BT_QCA_OP_DISABLE_LOG);
+                    logHexBytes("disable logging rx", rx, rstGot);
+                    // The NVM's address is a placeholder; give the controller the one PipaBluetooth publishes (low byte first).
+                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, BT_QCA_OP_WRITE_BDADDR, kBtAddressLe, sizeof kBtAddressLe);
+                    (void)uartWriteLocked(cmd, cmdLen);
+                    rstGot = uartReadLocked(rx, sizeof rx, 500u);
+                    logHexBytes("write address rx", rx, rstGot);
+                    IOSleep(20);
+                    (void)uartDrainRxNowLocked(rx, sizeof rx);
+                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, 0x1009u /* Read_BD_ADDR */, nullptr, 0u);
+                    (void)uartWriteLocked(cmd, cmdLen);
+                    rstGot = commandReplyLocked(rx, sizeof rx, 0x1009u);
+                    logHexBytes("read address rx", rx, rstGot);
+                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, 0x1001u /* Read_Local_Version */, nullptr, 0u);
+                    (void)uartWriteLocked(cmd, cmdLen);
+                    rstGot = commandReplyLocked(rx, sizeof rx, 0x1001u);
+                    logHexBytes("local version rx", rx, rstGot);
+                }
             }
             if (nvmCopy) IOFree(nvmCopy, nvmSize);
         }
@@ -1037,14 +1254,26 @@ void btBringupThread(void *arg, int waitResult) {
     if (svc && parent && svc->init() && svc->attach(parent) && svc->start(parent)) {
         gService = svc;
         gService->publishTelemetry();
+        publishRadio();
+        if (&qbt_transport_init) {
+            static const qbt_transport_ops ops = { nullptr, ttyWake, ttyPower };
+            thread_t thread = nullptr;
+            const int rc = qbt_transport_init(&ops);
+            if (!rc && kernel_thread_start(btTtyThread, nullptr, &thread) == KERN_SUCCESS) {
+                thread_deallocate(thread);
+                pipa_bt_serial_ready = 1u;
+            }
+            IOLog("PipaBluetooth: /dev/cu.BLTH (rc=%d, controller %s, baud=%u)\n", rc, gBt.controllerReady ? "ready" : "NOT ready", gBt.currentBaud);
+        }
 #ifdef PIPA_BT_HAVE_MACOS27_SERIAL_ABI
-        PipaBluetoothSerial *ser = new PipaBluetoothSerial;
+        // IOSerialBSDClient does not attach to this one on the device (perf32: no /dev node); kept for builds without the tty.
+        PipaBluetoothSerial *ser = &qbt_transport_init ? nullptr : new PipaBluetoothSerial;
         if (ser && ser->IOService::init() && ser->attach(svc) && ser->start(svc)) {
             gSerial = ser;
             pipa_bt_serial_ready = 1u;
             IOLog("PipaBluetooth: published IORS232SerialStreamSync (/dev/cu.BLTH, baud=%u, patch=%u nvm=%u)\n",
                   gBt.currentBaud, gBt.patchLoaded ? 1u : 0u, gBt.nvmLoaded ? 1u : 0u);
-        } else {
+        } else if (!pipa_bt_serial_ready) {
             if (ser) ser->release();
             IOLog("PipaBluetooth: PipaBluetoothSerial publish failed\n");
         }
