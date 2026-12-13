@@ -34,6 +34,20 @@ extern volatile int32_t native_audio_service[8];
 PipaSoundLine pipa_sound_line = {1, 0, 1, 4, 0x3, 2};
 }
 
+// The timeline math below divides __uint128_t values, which clang lowers to a __udivti3 libcall.
+// Apple toolchains provide it from compiler-rt; the Linux kernel toolchain does not link builtins,
+// so carry a weak bitwise fallback (only shifts/subtracts, never a libcall itself). A strong
+// toolchain definition, when linked, wins over this one.
+extern "C" __attribute__((weak)) unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b) {
+    if (b == 0) return a;
+    unsigned __int128 q = 0, r = 0;
+    for (int i = 127; i >= 0; --i) {
+        r = (r << 1) | ((a >> i) & 1);
+        if (r >= b) { r -= b; q |= (unsigned __int128)1 << i; }
+    }
+    return q;
+}
+
 namespace {
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kChannels = SHENG_AUDIO_OUT_CHANNELS, kPeriod = SHENG_AUDIO_PERIOD_FRAMES;
 constexpr uint32_t kRing = SHENG_AUDIO_RING_FRAMES, kPeriodBytes = kPeriod * kChannels * 2, kSlots = 8, kInFlight = 4;
