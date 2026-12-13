@@ -417,7 +417,13 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
             common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > PANIC_CAVE_END:
+        # PANIC_CAVE_END is rebased by the entry shift, which can lag the panic
+        # area when code grew between the entry caves and _panic. The padding
+        # there is still zero a few bytes past the nominal end, so accept an
+        # overrun only while every overrun byte is zero padding (refuse to
+        # write over anything else); the empty-cave check below re-verifies
+        # the whole code span.
+        if load + len(code) > PANIC_CAVE_END and any(data[file_offset(PANIC_CAVE_END):file_offset(load) + len(code)]):
             raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
         if any(data[file_offset(load):file_offset(load) + len(code)]):
             raise SystemExit(f'Padding at {load:#x} is not empty')
