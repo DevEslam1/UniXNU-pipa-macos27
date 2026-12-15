@@ -653,7 +653,11 @@ void native_legacy_display_late_probe(void) {
     pipa_hakios_metal_probe();
     pipa_camera_probe();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    pipa_ethernet_probe();
+    {
+        unsigned eth = 1;
+        PE_parse_boot_argn("pipa-eth", &eth, sizeof(eth));
+        if (eth) pipa_ethernet_probe();
+    }
 #endif
     native_wifi_probe();
     pipa_backlight_probe();

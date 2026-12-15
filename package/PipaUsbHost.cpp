@@ -54,6 +54,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 uintptr_t phystokv(uint64_t pa);
+boolean_t ml_get_interrupts_enabled(void);
 void IOSleep(unsigned milliseconds);
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
@@ -733,11 +734,13 @@ static void pipaUsbFlushDoorbell(uint32_t slot) {
         uint64_t ring = cr & 0xffffffffffffffc0ULL;
         pipaUsbCachePhys(ring, 0x8000u, true);
         pipaUsbCachePhys(dcbaa, 0x1000u, true);
-        uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
-        if (n <= 24u) {
-            IOLog("PipaUsbHost: flush slot0 cmdRing=%llx dcbaa=%llx\n",
-                  static_cast<unsigned long long>(ring),
-                  static_cast<unsigned long long>(dcbaa));
+        if (ml_get_interrupts_enabled()) {
+            uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
+            if (n <= 24u) {
+                IOLog("PipaUsbHost: flush slot0 cmdRing=%llx dcbaa=%llx\n",
+                      static_cast<unsigned long long>(ring),
+                      static_cast<unsigned long long>(dcbaa));
+            }
         }
         return;
     }
@@ -760,13 +763,15 @@ static void pipaUsbFlushDoorbell(uint32_t slot) {
     uint64_t dq = *reinterpret_cast<volatile uint64_t *>(
         ctxVa + (devCtx & 0xfffULL) + ep0CtxOff);
     uint64_t ring = dq & 0xffffffffffffffc0ULL;  // TR dequeue ptr (DCS in bit0)
-    uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
-    if (n <= 24u) {
-        IOLog("PipaUsbHost: flush slot=%u dcbaa=%llx ctx=%llx ring=%llx dq=%llx ctxSize=%u\n",
-              slot, static_cast<unsigned long long>(dcbaa),
-              static_cast<unsigned long long>(devCtx),
-              static_cast<unsigned long long>(ring),
-              static_cast<unsigned long long>(dq), ctxSize);
+    if (ml_get_interrupts_enabled()) {
+        uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
+        if (n <= 24u) {
+            IOLog("PipaUsbHost: flush slot=%u dcbaa=%llx ctx=%llx ring=%llx dq=%llx ctxSize=%u\n",
+                  slot, static_cast<unsigned long long>(dcbaa),
+                  static_cast<unsigned long long>(devCtx),
+                  static_cast<unsigned long long>(ring),
+                  static_cast<unsigned long long>(dq), ctxSize);
+        }
     }
     if (ring) {
         pipaUsbCachePhys(ring & ~0xfffULL, 0x9000u, true);
@@ -816,11 +821,13 @@ public:
         if (cmd) {
             reinterpret_cast<PipaDmaCommandAccess *>(cmd)->forceNonCoherent();
         }
-        uint32_t n = __atomic_add_fetch(&gPipaUsbDmaCmdLogs, 1u, __ATOMIC_RELAXED);
-        if (n <= 24u) {
-            IOLog("PipaUsbHost: getDMACommand opts=0x%x align=%u cmd=%p\n",
-                  static_cast<unsigned>(options), static_cast<unsigned>(alignment),
-                  static_cast<void *>(cmd));
+        if (ml_get_interrupts_enabled()) {
+            uint32_t n = __atomic_add_fetch(&gPipaUsbDmaCmdLogs, 1u, __ATOMIC_RELAXED);
+            if (n <= 24u) {
+                IOLog("PipaUsbHost: getDMACommand opts=0x%x align=%u cmd=%p\n",
+                      static_cast<unsigned>(options), static_cast<unsigned>(alignment),
+                      static_cast<void *>(cmd));
+            }
         }
         return cmd;
     }
@@ -856,16 +863,20 @@ public:
         if (isDoorbell) {
             uint32_t slot = offset / 4u;
             pipaUsbFlushDoorbell(slot);
-            uint32_t n = __atomic_add_fetch(&gPipaUsbDoorbellLogs, 1u, __ATOMIC_RELAXED);
-            if (n <= 200u) {
-                IOLog("PipaUsbHost: doorbell slot=%u value=0x%08x\n", slot, value);
+            if (ml_get_interrupts_enabled()) {
+                uint32_t n = __atomic_add_fetch(&gPipaUsbDoorbellLogs, 1u, __ATOMIC_RELAXED);
+                if (n <= 200u) {
+                    IOLog("PipaUsbHost: doorbell slot=%u value=0x%08x\n", slot, value);
+                }
             }
         } else {
-            uint32_t n = __atomic_add_fetch(&gPipaUsbReg32Logs, 1u, __ATOMIC_RELAXED);
-            if (n <= 120u) {
-                IOLog("PipaUsbHost: regWrite32 base=%llx off=0x%03x val=0x%08x dbBase=%llx\n",
-                      static_cast<unsigned long long>(base), offset, value,
-                      static_cast<unsigned long long>(dbBase));
+            if (ml_get_interrupts_enabled()) {
+                uint32_t n = __atomic_add_fetch(&gPipaUsbReg32Logs, 1u, __ATOMIC_RELAXED);
+                if (n <= 120u) {
+                    IOLog("PipaUsbHost: regWrite32 base=%llx off=0x%03x val=0x%08x dbBase=%llx\n",
+                          static_cast<unsigned long long>(base), offset, value,
+                          static_cast<unsigned long long>(dbBase));
+                }
             }
             if (fPortWriteLogs < 24u) {
                 ++fPortWriteLogs;
@@ -876,10 +887,12 @@ public:
         dsbBarrier();
     }
     void regWrite64(uint64_t base, uint32_t offset, uint64_t value) override {
-        uint32_t n = __atomic_add_fetch(&gPipaUsbReg64Logs, 1u, __ATOMIC_RELAXED);
-        if (n <= 200u) {
-            IOLog("PipaUsbHost: regWrite64 off=0x%03x val=0x%016llx\n",
-                  offset, static_cast<unsigned long long>(value));
+        if (ml_get_interrupts_enabled()) {
+            uint32_t n = __atomic_add_fetch(&gPipaUsbReg64Logs, 1u, __ATOMIC_RELAXED);
+            if (n <= 200u) {
+                IOLog("PipaUsbHost: regWrite64 off=0x%03x val=0x%016llx\n",
+                      offset, static_cast<unsigned long long>(value));
+            }
         }
         dsbBarrier();
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset);
