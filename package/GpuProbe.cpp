@@ -168,11 +168,13 @@ void rowsBasic(const gpb_result &r) {
 
 // The command DB, copied with aligned 32-bit reads (it is mapped as device memory), and the lookups mode 7 builds from:
 // gfx.lvl, mx.lvl, cx.lvl, gmxc.lvl, SH0, MC0, ACV, CN0.
-alignas(8) uint8_t gCmdDb[GPB_CMD_DB_BYTES];
+uint8_t *gCmdDb = nullptr;
 gpb_cmd_db_entry gDbFound[8];
 int gDbRc[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 void commandDb() {
     native_gpu_step = 50;
+    if (!gCmdDb) gCmdDb = static_cast<uint8_t *>(IOMalloc(GPB_CMD_DB_BYTES));
+    if (!gCmdDb) {snprintf(native_gpu_rows[kRowDbArc], sizeof native_gpu_rows[0], "CMDDB nomem"); changed(); return;}
     IODeviceMemory *memory = IODeviceMemory::withRange(GPB_CMD_DB_BASE, GPB_CMD_DB_BYTES);
     OSSharedPtr<IOMemoryMap> map;
     if (memory) {
@@ -188,7 +190,7 @@ void commandDb() {
     static const char *const names[8] = {"gfx.lvl", "mx.lvl", "cx.lvl", "gmxc.lvl", "SH0", "MC0", "ACV", "CN0"};
     gpb_cmd_db_entry *found = gDbFound;
     int *rc = gDbRc;
-    for (unsigned i = 0; i < 8; ++i) rc[i] = gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, names[i], &found[i]);
+    for (unsigned i = 0; i < 8; ++i) rc[i] = gpb_cmd_db_find(gCmdDb, GPB_CMD_DB_BYTES, names[i], &found[i]);
     // Row 8: version, magic and the ARC entries; row 9: the BCM entries. Each as name:address/aux bytes, or name:status.
     for (unsigned half = 0; half < 2; ++half) {
         char *row = native_gpu_rows[kRowDbArc + half];

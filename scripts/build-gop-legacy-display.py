@@ -1490,7 +1490,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             fw_c=fp_dir/f'{stem}.c';fw_o=fp_dir/f'{stem}.o'
             fw_c.write_text(
                 f'// {fw_path.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
-                f'uint8_t {sym}[] __attribute__((aligned(16))) = {{{",".join(map(str,blob))}}};\n'
+                f'const uint8_t {sym}[] __attribute__((section("__DATA_CONST,__const"), aligned(16))) = {{{",".join(map(str,blob))}}};\n'
                 f'const uint32_t {sym}_size = {len(blob)};\n'
             )
             _cc(fw_c,fw_o)
