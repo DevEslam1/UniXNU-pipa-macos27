@@ -21,6 +21,8 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+// Stylus hook: PipaMacHidInput.cpp (macOS 27 HID path).
+extern "C" void native_pen_frame(const uint8_t *, size_t, uint32_t, uint32_t) __attribute__((weak_import));
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
@@ -596,11 +598,11 @@ static void touchThread(void *, wait_result_t) {
             }
             wdt = 0;
             if (!nvt_points_checksum_ok(data)) {++s->bad; continue;}
-            {
-                extern void pipa_pen_handle_touch_frame(const uint8_t *, size_t, uint32_t, uint32_t) __attribute__((weak_import));
-                if (&pipa_pen_handle_touch_frame)
-                    pipa_pen_handle_touch_frame(data, NVT_POINT_DATA_LEN, s->info.abs_x_max, s->info.abs_y_max);
-            }
+            // Stylus packet hook (PipaMacHidInput.cpp). The earlier block-scope declaration of PipaPenCharger's
+            // pipa_pen_handle_touch_frame had C++ linkage and could never bind to its extern "C" definition; PipaPenCharger
+            // is not built in the macOS 27 route, and the static kernel link does not accept an undefined weak symbol.
+            if (&native_pen_frame)
+                native_pen_frame(data, NVT_POINT_DATA_LEN, s->info.abs_x_max, s->info.abs_y_max);
             native_touch_valid = native_touch_valid + 1;
             struct nvt_point pts[NVT_POINT_SLOTS];
             unsigned n = nvt_parse_points(data, &s->info, pts, NVT_POINT_SLOTS);
@@ -666,4 +668,23 @@ extern "C" void native_touch_probe(void) {
         if (kernel_thread_start(autoTouchThread, reinterpret_cast<void *>(static_cast<uintptr_t>(value >> 8)), &automatic) == KERN_SUCCESS)
             thread_deallocate(automatic);
     }
+}
+
+// One scripted finger for repeatable speed tests (kern.pipa_touch_play, root only; PipaProf.c): down at (x0, y0), in thousandths of the
+// panel, held for hold_ms, then moved to (x1, y1) within move_ms, then lifted. Slot 9, as the strokes above.
+extern "C" int pipa_touch_play(int x0, int y0, int x1, int y1, int hold_ms, int move_ms) {
+    const int v[4] = {x0, y0, x1, y1};
+    if (!gAutoReady) return -1;
+    for (int one : v) if (one < 0 || one > 999) return -2;
+    if (hold_ms < 0 || hold_ms > 3000 || move_ms < 0 || move_ms > 10000) return -2;
+    const int w = gAutoInfo.abs_x_max, h = gAutoInfo.abs_y_max, steps = move_ms / 8;
+    for (int step = 0; step <= steps; ++step) {
+        const int d = steps ? steps : 1;
+        const nvt_point p = {9, 1, static_cast<uint16_t>((x0 + (x1 - x0) * step / d) * w / 1000),
+                             static_cast<uint16_t>((y0 + (y1 - y0) * step / d) * h / 1000), 8, 50};
+        publish(1, &p, gAutoInfo);
+        IOSleep(step ? 8 : (hold_ms > 8 ? hold_ms : 8));
+    }
+    publish(0, nullptr, gAutoInfo);
+    return 0;
 }

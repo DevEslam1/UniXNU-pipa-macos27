@@ -35,6 +35,7 @@ generated:cfg80211-native-events.c
 # --- PipaAth11kWifi QCA6390 hw2.0 MHI, PCI & lifecycle entry points ---
 pipa:src/nw_qca6390_mhi.c
 pipa:src/nw_qca6390_pci.c
+pipa:src/nw_qca6390_rate.c
 pipa:src/nw_qca6390_wifi.c
 
 # --- Portable crypto from pinned wpa_supplicant ---

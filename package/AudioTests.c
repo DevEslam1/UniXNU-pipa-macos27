@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for AudioBoard.h (Xiaomi Pad 6 pipa: quad AW88261 smart amps + Tertiary TDM + LPASS/ADSP/WCD9380).
 // Build & run: cc -std=c11 -Wall -Wextra -Werror package/AudioTests.c -o /tmp/audio_tests && /tmp/audio_tests
+#include "AprWindow.h"
 #include "AudioBoard.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,6 +126,24 @@ int main(void) {
     }
     CHECK(guard.auto_muted == 1u && guard.silent_streak_frames >= AUD_SILENCE_MUTE_FRAMES);
 
+    // Stock ACF per-amp TDM slots: distinct I2SCTRL2 for every amp; amp 0 matches the old shared fallback row.
+    CHECK(kAwStockI2sCtrl[0][0] == 0x34E8u && kAwStockI2sCtrl[0][1] == 0x3000u && kAwStockI2sCtrl[0][2] == 0x00F6u);
+    for (unsigned i = 0; i < 4u; ++i)
+        for (unsigned j = i + 1u; j < 4u; ++j) CHECK(kAwStockI2sCtrl[i][1] != kAwStockI2sCtrl[j][1]);
+    for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) CHECK(kPipaAmps[i].index < 4u);
+    {   // The DSP's window: only the buffer is mapped, and packet headers of both lengths are found.
+        static uint64_t t[APR_WINDOW_TABLES / 8u];
+        const uint64_t tpa = 0x1a0000000ull, bpa = 0x234560000ull;
+        CHECK(apr_window_fill(t, tpa, bpa, 256u * 1024u) == 0);
+        CHECK(t[1] == (tpa + 0x1003u) && t[512] == (tpa + 0x2003u));
+        unsigned used = 0;
+        for (unsigned i = 0; i < APR_WINDOW_TABLES / 8u; ++i) used += t[i] != 0;
+        CHECK(used == 2u + 64u && (t[1024 + 63] & 0xffffff000ull) == bpa + 63u * 4096u && !t[1024 + 64]);
+        CHECK((t[1024] & 0xfffu) == 0x647u);
+        CHECK(apr_window_fill(t, tpa, bpa + 512u, 4096u) && apr_window_fill(t, tpa, bpa, 4u << 20));
+        const uint8_t ours[20] = {0x50, 2}, dsp[52] = {0x80, 2};
+        CHECK(apr_header_bytes(ours, 20) == 20u && apr_header_bytes(dsp, 52) == 32u && !apr_header_bytes(dsp, 20));
+    }
     puts("PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8, 48dB HAL & silence guard)");
     return 0;
 }

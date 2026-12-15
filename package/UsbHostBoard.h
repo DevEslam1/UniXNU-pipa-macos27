@@ -1389,4 +1389,12 @@ static inline struct usbh_smmu_nc_plan usbh_smmu_configure_nc(
     return p;
 }
 
+typedef struct usbh_smmu_nc_io usbh_smmu_coherent_io;
+typedef struct usbh_smmu_nc_plan usbh_smmu_coherent_plan;
+
+static inline usbh_smmu_coherent_plan usbh_smmu_configure_coherent(
+    const usbh_smmu_coherent_io *io, uint16_t stream, uint64_t table_pa) {
+    return usbh_smmu_configure_nc(io, stream, table_pa);
+}
+
 #endif  // PIPA_USB_HOST_BOARD_H

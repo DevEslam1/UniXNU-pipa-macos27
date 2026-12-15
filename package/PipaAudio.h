@@ -12,6 +12,7 @@ extern "C" {
 
 // Boot-log status row and counters (consumed by BootRamoops.c or diagnostics).
 extern char pipa_audio_row[128];
+extern char pipa_audio_tune_row[192];
 extern volatile uint32_t pipa_audio_stage_req;
 extern volatile uint32_t pipa_audio_stage_done;
 extern volatile uint32_t pipa_audio_amps_probed;
@@ -29,6 +30,11 @@ extern const uint32_t pipa_audio_acf_size __attribute__((weak_import));
 
 // Staged entry point invoked from LegacyDisplayProbe.cpp's late probe (boot arg: pipa-audio=<0..5>).
 void pipa_audio_probe(void);
+
+// Amplifiers by command, for test images: "setup", "status", "clock", "on" (steps: eighths of a dB of attenuation, 96 or more), "off".
+int pipa_audio_amps(const char *verb, uint32_t steps);
+void pipa_audio_line(int running);
+void pipa_audio_line_poll(uint64_t now_ms);   // from the sound thread while the line runs
 
 // Runtime master volume (0..100% or -480..0 tenths of dB) and mute controls across all active AW88261 amps.
 int pipa_audio_set_volume_percent(unsigned percent);

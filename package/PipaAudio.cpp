@@ -30,6 +30,10 @@
 #include <pexpert/pexpert.h>
 #include "AudioBoard.h"
 #include "PipaAudio.h"
+#include "PipaAdsp.h"
+#include "PipaApr.h"
+#include "PipaSound.h"
+#include <sys/errno.h>
 
 extern "C" {
 int snprintf(char *, unsigned long, const char *, ...);
@@ -38,6 +42,7 @@ void IOSleep(unsigned milliseconds);
 }
 
 char pipa_audio_row[128];
+char pipa_audio_tune_row[192];
 volatile uint32_t pipa_audio_stage_req;
 volatile uint32_t pipa_audio_stage_done;
 volatile uint32_t pipa_audio_amps_probed;
@@ -173,10 +178,10 @@ void geniI2cInit(uintptr_t se) {
     if (rd32(se, AUD_GENI_STATUS) & 1u) geniCancelCmd(se);
     wr32(se, AUD_GENI_DMA_MODE_EN, 0u);
     wr32(se, AUD_GENI_BYTE_GRAN, 0u);
-    wr32(se, AUD_GENI_TX_PACK0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, AUD_GENI_TX_PACK1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
-    wr32(se, AUD_GENI_RX_PACK0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, AUD_GENI_RX_PACK1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
+    wr32(se, AUD_GENI_TX_PACK0, AUD_GENI_I2C_PACK_0);
+    wr32(se, AUD_GENI_TX_PACK1, AUD_GENI_I2C_PACK_1);
+    wr32(se, AUD_GENI_RX_PACK0, AUD_GENI_I2C_PACK_0);
+    wr32(se, AUD_GENI_RX_PACK1, AUD_GENI_I2C_PACK_1);
     wr32(se, AUD_GENI_SER_M_CLK_CFG, 1u | (AUD_I2C_400K_CLK_DIV << 4));
     wr32(se, AUD_I2C_SCL_COUNTERS, AUD_I2C_400K_SCL_CNT);
     wr32(se, AUD_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
@@ -240,6 +245,7 @@ int awReadReg16Locked(const struct aud_amp_desc &d, uint8_t reg, uint16_t *outVa
     rc = geniI2cWait(se);
     if (rc) return rc;
 
+    if (!(rd32(se, AUD_GENI_RX_FIFO_STATUS) & AUD_GENI_RX_FIFO_WORDS)) return -22;
     uint32_t word = rd32(se, AUD_GENI_RX_FIFO0);
     uint8_t msb = static_cast<uint8_t>(word & 0xFFu);
     uint8_t lsb = static_cast<uint8_t>((word >> 8) & 0xFFu);
@@ -293,6 +299,8 @@ int configureAmpLocked(unsigned idx) {
             uint16_t val = kFallbackRegs[i].val;
             if (kFallbackRegs[i].reg == AW_REG_SYSCTRL2) {
                 val = safeVol;
+            } else if (kFallbackRegs[i].reg >= AW_REG_I2SCTRL1 && kFallbackRegs[i].reg <= AW_REG_I2SCTRL3 && d.index < 4u) {
+                val = kAwStockI2sCtrl[d.index][kFallbackRegs[i].reg - AW_REG_I2SCTRL1];
             }
             int rc = awWriteReg16Locked(d, kFallbackRegs[i].reg, val);
             if (rc) return rc;
@@ -622,16 +630,158 @@ extern "C" int pipa_audio_observe_pcm16(const int16_t *samples, size_t frames, u
     return rc ? rc : hasSound;
 }
 
+static void amplifierStages(uint32_t stage);
 extern "C" void pipa_audio_probe(void) {
     static int started = 0;
     if (started) return;
     started = 1;
 
+    // The audio DSP (adsp=1 survey, adsp=2 start) does not depend on the amplifier stages below.
+    pipa_adsp_probe();
+    const int dsp = pipa_adsp_running_requested();
+    if (dsp) pipa_apr_start();
+    if (dsp >= 3) (void)pipa_sound_start();
+
     uint32_t stage = 0u;
     PE_parse_boot_argn("pipa-audio", &stage, sizeof stage);
-    pipa_audio_stage_req = stage;
-    if (stage == 0u) return;
+    if (stage) amplifierStages(stage);
+}
 
+// ---- amplifiers by command (kern.pipa_apr "amp ..."), so that they can be brought up after the line works ----
+// setup: stages 1 to 4, the line's pins and the tuning; amplifiers stay powered down and hard-muted.
+// clock: powered up, output stage off, hard mute on: shows in SYSST whether the amplifier locks to the line's clock.
+// on N:  output on at N eighths of a dB below full scale, at least AW_VOL_SAFE_CAP_STEPS (-12 dB). Owner's approval needed.
+// off:   hard mute, output stage off, powered down. status: registers to the log only.
+static uint32_t gAmpSteps;      // attenuation while armed; 0: the amplifiers do not follow the line
+enum { kAmpIdle, kAmpLocking, kAmpOn };
+static uint32_t gAmpPhase;
+static uint64_t gAmpSince, gAmpPolled;
+static int amplifiersLocked(const char *what, uint16_t clear, uint16_t set, int steps) {
+    int error = 0;
+    for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+        if (!gAud.amps[i].configured) continue;
+        const struct aud_amp_desc &d = kPipaAmps[i];
+        uint16_t ctl = 0, vol = 0, st = 0;
+        int rc = 0;
+        if (steps >= 0) {
+            rc = awReadReg16Locked(d, AW_REG_SYSCTRL2, &vol);
+            if (!rc) rc = awWriteReg16Locked(d, AW_REG_SYSCTRL2, (uint16_t)((vol & ~AW_VOL_MASK) | aw_atten_steps_to_reg((uint32_t)steps)));
+        }
+        if (!rc && (clear | set)) rc = awWriteReg16Locked(d, AW_REG_SYSCTRL, (uint16_t)((gAud.amps[i].sysCtrl & ~clear) | set));
+        if (clear & AW_SYSCTRL_PWDN) IOSleep(5);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_SYSCTRL, &ctl);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_SYSCTRL2, &vol);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_SYSST, &st);
+        IOLog("PipaAudio: amp %s %s rc=%d sysctrl=%04x sysctrl2=%04x sysst=%04x%s%s\n", what, d.label, rc, ctl, vol, st,
+              (st & AW_SYSST_PLL_CHECK) == AW_SYSST_PLL_CHECK ? " locked" : "", st & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS) ? " FAULT" : "");
+        if (rc) error = rc;
+        else if ((clear & AW_SYSCTRL_PWDN) && (st & AW_SYSST_PLL_CHECK) != AW_SYSST_PLL_CHECK) error = -41;
+        // A fault on any amplifier: never leave its output on.
+        if (!rc && (st & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS)) && !(ctl & AW_SYSCTRL_AMPPD)) {
+            (void)awWriteReg16Locked(d, AW_REG_SYSCTRL, (uint16_t)(gAud.amps[i].sysCtrl | AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD | AW_SYSCTRL_PWDN));
+            error = -40;
+        }
+    }
+    return error;
+}
+constexpr uint16_t kAmpOff = AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD | AW_SYSCTRL_PWDN;
+// Reads the stock tuning back from every amplifier (the control and volume registers are ours). Returns how many registers differ.
+static int amplifiersCheck(void) {
+    int bad = 0;
+    for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+        const struct aud_amp_desc &d = kPipaAmps[i];
+        struct aw_acf_dde_summary dde = {};
+        if (!gAud.amps[i].configured) {IOLog("PipaAudio: amp check %s: not set up\n", d.label); ++bad; continue;}
+        if (!gAud.amps[i].acfLoaded || aw_acf_find_reg_dde(pipa_audio_acf_fw, pipa_audio_acf_size, d.index, AW_ACF_PROFILE_MUSIC, &dde)) continue;
+        const uint8_t *table = pipa_audio_acf_fw + dde.data_offset + AW_ACF_BIN_HDR_SIZE;
+        unsigned differ = 0, read = 0;
+        for (uint32_t r = 0; r < dde.reg_count; ++r) {
+            const uint16_t reg = aud_le16(table + r * 4u), want = aud_le16(table + r * 4u + 2u);
+            if (reg > AW_REG_MAX || reg <= AW_REG_SYSINT || reg == AW_REG_SYSCTRL || reg == AW_REG_SYSCTRL2) continue;
+            uint16_t got = 0;
+            const int rc = awReadReg16Locked(d, (uint8_t)reg, &got);
+            ++read;
+            if (!rc && got == want) continue;
+            if (++differ <= 8) IOLog("PipaAudio: amp check %s reg %02x want %04x got %04x rc=%d\n", d.label, reg, want, got, rc);
+        }
+        IOLog("PipaAudio: amp check %s: %u of %u registers differ\n", d.label, differ, read);
+        bad += (int)differ;
+    }
+    return bad;
+}
+extern "C" int pipa_audio_amps(const char *verb, uint32_t steps) {
+    if (!strncmp(verb, "setup", 5)) {
+        if (!gAud.lock) amplifierStages(4);
+        return gAud.hwReady ? 0 : EIO;
+    }
+    if (!gAud.lock || !gAud.hwReady) return ENXIO;
+    int rc = EINVAL;
+    IOLockLock(gAud.lock);
+    if (!strncmp(verb, "check", 5)) {(void)amplifiersCheck(); rc = 0;}
+    else if (!strncmp(verb, "tune", 4)) {       // reset and set up again, powered down; only while nothing plays
+        rc = gAmpPhase != kAmpIdle ? EBUSY : 0;
+        for (unsigned i = 0; !rc && i < AUD_AMP_COUNT; ++i) {
+            if (!gAud.amps[i].probed) continue;
+            resetAmpGpio(kPipaAmps[i]);
+            if (configureAmpLocked(i)) rc = EIO;
+        }
+        if (!rc) (void)amplifiersCheck();
+    }
+    else if (!strncmp(verb, "status", 6)) rc = amplifiersLocked("status", 0, 0, -1);
+    else if (!strncmp(verb, "off", 3)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
+    else if (!strncmp(verb, "clock", 5)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, AW_VOL_MUTE_STEPS);}
+    else if (!strncmp(verb, "on", 2) && steps >= AW_VOL_SAFE_CAP_STEPS && steps <= AW_VOL_MUTE_STEPS) {
+        gAmpSteps = steps;      // takes effect when the line starts (pipa_audio_line)
+        rc = 0;
+    }
+    IOLockUnlock(gAud.lock);
+    return rc > 0 ? rc : rc ? EIO : 0;
+}
+// From PipaSound: after the line's clock started, and before it stops. Does nothing until "amp on".
+// Two of the four amplifiers lock only 0.6 to 1.9 s after the line starts (perf46), so the output is not switched on here:
+// the amplifiers are powered with the output off, and the poll switches it on once all four have locked. No lock in 3 s: all off.
+static void amplifiersShut(const char *why) {
+    gAmpPhase = kAmpIdle;
+    gAmpSteps = 0;              // not again until the next "amp on"
+    IOLog("PipaAudio: amplifiers off: %s\n", why);
+    (void)amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);
+}
+extern "C" void pipa_audio_line(int running) {
+    if (!gAud.lock || !gAud.hwReady) return;
+    IOLockLock(gAud.lock);
+    if (gAmpSteps && running) {
+        const int rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, (int)gAmpSteps);
+        if (rc && rc != -41) amplifiersShut("no answer");
+        else {gAmpPhase = kAmpLocking; gAmpSince = gAmpPolled = 0;}
+    } else if (gAmpSteps) {gAmpPhase = kAmpIdle; (void)amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
+    IOLockUnlock(gAud.lock);
+}
+extern "C" void pipa_audio_line_poll(uint64_t now) {
+    if (!gAud.lock || !gAud.hwReady || !gAmpPhase || now - gAmpPolled < (gAmpPhase == kAmpOn ? 500u : 50u)) return;
+    IOLockLock(gAud.lock);
+    gAmpPolled = now;
+    if (!gAmpSince) gAmpSince = now;
+    unsigned locked = 0;
+    bool fault = false;
+    for (unsigned i = 0; gAmpPhase && i < AUD_AMP_COUNT; ++i) {
+        uint16_t st = 0;
+        if (!gAud.amps[i].configured || awReadReg16Locked(kPipaAmps[i], AW_REG_SYSST, &st)) continue;
+        if ((st & AW_SYSST_PLL_CHECK) == AW_SYSST_PLL_CHECK) ++locked;
+        if (st & (AW_SYSST_OTHS | AW_SYSST_OCDS | AW_SYSST_BSTOCS)) fault = true;
+    }
+    if (!gAmpPhase) {}
+    else if (fault) amplifiersShut("fault");
+    else if (gAmpPhase == kAmpOn) {if (locked != AUD_AMP_COUNT) amplifiersShut("lost the clock");}
+    else if (locked == AUD_AMP_COUNT) {
+        gAmpPhase = kAmpOn;
+        IOLog("PipaAudio: all locked %llu ms after the first look\n", now - gAmpSince);
+        if (amplifiersLocked("on", kAmpOff, 0, (int)gAmpSteps)) amplifiersShut("switching on failed");
+    } else if (now - gAmpSince > 3000) amplifiersShut("no lock in 3 s");
+    IOLockUnlock(gAud.lock);
+}
+
+static void amplifierStages(uint32_t stage) {
+    pipa_audio_stage_req = stage;
     gAud.lock = IOLockAlloc();
     if (!gAud.lock) {
         pipa_audio_error = -1;
@@ -707,7 +857,8 @@ extern "C" void pipa_audio_probe(void) {
         const struct aud_amp_desc &d = kPipaAmps[i];
         resetAmpGpio(d);
         uint16_t id = 0, st = 0;
-        if (awReadReg16Locked(d, AW_REG_ID, &id) == 0 && aw_is_valid_chip_id(id)) {
+        const int readStatus = awReadReg16Locked(d, AW_REG_ID, &id);
+        if (readStatus == 0 && aw_is_valid_chip_id(id)) {
             (void)awReadReg16Locked(d, AW_REG_SYSST, &st);
             gAud.amps[i].probed = true;
             gAud.amps[i].chipId = id;
@@ -716,8 +867,8 @@ extern "C" void pipa_audio_probe(void) {
             IOLog("PipaAudio: %s i2c%u@0x%02x id=0x%04x sysst=0x%04x slot=%u\n",
                   d.label, d.i2c_bus, d.i2c_addr, id, st, d.rx_slot);
         } else {
-            IOLog("PipaAudio: %s i2c%u@0x%02x probe failed (id=0x%04x)\n",
-                  d.label, d.i2c_bus, d.i2c_addr, id);
+            IOLog("PipaAudio: %s i2c%u@0x%02x probe failed (read=%d id=0x%04x)\n",
+                  d.label, d.i2c_bus, d.i2c_addr, readStatus, id);
         }
     }
     IOLockUnlock(gAud.lock);
@@ -740,6 +891,28 @@ extern "C" void pipa_audio_probe(void) {
         }
     }
     gAud.hwReady = (configured > 0u);
+    for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+        const struct aud_amp_desc &d = kPipaAmps[i];
+        if (!gAud.amps[i].configured) {
+            IOLog("PipaAudio: %s not configured\n", d.label);
+            continue;
+        }
+        uint16_t ctl = 0, vol = 0, i2s1 = 0, i2s2 = 0, i2s3 = 0, st = 0;
+        int rc = awReadReg16Locked(d, AW_REG_SYSCTRL, &ctl);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_SYSCTRL2, &vol);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_I2SCTRL1, &i2s1);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_I2SCTRL2, &i2s2);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_I2SCTRL3, &i2s3);
+        if (!rc) rc = awReadReg16Locked(d, AW_REG_SYSST, &st);
+        IOLog("PipaAudio: %s tuned acf=%u rc=%d sysctrl=0x%04x sysctrl2=0x%04x i2s=0x%04x/0x%04x/0x%04x sysst=0x%04x\n",
+              d.label, gAud.amps[i].acfLoaded ? 1u : 0u, rc, ctl, vol, i2s1, i2s2, i2s3, st);
+        // Compact copy for BootRamoops, which prints it again before the timed restart (the console ring can wrap past this).
+        size_t used = 0;
+        while (used < sizeof pipa_audio_tune_row && pipa_audio_tune_row[used]) ++used;
+        if (used + 1u < sizeof pipa_audio_tune_row)
+            snprintf(pipa_audio_tune_row + used, sizeof pipa_audio_tune_row - used, "%s%u:%d %04x %04x %04x %04x %04x %04x",
+                     used ? " | " : "", i, rc, ctl, vol, i2s1, i2s2, i2s3, st);
+    }
     IOLockUnlock(gAud.lock);
     if (!gAud.hwReady) {
         pipa_audio_error = -34;

@@ -14,6 +14,7 @@
 #include "nw_wifi.h"
 #include "pipa_ath11k_abi.h"
 
+void pipa_ath11k_rate_poll(struct ieee80211_hw *hw);   // nw_qca6390_rate.c
 int ath11k_pci_init(void);
 void ath11k_pci_exit(void);
 int mhi_init_hook(void);
@@ -166,6 +167,12 @@ fail:
 
 int nw_wifi_step(void) {
     static unsigned last_frames;
+    static u64 rate_at;
+    u64 now = lx_now_ms();
+    if (now - rate_at >= 2000) {
+        rate_at = now;
+        pipa_ath11k_rate_poll(g_hw);
+    }
     nw_wifi_control_poll();
     lx_pump();
     nw_mainline_run();

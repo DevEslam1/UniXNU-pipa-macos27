@@ -46,6 +46,7 @@ struct nw_board {
     int (*msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);
     void *(*map_phys)(uint64_t pa, size_t n);
     unsigned diagnostics;
+    uint16_t pci_mrrs;   /* PCIe Max Read Request Size in bytes (0 = default 512); mirrors UniXNU/Ath12kWifi include/nw_abi.h */
 };
 
 struct nw_wifi_stats {
@@ -96,6 +97,7 @@ struct nw_wifi_events {
     void (*rx_flush)(void);
     void (*rx_packet)(void *context, size_t length, nw_packet_reader reader);
     void (*link_update)(const struct nw_wifi_status *status);
+    void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags);   /* optional; mirrors UniXNU/Ath12kWifi */
 };
 
 #define NW_WIFI_SCAN_FREQUENCIES_MAX 32

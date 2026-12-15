@@ -235,8 +235,6 @@ static const struct wpb_vreg_spec wpb_wifi_vregs[] = {
 #define WPB_PARF_DBI_BASE_V2_HI     0x0354u
 #define WPB_PARF_SLV_ADDR_SZ_V2     0x0358u
 #define WPB_PARF_SLV_ADDR_SZ_V2_HI  0x035cu
-#define WPB_PARF_ECAM_BASE          0x0380u
-#define WPB_PARF_ECAM_BASE_HI       0x0384u
 #define WPB_PARF_NO_SNOOP_OVERIDE   0x03d4u
 #define WPB_PARF_ATU_BASE_ADDR      0x0634u
 #define WPB_PARF_ATU_BASE_ADDR_HI   0x0638u
@@ -292,6 +290,12 @@ static const struct wpb_vreg_spec wpb_wifi_vregs[] = {
 #define WPB_ATU_TYPE_CFG0           0x4u
 #define WPB_ATU_TYPE_CFG1           0x5u
 #define WPB_ATU_ENABLE              (1u << 31)
+// Inbound viewports of the unrolled iATU: PCIE_ATU_UNROLL_BASE(dir = inbound, region) = (region << 9) | (1 << 8).
+#define WPB_ATU_IB_BASE(idx)        (((uint32_t)(idx) * 0x200u) | 0x100u)
+// ath11k drives QCA6390 with a 32-bit DMA mask (Linux v6.6 ath11k/pci.c ATH11K_PCI_DMA_MASK 32), but XNU on pipa has no RAM
+// below 4 GiB. Inbound iATU region 0 maps this 32-bit bus window onto the DMA pool. It sits below the 0x60000000 outbound
+// windows, and keeps the pool's low 16 bits, so any iATU region granularity up to 64 KiB translates offsets unchanged.
+#define WPB_PCIE0_DMA_BUS_WINDOW    0x10000000ULL
 
 // Standard PCI configuration space offsets
 #define WPB_PCI_VENDOR_ID           0x00u
@@ -479,6 +483,31 @@ static inline int wpb_program_bdf_to_sid(const struct wpb_io *io, uint16_t sid_b
     return 0;
 }
 
+static inline uint64_t wpb_dma_bus_base(uint64_t phys) {
+    return WPB_PCIE0_DMA_BUS_WINDOW | (phys & 0xffffULL);
+}
+
+// Program an unrolled DWC inbound iATU viewport in address-match mode (pcie-designware.c dw_pcie_prog_inbound_atu):
+// inbound memory TLPs to [pci_addr, pci_addr + size) are sent to cpu_addr + (addr - pci_addr).
+static inline int wpb_atu_program_ib(const struct wpb_io *io, unsigned index, uint64_t cpu_addr, uint64_t pci_addr, uint64_t size) {
+    if (!io || !size) return -1;
+    uint64_t limit = pci_addr + size - 1ULL;
+    uint32_t base = WPB_ATU_IB_BASE(index);
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_BASE, (uint32_t)(pci_addr & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_BASE, (uint32_t)(pci_addr >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_LIMIT, (uint32_t)(limit & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_LIMIT, (uint32_t)(limit >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_LOWER_TARGET, (uint32_t)(cpu_addr & 0xffffffffULL));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_UPPER_TARGET, (uint32_t)(cpu_addr >> 32));
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL1, WPB_ATU_TYPE_MEM);
+    io->wr32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL2, WPB_ATU_ENABLE);
+    for (unsigned retry = 0; retry < 50u; ++retry) {
+        if (io->rd32(io->ctx, WPB_WIN_ATU, base + WPB_ATU_UNR_CTRL2) & WPB_ATU_ENABLE) return 0;
+        if (io->delay_us) io->delay_us(io->ctx, 10u);
+    }
+    return -2;
+}
+
 // Program an unrolled DWC outbound iATU viewport (pcie-designware.c dw_pcie_prog_outbound_atu).
 static inline int wpb_atu_program_ob(const struct wpb_io *io, unsigned index, uint32_t type,
                                      uint64_t cpu_addr, uint64_t pci_addr, uint64_t size) {
@@ -510,20 +539,24 @@ static inline uint64_t wpb_atu_cfg_target(uint8_t bus, uint8_t dev, uint8_t fn) 
 static inline int wpb_qmp_phy_init(const struct wpb_io *io, unsigned max_polls, unsigned *polls_out) {
     if (!io) return -1;
     for (unsigned i = 0; i < WPB_QMP_PCIE0_SEQ_LEN; ++i) {
+        // Linux v6.6 qmp_pcie_power_on enables the pipe clocks after the init tables and before it releases SW_RESET
+        // and starts SerDes/PCS (phy-qcom-qmp-pcie.c). gcc_pcie_0_pipe_clk is BRANCH_HALT_SKIP: vote, no halt wait.
+        if (wpb_sm8250_qmp_pcie0_seq[i].offset == WPB_QMP_PHY_SW_RESET_OFF) {
+            uint32_t vote = io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG);
+            io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG, vote | WPB_VOTE_PCIE0_PIPE);
+        }
         io->wr32(io->ctx, WPB_WIN_PHY, wpb_sm8250_qmp_pcie0_seq[i].offset, wpb_sm8250_qmp_pcie0_seq[i].value);
         if (wpb_sm8250_qmp_pcie0_seq[i].delay_us && io->delay_us) {
             io->delay_us(io->ctx, wpb_sm8250_qmp_pcie0_seq[i].delay_us);
         }
     }
-    // Wait >= 1 ms after START_CONTROL (0x844 = 3) before polling PCS_STATUS1 (qmp_pcie_power_on / PcieInitDxe).
-    if (io->delay_us) io->delay_us(io->ctx, 1000u);
     for (unsigned p = 0; p < max_polls; ++p) {
         uint32_t st = io->rd32(io->ctx, WPB_WIN_PHY, WPB_QMP_PHY_STATUS_OFF);
         if ((st & WPB_QMP_PHY_STATUS_BIT) == 0u) {
             if (polls_out) *polls_out = p + 1u;
             return 0;
         }
-        if (io->delay_us) io->delay_us(io->ctx, 200u);
+        if (io->delay_us) io->delay_us(io->ctx, 100u);
     }
     if (polls_out) *polls_out = max_polls;
     return -1;
@@ -635,8 +668,7 @@ static inline int wpb_gcc_rcg_set(const struct wpb_io *io, uint32_t rcgr, uint32
         if (io->delay_us) io->delay_us(io->ctx, 1u);
     }
     uint32_t cfg = io->rd32(io->ctx, WPB_WIN_GCC, rcgr + 4u);
-    io->wr32(io->ctx, WPB_WIN_GCC, rcgr + 4u,
-             (cfg & ~(WPB_RCG_CFG_CLEAR | (3u << 12))) | ((src_sel & 7u) << 8) | (hid & 0x1fu));
+    io->wr32(io->ctx, WPB_WIN_GCC, rcgr + 4u, (cfg & ~WPB_RCG_CFG_CLEAR) | ((src_sel & 7u) << 8) | (hid & 0x1fu));
     cmd = io->rd32(io->ctx, WPB_WIN_GCC, rcgr);
     io->wr32(io->ctx, WPB_WIN_GCC, rcgr, cmd | WPB_RCG_CMD_UPDATE);
     int ok = 0;
@@ -682,16 +714,10 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
         io->wr32(io->ctx, WPB_WIN_GCC, direct_clks[i], v | WPB_CBCR_ENABLE);
     }
 
-    // Wait for non-hwcg controller, TBU, and PHY branches to unhalt before resetting/programming controller and QMP PHY.
-    for (unsigned i = 0; i < 2000u; ++i) {
+    // Wait for non-hwcg core branches (mstr_axi & aux) to unhalt.
+    for (unsigned i = 0; i < 1000u; ++i) {
         if (wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_MSTR_AXI_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_AUX_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_SLV_Q2A_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_AGGRE_PCIE_TBU)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_DDRSS_PCIE_SF_TBU)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_PHY_AUX_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_REFGEN_CBCR)) &&
-            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE_WIFI_CLKREF))) break;
+            wpb_clock_on(io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_AUX_CBCR))) break;
         if (io->delay_us) io->delay_us(io->ctx, 1u);
     }
 
@@ -707,13 +733,15 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
              wpb_pin_cfg(WPB_TLMM_PULL_UP, WPB_TLMM_FUNC_GPIO, WPB_TLMM_DRIVE_16MA, 1));
     io->wr32(io->ctx, WPB_WIN_TLMM, wpb_tlmm_io_off(WPB_GPIO_WLAN_EN), WPB_TLMM_IO_OUT);
 
-    // 5. Pulse GCC_PCIE_0_BCR controller reset before PARF setup (pcie-qcom.c:950-965).
+    // 5. Pulse GCC_PCIE_0_BCR and GCC_PCIE_0_PHY_BCR (pcie-qcom.c:950-965).
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_BCR, WPB_BCR_BLK_ARES);
+    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, WPB_BCR_BLK_ARES);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_BCR, 0u);
+    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, 0u);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
 
-    // 6. PARF RC mode + DBI/ATU/ECAM base + PHY power-up (pcie-qcom.c:967-985 / qcom_pcie_init_2_7_0).
+    // 6. PARF RC mode + DBI/ATU base + PHY power-up (pcie-qcom.c:967-985).
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_DEVICE_TYPE, WPB_PARF_DEVICE_TYPE_RC);
     uint32_t phy_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_PHY_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_PHY_CTRL, phy_ctrl & ~WPB_PARF_PHY_TEST_PWR_DOWN);
@@ -723,26 +751,18 @@ static inline int wpb_stage2_clocks_phy(const struct wpb_io *io, unsigned *phy_p
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ATU_BASE_ADDR_HI, (uint32_t)(WPB_PCIE0_ATU_BASE >> 32));
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SLV_ADDR_SZ_V2, 0u);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SLV_ADDR_SZ_V2_HI, WPB_PARF_SLV_ADDR_SPACE_VAL);
-    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ECAM_BASE, (uint32_t)(WPB_PCIE0_DBI_BASE & 0xffffffffULL));
-    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_ECAM_BASE_HI, (uint32_t)(WPB_PCIE0_DBI_BASE >> 32));
     uint32_t sys_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_SYS_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_SYS_CTRL, sys_ctrl & ~WPB_PARF_SYS_CTRL_MAC_PHY_PD_MUX);
     uint32_t mhi_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL);
     io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_MHI_CLK_RST_CTRL, mhi_ctrl | WPB_PARF_MHI_BYPASS);
-    uint32_t pm_ctrl = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_PM_CTRL);
-    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_PM_CTRL, pm_ctrl & ~WPB_PARF_PM_CTRL_REQ_NO_L1);
-    uint32_t wr_halt = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2);
-    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2, wr_halt | (1u << 31));
+    // Linux v6.6 qcom_pcie_init_2_7_0 (ops_1_9_0, sm8250): PARF_AXI_MSTR_WR_ADDR_HALT_V2 |= EN (BIT(31)).
+    uint32_t halt = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2);
+    io->wr32(io->ctx, WPB_WIN_PARF, WPB_PARF_AXI_MSTR_WR_HALT2, halt | (1u << 31));
 
-    // 7. Reset QMP PHY (GCC_PCIE_0_PHY_BCR), vote GCC_PCIE_0_PIPE_CLK before PHY start/status poll
-    // (qmp_pcie_power_on / PcieInitDxe), then run verbatim QMP Gen3x1 PHY sequence to ready.
-    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, WPB_BCR_BLK_ARES);
-    if (io->delay_us) io->delay_us(io->ctx, 1000u);
-    io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_PCIE0_PHY_BCR, 0u);
-    if (io->delay_us) io->delay_us(io->ctx, 1000u);
+    // 7. Run verbatim QMP Gen3x1 PHY sequence, then vote pipe clock.
+    if (wpb_qmp_phy_init(io, 1000u, phy_polls_out) != 0) return -5;
     vote = io->rd32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG);
     io->wr32(io->ctx, WPB_WIN_GCC, WPB_GCC_VOTE_REG, vote | WPB_VOTE_PCIE0_PIPE);
-    if (wpb_qmp_phy_init(io, 1000u, phy_polls_out) != 0) return -5;
     return 0;
 }
 
@@ -769,22 +789,13 @@ static inline int wpb_stage3_link_enum(const struct wpb_io *io, unsigned max_lin
     io->wr32(io->ctx, WPB_WIN_TLMM, wpb_tlmm_io_off(WPB_GPIO_PCIE0_PERST), WPB_TLMM_IO_OUT);
     if (io->delay_us) io->delay_us(io->ctx, 1000u);
 
-    // 2. Configure DWC Root Port (dw_pcie_setup_rc / PcieInitDxe.c): clear RP BAR0/BAR1 so inbound EP DMA
-    // never aliases RC BAR0, set bridge class (0x0604), bus numbers (pri=0, sec=1, sub=0xff), MEM aperture, BM+MEM+SERR.
-    uint32_t dbi_ro = io->rd32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1, dbi_ro | WPB_DBI_RO_WR_EN);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_BAR0, 0x00000004u);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_BAR0 + 4u, 0u);
-    uint32_t cls_rev = io->rd32(io->ctx, WPB_WIN_DBI, WPB_PCI_CLASS_REV);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_CLASS_REV, (cls_rev & 0xffffu) | 0x06040000u);
+    // 2. Program Root Port bus numbers (pri=0, sec=1, sub=0xff) and memory aperture (0x60300000..0x63ffffff).
     io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_PRIMARY_BUS, 0x00ff0100u);
     uint32_t mem_base = (uint32_t)((WPB_PCIE0_MEM_BASE >> 16) & 0xfff0u);
     uint32_t mem_lim  = (uint32_t)(((WPB_PCIE0_MEM_BASE + WPB_PCIE0_MEM_SIZE - 1ULL) >> 16) & 0xfff0u);
     io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_MEM_BASE_LIMIT, mem_base | (mem_lim << 16));
     uint32_t rc_cmd = io->rd32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND);
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND,
-             rc_cmd | WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER | (1u << 8));
-    io->wr32(io->ctx, WPB_WIN_DBI, WPB_DBI_MISC_CONTROL_1, dbi_ro & ~WPB_DBI_RO_WR_EN);
+    io->wr32(io->ctx, WPB_WIN_DBI, WPB_PCI_COMMAND, rc_cmd | WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER);
 
     // 3. Enable LTSSM in PARF_LTSSM (qcom_pcie_2_3_2_ltssm_enable, pcie-qcom.c:620).
     uint32_t ltssm = io->rd32(io->ctx, WPB_WIN_PARF, WPB_PARF_LTSSM);
@@ -1082,236 +1093,6 @@ static inline int wpb_netstack_publish_wlan(struct wpb_netstack_state *st, const
 static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
     if (st) st->wlan_uc_refused++;
     return -1;
-}
-
-// ============================================================================================================================
-// 11. Stage-1 AArch64 4K SMMU Translation for QCA6390 32-bit Coherent DMA Mask (vendor_boot_00.dts 0xa0000000 pool)
-// ============================================================================================================================
-// QCA6390 sets ATH11K_PCI_COHERENT_DMA_MASK=32 (ath11k/pci.c:25) while XNU physical RAM starts >= 4 GiB (0x100000000+),
-// and stock vendor_boot_00.dts:7661 places QCA6390's IOMMU DMA pool at 0xa0000000. Mapping up to 64 MiB at
-// IOVA 0xa0000000..0xa3ffffff (+ MSI doorbell IOVA 0xa4000000) via a dedicated apps_smmu Stage-1 bank keeps all
-// device DMA strictly 32-bit (supporting scatter-gather physical pages >= 4 GiB), uses Normal Non-Cacheable Attr0=0x44
-// matching kIOMapWriteCombineCache, and accommodates full QCA6390 DP RX refill rings (4096+1024*2 SKBs) + QMI/CE/MHI.
-#define WPB_WIFI_DMA_IOVA_BASE      0xa0000000ULL
-#define WPB_WIFI_MSI_IOVA_BASE      0xa4000000ULL
-#define WPB_WIFI_SMMU_MAX_BYTES     (64ULL * 1024ULL * 1024ULL)
-#define WPB_WIFI_SMMU_MAX_L3        32u
-#define WPB_WIFI_SMMU_MSI_L3_IDX    (2u + WPB_WIFI_SMMU_MAX_L3)
-#define WPB_WIFI_SMMU_TABLE_BYTES   ((WPB_WIFI_SMMU_MSI_L3_IDX + 1u) * 4096u) // 1 L1 + 1 L2 + 32 DMA L3s + 1 MSI L3
-
-#define WPB_SMMU_GFSR               0x048u
-#define WPB_SMMU_CB_SCTLR           0x000u
-#define WPB_SMMU_CB_TCR2            0x010u
-#define WPB_SMMU_CB_TTBR0_LO        0x020u
-#define WPB_SMMU_CB_TTBR0_HI        0x024u
-#define WPB_SMMU_CB_TTBR1_LO        0x028u
-#define WPB_SMMU_CB_TTBR1_HI        0x02cu
-#define WPB_SMMU_CB_TCR             0x030u
-#define WPB_SMMU_CB_MAIR0           0x038u
-#define WPB_SMMU_CB_MAIR1           0x03cu
-#define WPB_SMMU_CB_FSR             0x058u
-#define WPB_SMMU_CB_FAR_LO          0x060u
-#define WPB_SMMU_CB_FAR_HI          0x064u
-#define WPB_SMMU_CB_TLBIASID        0x610u
-#define WPB_SMMU_CB_TLBSYNC         0x7f0u
-#define WPB_SMMU_CB_TLBSTATUS       0x7f4u
-
-#define WPB_SMMU_CBAR_S1_BYPASS_S2  ((1u << 16) | (0xfu << 12) | (3u << 8))
-#define WPB_SMMU_CB_TCR_64G_WB_ISH  (28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23))
-#define WPB_SMMU_CB_SCTLR_S1        (1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12))
-#define WPB_SMMU_MAIR0_NORMAL_NC    0x44u
-
-struct wpb_smmu_stage1_plan {
-    unsigned slots[2];
-    unsigned bank;
-    unsigned pages;
-    unsigned oas;
-    const char *error;
-};
-
-static inline int wpb_smmu_build_dma_tables_pages(uint8_t *table_virt, size_t table_bytes, uint64_t table_pa,
-                                                  const uint64_t *dma_pages, size_t page_count, uint64_t msi_pa) {
-    if (!table_virt || table_bytes < WPB_WIFI_SMMU_TABLE_BYTES || (table_pa & 0xfffULL)) return -1;
-    if (!dma_pages || !page_count || page_count > (size_t)(WPB_WIFI_SMMU_MAX_BYTES / 4096ULL)) return -2;
-    if (msi_pa & 0xfffULL) return -3;
-
-    __builtin_memset(table_virt, 0, WPB_WIFI_SMMU_TABLE_BYTES);
-    uint64_t *l1 = (uint64_t *)(table_virt + 0u);
-    uint64_t *l2 = (uint64_t *)(table_virt + 4096u);
-    l1[(unsigned)(WPB_WIFI_DMA_IOVA_BASE >> 30)] = ((table_pa + 4096ULL) & 0xfffffffff000ULL) | 0x3ULL;
-
-    const uint64_t page_flags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL; // AF=1, ISH, AP_RW, L3 page, AttrIdx=0
-    unsigned l3_count = (unsigned)((page_count + 511u) / 512u);
-    unsigned l2_dma_base = (unsigned)((WPB_WIFI_DMA_IOVA_BASE & 0x3fffffffULL) >> 21);
-    for (unsigned k = 0; k < l3_count; ++k) {
-        uint64_t l3_pa = table_pa + (2ULL + (uint64_t)k) * 4096ULL;
-        l2[l2_dma_base + k] = (l3_pa & 0xfffffffff000ULL) | 0x3ULL;
-        uint64_t *l3 = (uint64_t *)(table_virt + (2u + k) * 4096u);
-        for (unsigned p = 0; p < 512u; ++p) {
-            size_t idx = (size_t)k * 512u + (size_t)p;
-            if (idx >= page_count) break;
-            uint64_t pa = dma_pages[idx];
-            if (!pa || (pa & 0xfffULL)) return -4;
-            l3[p] = (pa & 0xfffffffff000ULL) | page_flags;
-        }
-    }
-
-    unsigned l2_msi_idx = (unsigned)((WPB_WIFI_MSI_IOVA_BASE & 0x3fffffffULL) >> 21);
-    uint64_t msi_l3_pa = table_pa + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL;
-    l2[l2_msi_idx] = (msi_l3_pa & 0xfffffffff000ULL) | 0x3ULL;
-    uint64_t *msi_l3 = (uint64_t *)(table_virt + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
-    msi_l3[(unsigned)((WPB_WIFI_MSI_IOVA_BASE >> 12) & 0x1ffu)] = (msi_pa & 0xfffffffff000ULL) | page_flags;
-    return 0;
-}
-
-static inline int wpb_smmu_build_dma_tables(uint8_t *table_virt, size_t table_bytes, uint64_t table_pa,
-                                            uint64_t dma_pa, uint64_t dma_bytes, uint64_t msi_pa) {
-    if (!table_virt || table_bytes < WPB_WIFI_SMMU_TABLE_BYTES || (table_pa & 0xfffULL)) return -1;
-    if (!dma_bytes || dma_bytes > WPB_WIFI_SMMU_MAX_BYTES || (dma_bytes & 0xfffULL)) return -2;
-    if ((dma_pa & 0xfffULL) || (msi_pa & 0xfffULL)) return -3;
-
-    __builtin_memset(table_virt, 0, WPB_WIFI_SMMU_TABLE_BYTES);
-    uint64_t *l1 = (uint64_t *)(table_virt + 0u);
-    uint64_t *l2 = (uint64_t *)(table_virt + 4096u);
-    l1[(unsigned)(WPB_WIFI_DMA_IOVA_BASE >> 30)] = ((table_pa + 4096ULL) & 0xfffffffff000ULL) | 0x3ULL;
-
-    const uint64_t page_flags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL; // AF=1, ISH, AP_RW, L3 page, AttrIdx=0
-    unsigned l3_count = (unsigned)((dma_bytes + (2ULL * 1024ULL * 1024ULL) - 1ULL) / (2ULL * 1024ULL * 1024ULL));
-    unsigned l2_dma_base = (unsigned)((WPB_WIFI_DMA_IOVA_BASE & 0x3fffffffULL) >> 21);
-    for (unsigned k = 0; k < l3_count; ++k) {
-        uint64_t l3_pa = table_pa + (2ULL + (uint64_t)k) * 4096ULL;
-        l2[l2_dma_base + k] = (l3_pa & 0xfffffffff000ULL) | 0x3ULL;
-        uint64_t *l3 = (uint64_t *)(table_virt + (2u + k) * 4096u);
-        for (unsigned p = 0; p < 512u; ++p) {
-            uint64_t off = ((uint64_t)k * 512ULL + (uint64_t)p) * 4096ULL;
-            if (off >= dma_bytes) break;
-            l3[p] = ((dma_pa + off) & 0xfffffffff000ULL) | page_flags;
-        }
-    }
-
-    unsigned l2_msi_idx = (unsigned)((WPB_WIFI_MSI_IOVA_BASE & 0x3fffffffULL) >> 21);
-    uint64_t msi_l3_pa = table_pa + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL;
-    l2[l2_msi_idx] = (msi_l3_pa & 0xfffffffff000ULL) | 0x3ULL;
-    uint64_t *msi_l3 = (uint64_t *)(table_virt + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
-    msi_l3[(unsigned)((WPB_WIFI_MSI_IOVA_BASE >> 12) & 0x1ffu)] = (msi_pa & 0xfffffffff000ULL) | page_flags;
-    return 0;
-}
-
-static inline struct wpb_smmu_stage1_plan wpb_smmu_configure_stage1(
-    const struct wpb_io *io, const uint16_t streams[2], uint64_t table_pa, uint64_t dma_pa,
-    uint64_t dma_bytes, uint64_t msi_pa) {
-    struct wpb_smmu_stage1_plan p;
-    __builtin_memset(&p, 0, sizeof p);
-    p.slots[0] = 0xffffffffu;
-    p.slots[1] = 0xffffffffu;
-    p.bank = 0xffffffffu;
-
-    if (!io || !io->rd32 || !io->wr32 || !streams || (table_pa & 0xfffULL)) {
-        p.error = "invalid SMMU Stage-1 args";
-        return p;
-    }
-    uint32_t idr0 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x20u);
-    uint32_t idr1 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x24u);
-    uint32_t idr2 = io->rd32(io->ctx, WPB_WIN_SMMU, 0x28u);
-    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12))) {
-        p.error = "SMMU AArch64 4K stage 1 unsupported";
-        return p;
-    }
-    unsigned ias = idr2 & 15u;
-    unsigned oas = (idr2 >> 4) & 15u;
-    if (ias < 1u || oas < 1u || oas > 5u) {
-        p.error = "SMMU address width unsupported";
-        return p;
-    }
-    static const unsigned kWidthBits[6] = { 32u, 36u, 40u, 42u, 44u, 48u };
-    uint64_t max_pa = 1ULL << kWidthBits[oas];
-    if (table_pa >= max_pa || dma_pa >= max_pa || dma_bytes > max_pa - dma_pa || msi_pa >= max_pa) {
-        p.error = "PA exceeds SMMU OAS";
-        return p;
-    }
-    p.oas = oas;
-
-    unsigned groups = idr0 & 255u;
-    if (groups > 128u) groups = 128u;
-    unsigned banks = idr1 & 255u;
-    p.pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    if ((idr1 >> 31) || !groups || p.pages > 128u || banks < 2u || banks > 128u ||
-        (p.pages + banks) * 4096u > 0xd0000u) {
-        p.error = "unsupported SMMU geometry";
-        return p;
-    }
-
-    uint64_t used_banks[2] = { 0ULL, 0ULL };
-    for (unsigned i = 0; i < groups; ++i) {
-        uint32_t smr = io->rd32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * i);
-        if (!(smr & 0x80000000u)) {
-            if (p.slots[0] == 0xffffffffu) p.slots[0] = i;
-            else if (p.slots[1] == 0xffffffffu) p.slots[1] = i;
-            continue;
-        }
-        uint32_t s2cr = io->rd32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * i);
-        uint32_t mask = (smr >> 16) & 0x7fffu;
-        for (unsigned k = 0; k < 2u; ++k) {
-            if (((smr ^ streams[k]) & 0xffffu & ~mask) == 0u) {
-                p.error = "conflicting PCIe SMMU stream";
-                return p;
-            }
-        }
-        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 255u) < 128u) {
-            unsigned b = s2cr & 255u;
-            used_banks[b / 64u] |= 1ULL << (b % 64u);
-        }
-    }
-    if (p.slots[0] == 0xffffffffu || p.slots[1] == 0xffffffffu) {
-        p.error = "no free SMMU SMR slots";
-        return p;
-    }
-
-    // Reserve bank (banks - 1) as shared bypass; pick highest free unused bank below it.
-    for (unsigned b = banks - 1u; b-- > 0u;) {
-        if ((used_banks[b / 64u] >> (b % 64u)) & 1ULL) continue;
-        if (io->rd32(io->ctx, WPB_WIN_SMMU, (p.pages + b) * 4096u) & 1u) continue;
-        p.bank = b;
-        break;
-    }
-    if (p.bank == 0xffffffffu) {
-        p.error = "no free SMMU Stage-1 bank";
-        return p;
-    }
-
-    unsigned cb = (p.pages + p.bank) * 4096u;
-    io->wr32(io->ctx, WPB_WIN_SMMU, 0x1800u + 4u * p.bank, 1u);
-    io->wr32(io->ctx, WPB_WIN_SMMU, 0x1000u + 4u * p.bank, WPB_SMMU_CBAR_S1_BYPASS_S2);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TCR2, oas | (7u << 15));
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TCR, WPB_SMMU_CB_TCR_64G_WB_ISH);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR0_LO, (uint32_t)(table_pa & 0xffffffffULL));
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR0_HI, (uint32_t)(table_pa >> 32));
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR1_LO, 0u);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TTBR1_HI, 0u);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_MAIR0, WPB_SMMU_MAIR0_NORMAL_NC);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_MAIR1, 0u);
-
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBIASID, 0u);
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBSYNC, 0u);
-    for (unsigned i = 0; i < 1000u && (io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_TLBSTATUS) & 1u); ++i) {
-        if (io->delay_us) io->delay_us(io->ctx, 10u);
-    }
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_FSR, io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_FSR));
-    io->wr32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_SCTLR, WPB_SMMU_CB_SCTLR_S1);
-
-    for (unsigned k = 0; k < 2u; ++k) {
-        io->wr32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * p.slots[k], p.bank);
-        io->wr32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * p.slots[k], 0x80000000u | (uint32_t)streams[k]);
-        if ((io->rd32(io->ctx, WPB_WIN_SMMU, 0xc00u + 4u * p.slots[k]) & 255u) != p.bank ||
-            io->rd32(io->ctx, WPB_WIN_SMMU, 0x800u + 4u * p.slots[k]) != (0x80000000u | (uint32_t)streams[k])) {
-            p.error = "SMMU stream readback mismatch";
-            return p;
-        }
-    }
-    if ((io->rd32(io->ctx, WPB_WIN_SMMU, cb + WPB_SMMU_CB_SCTLR) & 1u) == 0u) {
-        p.error = "SMMU Stage-1 enable readback mismatch";
-    }
-    return p;
 }
 
 #ifdef __cplusplus

@@ -196,15 +196,22 @@ def stage_ath11k_src(linux_ath11k: Path, staged: Path) -> None:
     mac_dst.unlink(missing_ok=True)
     mac_txt = (linux_ath11k / "mac.c").read_text(encoding="utf-8")
     mac_txt = mac_txt.replace('#include "mac.h"\n', '#include "mac.h"\nvoid nw_board_mac(u8 *a);\n', 1)
-    mac_hook = "\tif (!is_valid_ether_addr(mac_addr)) {\n"
-    if mac_hook in mac_txt:
-        mac_txt = mac_txt.replace(
-            mac_hook,
-            "\tif (!is_valid_ether_addr(mac_addr) || (!mac_addr[0] && mac_addr[1] == 0x03 && mac_addr[2] == 0x7f)) {\n"
-            "\t\tnw_board_mac(mac_addr);\n"
-            "\t}\n" + mac_hook,
-            1,
-        )
+    # Linux v7.0.14 ath11k_mac_register() picks each radio's address from pdev->mac_addr, device_get_mac_address() or
+    # ab->mac_addr; the earlier anchor "if (!is_valid_ether_addr(mac_addr)) {" no longer exists there, so the fallback was
+    # never applied and mac80211 refused to open wlan0 (-EADDRNOTAVAIL, wifi-supp3). Anchor on the per-radio assignment.
+    mac_hook = "\t\t\tar->mac_addr[4] += i;\n\t\t}\n"
+    if mac_txt.count(mac_hook) != 1:
+        raise SystemExit("ath11k mac.c: per-radio MAC assignment anchor not found")
+    mac_txt = mac_txt.replace(
+        mac_hook,
+        mac_hook +
+        "\t\tif (!is_valid_ether_addr(ar->mac_addr) ||\n"
+        "\t\t    (!ar->mac_addr[0] && ar->mac_addr[1] == 0x03 && ar->mac_addr[2] == 0x7f)) {\n"
+        "\t\t\tnw_board_mac(ar->mac_addr);\n"
+        "\t\t\tar->mac_addr[4] += i;\n"
+        "\t\t}\n",
+        1,
+    )
     mac_dst.write_text(mac_txt, encoding="utf-8")
 
     # Adapt dp_rx.c: allocate/free REO queue descriptors from DMA window so QCA6390 endpoint can access them
@@ -357,6 +364,7 @@ def run_build(ath12k_dir: Path, out_dir: Path, cc: str, ar: str, target: str, jo
         '-DCONFIG_MAC80211_RC_DEFAULT=""',
         "-DCONFIG_ATH11K=1",
         "-DCONFIG_ATH11K_PCI=1",
+        "-DCONFIG_ATH11K_DEBUG=1",
         "-Dsock_release=nw_sock_release",
         "-Daes_encrypt=nw_aes_encrypt",
         "-Daes_128_ctr_encrypt=nw_aes_128_ctr_encrypt",

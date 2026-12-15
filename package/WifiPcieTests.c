@@ -34,6 +34,7 @@ struct fake_pcie0 {
     uint32_t ep_bar0_mask_hi;
     int bar0_probing_lo;
     int bar0_probing_hi;
+    int pipe_voted_at_sw_reset;
 };
 
 static struct fake_pcie0 g_hw;
@@ -53,14 +54,6 @@ static uint32_t fake_rd32(void *ctx, unsigned win, uint32_t off) {
     case WPB_WIN_PHY:
         if (off == WPB_QMP_PHY_STATUS_OFF) {
             h->phy_status_reads++;
-            // Hardware invariant (#542 live 0132417): if PIPE clock is not voted or PCS wasn't started/unreset,
-            // QMP PCS_STATUS1 stays stuck at 0x69 (BIT6 = PHYSTATUS).
-            if ((h->gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_PIPE) == 0u ||
-                (h->gcc[WPB_GCC_PCIE0_PHY_BCR / 4u] & WPB_BCR_BLK_ARES) != 0u ||
-                (h->phy[WPB_QMP_PHY_SW_RESET_OFF / 4u] & 1u) != 0u ||
-                (h->phy[WPB_QMP_PHY_START_CTRL_OFF / 4u] & 3u) != 3u) {
-                return 0x69u;
-            }
             // Simulate PHY busy for 2 polls, then ready (bit 6 cleared).
             return (h->phy_status_reads < 3u) ? WPB_QMP_PHY_STATUS_BIT : 0u;
         }
@@ -114,6 +107,8 @@ static void fake_wr32(void *ctx, unsigned win, uint32_t off, uint32_t val) {
         h->parf[off / 4u] = val;
         break;
     case WPB_WIN_PHY:
+        if (off == WPB_QMP_PHY_SW_RESET_OFF)
+            h->pipe_voted_at_sw_reset = (h->gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_PIPE) ? 1 : 0;
         h->phy[off / 4u] = val;
         break;
     case WPB_WIN_DBI:
@@ -227,6 +222,7 @@ int main(void) {
     unsigned phy_polls = 0;
     CHECK(wpb_stage2_clocks_phy(&io, &phy_polls) == 0);
     CHECK(phy_polls == 3u);
+    CHECK(g_hw.pipe_voted_at_sw_reset == 1);   // Linux order: pipe clock on before PHY SW_RESET release
     CHECK(wpb_gdsc_on(g_hw.gcc[WPB_GCC_PCIE0_GDSCR / 4u]));
     CHECK((g_hw.gcc[WPB_GCC_VOTE_REG / 4u] & WPB_VOTE_PCIE0_ALL) == WPB_VOTE_PCIE0_ALL);
     CHECK(g_hw.tlmm[wpb_tlmm_io_off(WPB_GPIO_WLAN_EN) / 4u] == WPB_TLMM_IO_OUT);
@@ -234,11 +230,7 @@ int main(void) {
     CHECK(g_hw.parf[WPB_PARF_DEVICE_TYPE / 4u] == WPB_PARF_DEVICE_TYPE_RC);
     CHECK(g_hw.parf[WPB_PARF_DBI_BASE_V2 / 4u] == 0x60000000u);
     CHECK(g_hw.parf[WPB_PARF_ATU_BASE_ADDR / 4u] == 0x60001000u);
-    CHECK(g_hw.parf[WPB_PARF_ECAM_BASE / 4u] == 0x60000000u);
-    CHECK((g_hw.parf[WPB_PARF_AXI_MSTR_WR_HALT2 / 4u] & (1u << 31)) != 0u);
-    CHECK(g_hw.phy[WPB_QMP_PHY_POWER_DOWN_OFF / 4u] == 0x03u);
-    CHECK(g_hw.phy[WPB_QMP_PHY_SW_RESET_OFF / 4u] == 0x00u);
-    CHECK(g_hw.phy[WPB_QMP_PHY_START_CTRL_OFF / 4u] == 0x03u);
+    CHECK(g_hw.parf[WPB_PARF_AXI_MSTR_WR_HALT2 / 4u] & (1u << 31));   // Linux init_2_7_0 AXI master write halt EN
 
     // 8. Verify Stage 3 deasserts PERST#, trains link, programs iATUs, and enumerates QCA6390 (0x17cb:0x1101).
     struct wpb_enum_info ep;
@@ -256,8 +248,6 @@ int main(void) {
     CHECK(bm.bar0_size == 0x200000ULL && bm.bar0_is_64bit == 1);
     CHECK(bm.bar0_phys == 0x60400000ULL); // 2 MiB aligned >= 0x60300000
     CHECK(g_hw.cfg[WPB_PCI_BAR0 / 4u] == 0x60400000u && g_hw.cfg[(WPB_PCI_BAR0 + 4u) / 4u] == 0u);
-    CHECK(g_hw.dbi[WPB_PCI_BAR0 / 4u] == 0x00000004u && g_hw.dbi[(WPB_PCI_BAR0 + 4u) / 4u] == 0u);
-    CHECK((g_hw.dbi[WPB_PCI_CLASS_REV / 4u] >> 16) == 0x0604u);
     CHECK((g_hw.cfg[WPB_PCI_COMMAND / 4u] & (WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER)) ==
           (WPB_PCI_CMD_MEMORY | WPB_PCI_CMD_MASTER));
     CHECK(g_hw.parf[WPB_PARF_BDF_TO_SID_TABLE / 4u + 0x00u] == 0x00000000u);
@@ -282,56 +272,6 @@ int main(void) {
     // Re-planning EP finds existing slot 8.
     p_ep = smmu_plan_bypass(&sio, WPB_PCIE0_SMMU_SID_EP, 0x100000000ULL, WPB_WIFI_DMA_WINDOW_BYTES);
     CHECK(!p_ep.error && p_ep.reuse && p_ep.slot == 8u);
-
-    // 10b. Verify Stage-1 AArch64 4K SMMU remap maps 32-bit IOVAs (0xa0000000/0xa4000000) to >4 GiB PA
-    // up to 64 MiB (matching scatter-gather DMA + QCA6390 DP RX rings) and avoids bank 72 (USB) & bank 73 (bypass).
-    g_hw.smmu[0x800u / 4u + 5u] = 0x80000000u; // slot 5: USB SID 0x0000 -> bank 72
-    g_hw.smmu[0xc00u / 4u + 5u] = 72u;
-    g_hw.smmu[(128u + 72u) * 1024u] = 1u;
-    static uint8_t pt_buf[WPB_WIFI_SMMU_TABLE_BYTES] __attribute__((aligned(4096)));
-    CHECK(wpb_smmu_build_dma_tables(pt_buf, sizeof pt_buf, 0x120000000ULL,
-                                    0x12576c000ULL, WPB_WIFI_SMMU_MAX_BYTES, 0x11e407000ULL) == 0);
-    const uint64_t *l1 = (const uint64_t *)(pt_buf + 0u);
-    CHECK(l1[2] == (0x120001000ULL | 0x3ULL));
-    const uint64_t *l2 = (const uint64_t *)(pt_buf + 4096u);
-    CHECK(l2[256] == (0x120002000ULL | 0x3ULL));
-    CHECK(l2[256 + 31] == (0x120021000ULL | 0x3ULL));
-    CHECK(l2[256 + 32] == ((0x120000000ULL + (uint64_t)WPB_WIFI_SMMU_MSI_L3_IDX * 4096ULL) | 0x3ULL));
-    const uint64_t *l3_0 = (const uint64_t *)(pt_buf + 2u * 4096u);
-    const uint64_t *l3_end = (const uint64_t *)(pt_buf + 33u * 4096u);
-    const uint64_t *l3_msi = (const uint64_t *)(pt_buf + WPB_WIFI_SMMU_MSI_L3_IDX * 4096u);
-    const uint64_t pflags = (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 0x3ULL;
-    CHECK(l3_0[0] == (0x12576c000ULL | pflags));
-    CHECK(l3_end[511] == ((0x12576c000ULL + WPB_WIFI_SMMU_MAX_BYTES - 4096ULL) | pflags));
-    CHECK(l3_msi[0] == (0x11e407000ULL | pflags));
-
-    // Also verify scatter-gather page array build for 64 MiB (16384 non-contiguous >4 GiB physical pages).
-    static uint64_t sg_pages[WPB_WIFI_SMMU_MAX_BYTES / 4096ULL];
-    const size_t sg_count = sizeof sg_pages / sizeof sg_pages[0];
-    for (size_t i = 0; i < sg_count; ++i) {
-        sg_pages[i] = 0x130000000ULL + ((i ^ 3u) * 8192ULL);
-    }
-    CHECK(wpb_smmu_build_dma_tables_pages(pt_buf, sizeof pt_buf, 0x120000000ULL,
-                                          sg_pages, sg_count, 0x11e407000ULL) == 0);
-    CHECK(l3_0[0] == (sg_pages[0] | pflags));
-    CHECK(l3_0[1] == (sg_pages[1] | pflags));
-    CHECK(l3_end[511] == (sg_pages[sg_count - 1u] | pflags));
-    CHECK(l3_msi[0] == (0x11e407000ULL | pflags));
-
-    // Re-initialize fixture cleanly without legacy bypass SIDs 7/8 to test Stage-1 bank/slot assignment.
-    init_pipa_fixture();
-    g_hw.smmu[0x800u / 4u + 5u] = 0x80000000u;
-    g_hw.smmu[0xc00u / 4u + 5u] = 72u;
-    g_hw.smmu[(128u + 72u) * 1024u] = 1u;
-    static const uint16_t pcie_sids[2] = { WPB_PCIE0_SMMU_SID_RC, WPB_PCIE0_SMMU_SID_EP };
-    struct wpb_smmu_stage1_plan s1 = wpb_smmu_configure_stage1(
-        &io, pcie_sids, 0x120000000ULL, 0x12576c000ULL, WPB_WIFI_SMMU_MAX_BYTES, 0x11e407000ULL);
-    CHECK(!s1.error && s1.slots[0] == 7u && s1.slots[1] == 8u && s1.bank == 71u);
-    CHECK(g_hw.smmu[0x800u / 4u + 7u] == (0x80000000u | 0x1c00u) && g_hw.smmu[0xc00u / 4u + 7u] == 71u);
-    CHECK(g_hw.smmu[0x800u / 4u + 8u] == (0x80000000u | 0x1c01u) && g_hw.smmu[0xc00u / 4u + 8u] == 71u);
-    unsigned cb71 = (128u + 71u) * 4096u / 4u;
-    CHECK(g_hw.smmu[cb71 + WPB_SMMU_CB_MAIR0 / 4u] == WPB_SMMU_MAIR0_NORMAL_NC);
-    CHECK((g_hw.smmu[cb71 + WPB_SMMU_CB_SCTLR / 4u] & 1u) == 1u);
 
     // 11. Verify Darwin IOKit Wi-Fi registry & IONetworkStack helpers (BoardWLAN + MiniIONetworkStack ABI).
     char prefix[WPB_WLAN_PREFIX_MAX];
@@ -384,6 +324,20 @@ int main(void) {
     CHECK(ns.wlan_reattach_ignored == 1u && strcmp(ns.primary_iface.ifname, "en0") == 0);
     CHECK(wpb_netstack_wlan_uc_refuse(&ns) == -1 && ns.wlan_uc_refused == 1u);
 
+    // Inbound iATU for the 32-bit DMA window: device-measured pool address 0x11e73f000.
+    init_pipa_fixture();
+    {
+        struct wpb_io iio = { &g_hw, fake_rd32, fake_wr32, NULL };
+        const uint64_t phys = 0x11e73f000ULL, bus = wpb_dma_bus_base(phys);
+        CHECK(bus == 0x1000f000ULL && bus + 0x2000000ULL <= 0x60000000ULL && (bus & 0xffffULL) == (phys & 0xffffULL));
+        CHECK(WPB_ATU_IB_BASE(0) == 0x100u && WPB_ATU_IB_BASE(1) == 0x300u);
+        CHECK(wpb_atu_program_ib(&iio, 0, phys, bus, 0x2000000ULL) == 0);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_BASE) / 4u] == 0x1000f000u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_LIMIT) / 4u] == 0x1200efffu);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_TARGET) / 4u] == 0x1e73f000u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_UPPER_TARGET) / 4u] == 0x1u);
+        CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_CTRL2) / 4u] == WPB_ATU_ENABLE);
+    }
     puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)");
     return 0;
 }

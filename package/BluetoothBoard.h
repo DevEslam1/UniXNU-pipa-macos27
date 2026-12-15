@@ -319,6 +319,9 @@ static const struct bt_rcg_freq kBtS6FreqTable[BT_S6_FREQ_COUNT] = {
 #define BT_QCA_DL_SKIP_CC       2u
 #define BT_QCA_DL_SKIP_VSE_CC   3u
 #define BT_QCA_NVM_TAG_IBS      27u
+#define BT_QCA_NVM_TAG_HCI      17u     // UART settings: byte 1 is the baud rate code the controller runs at after the download
+#define BT_QCA_OP_WRITE_BDADDR  0xFC14u // btqca.h EDL_WRITE_BD_ADDR_OPCODE; answered by a vendor event
+#define BT_QCA_OP_DISABLE_LOG   0xFC17u // btqca.h QCA_DISABLE_LOGGING, sub-command 0x14
 
 struct bt_uart_clock_choice {
     unsigned level;
@@ -515,8 +518,9 @@ static inline int bt_decode_qca_ver_fields(const uint8_t *v, struct bt_qca_versi
 // Parse H4 response stream to EDL_PATCH_VER_REQ_CMD (0xFC00 / sub 0x19).
 // Handles all QCA6390/Rome/Hastings response formats:
 //   1. VSE (0x04 0xFF <plen>=14+ 0x00 <0x19|0x02> <12B qca_btsoc_version>) — standalone or following CC/CS
-//   2. Command Complete 20-byte (0x04 0x0E <plen>=17 <ncmd> 0x00 0xFC 0x00 <0x19|0x02> <12B qca_btsoc_version>)
-//   3. Command Complete 19-byte+ (0x04 0x0E <plen>=16+ <ncmd> 0x00 0xFC 0x00 <12B qca_btsoc_version>)
+//   2. QCA6390 unified Command Complete (21 bytes): sub-event at p[7], extra byte at p[8], version at p[9].
+//   3. Command Complete 20-byte (0x04 0x0E <plen>=17 <ncmd> 0x00 0xFC 0x00 <0x19|0x02> <12B qca_btsoc_version>)
+//   4. Command Complete 19-byte+ (0x04 0x0E <plen>=16+ <ncmd> 0x00 0xFC 0x00 <12B qca_btsoc_version>)
 // Returns 0 on success.
 static inline int bt_parse_qca_ver_evt(const uint8_t *pkt, size_t len, struct bt_qca_version *out) {
     if (!pkt || !out || len < 17u) return -1;
@@ -549,6 +553,11 @@ static inline int bt_parse_qca_ver_evt(const uint8_t *pkt, size_t len, struct bt
             p[4] == (uint8_t)(BT_QCA_OP_EDL_PATCH & 0xFFu) &&
             p[5] == (uint8_t)((BT_QCA_OP_EDL_PATCH >> 8) & 0xFFu) &&
             p[6] == 0x00u) {
+            if (plen == 18u && p[7] == BT_QCA_EDL_VER_RES_EVT) {
+                if (bt_decode_qca_ver_fields(p + 9u, out) == 0) return 0;
+                pos += total;
+                continue;
+            }
             // 20-byte reply with sub-event byte (0x19/0x02) at p[7], 12B version at p[8..19].
             if (plen >= 17u && (p[7] == BT_QCA_EDL_VER_RES_EVT || p[7] == BT_QCA_EDL_APP_VER_EVT)) {
                 if (bt_decode_qca_ver_fields(p + 8u, out) == 0) return 0;
@@ -611,6 +620,92 @@ static inline int bt_patch_qca_nvm_disable_ibs(uint8_t *nvm, size_t len) {
         off += (size_t)tlen;
     }
     return patched;
+}
+
+// Qualcomm in-band sleep (IBS) on an H4 line: between packets either side sends one byte, FE "I sleep", FD "wake up" (repeated until it is
+// answered) or FC "I am awake". The controller does this even with the NVM's sleep bits clear (measured 2026-12-11: FD every 500 ms).
+// These bytes are not H4 packets, so the host stack must not see them. A walker follows the packets of one direction, because the same
+// values are ordinary data inside one.
+#define BT_IBS_SLEEP_IND 0xFEu
+#define BT_IBS_WAKE_IND  0xFDu
+#define BT_IBS_WAKE_ACK  0xFCu
+#define BT_IBS_SAW_SLEEP 1u
+#define BT_IBS_SAW_WAKE  2u
+#define BT_IBS_SAW_ACK   4u
+struct bt_h4_walk {
+    uint8_t type;       // the packet being passed, 0 between packets
+    uint8_t have;       // header bytes seen
+    uint8_t header[4];
+    uint32_t left;      // payload bytes to come
+};
+static inline unsigned bt_h4_header(uint8_t type) {
+    return type == 1u ? 3u : type == 2u ? 4u : type == 3u ? 3u : type == 4u ? 2u : type == 5u ? 4u : 0u;
+}
+static inline int bt_h4_between(const struct bt_h4_walk *w) {return w->type == 0u;}
+// Passes n bytes through in place without the sleep bytes between packets; returns the bytes kept, *saw the BT_IBS_SAW_* met.
+static inline size_t bt_h4_pass(struct bt_h4_walk *w, uint8_t *data, size_t n, unsigned *saw) {
+    size_t kept = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t b = data[i];
+        if (!w->type) {
+            if (b >= BT_IBS_WAKE_ACK && b <= BT_IBS_SLEEP_IND) {
+                if (saw) *saw |= b == BT_IBS_SLEEP_IND ? BT_IBS_SAW_SLEEP : b == BT_IBS_WAKE_IND ? BT_IBS_SAW_WAKE : BT_IBS_SAW_ACK;
+                continue;
+            }
+            if (bt_h4_header(b)) {w->type = b; w->have = 0; w->left = 0;}
+        } else if (w->have < bt_h4_header(w->type)) {
+            w->header[w->have++] = b;
+            if (w->have == bt_h4_header(w->type)) {
+                const uint8_t *h = w->header;
+                w->left = w->type == 1u || w->type == 3u ? h[2] : w->type == 4u ? h[1] :
+                          ((uint32_t)h[2] | (uint32_t)h[3] << 8) & (w->type == 5u ? 0x3fffu : 0xffffu);
+                if (!w->left) w->type = 0;
+            }
+        } else if (--w->left == 0u) {
+            w->type = 0;
+        }
+        data[kept++] = b;
+    }
+    return kept;
+}
+
+// Linux v6.6 btqca.c qca_tlv_check_data: the baud rate in the NVM's HCI tag is replaced by the one the host uses. The shipped
+// htnv20.bin holds 0x11 (3.2 Mbaud), so without this the controller leaves the host's rate with the next HCI_Reset. Its in-band sleep
+// bit (byte 0, bit 7) is cleared as well: the host sends no wake bytes. Returns the number of tags found, or <0.
+static inline int bt_patch_qca_nvm_uart(uint8_t *nvm, size_t len, uint32_t baud, uint8_t *old_code) {
+    int code = bt_qca_baud_code(baud);
+    if (!nvm || len < 4u || nvm[0] != BT_QCA_TLV_TYPE_NVM || code < 0) return -1;
+    uint32_t plen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+    if ((size_t)plen + 4u != len) return -2;
+    int found = 0;
+    size_t off = 4u;
+    while (off + 12u <= len) {
+        uint16_t tid  = (uint16_t)((uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8));
+        uint16_t tlen = (uint16_t)((uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8));
+        off += 12u;
+        if (off + (size_t)tlen > len) return -3;
+        if (tid == BT_QCA_NVM_TAG_HCI && tlen >= 2u) {
+            if (old_code) *old_code = nvm[off + 1u];
+            nvm[off] = (uint8_t)(nvm[off] & ~0x80u);
+            nvm[off + 1u] = (uint8_t)code;
+            found++;
+        }
+        off += (size_t)tlen;
+    }
+    return found;
+}
+
+// Find the Command Complete event of opcode in a run of H4 event packets. Returns its status byte, or -1 when there is none.
+static inline int bt_find_cmd_complete(const uint8_t *rx, size_t len, uint16_t opcode) {
+    size_t off = 0u;
+    while (rx && off + 3u <= len && rx[off] == 0x04u) {
+        size_t total = 3u + (size_t)rx[off + 2u];
+        if (off + total > len) return -1;
+        if (rx[off + 1u] == 0x0eu && rx[off + 2u] >= 4u &&
+            rx[off + 4u] == (uint8_t)(opcode & 0xffu) && rx[off + 5u] == (uint8_t)(opcode >> 8)) return rx[off + 6u];
+        off += total;
+    }
+    return -1;
 }
 
 // Build one EDL_PATCH_TLV_REQ_CMD H4 packet for a <= 243 byte chunk of TLV data. Returns packet byte length.

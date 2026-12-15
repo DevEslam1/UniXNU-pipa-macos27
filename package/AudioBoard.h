@@ -148,6 +148,15 @@ struct aud_amp_desc {
     const char *label;
 };
 
+// Per-amp I2SCTRL1/2/3 of the stock pipa vendor/firmware/aw882xx_acf.bin (SHA-256 febde010...fac3), music profile,
+// by ACF device index, read with aw_acf_find_reg_dde on the host. The values give each amp its own TDM slot.
+static const uint16_t kAwStockI2sCtrl[4][3] = {
+    { 0x34E8u, 0x3000u, 0x00F6u },
+    { 0x38E8u, 0x3111u, 0x00F7u },
+    { 0x34E8u, 0x3222u, 0x00F6u },
+    { 0x38E8u, 0x3333u, 0x00F7u },
+};
+
 static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
     { 0u, 1u, 0x36u, 0u, 1u, 144u, 129u, "aw88261_pr" }, // top-right (landscape)
     { 1u, 1u, 0x37u, 1u, 1u,  62u,  67u, "aw88261_sl" }, // bottom-right (landscape)
@@ -226,6 +235,11 @@ static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
 #define AUD_GENI_M_IRQ_STATUS   0x610u
 #define AUD_GENI_M_IRQ_CLEAR    0x618u
 #define AUD_GENI_TX_FIFO0       0x700u
+// Four 8-bit FIFO vectors, shifting each I2C byte MSB first.
+#define AUD_GENI_I2C_PACK_0     0x0007f8feu
+#define AUD_GENI_I2C_PACK_1     0x000ffefeu
+#define AUD_GENI_RX_FIFO_STATUS  0x804u
+#define AUD_GENI_RX_FIFO_WORDS   0x01ffffffu
 #define AUD_GENI_RX_FIFO0       0x780u
 #define AUD_GENI_PROTO_I2C      3u
 #define AUD_I2C_400K_CLK_DIV    2u
