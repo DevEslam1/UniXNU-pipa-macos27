@@ -1019,11 +1019,13 @@ static inline uint32_t usbh_dwc3_gsbuscfg0_host(uint32_t pre_cfg0, uint32_t cur_
     return upper | burst;
 }
 
-// Compute GUCTL with REFCLKPER set to floor(1e9 / ref_clk_hz) (52 ns for 19.2 MHz on SM8250).
+// Compute GUCTL with REFCLKPER set to floor(1e9 / ref_clk_hz) (52 ns for 19.2 MHz on SM8250)
+// and HOST_IN_AUTORETRY enabled so DWC3 retries IN transfers instead of stalling control/bulk pipes.
 static inline uint32_t usbh_dwc3_guctl_host(uint32_t pre_guctl, uint32_t cur_guctl, uint64_t ref_clk_hz) {
     uint32_t base = (pre_guctl != 0u) ? pre_guctl : cur_guctl;
     uint32_t period_ns = ref_clk_hz ? (uint32_t)(1000000000ULL / ref_clk_hz) : 52u;
     return (base & ~USBH_DWC3_GUCTL_REFCLKPER_MASK) |
+           USBH_DWC3_GUCTL_HOST_IN_AUTORETRY |
            ((period_ns & 0x3ffu) << USBH_DWC3_GUCTL_REFCLKPER_SHIFT);
 }
 

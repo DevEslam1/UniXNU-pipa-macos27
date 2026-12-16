@@ -390,6 +390,7 @@ int main(void) {
     CHECK(hw->dwc3_globals[USBH_DWC3_GSBUSCFG0 / 4u] == 0x0000000eu);
     CHECK(((hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] & USBH_DWC3_GUCTL_REFCLKPER_MASK) >> USBH_DWC3_GUCTL_REFCLKPER_SHIFT) == 52u);
     CHECK((hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] & 0x00008010u) == 0x00008010u);
+    CHECK((hw->dwc3_globals[USBH_DWC3_GUCTL / 4u] & USBH_DWC3_GUCTL_HOST_IN_AUTORETRY) != 0u);
     CHECK(hw->dwc3_globals[USBH_DWC3_GFLADJ / 4u] == 0x8c80c8a0u);
     CHECK((hw->dwc3_globals[USBH_DWC3_GFLADJ / 4u] & USBH_DWC3_GFLADJ_REFCLK_LPM_SEL) != 0u);
     CHECK((hw->dwc3_globals[USBH_DWC3_GUSB2PHYCFG0 / 4u] & USBH_DWC3_GUSB2PHYCFG_PHYIF_MASK) == 0u);

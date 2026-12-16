@@ -30,6 +30,7 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
@@ -678,11 +679,31 @@ struct PipaDmaCommandAccess : public IODMACommand {
 // convention (verified from 26C5035r AppleUSBXHCI::ringDoorbell):
 //   regWrite32(this+0x668 /* doorbell base VA */, slot*4, value)
 // ---------------------------------------------------------------------------
-static uint32_t gPipaUsbDoorbellLogs = 0;
-static uint32_t gPipaUsbReg32Logs = 0;
-static uint32_t gPipaUsbReg64Logs = 0;
-static uint32_t gPipaUsbDmaCmdLogs = 0;
-static uint32_t gPipaUsbFlushLogs = 0;
+static uint64_t gPipaUsbLastCrcr = 0;
+
+// Resume a USB2 root port stuck in U3 (PLS=3) back to U0 (PLS=0) before ringing an endpoint doorbell.
+static uint32_t pipaUsbResumePortIfU3(volatile uint32_t *portscReg, uint32_t slot, uint32_t p0) {
+    // Only act on an enabled connected port in U3 (PLS=3).
+    if ((p0 & 0x3u) != 0x3u || ((p0 >> 5) & 0xfu) != 3u) return p0;
+    // Mask RW1C bits [23:17], PLS [8:5], AND PED (bit 1, RW1CS - writing 1 to PED disables the port!).
+    uint32_t base = p0 & ~0x00fe01e2u;  // preserve PP/WCE/WDE/WOE
+    *portscReg = base | 0x000101e0u;     // LWS=1, PLS=15 (Resume)
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(20000);                      // USB 2.0 20 ms resume signaling
+    uint32_t mid = *portscReg;
+    *portscReg = (mid & ~0x00fe01e2u) | 0x00010000u;  // LWS=1, PLS=0 (U0)
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t after = mid;
+    for (unsigned i = 0; i < 20u; ++i) {
+        after = *portscReg;
+        if (((after >> 5) & 0xfu) == 0u) break;
+        IODelay(1000);
+    }
+    if (ml_get_interrupts_enabled()) {
+        IOLog("PipaUsbHost: U3 resume before db slot=%u: p0 %08x -> %08x\n", slot, p0, after);
+    }
+    return after;
+}
 
 // pipa DRAM window (README verified params): base 0x80000000, span 0x980000000.
 static bool pipaUsbPhysInDram(uint64_t pa, uint64_t len) {
@@ -691,9 +712,9 @@ static bool pipaUsbPhysInDram(uint64_t pa, uint64_t len) {
     return pa >= kLo && pa < kHi && len <= (kHi - pa);
 }
 
-// Clean (clean=true: dc cvac, CPU->device) or invalidate (dc ivac,
-// device->CPU fresh read) a physical DRAM range via the WB direct map.
-static void pipaUsbCachePhys(uint64_t phys, size_t len, bool clean) {
+// Clean (dc cvac, CPU->device) or clean+invalidate (dc civac, push dirty WB lines before device->CPU read)
+// a physical DRAM range via the WB direct map. Never uses dc ivac, which can discard dirty WB writes.
+static void pipaUsbCachePhys(uint64_t phys, size_t len, bool cleanOnly) {
     if (!phys || !len || !pipaUsbPhysInDram(phys, len)) return;
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr) :: "memory");
@@ -704,10 +725,10 @@ static void pipaUsbCachePhys(uint64_t phys, size_t len, bool clean) {
     uintptr_t va = phystokv(base);
     if (!va) return;
     for (uint64_t a = va; a < va + (end - base); a += line) {
-        if (clean) {
+        if (cleanOnly) {
             __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
         } else {
-            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
+            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -723,58 +744,101 @@ static uint64_t pipaUsbXhciOpRead64(uint32_t opOff, uint32_t regOff) {
     return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
 }
 
-static void pipaUsbFlushDoorbell(uint32_t slot) {
+static void pipaUsbFlushDoorbell(uint32_t slot, uint32_t value) {
     uintptr_t xc = gCtx.wins[USBH_WIN_XHCI].va;
     if (!xc) return;
     uint32_t capLen = *reinterpret_cast<volatile uint32_t *>(xc) & 0xffu;
     if (capLen < 0x20u) return;
+    volatile uint32_t *portsc0Reg = reinterpret_cast<volatile uint32_t *>(xc + capLen + 0x400u);
+    uint32_t p0 = *portsc0Reg;
     uint64_t dcbaa = pipaUsbXhciOpRead64(capLen, 0x30u) & ~0xfffULL;  // DCBAAP
     if (slot == 0u) {
-        uint64_t cr = pipaUsbXhciOpRead64(capLen, 0x18u);  // CRCR (command ring)
-        uint64_t ring = cr & 0xffffffffffffffc0ULL;
+        // CRCR reads back 0 on bits [63:6] per xHCI 5.4.5; use the cached CRCR from regWrite64(off=0x18).
+        uint64_t ring = gPipaUsbLastCrcr & 0xffffffffffffffc0ULL;
         pipaUsbCachePhys(ring, 0x8000u, true);
         pipaUsbCachePhys(dcbaa, 0x1000u, true);
-        if (ml_get_interrupts_enabled()) {
-            uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
-            if (n <= 24u) {
-                IOLog("PipaUsbHost: flush slot0 cmdRing=%llx dcbaa=%llx\n",
-                      static_cast<unsigned long long>(ring),
-                      static_cast<unsigned long long>(dcbaa));
+        if (pipaUsbPhysInDram(ring, 0x400u)) {
+            uintptr_t rva = phystokv(ring);
+            if (rva) {
+                for (unsigned idx = 0; idx < 32u; ++idx) {
+                    const volatile uint32_t *tw = reinterpret_cast<const volatile uint32_t *>(rva + idx * 16u);
+                    uint32_t c3 = tw[3];
+                    uint32_t ctype = (c3 >> 10) & 0x3fu;
+                    if (!ctype) continue;
+                    uint64_t ptr = static_cast<uint64_t>(tw[0]) | (static_cast<uint64_t>(tw[1]) << 32);
+                    // Clean referenced Input Context / TR Dequeue buffers when present.
+                    if (ptr && pipaUsbPhysInDram(ptr & ~0xfffULL, 0x1000u)) {
+                        pipaUsbCachePhys(ptr & ~0xfffULL, 0x1000u, true);
+                    }
+                }
             }
         }
         return;
     }
+    p0 = pipaUsbResumePortIfU3(portsc0Reg, slot, p0);
     if (!pipaUsbPhysInDram(dcbaa, 0x1000u)) return;
-    // Fresh-read DCBAA[slot] (device context pointer) from DRAM.
     pipaUsbCachePhys(dcbaa, 0x1000u, false);
     uintptr_t dcbaaVa = phystokv(dcbaa);
     if (!dcbaaVa) return;
     uint64_t slotOff = static_cast<uint64_t>(slot) * 8u;
     if (slotOff >= 0x1000u) return;
     uint64_t devCtx = *reinterpret_cast<volatile uint64_t *>(dcbaaVa + slotOff);
-    if (!devCtx || !pipaUsbPhysInDram(devCtx, 0x1000u)) return;
+    if (!devCtx || !pipaUsbPhysInDram(devCtx, 0x1000u)) {
+        if (ml_get_interrupts_enabled()) {
+            static uint32_t gBadDevCtxLogs = 0;
+            uint32_t n = __atomic_add_fetch(&gBadDevCtxLogs, 1u, __ATOMIC_RELAXED);
+            if (n <= 4u) {
+                IOLog("PipaUsbHost: flush slot=%u val=%u bad devCtx=%llx dcbaa=%llx\n",
+                      slot, value, static_cast<unsigned long long>(devCtx),
+                      static_cast<unsigned long long>(dcbaa));
+            }
+        }
+        return;
+    }
     // HCCPARAMS1.CSIZ: 64-byte contexts when set, else 32-byte.
+    // Endpoint Context index is DCI (`value & 0xff`: 1=EP0, 2=EP1 OUT, 3=EP1 IN, ...);
+    // TR Dequeue Pointer (DW2..DW3) is at byte +0x08 inside the Endpoint Context.
     uint32_t hcc = *reinterpret_cast<volatile uint32_t *>(xc + 0x10u);
-    uint32_t ctxSize = ((hcc >> 2) & 1u) ? 64u : 32u;  // EP0 ctx follows slot ctx
-    uint64_t ep0CtxOff = static_cast<uint64_t>(ctxSize);
+    uint32_t ctxSize = ((hcc >> 2) & 1u) ? 64u : 32u;
+    uint32_t dci = value & 0xffu;
+    if (dci == 0u || dci > 31u) dci = 1u;
+    uint64_t epCtxOff = static_cast<uint64_t>(dci) * static_cast<uint64_t>(ctxSize);
     uintptr_t ctxVa = phystokv(devCtx & ~0xfffULL);
     if (!ctxVa) return;
     pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, false);
-    uint64_t dq = *reinterpret_cast<volatile uint64_t *>(
-        ctxVa + (devCtx & 0xfffULL) + ep0CtxOff);
-    uint64_t ring = dq & 0xffffffffffffffc0ULL;  // TR dequeue ptr (DCS in bit0)
-    if (ml_get_interrupts_enabled()) {
-        uint32_t n = __atomic_add_fetch(&gPipaUsbFlushLogs, 1u, __ATOMIC_RELAXED);
-        if (n <= 24u) {
-            IOLog("PipaUsbHost: flush slot=%u dcbaa=%llx ctx=%llx ring=%llx dq=%llx ctxSize=%u\n",
-                  slot, static_cast<unsigned long long>(dcbaa),
-                  static_cast<unsigned long long>(devCtx),
-                  static_cast<unsigned long long>(ring),
-                  static_cast<unsigned long long>(dq), ctxSize);
-        }
-    }
+    const volatile uint32_t *epW = reinterpret_cast<const volatile uint32_t *>(
+        ctxVa + (devCtx & 0xfffULL) + epCtxOff);
+    uint64_t dq = static_cast<uint64_t>(epW[2]) | (static_cast<uint64_t>(epW[3]) << 32);
+    uint64_t ring = dq & 0xfffffffffffffff0ULL;  // TR dequeue ptr (DCS in bit0, 16-byte aligned)
     if (ring) {
         pipaUsbCachePhys(ring & ~0xfffULL, 0x9000u, true);
+    }
+    if (pipaUsbPhysInDram(ring, 0x10u)) {
+        // SM8250 DWC3 has a single wired GIC SPI (INTID 165 -> IR[0]); IR[1..2] do not assert the IRQ pin.
+        // Rewrite Interrupter Target [31:22] -> 0 across the entire 4KB ring page (and linked pages) so
+        // Transfer Events always wake IR[0] even when epCtx.dq in DRAM is stale or rings have zero gaps.
+        uint64_t segPage = ring & ~0xfffULL;
+        for (unsigned hop = 0; hop < 4u && pipaUsbPhysInDram(segPage, 0x1000u); ++hop) {
+            pipaUsbCachePhys(segPage, 0x1000u, false);
+            uintptr_t sva = phystokv(segPage);
+            if (!sva) break;
+            uint64_t nextPage = 0;
+            for (unsigned i = 0; i < 256u; ++i) {
+                volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(sva + i * 16u);
+                uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+                uint32_t trbType = (w3 >> 10) & 0x3fu;
+                if (trbType >= 1u && trbType <= 7u && (w2 >> 22) != 0u) {
+                    w[2] = w2 & 0x003fffffu;
+                }
+                if (trbType == 6u) {  // Link TRB
+                    uint64_t link = (static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32)) & ~0xfffULL;
+                    if (link && link != segPage && link != (ring & ~0xfffULL)) nextPage = link;
+                }
+            }
+            pipaUsbCachePhys(segPage, 0x1000u, true);
+            if (!nextPage) break;
+            segPage = nextPage;
+        }
     }
     pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, true);
     pipaUsbCachePhys(dcbaa, 0x1000u, true);
@@ -791,7 +855,6 @@ static void pipaUsbFlushDoorbell(uint32_t slot) {
 //   3. regRead64 / regWrite64 write-64-hi-lo quirk (two 32-bit accesses, high word written first).
 class PipaUsbXhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(PipaUsbXhci)
-    uint32_t fPortWriteLogs = 0;
 public:
     bool start(IOService *provider) override {
         uint8_t *raw = reinterpret_cast<uint8_t *>(this);
@@ -801,19 +864,17 @@ public:
         *ctrlOpts = static_cast<uint32_t>(kIODirectionInOut) | kIOMapWriteCombineCache;
         *bufOpts = kIOMapWriteCombineCache;
         setProperty("dma-noncoherent", kOSBooleanTrue);
+        setProperty("UsbHostControllerUSB2LPMPolicy", kOSBooleanFalse);
+        setProperty("UsbHostControllerUSB3LPMPolicy", kOSBooleanFalse);
         IOLog("PipaUsbHost: PipaUsbXhci::start dmaOpts [0x5ac]=%03x->%03x [0x5b0]=%03x->%03x\n",
               oldCtrl, *ctrlOpts, oldBuf, *bufOpts);
         return AppleUSBXHCI::start(provider);
     }
     void registerService(IOOptionBits options = 0) override {
-        IOLog("PipaUsbHost: PipaUsbXhci::registerService(0x%x)\n", static_cast<unsigned>(options));
         AppleUSBXHCI::registerService(options);
     }
     IOReturn registerPowerDriver(IOService *controllingDriver, IOPMPowerState *powerStates, unsigned long numberOfStates) override {
-        IOReturn rc = AppleUSBXHCI::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
-        IOLog("PipaUsbHost: PipaUsbXhci::registerPowerDriver(n=%lu, ver=%lu) -> 0x%x\n",
-              numberOfStates, powerStates ? powerStates[0].version : 999ul, static_cast<unsigned>(rc));
-        return rc;
+        return AppleUSBXHCI::registerPowerDriver(controllingDriver, powerStates, numberOfStates);
     }
     UInt32 defaultPowerState() const override { return 3u; }
     IODMACommand *getDMACommand(UInt32 options = 0, UInt32 alignment = 0) override {
@@ -821,30 +882,15 @@ public:
         if (cmd) {
             reinterpret_cast<PipaDmaCommandAccess *>(cmd)->forceNonCoherent();
         }
-        if (ml_get_interrupts_enabled()) {
-            uint32_t n = __atomic_add_fetch(&gPipaUsbDmaCmdLogs, 1u, __ATOMIC_RELAXED);
-            if (n <= 24u) {
-                IOLog("PipaUsbHost: getDMACommand opts=0x%x align=%u cmd=%p\n",
-                      static_cast<unsigned>(options), static_cast<unsigned>(alignment),
-                      static_cast<void *>(cmd));
-            }
-        }
         return cmd;
     }
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override {
-        unsigned long cap = AppleUSBXHCI::maxCapabilityForDomainState(domainState);
-        IOLog("PipaUsbHost: PipaUsbXhci::maxCapabilityForDomainState(0x%lx) -> %lu\n",
-              static_cast<unsigned long>(domainState), cap);
-        return cap;
+        return AppleUSBXHCI::maxCapabilityForDomainState(domainState);
     }
     unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override {
-        unsigned long st = AppleUSBXHCI::initialPowerStateForDomainState(domainState);
-        IOLog("PipaUsbHost: PipaUsbXhci::initialPowerStateForDomainState(0x%lx) -> %lu\n",
-              static_cast<unsigned long>(domainState), st);
-        return st;
+        return AppleUSBXHCI::initialPowerStateForDomainState(domainState);
     }
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override {
-        IOLog("PipaUsbHost: PipaUsbXhci::setPowerState(%lu)\n", powerStateOrdinal);
         return AppleUSBXHCI::setPowerState(powerStateOrdinal, whatDevice);
     }
     uint64_t regRead64(uint64_t base, uint32_t offset) override {
@@ -861,38 +907,15 @@ public:
         bool isDoorbell = (dbBase != 0 && base == dbBase && (offset & 3u) == 0u &&
                            (offset / 4u) <= 255u);
         if (isDoorbell) {
-            uint32_t slot = offset / 4u;
-            pipaUsbFlushDoorbell(slot);
-            if (ml_get_interrupts_enabled()) {
-                uint32_t n = __atomic_add_fetch(&gPipaUsbDoorbellLogs, 1u, __ATOMIC_RELAXED);
-                if (n <= 200u) {
-                    IOLog("PipaUsbHost: doorbell slot=%u value=0x%08x\n", slot, value);
-                }
-            }
-        } else {
-            if (ml_get_interrupts_enabled()) {
-                uint32_t n = __atomic_add_fetch(&gPipaUsbReg32Logs, 1u, __ATOMIC_RELAXED);
-                if (n <= 120u) {
-                    IOLog("PipaUsbHost: regWrite32 base=%llx off=0x%03x val=0x%08x dbBase=%llx\n",
-                          static_cast<unsigned long long>(base), offset, value,
-                          static_cast<unsigned long long>(dbBase));
-                }
-            }
-            if (fPortWriteLogs < 24u) {
-                ++fPortWriteLogs;
-            }
+            pipaUsbFlushDoorbell(offset / 4u, value);
         }
         dsbBarrier();
         *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset) = value;
         dsbBarrier();
     }
     void regWrite64(uint64_t base, uint32_t offset, uint64_t value) override {
-        if (ml_get_interrupts_enabled()) {
-            uint32_t n = __atomic_add_fetch(&gPipaUsbReg64Logs, 1u, __ATOMIC_RELAXED);
-            if (n <= 200u) {
-                IOLog("PipaUsbHost: regWrite64 off=0x%03x val=0x%016llx\n",
-                      offset, static_cast<unsigned long long>(value));
-            }
+        if (offset == 0x018u) {
+            gPipaUsbLastCrcr = value;
         }
         dsbBarrier();
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset);
@@ -1132,6 +1155,35 @@ void usbHostThread(void *, wait_result_t) {
             gCtx.result.error = -501;
             updateStatusRow(0, 0, 0);
             return;
+        }
+        // Without SEP, ACMTRM leaves HIDRM_PolicyEnabled=0 and LOCKED(1), so IOHIDEventService marks
+        // external HID devices (USB mice/keyboards) HIDRMDeviceState="Unknown" and drops their events.
+        static IONotifier *gHidrmNotifier = nullptr;
+        if (!gHidrmNotifier) {
+            OSDictionary *hidMatch = IOService::serviceMatching("IOHIDEventService");
+            if (hidMatch) {
+                gHidrmNotifier = IOService::addMatchingNotification(
+                    gIOMatchedNotification, hidMatch,
+                    [](void *target, void *refCon, IOService *svc, IONotifier *notifier) -> bool {
+                        (void)target; (void)refCon; (void)notifier;
+                        if (!svc) return true;
+                        OSString *st = OSDynamicCast(OSString, svc->getProperty("HIDRMDeviceState"));
+                        if (st && !st->isEqualTo("Allowed")) {
+                            svc->setProperty("HIDRMDeviceState", "Allowed");
+                            if (IORegistryEntry *prov = svc->getProvider()) {
+                                if (OSDynamicCast(OSString, prov->getProperty("HIDRMDeviceState"))) {
+                                    prov->setProperty("HIDRMDeviceState", "Allowed");
+                                }
+                            }
+                            IOLog("PipaUsbHost: HIDRMDeviceState %s -> Allowed on %s:0x%llx\n",
+                                  st->getCStringNoCopy(), svc->getName(),
+                                  static_cast<unsigned long long>(svc->getRegistryEntryID()));
+                        }
+                        return true;
+                    },
+                    nullptr, nullptr, 0);
+                OSSafeReleaseNULL(hidMatch);
+            }
         }
         gCtx.result.stage_done = 5u;
     }
