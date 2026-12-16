@@ -18,6 +18,7 @@
 // Hardware constants, register offsets, and pure staged bring-up logic live in UsbHostBoard.h (host-tested by UsbHostTests.c).
 // Follows UniXNU/QcomDwc3.cpp for AppleUSBXHCI / IOUSBHostFamily handoff and TouchProbe.cpp / NativeBattery.cpp for MMIO/SPMI.
 #include <IOKit/IOService.h>
+#include <IOKit/IOCatalogue.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -663,20 +664,16 @@ struct PipaDmaCommandAccess : public IODMACommand {
 };
 
 // ---------------------------------------------------------------------------
-// SM8250 DWC3 DMA cache maintenance at the xHCI doorbell.
+// SM8250 DWC3 DMA cache maintenance at the xHCI command doorbell (slot 0).
 //
-// AppleUSBXHCI allocates rings/contexts/DCBAA through
-// AppleUSBHostDMABufferMemoryDescriptor::inTaskWithOptions with the
-// controller DMA options patched in PipaUsbXhci::start ([+0x5ac]/[+0x5b0] =
-// kIOMapWriteCombineCache), which should map them Normal-NC. Live logs
-// (macos-27.3-0d2b15d / ef755bd-desktop) nevertheless show enumeration
-// stalling: port reaches ccs=1/ped=1, EnableSlot assigns slot 1, then the
-// first endpoint-0 control transfer (GET_DESCRIPTOR) times out with
-// 0 bytes transferred forever. To make the ring hand-off coherent
-// regardless of which allocation path Apple used for a given ring, clean
-// (dc cvac) the ring/context/DCBAA pages through the kernel direct map
-// right before the doorbell MMIO write reaches the DWC3 xHCI. Doorbell
-// convention (verified from 26C5035r AppleUSBXHCI::ringDoorbell):
+// Controller rings/contexts/DCBAA are mapped Normal-NC via kIOMapWriteCombineCache
+// ([+0x5ac]/[+0x5b0] patched in PipaUsbXhci::start), and Transfer TRB Interrupter
+// Target=0 (IR[0]) is enforced natively by scripts/patch-xhci-single-ir.py.
+// Keep dc cvac on the slot-0 command ring path so EnableSlot / AddressDevice /
+// ConfigureEndpoint remain coherent regardless of allocation path; for endpoint
+// doorbells (slot != 0), only resume a U3-suspended USB2 root port and rely on
+// Normal-NC + the dsb sy barrier in regWrite32().
+// Doorbell convention (verified from 26C5035r AppleUSBXHCI::ringDoorbell):
 //   regWrite32(this+0x668 /* doorbell base VA */, slot*4, value)
 // ---------------------------------------------------------------------------
 static uint64_t gPipaUsbLastCrcr = 0;
@@ -783,21 +780,7 @@ static void pipaUsbFlushDoorbell(uint32_t slot, uint32_t value) {
     uint64_t slotOff = static_cast<uint64_t>(slot) * 8u;
     if (slotOff >= 0x1000u) return;
     uint64_t devCtx = *reinterpret_cast<volatile uint64_t *>(dcbaaVa + slotOff);
-    if (!devCtx || !pipaUsbPhysInDram(devCtx, 0x1000u)) {
-        if (ml_get_interrupts_enabled()) {
-            static uint32_t gBadDevCtxLogs = 0;
-            uint32_t n = __atomic_add_fetch(&gBadDevCtxLogs, 1u, __ATOMIC_RELAXED);
-            if (n <= 4u) {
-                IOLog("PipaUsbHost: flush slot=%u val=%u bad devCtx=%llx dcbaa=%llx\n",
-                      slot, value, static_cast<unsigned long long>(devCtx),
-                      static_cast<unsigned long long>(dcbaa));
-            }
-        }
-        return;
-    }
-    // HCCPARAMS1.CSIZ: 64-byte contexts when set, else 32-byte.
-    // Endpoint Context index is DCI (`value & 0xff`: 1=EP0, 2=EP1 OUT, 3=EP1 IN, ...);
-    // TR Dequeue Pointer (DW2..DW3) is at byte +0x08 inside the Endpoint Context.
+    if (!devCtx || !pipaUsbPhysInDram(devCtx, 0x1000u)) return;
     uint32_t hcc = *reinterpret_cast<volatile uint32_t *>(xc + 0x10u);
     uint32_t ctxSize = ((hcc >> 2) & 1u) ? 64u : 32u;
     uint32_t dci = value & 0xffu;
@@ -809,36 +792,9 @@ static void pipaUsbFlushDoorbell(uint32_t slot, uint32_t value) {
     const volatile uint32_t *epW = reinterpret_cast<const volatile uint32_t *>(
         ctxVa + (devCtx & 0xfffULL) + epCtxOff);
     uint64_t dq = static_cast<uint64_t>(epW[2]) | (static_cast<uint64_t>(epW[3]) << 32);
-    uint64_t ring = dq & 0xfffffffffffffff0ULL;  // TR dequeue ptr (DCS in bit0, 16-byte aligned)
-    if (ring) {
+    uint64_t ring = dq & 0xfffffffffffffff0ULL;
+    if (ring && pipaUsbPhysInDram(ring & ~0xfffULL, 0x1000u)) {
         pipaUsbCachePhys(ring & ~0xfffULL, 0x9000u, true);
-    }
-    if (pipaUsbPhysInDram(ring, 0x10u)) {
-        // SM8250 DWC3 has a single wired GIC SPI (INTID 165 -> IR[0]); IR[1..2] do not assert the IRQ pin.
-        // Rewrite Interrupter Target [31:22] -> 0 across the entire 4KB ring page (and linked pages) so
-        // Transfer Events always wake IR[0] even when epCtx.dq in DRAM is stale or rings have zero gaps.
-        uint64_t segPage = ring & ~0xfffULL;
-        for (unsigned hop = 0; hop < 4u && pipaUsbPhysInDram(segPage, 0x1000u); ++hop) {
-            pipaUsbCachePhys(segPage, 0x1000u, false);
-            uintptr_t sva = phystokv(segPage);
-            if (!sva) break;
-            uint64_t nextPage = 0;
-            for (unsigned i = 0; i < 256u; ++i) {
-                volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(sva + i * 16u);
-                uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-                uint32_t trbType = (w3 >> 10) & 0x3fu;
-                if (trbType >= 1u && trbType <= 7u && (w2 >> 22) != 0u) {
-                    w[2] = w2 & 0x003fffffu;
-                }
-                if (trbType == 6u) {  // Link TRB
-                    uint64_t link = (static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32)) & ~0xfffULL;
-                    if (link && link != segPage && link != (ring & ~0xfffULL)) nextPage = link;
-                }
-            }
-            pipaUsbCachePhys(segPage, 0x1000u, true);
-            if (!nextPage) break;
-            segPage = nextPage;
-        }
     }
     pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, true);
     pipaUsbCachePhys(dcbaa, 0x1000u, true);
@@ -1150,6 +1106,11 @@ void usbHostThread(void *, wait_result_t) {
           gCtx.result.snap.typec.usbin_sts, gCtx.result.snap.typec.otg_cmd, gCtx.result.snap.typec.otg_cfg,
           initOtgIcl, gCtx.result.snap.typec.mode_cfg, static_cast<int>(gCtx.result.snap.typec.role));
 
+#ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+    static IOLock *gHidIfLock = nullptr;
+    static IOService *gHidIfQueue[16] = {};
+    static unsigned gHidIfCount = 0u;
+#endif
     if (gCtx.stageReq >= 5u) {
         if (!publishXhciHostNub()) {
             gCtx.result.error = -501;
@@ -1185,6 +1146,35 @@ void usbHostThread(void *, wait_result_t) {
                 OSSafeReleaseNULL(hidMatch);
             }
         }
+#ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+        // Ensure Apple's native in-kernel IOUSBHostHIDDevice attaches to every USB HID
+        // interface (bInterfaceClass == 3), avoiding DriverKit AppleUserUSBHostHIDDevice.
+        static IONotifier *gHidIfNotifier = nullptr;
+        if (!gHidIfNotifier) {
+            (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.IOUSBHostHIDDevice");
+            gHidIfLock = IOLockAlloc();
+            if (OSDictionary *m = IOService::serviceMatching("IOUSBHostInterface")) {
+                gHidIfNotifier = IOService::addMatchingNotification(
+                    gIOPublishNotification, m,
+                    [](void *, void *, IOService *svc, IONotifier *) -> bool {
+                        if (!svc || !gHidIfLock) return true;
+                        OSNumber *cls = OSDynamicCast(OSNumber, svc->getProperty("bInterfaceClass"));
+                        if (!cls || cls->unsigned32BitValue() != 3u) return true;
+                        if (svc->getProperty("PipaHidQueued")) return true;
+                        svc->setProperty("PipaHidQueued", kOSBooleanTrue);
+                        IOLockLock(gHidIfLock);
+                        if (gHidIfCount < 16u) {
+                            svc->retain();
+                            gHidIfQueue[gHidIfCount++] = svc;
+                        }
+                        IOLockUnlock(gHidIfLock);
+                        return true;
+                    },
+                    nullptr, nullptr, 0);
+                OSSafeReleaseNULL(m);
+            }
+        }
+#endif
         gCtx.result.stage_done = 5u;
     }
 
@@ -1198,6 +1188,66 @@ void usbHostThread(void *, wait_result_t) {
     int lastLogPwr = -1;
     bool smmuFaultLogged = false;
     for (;;) {
+#ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+        {
+            static uint32_t gPrunedTicks = 0u;
+            ++gPrunedTicks;
+            if (gIOCatalogue && gPrunedTicks < 240u) {
+                auto pruneKey = [](const char *key, const char *val) {
+                    if (OSDictionary *d = OSDictionary::withCapacity(1)) {
+                        if (OSString *s = OSString::withCString(val)) {
+                            d->setObject(key, s);
+                            s->release();
+                            gIOCatalogue->removeDrivers(d, false);
+                        }
+                        d->release();
+                    }
+                };
+                pruneKey("IOUserClass", "AppleUserUSBHostHIDDevice");
+                pruneKey("IOClass", "IOUSBHostHIDDevice");
+            }
+            if (gHidIfLock) {
+                for (;;) {
+                    IOService *svc = nullptr;
+                    IOLockLock(gHidIfLock);
+                    if (gHidIfCount > 0u) {
+                        svc = gHidIfQueue[0];
+                        for (unsigned i = 1u; i < gHidIfCount; ++i) gHidIfQueue[i - 1u] = gHidIfQueue[i];
+                        --gHidIfCount;
+                    }
+                    IOLockUnlock(gHidIfLock);
+                    if (!svc) break;
+                    if (!svc->isInactive()) {
+                        auto uprop = [&](const char *k) -> unsigned {
+                            OSNumber *n = OSDynamicCast(OSNumber, svc->getProperty(k));
+                            return n ? n->unsigned32BitValue() : 0xffu;
+                        };
+                        bool hasChild = (svc->getChildEntry(gIOServicePlane) != nullptr);
+                        int started = -1;
+                        if (!hasChild) {
+                            OSObject *obj = OSMetaClass::allocClassWithName("IOUSBHostHIDDevice");
+                            IOService *hid = OSDynamicCast(IOService, obj);
+                            if (hid && hid->init(nullptr) && hid->attach(svc)) {
+                                if (hid->start(svc)) {
+                                    hid->registerService();
+                                    started = 1;
+                                } else {
+                                    hid->detach(svc);
+                                    started = 0;
+                                }
+                            }
+                            OSSafeReleaseNULL(obj);
+                        }
+                        IOLog("PipaUsbHost: hid if=%u c=%u s=%u p=%u ch=%d st=%d\n",
+                              uprop("bInterfaceNumber"), uprop("bInterfaceClass"),
+                              uprop("bInterfaceSubClass"), uprop("bInterfaceProtocol"),
+                              hasChild ? 1 : 0, started);
+                    }
+                    svc->release();
+                }
+            }
+        }
+#endif
         if (gCtx.stageReq >= 4u && gCtx.spmi.ready && gCtx.vbusPolicy != 0) {
             uint8_t misc = 0, src = 0, snk = 0, otg = 0, usbin = 0, otgCfg = 0, modeCfg = 0;
             if (!cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_TYPEC, USBH_SMB_TYPEC_MISC_STATUS, &misc)) {

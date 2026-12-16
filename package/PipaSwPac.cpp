@@ -350,6 +350,13 @@ extern "C" uint64_t pipa_swpac_sign_user_ptr(uint64_t ptr, uint32_t key_id, uint
     return swpac_add_pac(ptr, discriminator, k, isData, &gCfg);
 }
 
+static inline bool swpacIsPatchedNativeInsn(uint32_t insn) {
+    return (insn == 0xd503201fu || insn == 0xd65f03c0u ||
+            (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
+            (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
+            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u);
+}
+
 extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {
     if (__builtin_expect(!arm_saved_state || gCfg.mode == SWPAC_MODE_DISABLED, 0)) return 0;
 
@@ -367,11 +374,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         // SMP I-cache race with swpac-rw: another CPU patched this PAC/LDAPR instruction to a
         // base ARMv8.0 opcode (NOP/RET/BR/BLR/LDR/LDUR/LDAR) in D-cache while our I-cache still
         // held the old trapping word. Invalidate our I-cache line and replay PC natively.
-        if (ec == SWPAC_ESR_EC_UNCATEGORIZED &&
-            (insn == 0xd503201fu || insn == 0xd65f03c0u ||
-             (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
-             (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
-             (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u)) {
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED && swpacIsPatchedNativeInsn(insn)) {
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
@@ -379,7 +382,16 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     }
 
     struct swpac_decoded d = swpac_decode(insn);
-    if (__builtin_expect(d.op == SWPAC_OP_NONE || (d.priv_el1 && !is_el1), 0)) return 0;
+    if (__builtin_expect(d.op == SWPAC_OP_NONE, 0)) {
+        // Same SMP I-cache race for patched opcodes whose top byte is in swpac_may_be_emulated()
+        // (e.g. NOP 0xD5, RET/BR/BLR 0xD6, LDUR 0xF8, LDAR* 0x38/0x78/0xB8/0xF8).
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED && swpacIsPatchedNativeInsn(insn)) {
+            __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
+            return 1;
+        }
+        return 0;
+    }
+    if (__builtin_expect(d.priv_el1 && !is_el1, 0)) return 0;
 
     // Zero-copy fast path for pure 128-bit NEON crypto (FEAT_SHA3: EOR3/BCAX/RAX1/XAR & FEAT_SHA512):
     // operates directly on saved `arm_neon_saved_state64_t` (persisted across `exception_return` `ldp q0..q31`).

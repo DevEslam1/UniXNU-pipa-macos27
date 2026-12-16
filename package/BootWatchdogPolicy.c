@@ -8,6 +8,7 @@
 #include <sys/sysproto.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/dirent.h>
 #include <pexpert/pexpert.h>
 #else
 #include <errno.h>
@@ -195,8 +196,103 @@ static int sheng_boot_setup_reset(proc_t p, uint64_t scratch) {
  return 0;
 }
 
+static void pipa_unlink_if_exists(proc_t p, uint64_t scratch, const char *path) {
+ int32_t result = 0;
+ size_t len = strlen(path) + 1U;
+ if (len > 512U) return;
+ if (copyout(path, scratch, len) == 0) {
+  struct unlink_args rm = {.path = scratch};
+  if (unlink(p, &rm, &result) == 0) printf("pipa: cleared %s\n", path);
+ }
+}
+
+static char pipa_dent_buf[1024];
+static char pipa_pref_path[256];
+static char pipa_users[8][64];
+
+static void pipa_unlink_prefix_in_dir(proc_t p, uint64_t scratch, const char *dir, const char *prefix) {
+ int32_t fd = -1, result = 0;
+ size_t dlen = strlen(dir) + 1U, plen = strlen(prefix);
+ if (dlen > 512U || copyout(dir, scratch, dlen) != 0) return;
+ struct open_args op = {.path = scratch, .flags = O_RDONLY, .mode = 0};
+ if (open(p, &op, &fd) != 0 || fd < 0) return;
+ int64_t pos = 0;
+ (void)copyout(&pos, scratch + 0x7F0, sizeof(pos));
+ for (unsigned iter = 0; iter < 16U; ++iter) {
+  struct getdirentries64_args gd = {
+   .fd = fd, .buf = scratch + 0x800, .bufsize = sizeof(pipa_dent_buf), .position = scratch + 0x7F0};
+  user_ssize_t n = 0;
+  if (getdirentries64(p, &gd, &n) != 0 || n <= 0) break;
+  if ((size_t)n > sizeof(pipa_dent_buf)) n = (user_ssize_t)sizeof(pipa_dent_buf);
+  if (copyin(scratch + 0x800, pipa_dent_buf, (size_t)n) != 0) break;
+  for (size_t off = 0; off + 24U <= (size_t)n;) {
+   struct direntry *de = (struct direntry *)(pipa_dent_buf + off);
+   if (de->d_reclen < 24U || off + de->d_reclen > (size_t)n) break;
+   if (de->d_namlen >= plen && memcmp(de->d_name, prefix, plen) == 0) {
+    if (snprintf(pipa_pref_path, sizeof(pipa_pref_path), "%s/%.*s", dir, (int)de->d_namlen, de->d_name) <
+        (int)sizeof(pipa_pref_path)) {
+     pipa_unlink_if_exists(p, scratch, pipa_pref_path);
+    }
+   }
+   off += de->d_reclen;
+  }
+ }
+ struct close_args cl = {.fd = fd};
+ (void)sys_close(p, &cl, &result);
+}
+
+// NativeLegacyDisplay only accepts native 1800x2880 full-frame swaps; any scaled mode
+// saved in system or per-user WindowServer preferences causes validateSwap reason=3 (black screen).
+static void pipa_reset_display_prefs(proc_t p, uint64_t scratch) {
+ pipa_unlink_if_exists(p, scratch, "/Library/Preferences/com.apple.windowserver.displays.plist");
+ pipa_unlink_if_exists(p, scratch, "/Library/Preferences/com.apple.windowserver.plist");
+
+ int32_t fd = -1, result = 0;
+ unsigned nusers = 0;
+ if (copyout("/Users", scratch, 7U) == 0) {
+  struct open_args op = {.path = scratch, .flags = O_RDONLY, .mode = 0};
+  if (open(p, &op, &fd) == 0 && fd >= 0) {
+   int64_t pos = 0;
+   (void)copyout(&pos, scratch + 0x7F0, sizeof(pos));
+   for (unsigned iter = 0; iter < 8U && nusers < 8U; ++iter) {
+    struct getdirentries64_args gd = {
+     .fd = fd, .buf = scratch + 0x800, .bufsize = sizeof(pipa_dent_buf), .position = scratch + 0x7F0};
+    user_ssize_t n = 0;
+    if (getdirentries64(p, &gd, &n) != 0 || n <= 0) break;
+    if ((size_t)n > sizeof(pipa_dent_buf)) n = (user_ssize_t)sizeof(pipa_dent_buf);
+    if (copyin(scratch + 0x800, pipa_dent_buf, (size_t)n) != 0) break;
+    for (size_t off = 0; off + 24U <= (size_t)n && nusers < 8U;) {
+     struct direntry *de = (struct direntry *)(pipa_dent_buf + off);
+     if (de->d_reclen < 24U || off + de->d_reclen > (size_t)n) break;
+     if (de->d_namlen > 0 && de->d_namlen < 63 && de->d_name[0] != '.' &&
+         !(de->d_namlen == 6 && memcmp(de->d_name, "Shared", 6) == 0)) {
+      memcpy(pipa_users[nusers], de->d_name, de->d_namlen);
+      pipa_users[nusers][de->d_namlen] = '\0';
+      ++nusers;
+     }
+     off += de->d_reclen;
+    }
+   }
+   struct close_args cl = {.fd = fd};
+   (void)sys_close(p, &cl, &result);
+  }
+ }
+ for (unsigned i = 0; i < nusers; ++i) {
+  static char user_dir[192];
+  if (snprintf(user_dir, sizeof(user_dir), "/Users/%s/Library/Preferences/com.apple.windowserver.plist",
+               pipa_users[i]) < (int)sizeof(user_dir)) {
+   pipa_unlink_if_exists(p, scratch, user_dir);
+  }
+  if (snprintf(user_dir, sizeof(user_dir), "/Users/%s/Library/Preferences/ByHost", pipa_users[i]) <
+      (int)sizeof(user_dir)) {
+   pipa_unlink_prefix_in_dir(p, scratch, user_dir, "com.apple.windowserver");
+  }
+ }
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p = process;
+ pipa_reset_display_prefs(p, scratch);
  int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
  int32_t result = 0;
  PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
