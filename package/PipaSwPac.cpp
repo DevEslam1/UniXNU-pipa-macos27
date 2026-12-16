@@ -363,7 +363,20 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     if (__builtin_expect(safeRead32(pc, is_el1, &insn) != 0, 0)) return 0;
 
     // Fast O(1) top-byte pre-filter: bail out immediately for non-emulated UNDEF opcodes.
-    if (__builtin_expect(!swpac_may_be_emulated(insn), 0)) return 0;
+    if (__builtin_expect(!swpac_may_be_emulated(insn), 0)) {
+        // SMP I-cache race with swpac-rw: another CPU patched this PAC/LDAPR instruction to a
+        // base ARMv8.0 opcode (NOP/RET/BR/BLR/LDR/LDUR/LDAR) in D-cache while our I-cache still
+        // held the old trapping word. Invalidate our I-cache line and replay PC natively.
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED &&
+            (insn == 0xd503201fu || insn == 0xd65f03c0u ||
+             (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
+             (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
+             (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u)) {
+            __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
+            return 1;
+        }
+        return 0;
+    }
 
     struct swpac_decoded d = swpac_decode(insn);
     if (__builtin_expect(d.op == SWPAC_OP_NONE || (d.priv_el1 && !is_el1), 0)) return 0;
