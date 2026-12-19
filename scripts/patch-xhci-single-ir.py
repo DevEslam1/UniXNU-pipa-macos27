@@ -13,6 +13,10 @@ Patching those 11 instruction sites inside com.apple.driver.usb.AppleUSBXHCI
 ensures every Transfer TRB is written with IR = 0 from the moment it is created,
 eliminating the prefetch race where DWC3 reads a TRB with IR != 0 before a
 doorbell hook can rewrite it.
+
+Three further sites keep root ports out of U3 and U1/U2 (SM8250 DWC3/QMP fails to exit U3 after
+AddressDevice): AppleUSBXHCIPort::suspend() skips its PORTSC LWS|PLS=3 write + wait loop, and
+AppleUSB30XHCIPort::updateLPMPolicyGated() returns success without programming PORTPMSC.
 """
 from __future__ import annotations
 
@@ -128,6 +132,35 @@ PATCH_RULES: list[tuple[str, int, int, int, str]] = [
         0x52800009,  # movz w9, #0
         1,
         "movz w9, #0x80, lsl #16 -> movz w9, #0",
+    ),
+    # --- Root-port U3 suspend / U1-U2 entry (SM8250 DWC3/QMP cannot exit U3 reliably) ---
+    # AppleUSBXHCIPort::suspend() (shared by USB2 and USB3 root ports; there is no AppleUSB30XHCIPort::suspend):
+    #   if (!(PORTSC & PED)) goto tail;  else { PLS in {U0,U1,U2} -> PORTSC |= LWS|PLS=3; poll PLS==U3 up to 1 s }
+    #   tail: portsc_cache[+0x41c] = PORTSC; return kIOReturnSuccess;
+    # Making the PED test an unconditional branch to the tail skips the PORTSC write AND the wait loop and still
+    # returns 0 after refreshing the cached PORTSC, i.e. the port simply stays in U0.
+    (
+        "__ZN16AppleUSBXHCIPort7suspendEv",
+        0x36080940,  # tbz w0, #1, tail (+0x128)
+        0x1400004A,  # b tail (+0x128)
+        1,
+        "tbz w0,#1,tail -> b tail (never write PORTSC LWS|PLS=U3)",
+    ),
+    # AppleUSB30XHCIPort::updateLPMPolicyGated(): programs PORTPMSC U1/U2 timeouts (Linux: snps,dis-u1/u2-entry-quirk).
+    # Prologue sets w21 = 0xe00002c2 (error base); return w21 = 0 via the shared epilogue at +0x120 instead.
+    (
+        "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj",
+        0x52805855,  # mov w21, #0x2c2
+        0x52800015,  # mov w21, #0
+        1,
+        "mov w21,#0x2c2 -> mov w21,#0 (success return)",
+    ),
+    (
+        "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj",
+        0x72BC0015,  # movk w21, #0xe000, lsl #16
+        0x1400003E,  # b epilogue (+0x120)
+        1,
+        "movk w21,#0xe000,lsl#16 -> b epilogue (skip PORTPMSC U1/U2 write)",
     ),
 ]
 
@@ -287,7 +320,7 @@ def parse_xhci_text_and_symbols(
 def apply_patches(
     data: bytearray, *, check_only: bool = False, allow_already_patched: bool = False
 ) -> tuple[list[tuple[str, int, int, int, int, str]], bool]:
-    """Locate and verify all 11 patch sites; patch unless check_only=True.
+    """Locate and verify all patch sites; patch unless check_only=True.
 
     Returns (entries, already_patched), where each entry is
     (symbol, va, func_offset, old_insn, new_insn, desc).

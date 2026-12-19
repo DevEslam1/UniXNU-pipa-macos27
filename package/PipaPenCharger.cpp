@@ -11,7 +11,9 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#ifndef PIPA_PEN_NO_HID_DEVICE
 #include <IOKit/hid/IOHIDDevice.h>
+#endif
 #include <kern/thread.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -60,6 +62,7 @@ inline void wr32(uintptr_t base, uint32_t off, uint32_t val) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+#ifndef PIPA_PEN_NO_HID_DEVICE
 // Standard HID Digitizer / Pen / Stylus descriptor (Report ID 5, 11-byte report matching struct nvt_hid_stylus_report).
 static const uint8_t kStylusHidDescriptor[] = {
     0x05, 0x0d,             // Usage Page (Digitizers)
@@ -115,6 +118,7 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PipaStylusHid, IOHIDDevice)
+#endif
 
 class PipaPenChargerService : public IOService {
     OSDeclareDefaultStructors(PipaPenChargerService)
@@ -130,12 +134,22 @@ public:
     }
 };
 
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-const-variable"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#endif
 OSDefineMetaClassAndStructors(PipaPenChargerService, IOService)
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 
 struct PenState {
     Region gcc, tlmm, se;
     PipaPenChargerService *svc = nullptr;
+#ifndef PIPA_PEN_NO_HID_DEVICE
     PipaStylusHid *volatile stylusHid = nullptr;
+#endif
     uint32_t gccVote = 0, s0Cbcr = 0, fwRev = 0;
     int hall3 = 1, hall4 = 1, wpcDet = 0;
     rx1665_fw_info fw = {};
@@ -357,6 +371,7 @@ void penThread(void *, wait_result_t) {
         svc->release();
     }
 
+#ifndef PIPA_PEN_NO_HID_DEVICE
     PipaStylusHid *hid = new PipaStylusHid;
     if (hid && hid->init() && plat && hid->attach(plat) && hid->start(plat)) {
         hid->registerService();
@@ -365,6 +380,7 @@ void penThread(void *, wait_result_t) {
     } else if (hid) {
         hid->release();
     }
+#endif
 
     native_pen_stage_done = PEN_STAGE_ACTIVE;
     formatRows("stage4-running");
@@ -410,6 +426,10 @@ extern "C" void pipa_pen_charger_probe(void) {
 }
 
 extern "C" void pipa_pen_handle_touch_frame(const uint8_t *touch_data, size_t len, uint32_t abs_x_max, uint32_t abs_y_max) {
+#ifdef PIPA_PEN_NO_HID_DEVICE
+    (void)touch_data; (void)len; (void)abs_x_max; (void)abs_y_max;
+    return;
+#else
     PipaStylusHid *hid = gPen.stylusHid;
     if (!hid || !touch_data) return;
     nvt_stylus_report st;
@@ -431,4 +451,5 @@ extern "C" void pipa_pen_handle_touch_frame(const uint8_t *touch_data, size_t le
         gPen.stylusWasInRange = false;
         native_stylus_reports = native_stylus_reports + 1u;
     }
+#endif
 }

@@ -182,6 +182,8 @@ static inline uint32_t kbd_geni_i2c_m_cmd(uint32_t opcode, uint8_t addr7, int st
 #define KBD_NANOSIC_TP_SLOTS        3u              // nanosic_803.c:335 3 fingers x 6 bytes from buf[6]
 #define KBD_NANOSIC_TP_MAX_X        2879u           // pipamainline.dts:794 touchpad-resolution-x
 #define KBD_NANOSIC_TP_MAX_Y        1799u           // pipamainline.dts:795 touchpad-resolution-y
+#define KBD_TP_PHYS_WIDTH_CM_X100   1000u           // 10.00 cm physical width (HID Unit 0x11, Exponent -2 = 0x0e)
+#define KBD_TP_PHYS_HEIGHT_CM_X100  625u            // 6.25 cm physical height (HID Unit 0x11, Exponent -2 = 0x0e)
 #define KBD_NANOSIC_TP_TIMEOUT_MS   75u             // nanosic_803.c:27 TOUCH_TIMEOUT_MS
 
 enum kbd_event_kind {
@@ -287,7 +289,10 @@ static inline enum kbd_event_kind kbd_parse_packet(const uint8_t *buf, size_t le
             ++active;
         }
         out->tp.count = active;
-        if (len > 24u) out->tp.buttons = buf[24] & 0x03u;
+        // pipa-mainline/linux c5a31c11: physical touchpad left-click is in buf[4]; keep buf[24] fallback.
+        uint8_t btns = (buf[4] != 0u) ? 0x01u : 0u;
+        if (len > 24u) btns |= (uint8_t)(buf[24] & 0x03u);
+        out->tp.buttons = btns;
         return out->kind;
     }
     if (buf[3] == KBD_NANOSIC_TYPE_CONSUMER) {
@@ -357,6 +362,76 @@ static inline int kbd_tp_to_mouse(struct kbd_tp_tracker *st, const struct kbd_to
     st->prev_y = primary->y;
     st->prev_buttons = tp->buttons;
     return emit;
+}
+
+// Hall-sensor cover gating (unixnu.com/porting/input §6, SensorsSleepBoard.h):
+// GPIO 110 (hall_n / lid) and GPIO 121 (hall_s / folio) are active-low; 0 = closed/folded, 1 = open.
+static inline int kbd_cover_enabled(uint32_t hall_n_level, uint32_t hall_s_level) {
+    return (hall_n_level != 0u && hall_s_level != 0u) ? 1 : 0;
+}
+
+// Report ID 2: Keyboard Power (Usage Page 0x07, Usage 0x66) Input/Feature report for KeyboardEnabled.
+struct __attribute__((packed)) kbd_hid_power_report {
+    uint8_t report_id;  // 2
+    uint8_t power;      // bit 0: 1 = cover open/enabled, 0 = cover folded/closed (show on-screen keyboard)
+};
+
+// Report ID 3: Consumer Control (Usage Page 0x0C, Usage 0x01) 16-bit usage report for media keys.
+struct __attribute__((packed)) kbd_hid_consumer_report {
+    uint8_t  report_id; // 3
+    uint16_t usage;
+};
+
+// Report ID 5: HID Touch Pad (0x0D/0x05) + Finger (0x0D/0x22) report for iPadOS SmartCoverServiceFilter
+// (unixnu.com/porting/input §6: physical extents in cm unit 0x11; invalid/palm contacts MUST be sent as lifted).
+#define KBD_HID_TP_TIP_SWITCH       (1u << 0)       // Usage 0x42 Tip Switch
+#define KBD_HID_TP_CONFIDENCE       (1u << 1)       // Usage 0x47 Confidence (Touch Valid)
+
+struct __attribute__((packed)) kbd_hid_tp_finger {
+    uint8_t  flags;      // bit 0 = Tip Switch, bit 1 = Confidence (Touch Valid), bits 2..7 = 0
+    uint8_t  contact_id;
+    uint16_t x;
+    uint16_t y;
+};
+
+struct __attribute__((packed)) kbd_hid_touchpad_report {
+    uint8_t report_id;                              // 5
+    struct kbd_hid_tp_finger fingers[KBD_NANOSIC_TP_SLOTS];
+    uint8_t  contact_count;
+    uint16_t scan_time;                             // 100 us ticks (mod 65536)
+    uint8_t  buttons;                               // bit 0 = Left Click, bit 1 = Right Click
+};
+
+// Convert a parsed Nanosic touchpad frame into an iPadOS/HID Touch Pad report.
+// Enforces unixnu.com/porting/input §6 backboardd safety: any contact with invalid/zero finger_id
+// is emitted as lifted (tip=0, confidence=0) and never with tip=1 & confidence=0.
+static inline void kbd_tp_to_hid_touchpad(const struct kbd_touchpad_frame *tp, uint16_t scan_time,
+                                          struct kbd_hid_touchpad_report *out) {
+    if (!out) return;
+    __builtin_memset(out, 0, sizeof *out);
+    out->report_id = 5u;
+    out->scan_time = scan_time;
+    if (!tp) return;
+
+    uint8_t valid_count = 0u;
+    for (unsigned i = 0; i < KBD_NANOSIC_TP_SLOTS; ++i) {
+        const struct kbd_tp_contact *c = &tp->slots[i];
+        if (!c->active || c->finger_id == 0u) {
+            // Invalid/palm or inactive contact MUST be sent as lifted (flags = 0).
+            out->fingers[i].flags = 0u;
+            out->fingers[i].contact_id = c->finger_id;
+            continue;
+        }
+        uint16_t x = c->x > KBD_NANOSIC_TP_MAX_X ? KBD_NANOSIC_TP_MAX_X : c->x;
+        uint16_t y = c->y > KBD_NANOSIC_TP_MAX_Y ? KBD_NANOSIC_TP_MAX_Y : c->y;
+        out->fingers[i].flags = (uint8_t)(KBD_HID_TP_TIP_SWITCH | KBD_HID_TP_CONFIDENCE);
+        out->fingers[i].contact_id = c->finger_id;
+        out->fingers[i].x = x;
+        out->fingers[i].y = y;
+        ++valid_count;
+    }
+    out->contact_count = valid_count;
+    out->buttons = (uint8_t)(tp->buttons & 0x03u);
 }
 
 // Stage definitions for `pipa-kbd=<stage>` (1..4).

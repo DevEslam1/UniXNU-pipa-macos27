@@ -3,7 +3,9 @@
 //   - Quad Awinic AW88261 smart speaker amplifiers on i2c1 (0x36, 0x37) and i2c3 (0x34, 0x35)
 //   - LPASS Tertiary TDM pinmux (TLMM WEST GPIOs 133/134/135 func 1, GPIO 137 func 3 = mi2s2_data1)
 //   - LPASS / ADSP / SoundWire / WCD9380 readiness survey (adsp@17300000, adsp_mem@8bb00000, rx/tx/va macros, swr1/2)
-//   - CoreAudio IOKit bridge (`PipaAudioDevice` / `PipaAudioEngine`)
+//   - Hardware control layer for AW88261 amps (`pipa_audio_amps`, `pipa_audio_line`, `pipa_audio_line_poll`);
+//     active macOS 27 PCM streaming is owned exclusively by `PipaSound.cpp` + `PipaSoundService.cpp` + `hal/PipaAudioPlugIn.c`.
+//   - Optional stage-5 `PipaAudioDevice` / `PipaAudioEngine` IOKit bridge is legacy telemetry/iOS shim only.
 //
 // Boot argument `pipa-audio=<stage>`:
 //   0  disabled (default)

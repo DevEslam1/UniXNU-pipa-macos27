@@ -429,10 +429,17 @@ void usbcThread(void *, wait_result_t) {
         return;
     }
     uint8_t rawId = 0;
-    if (geniI2cReadReg(gUsbC.i2c15.va, FSA4480_I2C_ADDR, FSA4480_REG_DEVICE_ID, &rawId)) {
+    int idRc = -1;
+    // pipa-mainline/linux commit b402ceb7: FSA4480 can NACK initial DEVICE_ID reads; retry up to 5 times.
+    for (unsigned attempt = 0; attempt < 5u; ++attempt) {
+        idRc = geniI2cReadReg(gUsbC.i2c15.va, FSA4480_I2C_ADDR, FSA4480_REG_DEVICE_ID, &rawId);
+        if (idRc == 0) break;
+        IOSleep(2u);
+    }
+    if (idRc) {
         native_usbc_error = -21;
         updateRow();
-        IOLog("PipaUsbC: FSA4480 @ 0x%02x did not answer on i2c15\n", FSA4480_I2C_ADDR);
+        IOLog("PipaUsbC: FSA4480 @ 0x%02x did not answer on i2c15 after 5 retries\n", FSA4480_I2C_ADDR);
         return;
     }
     gUsbC.fsaId = fsa4480_decode_id(rawId);

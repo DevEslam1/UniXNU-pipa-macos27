@@ -320,7 +320,7 @@ static void pipa_reset_display_prefs(proc_t p, uint64_t scratch) {
 // Preserves com.apple.wifi.known-networks.plist and skips future boots via an O_CREAT|O_EXCL sentinel.
 static void pipa_reset_wifi_net_prefs(proc_t p, uint64_t scratch) {
  static const char sc_dir[] = "/Library/Preferences/SystemConfiguration";
- static const char sentinel[] = "/Library/Preferences/SystemConfiguration/.pipa-wifi-netreset-v3";
+ static const char sentinel[] = "/Library/Preferences/SystemConfiguration/.pipa-wifi-netreset-v4";
  int32_t result = 0;
  if (copyout(sc_dir, scratch, sizeof(sc_dir)) == 0) {
   struct mkdir_args md = {.path = scratch, .mode = 0755};
@@ -358,16 +358,16 @@ static void pipa_install_airport_diag_plist(proc_t p, uint64_t scratch) {
  static const char path[] = "/Library/LaunchDaemons/org.unixnu.airportdiag.plist";
  static const char plist[] =
   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  "<plist version=\"1.0\"><dict>"
-  "<key>Label</key><string>org.unixnu.airportdiag</string>"
-  "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>"
-  "<string>/bin/sleep 45;/usr/sbin/sysctl -w kern.pipa_klog=\"+=45s\";"
-  "(/bin/ps -ax|/usr/bin/grep -iE 'airport|wifi|configd';"
-  "echo 'show State:/Network/Interface/en0/Link'|/usr/sbin/scutil;"
-  "echo 'list State:/Network/Interface/en0/.*'|/usr/sbin/scutil)2&gt;&amp;1|"
-  "while IFS= read -r l;do /usr/sbin/sysctl -w kern.pipa_klog=\"$l\"&gt;/dev/null;done;"
-  "/usr/sbin/sysctl -w kern.pipa_klog=\"=end\"</string></array>"
-  "<key>RunAtLoad</key><true/></dict></plist>\n";
+  "<plist version=\"1.0\"><dict><key>Label</key><string>org.unixnu.airportdiag</string>"
+  "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>"
+  "/bin/sleep 45;/usr/sbin/sysctl -w kern.pipa_klog=\"+=45s\";"
+  "(echo \"===PS===\";/bin/ps -ax -o pid,ppid,stat,time,comm 2&gt;&amp;1|/usr/bin/grep -iE \"airport|wifi|configd|ManagedClient|locationd\";"
+  "echo \"===WIFILOG_COUNT===\";/usr/bin/grep -cv \"Health check\" /var/log/wifi.log 2&gt;&amp;1;"
+  "echo \"===WIFILOG_CLEAN===\";/usr/bin/grep -v \"Health check\" /var/log/wifi.log 2&gt;&amp;1|/usr/bin/tail -n 100;"
+  "echo \"===SAMPLE===\";/usr/bin/sample airportd 1 2&gt;&amp;1|/usr/bin/head -n 75"
+  ") 2&gt;&amp;1|while IFS= read -r l;do /usr/sbin/sysctl -w kern.pipa_klog=\"$l\"&gt;/dev/null;done;"
+  "/usr/sbin/sysctl -w kern.pipa_klog=\"=end\""
+  "</string></array><key>RunAtLoad</key><true/></dict></plist>\n";
  int32_t result = 0;
  int fd = -1;
  int error = copyout(dir, scratch, sizeof(dir));
@@ -418,7 +418,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  pipa_reset_display_prefs(p, scratch);
  pipa_reset_wifi_net_prefs(p, scratch);
  {
-  int wifi_diag = 0;
+  // Default ON for 1-boot airportd diagnostics without exceeding the 1000-byte board.toml kernel_args budget (disable via pipa-wifi-diag=0).
+  int wifi_diag = 1;
   PE_parse_boot_argn("pipa-wifi-diag", &wifi_diag, sizeof(wifi_diag));
   if (wifi_diag == 1) {
    pipa_install_airport_diag_plist(p, scratch);

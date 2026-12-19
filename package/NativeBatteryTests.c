@@ -57,5 +57,12 @@ int main(void) {
     const uint8_t sample[2] = {0x74, 0xFF};
     CHECK(battery_u16(sample) == 0xFF74);
     puts("PASS: pipa battery (SOC, voltage, current, temperature, charge stage)");
+        // Verify macOS deci-Kelvin conversion and SMB5 watchdog pet gating (pipa-mainline/linux + NativeBatteryReview.md)
+    CHECK(battery_temp_deci_kelvin(2500) == 2981);
+    CHECK(battery_temp_deci_kelvin(0) == 2731);
+    CHECK(battery_wdog_needs_pet(BAT_SMB_WD_EN_ON_PLUGIN, 1) == 1);
+    CHECK(battery_wdog_needs_pet(BAT_SMB_WD_EN_ON_PLUGIN, 0) == 0);
+    CHECK(battery_wdog_needs_pet(0x00u, 1) == 0);
+    CHECK(BAT_MAX_VOLTAGE_MV == 4370u);
     return 0;
 }

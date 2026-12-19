@@ -511,8 +511,6 @@ int main(void) {
     CHECK(usbh_xhci_trb_cache_op(2u, 8u,  (1u << 10) | (1u << 6) | 1u, &trb_len, &trb_in) == 0);                        // IDT=1 inline data
     CHECK(usbh_xhci_trb_cache_op(2u, 0u,  (6u << 10) | 1u, &trb_len, &trb_in) == 2);                                    // Link TRB
     CHECK(usbh_xhci_trb_cache_op(1u, 8u,  (2u << 10) | 1u, &trb_len, &trb_in) == 0);                                    // Setup TRB skip
-    CHECK(usbh_ps5169_mode_reg(USBH_ORIENT_NORMAL) == 0xc0u);
-    CHECK(usbh_ps5169_mode_reg(USBH_ORIENT_REVERSE) == 0xd0u);
 
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");

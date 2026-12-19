@@ -103,5 +103,51 @@ int main(void) {
     CHECK(kbd_tp_to_mouse(&tr, &ev.tp, &mr) == 1 && mr.dx == 0 && mr.dy == 0 && mr.wheel == 4);
 
     puts("PASS: pipa magnetic keyboard (i2c2/QUP0-SE2, TLMM tiles, Nanosic 803 cmds, kbd/TP HID reports)");
+        {
+        // Verify pipa-mainline/linux c5a31c11 touchpad left-click in buf[4]
+        uint8_t pkt[KBD_NANOSIC_READ_LEN];
+        memset(pkt, 0, sizeof pkt);
+        pkt[0] = KBD_NANOSIC_SYNC_BYTE;
+        pkt[2] = 0x10u;
+        pkt[3] = KBD_NANOSIC_TYPE_TOUCHPAD;
+        pkt[4] = 0x01u;
+        struct kbd_parsed_packet parsed;
+        CHECK(kbd_parse_packet(pkt, sizeof pkt, &parsed) == KBD_EVT_TOUCHPAD);
+        CHECK((parsed.tp.buttons & 0x01u) == 0x01u);
+    }
+    {
+        // Verify unixnu.com/porting/input §6 compliance:
+        // 1) Hall cover gating (both HIGH = open/enabled, either LOW = closed/folded).
+        CHECK(kbd_cover_enabled(1u, 1u) == 1);
+        CHECK(kbd_cover_enabled(0u, 1u) == 0);
+        CHECK(kbd_cover_enabled(1u, 0u) == 0);
+        CHECK(kbd_cover_enabled(0u, 0u) == 0);
+
+        // 2) Packed report struct sizes match HID descriptor report lengths.
+        CHECK(sizeof(struct kbd_hid_power_report) == 2u);
+        CHECK(sizeof(struct kbd_hid_consumer_report) == 3u);
+        CHECK(sizeof(struct kbd_hid_tp_finger) == 6u);
+        CHECK(sizeof(struct kbd_hid_touchpad_report) == 23u);
+
+        // 3) SmartCoverServiceFilter Touch Pad report + backboardd palm-lifted safety invariant:
+        //    an active contact with finger_id == 0 (invalid/palm) MUST be emitted as lifted (flags == 0).
+        struct kbd_touchpad_frame frame;
+        memset(&frame, 0, sizeof frame);
+        frame.slots[0].active = 1u; frame.slots[0].finger_id = 1u; frame.slots[0].x = 1200u; frame.slots[0].y = 800u;
+        frame.slots[1].active = 1u; frame.slots[1].finger_id = 0u; frame.slots[1].x = 500u;  frame.slots[1].y = 500u; // invalid palm
+        frame.slots[2].active = 1u; frame.slots[2].finger_id = 3u; frame.slots[2].x = 9999u; frame.slots[2].y = 9999u; // clamps
+        frame.count = 3u;
+        frame.buttons = 0x01u;
+
+        struct kbd_hid_touchpad_report tr;
+        kbd_tp_to_hid_touchpad(&frame, 0x1234u, &tr);
+        CHECK(tr.report_id == 5u && tr.scan_time == 0x1234u && tr.buttons == 0x01u);
+        CHECK(tr.contact_count == 2u); // invalid palm excluded
+        CHECK(tr.fingers[0].flags == (KBD_HID_TP_TIP_SWITCH | KBD_HID_TP_CONFIDENCE));
+        CHECK(tr.fingers[0].contact_id == 1u && tr.fingers[0].x == 1200u && tr.fingers[0].y == 800u);
+        CHECK(tr.fingers[1].flags == 0u); // NEVER tip=1 with confidence=0
+        CHECK(tr.fingers[2].flags == (KBD_HID_TP_TIP_SWITCH | KBD_HID_TP_CONFIDENCE));
+        CHECK(tr.fingers[2].x == KBD_NANOSIC_TP_MAX_X && tr.fingers[2].y == KBD_NANOSIC_TP_MAX_Y);
+    }
     return 0;
 }

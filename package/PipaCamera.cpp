@@ -33,8 +33,10 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
+#include "GpuPowerBoard.h"
 #include "CameraBoard.h"
 #include "PipaCamera.h"
+extern "C" uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 #include "SmmuBypass.h"
 
 extern "C" {
@@ -427,6 +429,58 @@ int runStage2(void) {
         !enableCbcr(gCam.gcc.va, GCC_CAMERA_SF_AXI_CBCR) ||
         !enableCbcr(gCam.gcc.va, GCC_CAMERA_XO_CBCR)) {
         return -11;
+    }
+
+    // 1b. Vote RPMh VRM rails for OV13B10 (dvdd ldoc3 1.2V, dovdd ldoc1 1.8V) and CAMSS (ldoa5 0.88V, ldoa9 1.2V)
+    {
+        uint64_t dbVa = ml_io_map(CAM_CMD_DB_BASE, CAM_CMD_DB_SIZE);
+        uint64_t rscVa = ml_io_map(CAM_RPMH_RSC_DRV2_BASE, CAM_RPMH_RSC_DRV2_SIZE);
+        if (dbVa && rscVa) {
+            const uint8_t *db = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(dbVa));
+            volatile uint32_t *drv = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(rscVa));
+            auto voteRail = [&](uint32_t baseAddr, uint32_t mv) -> int {
+                auto r = [&](uint32_t off) -> uint32_t { return drv[off / 4u]; };
+                auto w = [&](uint32_t off, uint32_t v) { drv[off / 4u] = v; __asm__ volatile("dsb sy" ::: "memory"); };
+                constexpr uint32_t kTcsBase = 0xd00u, kTcsStride = 672u, kCmdStride = 20u;
+                auto tcs = [&](unsigned id, uint32_t reg) -> uint32_t { return kTcsBase + kTcsStride * id + reg; };
+                unsigned id = 0;
+                for (; id < 2u; ++id) if (r(tcs(id, 0x18u))) break;
+                if (id == 2u) return -1;
+                const uint32_t addrs[3] = { baseAddr + 0x0u, baseAddr + 0x8u, baseAddr + 0x4u };
+                const uint32_t datas[3] = { mv & 0x1fffu, 7u, 1u };
+                w(tcs(id, 0x1cu), 0u);
+                w(kTcsBase + 0x00u, r(kTcsBase + 0x00u) | (1u << id));
+                for (unsigned c = 0; c < 3u; ++c) {
+                    w(tcs(id, 0x30u) + kCmdStride * c, 8u | (1u << 16) | (1u << 8));
+                    w(tcs(id, 0x34u) + kCmdStride * c, addrs[c]);
+                    w(tcs(id, 0x38u) + kCmdStride * c, datas[c]);
+                }
+                w(tcs(id, 0x1cu), 0x7u);
+                uint32_t ctrl = r(tcs(id, 0x14u));
+                ctrl &= ~(1u << 24); w(tcs(id, 0x14u), ctrl);
+                ctrl &= ~(1u << 16); w(tcs(id, 0x14u), ctrl);
+                w(tcs(id, 0x14u), 1u << 16);
+                w(tcs(id, 0x14u), (1u << 16) | (1u << 24));
+                unsigned polls = 0;
+                for (; polls < 2000u && !(r(kTcsBase + 0x04u) & (1u << id)); ++polls) IODelay(5u);
+                w(kTcsBase + 0x08u, 1u << id);
+                w(tcs(id, 0x1cu), 0u);
+                w(kTcsBase + 0x00u, r(kTcsBase + 0x00u) & ~(1u << id));
+                return polls < 2000u ? 0 : -2;
+            };
+            const struct { const char *name; uint32_t mv; } rails[4] = {
+                { CAM_VREG_CAMSS_PHY_NAME,  CAM_VREG_CAMSS_PHY_MV },
+                { CAM_VREG_CAMSS_PLL_NAME,  CAM_VREG_CAMSS_PLL_MV },
+                { CAM_VREG_REAR_DVDD_NAME,  CAM_VREG_REAR_DVDD_MV },
+                { CAM_VREG_REAR_DOVDD_NAME, CAM_VREG_REAR_DOVDD_MV },
+            };
+            for (unsigned i = 0; i < 4u; ++i) {
+                gpb_cmd_db_entry e = {};
+                if (gpb_cmd_db_find(db, CAM_CMD_DB_SIZE, rails[i].name, &e) == 0 && e.address) {
+                    (void)voteRail(e.address, rails[i].mv);
+                }
+            }
+        }
     }
 
     // 2. Power on TITAN_TOP_GDSC (depends on RPMHPD_MMCX already voted by bootloader/PMGR)

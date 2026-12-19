@@ -53,7 +53,7 @@ void native_battery_static_init(void) __asm__("__GLOBAL__sub_I_NativeBattery.cpp
 #define BAT_IMA_TRIES 8u
 
 struct battery_sample {
-    unsigned percent, stage, charge_enable, wd_cfg, soc_raw, temp_step;
+    unsigned percent, stage, charge_enable, wd_en_cfg, wd_cfg, soc_raw, temp_step;
     int voltage_mv, current_ma, temp_centi_c, temp_error;
     bool present, external, charging, full, temp_valid, temp_sram;
 };
@@ -70,7 +70,7 @@ volatile unsigned native_battery_match;
 
 static volatile uint32_t *gCore, *gCnfg;
 static uint32_t gApids;
-static volatile uint32_t *gFgSoc, *gFgInfo, *gFgMemIf, *gChgr, *gBatIf, *gUsbIn, *gMisc, *gFgMemIfCh;
+static volatile uint32_t *gFgSoc, *gFgInfo, *gFgMemIf, *gChgr, *gBatIf, *gUsbIn, *gMisc, *gFgMemIfCh, *gMiscCh;
 
 static volatile uint32_t *page_of(uint64_t phys) {
     uint64_t page = ml_io_map(phys & ~0xFFFull, 0x1000);
@@ -220,14 +220,25 @@ static int sample_temp(battery_sample *s) {
 }
 
 static int sample_now(battery_sample *s) {
-    uint8_t soc[2] = {0, 0}, stage = 0, enable = 0, usbin = 0, batif = 0, wd = 0;
+    uint8_t soc[2] = {0, 0}, stage = 0, enable = 0, usbin = 0, batif = 0, wd51 = 0, wd = 0;
     uint16_t vbat = 0, vbat_cp = 0, ibat = 0, ibat_cp = 0;
-    if (read8(gFgSoc, BAT_FG_MSOC, &soc[0]) || read8(gFgSoc, BAT_FG_MSOC_CP, &soc[1]) || soc[0] != soc[1]) return -1;
-    if (read16(gFgInfo, BAT_FG_VBATT_LSB, &vbat) || read16(gFgInfo, BAT_FG_VBATT_LSB_CP, &vbat_cp) || vbat != vbat_cp) return -2;
-    if (read16(gFgInfo, BAT_FG_IBATT_LSB, &ibat) || read16(gFgInfo, BAT_FG_IBATT_LSB_CP, &ibat_cp) || ibat != ibat_cp) return -3;
+    int tear_err = 0;
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        tear_err = 0;
+        if (read8(gFgSoc, BAT_FG_MSOC, &soc[0]) || read8(gFgSoc, BAT_FG_MSOC_CP, &soc[1]) || soc[0] != soc[1]) {
+            tear_err = -1;
+        } else if (read16(gFgInfo, BAT_FG_VBATT_LSB, &vbat) || read16(gFgInfo, BAT_FG_VBATT_LSB_CP, &vbat_cp) || vbat != vbat_cp) {
+            tear_err = -2;
+        } else if (read16(gFgInfo, BAT_FG_IBATT_LSB, &ibat) || read16(gFgInfo, BAT_FG_IBATT_LSB_CP, &ibat_cp) || ibat != ibat_cp) {
+            tear_err = -3;
+        }
+        if (!tear_err) break;
+        IOSleep(2);
+    }
+    if (tear_err) return tear_err;
     if (read8(gChgr, BAT_SMB_CHG_STAGE, &stage) || read8(gChgr, BAT_SMB_CHG_ENABLE, &enable)) return -4;
     if (read8(gUsbIn, BAT_SMB_USBIN_RT_STS, &usbin) || read8(gBatIf, BAT_SMB_BATIF_RT_STS, &batif)) return -5;
-    if (read8(gMisc, BAT_SMB_WDOG_CFG, &wd)) return -6;
+    if (read8(gMisc, BAT_SMB_WD_CFG, &wd51) || read8(gMisc, BAT_SMB_WDOG_CFG, &wd)) return -6;
 
     s->soc_raw = soc[0];
     s->percent = battery_percent(soc[0]);
@@ -235,8 +246,13 @@ static int sample_now(battery_sample *s) {
     s->current_ma = -battery_current_ua(ibat) / 1000;
     s->stage = stage & 7u;
     s->charge_enable = enable & 1u;
+    s->wd_en_cfg = wd51;
     s->wd_cfg = wd;
     s->external = (usbin & BAT_SMB_USBIN_PLUGIN) != 0;
+    // Pet SMB5 bark/bite watchdog (0x216:0x43) when armed on plugin so charging does not halt after 16-24 s.
+    if (gMode == 1 && gMiscCh && battery_wdog_needs_pet(wd51, s->external ? 1 : 0)) {
+        (void)write8(gMiscCh, BAT_SMB_WDOG_PET, BAT_SMB_WDOG_PET_BIT);
+    }
     s->present = (batif & BAT_SMB_BATT_MISSING) == 0;
     s->charging = battery_charging(s->stage) && s->external;
     s->full = (s->stage == BAT_SMB_STAGE_TERMINATE) || (s->external && s->percent >= 100u && !s->charging);
@@ -258,6 +274,10 @@ class NativeBattery : public IOPMPowerSource {
     const OSSymbol *fTransport = nullptr;
     const OSSymbol *fTypeKey = nullptr;
     const OSSymbol *fType = nullptr;
+    const OSSymbol *fInstantAmperage = nullptr;
+    const OSSymbol *fRawCurrentCap = nullptr;
+    const OSSymbol *fRawMaxCap = nullptr;
+    const OSSymbol *fNominalCap = nullptr;
     bool fPublished = false;
     bool fHasExternal = false;
     bool fExternal = false;
@@ -301,7 +321,15 @@ void NativeBattery::update(const battery_sample &s) {
     setTimeRemaining((int)minutes);
     setPSProperty(fFullyCharged, s.full ? kOSBooleanTrue : kOSBooleanFalse);
     setNumber(fDesignCapacity, BAT_DESIGN_MAH);
+    setNumber(fInstantAmperage, s.current_ma);
+    setNumber(fRawCurrentCap, s.present ? ((long long)s.percent * BAT_DESIGN_MAH / 100) : 0);
+    setNumber(fRawMaxCap, BAT_DESIGN_MAH);
+    setNumber(fNominalCap, BAT_DESIGN_MAH);
+#if defined(XNU_TARGET_OS_OSX) || (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+    if (s.temp_valid) setNumber(fTemperature, battery_temp_deci_kelvin(s.temp_centi_c));
+#else
     if (s.temp_valid) setNumber(fTemperature, s.temp_centi_c > 0 ? s.temp_centi_c : 0);
+#endif
     setPSProperty(fTransportKey, const_cast<OSSymbol *>(fTransport));
     setPSProperty(fTypeKey, const_cast<OSSymbol *>(fType));
     updateStatus();
@@ -331,7 +359,12 @@ bool NativeBattery::start(IOService *provider) {
     fTransport = OSSymbol::withCString("Internal");
     fTypeKey = OSSymbol::withCString("Type");
     fType = OSSymbol::withCString("InternalBattery");
-    return fFullyCharged && fDesignCapacity && fTemperature && fTransportKey && fTransport && fTypeKey && fType;
+    fInstantAmperage = OSSymbol::withCString("InstantAmperage");
+    fRawCurrentCap = OSSymbol::withCString("AppleRawCurrentCapacity");
+    fRawMaxCap = OSSymbol::withCString("AppleRawMaxCapacity");
+    fNominalCap = OSSymbol::withCString("NominalChargeCapacity");
+    return fFullyCharged && fDesignCapacity && fTemperature && fTransportKey && fTransport && fTypeKey && fType &&
+           fInstantAmperage && fRawCurrentCap && fRawMaxCap && fNominalCap;
 }
 
 void NativeBattery::stop(IOService *provider) {
@@ -342,6 +375,10 @@ void NativeBattery::stop(IOService *provider) {
     OSSafeReleaseNULL(fTransport);
     OSSafeReleaseNULL(fTypeKey);
     OSSafeReleaseNULL(fType);
+    OSSafeReleaseNULL(fInstantAmperage);
+    OSSafeReleaseNULL(fRawCurrentCap);
+    OSSafeReleaseNULL(fRawMaxCap);
+    OSSafeReleaseNULL(fNominalCap);
     IOPMPowerSource::stop(provider);
 }
 
@@ -360,9 +397,9 @@ static void publish_row(const battery_sample &s) {
     } else {
         snprintf(source, sizeof source, "err(%u,%d)", s.temp_step, s.temp_error);
     }
-    snprintf(native_battery_row, sizeof native_battery_row, "%u%%(r%u) %dmV %dmA %s stg%u en%u ext%u bat%u wd53=%02x t:%s%s",
+    snprintf(native_battery_row, sizeof native_battery_row, "%u%%(r%u) %dmV %dmA %s stg%u en%u ext%u bat%u wd=%02x/%02x t:%s%s",
              s.percent, s.soc_raw, s.voltage_mv, s.current_ma, s.temp_valid ? temperature : "n/a", s.stage, s.charge_enable,
-             s.external, s.present, s.wd_cfg, source, s.charging ? " chg" : "");
+             s.external, s.present, s.wd_en_cfg, s.wd_cfg, source, s.charging ? " chg" : "");
 }
 
 // The interleaved-memory status registers, once per distinct failure: which step stopped the SRAM temperature read and
@@ -506,6 +543,10 @@ static int map_hardware(void) {
         if (apid_of(BAT_PPID_FG_MEMIF, &apid)) return -6;
         gFgMemIfCh = page_of(SPMI_CHNLS + SPMI_CHNL_APID_STRIDE * apid);
         if (!gFgMemIfCh) return -7;
+        uint32_t misc_apid = 0;
+        if (apid_of(BAT_PPID_SMB_MISC, &misc_apid) == 0) {
+            gMiscCh = page_of(SPMI_CHNLS + SPMI_CHNL_APID_STRIDE * misc_apid);
+        }
     }
     return 0;
 }

@@ -202,6 +202,12 @@ public:
     // The interface's subfamily is Wi-Fi (the wireless framework lists the Ethernet-family interfaces whose SIOCGIFTYPE answer
     // says so); the family takes it between init and the attach. Named once the network stack attached it: the framework
     // looks the service up by that property.
+    // Publish Wi-Fi subfamily and Product Name immediately after init(), before registerService(),
+    // so configd never first classifies en0 as ordinary Ethernet before attachToDataLinkLayer runs.
+    void markWifiIdentity() {
+        setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
+        setProperty("Product Name", "Wi-Fi");
+    }
     IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override {
         setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
         const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
@@ -267,7 +273,10 @@ bool PipaEthernetController::createWorkLoop() {
 
 IONetworkInterface *PipaEthernetController::createInterface() {
     PipaWifiInterface *made = OSTypeAlloc(PipaWifiInterface);
-    if (made && !made->init(this)) OSSafeReleaseNULL(made);
+    if (made) {
+        if (!made->init(this)) OSSafeReleaseNULL(made);
+        else made->markWifiIdentity();
+    }
     return made;
 }
 
@@ -310,7 +319,7 @@ bool PipaEthernetController::start(IOService *provider) {
     fIface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose sandbox profiles allow the original Wi-Fi user client and that open this one (IOUserClient.cpp).
     fIface->setProperty("NativeSandboxGrantProcess",
-                        "airportd,configd,networksetup,sharingd,wifivelocityd,wifip2pd,Wi-Fi,WiFiAgent,ControlCenter,SystemUIServer");
+                        "airportd,configd,networksetup,sharingd,wifivelocityd,wifip2pd,Wi-Fi,WiFiAgent,ControlCenter,SystemUIServer,SCHelper,SystemSettings");
     fIface->registerService();
     registerService();
     gEthCtrl = this;

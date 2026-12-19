@@ -81,6 +81,15 @@ static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, 
 
 using channel = sheng_wifi_channel;
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
+// WCL_CHANNELS_INFO (0xc86 bytes) and native CHANNELS_INFO (0x2720 bytes) layouts used by macOS 26/27 airportd.
+struct __attribute__((packed)) wcl_channel_entry { uint16_t channel_spec; uint8_t reserved[4]; uint8_t channel; uint8_t flags; };
+struct __attribute__((packed)) wcl_channels_info { wcl_channel_entry channels[400]; uint16_t count; uint8_t country[3]; uint8_t supports_6ghz; };
+struct native_channels_info {
+  uint8_t reserved0[8]; uint8_t country[4]; uint16_t count;
+  uint16_t channel_spec[400]; uint8_t channel[400]; uint8_t indoor[400]; uint8_t dfs[400];
+  uint8_t passive[400]; uint8_t supports_40mhz[400]; uint8_t supports_80mhz[400]; uint8_t reserved1[2];
+  uint32_t fw_channel_spec[400]; uint32_t channel_bitmap[400]; uint8_t reserved2[0x2720 - 0x1910];
+};
 using scan_result = sheng_wifi_scan_result;                                                       // 0x8e8 bytes (WifiScanResult.h)
 struct assoc_parameters {
   uint32_t ssid_length; uint8_t ssid[32]; uint8_t bssid[6], unused[2];
@@ -107,6 +116,8 @@ static_assert(sizeof(assoc_parameters) == 0x7c && __builtin_offsetof(assoc_param
 static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request, network) == 0x0c, "legacy association layout");
 static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
+static_assert(sizeof(wcl_channels_info) == 0xc86, "wcl channels info layout");
+static_assert(sizeof(native_channels_info) == 0x2720 && __builtin_offsetof(native_channels_info, country) == 8, "native channels info layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 static_assert(sizeof(driver_available_event) == 0xf8 &&
               __builtin_offsetof(driver_available_event, reason) == 0x04 &&
@@ -387,7 +398,7 @@ int apple80211(bool set, apple80211req &rq) {
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
   // (not on the stack: the largest answer is 4824 bytes)
-  union Out { uint8_t raw[5120]; channels_list chans; scan_result res; };
+  union Out { uint8_t raw[5120]; channels_list chans; wcl_channels_info wcl_chans; scan_result res; };
   Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
   if (!outp) return ENOMEM;
   memset(outp, 0, sizeof(Out));
@@ -554,6 +565,16 @@ int apple80211(bool set, apple80211req &rq) {
   case kVirtualIfRole:                               // primary IO80211InfraInterface is not an IO80211VirtualInterface (ENXIO in IO80211Family)
   case kVirtualIfParent: return ENXIO;               // primary interface has no virtual parent
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6390"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
+  case kLocale: {
+    // Apple80211 locale enum: 1=UNKNOWN, 2=FCC, 3=ETSI, 4=JAPAN, 5=APAC, 6=ROW.
+    char cc[3];
+    country(cc);
+    uint32_t loc = 3; // ETSI (covers EG/EU)
+    if ((cc[0] == 'U' && cc[1] == 'S') || (cc[0] == 'C' && cc[1] == 'A')) loc = 2;
+    else if (cc[0] == 'J' && cc[1] == 'P') loc = 4;
+    else if ((cc[0] == 'C' && cc[1] == 'N') || (cc[0] == 'K' && cc[1] == 'R') || (cc[0] == 'A' && cc[1] == 'U')) loc = 5;
+    return answer_value(rq, loc);
+  }
   case kCountryCode: {
     char cc[3];
     country(cc);
@@ -597,6 +618,55 @@ int apple80211(bool set, apple80211req &rq) {
     }
 #endif
     return copy_out(rq, &out.chans, sizeof out.chans); }
+  case kChannelsInfo: {
+    static const uint16_t known[] = {
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825
+    };
+    char cc[3];
+    country(cc);
+    if (rq.req_len >= sizeof(native_channels_info)) {
+      native_channels_info *ni = static_cast<native_channels_info *>(IOMallocData(sizeof(native_channels_info)));
+      if (!ni) return ENOMEM;
+      memset(ni, 0, sizeof(native_channels_info));
+      memcpy(ni->country, cc, 3);
+      unsigned n = 0;
+      for (uint16_t f : known) {
+        channel c{};
+        fill_channel(c, f);
+        const bool five = f >= 5000;
+        const bool dfs = (f >= 5260 && f <= 5720);
+        ni->channel[n] = static_cast<uint8_t>(c.channel);
+        ni->channel_spec[n] = static_cast<uint16_t>(c.channel | (five ? 0xd000u : 0x1000u));
+        ni->dfs[n] = dfs ? 1 : 0;
+        ni->passive[n] = dfs ? 1 : 0;
+        ni->supports_40mhz[n] = 1;
+        ni->supports_80mhz[n] = five ? 1 : 0;
+        ++n;
+      }
+      ni->count = static_cast<uint16_t>(n);
+      const int rc = copy_out(rq, ni, sizeof(native_channels_info));
+      IOFreeData(ni, sizeof(native_channels_info));
+      return rc;
+    }
+    unsigned n = 0;
+    for (uint16_t f : known) {
+      channel c{};
+      fill_channel(c, f);
+      const bool five = f >= 5000;
+      const bool dfs = (f >= 5260 && f <= 5720);
+      out.wcl_chans.channels[n].channel = static_cast<uint8_t>(c.channel);
+      out.wcl_chans.channels[n].channel_spec = static_cast<uint16_t>(c.channel | (five ? 0xd000u : 0x1000u));
+      out.wcl_chans.channels[n].flags = dfs ? 4 : 0;
+      ++n;
+    }
+    out.wcl_chans.count = static_cast<uint16_t>(n);
+    memcpy(out.wcl_chans.country, cc, 3);
+    out.wcl_chans.supports_6ghz = 0;
+    return copy_out(rq, &out.wcl_chans, sizeof out.wcl_chans);
+  }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
     nw_bss_info b; const int count = nw_wifi_bss_count();

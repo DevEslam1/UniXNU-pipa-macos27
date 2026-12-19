@@ -11,7 +11,7 @@
 // Boot arguments:
 //   adsp=2  starts ADSP + APR only
 //   adsp=3  also starts this full-duplex audio service (amps stay silent until armed)
-//   adsp=4  also arms AW88261 speakers automatically at -30 dB
+//   adsp=4  also arms AW88261 speakers automatically at -12 dB (kAmpSafeCapSteps)
 //   audio=4 direct boot microphone capture test ([mic] / [mic capture] peak & completed periods)
 //   audio=12 full runtime playback + capture (equivalent to adsp=4 + capture ready)
 #include <IOKit/IOLib.h>
@@ -61,6 +61,7 @@ constexpr uint32_t kInPeriodBytes  = kPeriod * kInChannels * 2u;   //  960 B (10
 constexpr uint32_t kSlots = 8u, kInFlight = 4u;
 constexpr uint32_t kTxBufOffset = 32768u;  // Upper 32 KiB of the 64 KiB mapped APR SMMU buffer (8 * 960 = 7680 B <= 32768 B)
 constexpr uint32_t kLead = 30u * kPeriod, kKeepMs = 5000u;
+constexpr uint32_t kAmpSafeCapSteps = 96u; // -12.0 dB (matches AudioBoard.h kAmpSafeCapSteps)
 
 // SM8250 QDSP6 APR service IDs, ports, sessions, and opcodes (verified against Linux mainline q6afe.c / q6asm.c / q6adm.c).
 constexpr uint8_t  kCore = 3, kAfe = 4, kAsm = 7, kAdm = 8;
@@ -188,12 +189,36 @@ bool portParameter(uint16_t port, const char *what, uint32_t module, uint32_t pa
     memcpy(p.data, data, size);
     return command(what, kAfe, 0x100ef, &p, 28u + size, 0, 0);
 }
-bool rxClock(uint32_t hz) {
+bool afeClock(const char *what, uint32_t clkId, uint32_t hz) {
     struct __attribute__((packed)) {
         uint32_t bytes, low, high, handle, module, parameter; uint16_t size, zero;
         uint32_t version, id, hz; uint16_t attribute, root; uint32_t enable;
-    } p = {12 + 20, 0, 0, 0, 0x1028f, 0x10290, 20, 0, 1, 0x204, hz, 1, 0, hz ? 1u : 0u};
-    return command(hz ? "rx clock on" : "rx clock off", kAfe, 0x100f3, &p, sizeof p, 0, 0);
+    } p = {12 + 20, 0, 0, 0, 0x1028f, 0x10290, 20, 0, 1, clkId, hz, 1, 0, hz ? 1u : 0u};
+    return command(what, kAfe, 0x100f3, &p, sizeof p, 0, 0);
+}
+bool rxClock(uint32_t hz) {
+    return afeClock(hz ? "rx clock on" : "rx clock off", 0x204u, hz);
+}
+// SM8250 QDSP6 AFE remote LPASS core HW power votes (q6afe.c: 0x100f4 -> rsp 0x100f5 returning client_handle).
+bool voteLpassHw(const char *what, uint32_t hwBlockId, const char *clientName) {
+    struct __attribute__((packed)) {uint32_t hw_block_id; char client_name[8];} p = {hwBlockId, {}};
+    for (unsigned i = 0; i < 7 && clientName[i]; ++i) p.client_name[i] = clientName[i];
+    Answer a = {};
+    return command(what, kAfe, 0x100f4u, &p, sizeof p, 0, 0, 0x100f5u, &a);
+}
+void enableLpassCodecClocks() {
+    // Q6AFE_LPASS_CORE_HW_MACRO_BLOCK (0x3) + Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK (0x4).
+    const bool macro = voteLpassHw("lpass macro vote", 0x3u, "LPASS_M");
+    const bool dcodec = voteLpassHw("lpass dcodec vote", 0x4u, "LPASS_D");
+    // SM8250 LPASS macro core clocks (q6afe.h): VA (0x30b/0x310), TX (0x30c/0x30d), RX (0x30e/0x30f) @ 19.2 MHz.
+    const bool vaClk  = afeClock("va core mclk",    0x30bu, 19200000u);
+    const bool va2Clk = afeClock("va core 2x mclk", 0x310u, 19200000u);
+    const bool txClk  = afeClock("tx core mclk",    0x30cu, 19200000u);
+    const bool txNpl  = afeClock("tx core npl",     0x30du, 19200000u);
+    (void)afeClock("rx core mclk", 0x30eu, 19200000u);
+    (void)afeClock("rx core npl",  0x30fu, 19200000u);
+    IOLog("PipaSound: LPASS codec votes macro=%d dcodec=%d va=%d/%d tx=%d/%d\n",
+          macro ? 1 : 0, dcodec ? 1 : 0, vaClk ? 1 : 0, va2Clk ? 1 : 0, txClk ? 1 : 0, txNpl ? 1 : 0);
 }
 
 bool startRxLine() {
@@ -539,16 +564,19 @@ void soundThread(void *, wait_result_t) {
         IOLog("PipaSound: aborted (ready=%d)\n", ready ? 1 : 0);
         return;
     }
-    // Note: post-DSP pipa_wcd9380_probe() re-entry is disabled because LPASS TX/VA macro clocks
-    // are not yet voted and re-probing WCD9380 here risked stalling soundThread / speakers.
+    // Vote LPASS macro/codec power & core clocks via APR AFE, then bring up WCD9380 over SoundWire.
+    enableLpassCodecClocks();
+    pipa_wcd9380_probe();
+    const bool micReady = (pipa_wcd9380_stage_done >= 3u);
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) return;
     pipa_sound_static_init();
     if (OSMetaClass::postModLoad(handle)) return;
-    __atomic_store_n(&gCtl->state, (uint32_t)(ShengAudioOutputReady | ShengAudioInputReady), __ATOMIC_RELEASE);
+    __atomic_store_n(&gCtl->state, (uint32_t)(ShengAudioOutputReady | (micReady ? ShengAudioInputReady : 0u)), __ATOMIC_RELEASE);
     __atomic_store_n(&gServing, 1u, __ATOMIC_RELEASE);
     sheng_audio_service_start();
-    IOLog("PipaSound: service %d (ABI v%u, full-duplex)\n", native_audio_service[0], SHENG_AUDIO_VERSION);
+    IOLog("PipaSound: service %d (ABI v%u, %s)\n", native_audio_service[0], SHENG_AUDIO_VERSION,
+          micReady ? "full-duplex" : "output-only, mic gated");
 
     uint32_t adspStage = 0, audioStage = 0;
     (void)PE_parse_boot_argn("adsp", &adspStage, sizeof adspStage);
@@ -557,12 +585,12 @@ void soundThread(void *, wait_result_t) {
     // Verification hook matching https://unixnu.com/porting/audio Section 5: audio=4 runs direct capture self-test.
     if (audioStage == 4u) runDirectCaptureTest();
 
-    // adsp=4 or audio>=12: arm AW88261 speakers automatically at -30 dB below full scale.
+    // adsp=4 or audio>=12: arm AW88261 speakers at safe -12 dB ceiling (macOS HAL slider scales 0..-72 dB smoothly).
     if (adspStage >= 4u || audioStage >= 12u) {
         const int setup = pipa_audio_amps("setup", 0), check = setup ? setup : pipa_audio_amps("check", 0);
-        const int armed = setup ? setup : pipa_audio_amps("on", 240);
+        const int armed = setup ? setup : pipa_audio_amps("on", kAmpSafeCapSteps);
         if (check) IOLog("PipaSound: amplifier check %d\n", check);
-        IOLog("PipaSound: speakers automatic at -30 dB: %d\n", armed);
+        IOLog("PipaSound: speakers automatic at -12 dB (%u steps): %d\n", kAmpSafeCapSteps, armed);
     }
 
     uint64_t outStopAsked = 0, outRetry = 0, inStopAsked = 0, inRetry = 0;
@@ -618,7 +646,10 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return -1;
     if (selector == ShengAudioStartOutput)      __atomic_or_fetch(&gWant, (uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     else if (selector == ShengAudioStopOutput)  __atomic_and_fetch(&gWant, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-    else if (selector == ShengAudioStartInput)  __atomic_or_fetch(&gWant, (uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    else if (selector == ShengAudioStartInput) {
+        if (pipa_wcd9380_stage_done < 3u) return 0;
+        __atomic_or_fetch(&gWant, (uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    }
     else if (selector == ShengAudioStopInput)   __atomic_and_fetch(&gWant, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     else return -1;
     IOLockLock(gLock);

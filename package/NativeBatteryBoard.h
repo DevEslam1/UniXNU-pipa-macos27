@@ -51,6 +51,11 @@
 #define BAT_SMB_CHG_ENABLE 0x42u
 #define BAT_SMB_USBIN_RT_STS 0x10u
 #define BAT_SMB_BATIF_RT_STS 0x10u
+#define BAT_SMB_WDOG_PET 0x43u
+#define BAT_SMB_WDOG_PET_BIT (1u << 0)
+#define BAT_SMB_WD_CFG 0x51u
+#define BAT_SMB_WD_EN_ON_PLUGIN (1u << 1)
+#define BAT_SMB_WD_BITE_DIS_CHG (1u << 7)
 #define BAT_SMB_WDOG_CFG 0x53u
 #define BAT_SMB_STAGE_TRICKLE 1u
 #define BAT_SMB_STAGE_TAPER 4u
@@ -62,6 +67,8 @@
 // CHARGE_FULL_DESIGN = 8840000 uAh, battery type M82_sunwoda_8840mah).
 #define BAT_SOC_FULL 255u
 #define BAT_DESIGN_MAH 8840u
+// Safe pack max voltage verified in pipa-mainline/linux commit e7892414 (4.37 V).
+#define BAT_MAX_VOLTAGE_MV 4370u
 // IOPMPowerSource TimeRemaining is in minutes; 0xFFFF means unknown.
 #define BAT_TIME_UNKNOWN 0xFFFFu
 
@@ -93,6 +100,16 @@ static inline int battery_temp_millic(unsigned raw) {
 // (CHARGING_ENABLE_CMD is a command register that the vendor driver only writes, so the stage, not its read-back, decides.)
 static inline int battery_charging(unsigned stage) {
     return stage >= BAT_SMB_STAGE_TRICKLE && stage <= BAT_SMB_STAGE_TAPER;
+}
+
+// Convert centi-Celsius to deci-Kelvin for macOS IOPMPowerSource (25.00 C -> 2981 dK).
+static inline int battery_temp_deci_kelvin(int centi_c) {
+    return (centi_c / 10) + 2731;
+}
+
+// True when SMB5 watchdog is armed on USB plugin and external VBUS is present (requires 0x216:0x43 pet).
+static inline int battery_wdog_needs_pet(uint8_t wd51, int external) {
+    return (external && (wd51 & BAT_SMB_WD_EN_ON_PLUGIN)) ? 1 : 0;
 }
 
 static inline uint16_t battery_u16(const uint8_t *bytes) {

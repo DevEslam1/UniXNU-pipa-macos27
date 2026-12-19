@@ -126,6 +126,22 @@ static const uint16_t cam_smmu_ife_sids[CAM_SMMU_IFE_SID_COUNT] = {
 //   GPIO 107 (NORTH): cci1_i2c1 SDA (`cci_i2c`, func 1)
 //   GPIO 108 (NORTH): cci1_i2c1 SCL (`cci_i2c`, func 1)
 //   GPIO 109 (NORTH): front HI846 reset (`CAM_RESET3`, active-low, func 0 GPIO)
+// RPMh VRM rails verified in pipa-mainline/linux commits ae7896ef & 7d1833f3:
+//   ov13b10 dvdd = vreg_l3c_1p2 (ldoc3 @ 1.2V), dovdd = vreg_l1c_1p8 (ldoc1 @ 1.8V)
+//   camss vdda-phy = vreg_l5a_0p88 (ldoa5 @ 0.88V), vdda-pll = vreg_l9a_1p2 (ldoa9 @ 1.2V)
+#define CAM_CMD_DB_BASE                 0x80860000ULL
+#define CAM_CMD_DB_SIZE                 0x00020000ULL
+#define CAM_RPMH_RSC_DRV2_BASE          0x18220000ULL
+#define CAM_RPMH_RSC_DRV2_SIZE          0x00010000ULL
+#define CAM_VREG_REAR_DVDD_NAME         "ldoc3"
+#define CAM_VREG_REAR_DVDD_MV           1200u
+#define CAM_VREG_REAR_DOVDD_NAME        "ldoc1"
+#define CAM_VREG_REAR_DOVDD_MV          1800u
+#define CAM_VREG_CAMSS_PHY_NAME         "ldoa5"
+#define CAM_VREG_CAMSS_PHY_MV           880u
+#define CAM_VREG_CAMSS_PLL_NAME         "ldoa9"
+#define CAM_VREG_CAMSS_PLL_MV           1200u
+
 #define CAM_GPIO_REAR_VANA_EN        31U
 #define CAM_GPIO_FRONT_VANA_EN       84U           // 0x54 (dtbo_16.dts:15530)
 #define CAM_GPIO_REAR_RESET          93U           // 0x5d (active-low)

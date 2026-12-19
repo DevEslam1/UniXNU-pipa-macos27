@@ -109,7 +109,6 @@ int swrmRead8Locked(uintptr_t swrBase, uint8_t devNum, uint16_t reg, uint8_t *ou
     uint8_t id = nextCmdId();
     uint32_t cmd = swrm_pack_cmd(1u, devNum, id, reg);
     wr32(swrBase, SWRM_CMD_FIFO_RD_CMD, cmd);
-    wr32(swrBase, SWRM_CMD_FIFO_CMD, SWRM_CMD_FIFO_FLUSH);
 
     for (uint32_t i = 0; i < kPollLimit; ++i) {
         uint32_t st = rd32(swrBase, SWRM_CMD_FIFO_STATUS);
@@ -120,6 +119,8 @@ int swrmRead8Locked(uintptr_t swrBase, uint8_t devNum, uint16_t reg, uint8_t *ou
                 *outVal = static_cast<uint8_t>(word & 0xFFu);
                 return 0;
             }
+            wr32(swrBase, SWRM_CMD_FIFO_CMD, SWRM_CMD_FIFO_FLUSH);
+            break;
         }
         IODelay(5);
     }
@@ -132,7 +133,6 @@ int swrmWrite8Locked(uintptr_t swrBase, uint8_t devNum, uint16_t reg, uint8_t va
     uint8_t id = nextCmdId();
     uint32_t cmd = swrm_pack_cmd(val, devNum, id, reg);
     wr32(swrBase, SWRM_CMD_FIFO_WR_CMD, cmd);
-    wr32(swrBase, SWRM_CMD_FIFO_CMD, SWRM_CMD_FIFO_FLUSH);
 
     for (uint32_t i = 0; i < kPollLimit; ++i) {
         uint32_t st = rd32(swrBase, SWRM_CMD_FIFO_STATUS);
@@ -143,20 +143,150 @@ int swrmWrite8Locked(uintptr_t swrBase, uint8_t devNum, uint16_t reg, uint8_t va
     return -22;
 }
 
+int swrmUpdate8Locked(uintptr_t swrBase, uint8_t devNum, uint16_t reg, uint8_t mask, uint8_t val) {
+    uint8_t cur = 0;
+    int rc = swrmRead8Locked(swrBase, devNum, reg, &cur);
+    if (rc) return rc;
+    return swrmWrite8Locked(swrBase, devNum, reg, static_cast<uint8_t>((cur & ~mask) | (val & mask)));
+}
+
 // Scan SoundWire master enumerator slots (1..11) for WCD9380 `sdw20217010d00` with expected unique_id.
 uint8_t findWcdSlave(uintptr_t swrBase, uint8_t expectedInstance) {
     uint32_t slvStat = rd32(swrBase, SWRM_MCP_SLV_STATUS);
+    uint8_t wcdFallback = 0u, firstAttached = 0u;
     for (unsigned slot = 1u; slot <= 11u; ++slot) {
         if (swrm_slave_status(slvStat, slot) != SWRM_SLV_STATUS_ATTACHED) continue;
-        uint32_t id1 = rd32(swrBase, SWRM_ENUMERATOR_SLV_DEV_ID1(slot - 1u));
-        uint32_t id2 = rd32(swrBase, SWRM_ENUMERATOR_SLV_DEV_ID2(slot - 1u));
+        if (!firstAttached) firstAttached = static_cast<uint8_t>(slot);
+        // Qualcomm SWRM_ENUMERATOR_SLV_DEV_ID1/2 is 1-indexed by device slot (slot 1 = 0x538/0x53c).
+        uint32_t id1 = rd32(swrBase, SWRM_ENUMERATOR_SLV_DEV_ID1(slot));
+        uint32_t id2 = rd32(swrBase, SWRM_ENUMERATOR_SLV_DEV_ID2(slot));
+        IOLog("PipaWcd9380: swr slot=%u id1=%08x id2=%08x\n", slot, id1, id2);
         struct wcd_sdw_dev_id devId = {};
         swrm_decode_dev_id(id1, id2, &devId);
-        if (wcd_is_wcd9380_dev_id(&devId) && devId.unique_id == expectedInstance) {
-            return static_cast<uint8_t>(slot);
+        if (wcd_is_wcd9380_dev_id(&devId)) {
+            if (devId.unique_id == expectedInstance) return static_cast<uint8_t>(slot);
+            if (!wcdFallback) wcdFallback = static_cast<uint8_t>(slot);
         }
     }
-    return 0u;
+    return wcdFallback ? wcdFallback : firstAttached;
+}
+
+void enableMacroClocks(void) {
+    // VA macro frame-sync generator & broadcast (required on SM8250 for TX macro fsgen).
+    if (gWcd.vaMacro.va) {
+        wr32(gWcd.vaMacro.va, 0x00u, rd32(gWcd.vaMacro.va, 0x00u) | 1u);
+        wr32(gWcd.vaMacro.va, 0x04u, rd32(gWcd.vaMacro.va, 0x04u) | 3u);
+        wr32(gWcd.vaMacro.va, 0x04u, (rd32(gWcd.vaMacro.va, 0x04u) & ~2u) | 1u);
+        wr32(gWcd.vaMacro.va, 0x80u, rd32(gWcd.vaMacro.va, 0x80u) | 2u);
+    }
+    // TX macro MCLK + FS_CNT + SoundWire clock gate with reset pulse.
+    if (gWcd.txMacro.va) {
+        wr32(gWcd.txMacro.va, 0x90u, rd32(gWcd.txMacro.va, 0x90u) | 1u);
+        wr32(gWcd.txMacro.va, 0x00u, rd32(gWcd.txMacro.va, 0x00u) | 1u);
+        wr32(gWcd.txMacro.va, 0x04u, rd32(gWcd.txMacro.va, 0x04u) | 1u);
+        wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) | 2u);
+        wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) | 1u);
+        wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) & ~2u);
+    }
+}
+
+void initSwrMaster(uintptr_t swrBase) {
+    if (!swrBase) return;
+    wr32(swrBase, SWRM_COMP_SW_RESET, 1u);
+    IOSleep(1);
+    wr32(swrBase, SWRM_MCP_FRAME_CTRL_BANK(0), (1u << 3) | 7u);  // 50 rows x 16 cols
+    wr32(swrBase, SWRM_ENUMERATOR_CFG_ADDR, 1u);                  // auto-enumerate
+    wr32(swrBase, SWRM_MCP_CFG_ADDR, (rd32(swrBase, SWRM_MCP_CFG_ADDR) & ~(0x1Fu << 17)) | (0x1Fu << 17));
+    wr32(swrBase, SWRM_LINK_MANAGER_EE, 1u);                      // APPS EE
+    wr32(swrBase, SWRM_CMD_FIFO_CFG_ADDR, 7u | (1u << 31));       // 7 retries
+    wr32(swrBase, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_ENABLE);
+    wr32(swrBase, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_IRQ_LEVEL);
+    wr32(swrBase, SWRM_INTERRUPT_CLEAR, 0xFFFFFFFFu);
+    wr32(swrBase, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_ENABLE | SWRM_COMP_CFG_IRQ_LEVEL);
+    wr32(swrBase, SWRM_MCP_BUS_CTRL, SWRM_MCP_BUS_CLK_START);
+}
+
+int applyMicbiasMaskLocked(uint32_t mask);
+
+// Configure WCD9380 internal AMIC3 -> ADC2 -> SWR2 DP1 ch2 -> TX macro decimator 0 -> TX_CODEC_DMA_TX_3.
+int configureMicCapturePathLocked(bool enable) {
+    if (!gWcd.hwReady || !gWcd.txDevNum || !gWcd.swr2.va || !gWcd.txMacro.va) return -31;
+    if (!enable) {
+        wr32(gWcd.txMacro.va, 0x400u, rd32(gWcd.txMacro.va, 0x400u) | 0x10u); // mute decimator 0
+        return applyMicbiasMaskLocked(0u);
+    }
+    const uintptr_t m = gWcd.swr2.va, tx = gWcd.txMacro.va;
+    const uint8_t dev = gWcd.txDevNum;
+    // 1. WCD9380 codec io_init (matching UniXNU-sheng AudioProbe.cpp & Linux wcd938x.c).
+    int rc = swrmUpdate8Locked(m, dev, 0x3103u, 0x0Eu, 0x0Eu);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3103u, 0x80u, 0x80u);
+    IOSleep(1);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3103u, 0x40u, 0x40u);
+    IOSleep(1);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x312Au, 0x10u, 0x00u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3029u, 0xF0u, 0x80u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3001u, 0x80u, 0x80u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3001u, 0x40u, 0x40u);
+    IOSleep(10);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3001u, 0x40u, 0x00u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x345Bu, 0x02u, 0x02u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x31E1u, 0xFFu, 0x14u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x31DFu, 0x1Fu, 0x08u);
+    static const uint8_t fb[5] = {0x55u, 0x44u, 0x11u, 0x00u, 0x00u};
+    for (unsigned i = 0; i < 5u && !rc; ++i) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x34D0u + i), fb[i]);
+    static const uint16_t bcsRegs[4] = {0x306Bu, 0x306Eu, 0x3071u, 0x3074u};
+    for (unsigned i = 0; i < 4u && !rc; ++i) rc = swrmUpdate8Locked(m, dev, bcsRegs[i], 0xE0u, 0xE0u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x308Fu, 0x01u, 0x00u);
+    if (rc) return rc;
+
+    // 2. MICBIAS1 + MICBIAS3 at 2750 mV, ADC2 from AMIC3 (INP3), ADC clocks, gain 18/20.
+    rc = applyMicbiasMaskLocked((1u << 0) | (1u << 2));
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0xF0u, 0xF0u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x10u, 0x10u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3417u, 0x01u, 0x01u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3127u, 0x80u, 0x80u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x18u, 0x18u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3457u, 0x03u, 0x02u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x20u, 0x20u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3410u, 0xF0u, 0x30u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0x20u, 0x20u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x20u, 0x00u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x1Fu, 18u);
+    if (rc) return rc;
+
+    // 3. WCD9380 slave data port 1 ch 2 (both banks) + SWR2 master data port 2 (both banks).
+    for (uint16_t bank = 0u; bank <= 0x10u && !rc; bank += 0x10u) {
+        rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x122u + bank), 1u);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x123u + bank), 0u);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x124u + bank), 0u);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x125u + bank), 0u);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x126u + bank), 0xFFu);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x128u + bank), 2u);
+    }
+    if (!rc) rc = swrmWrite8Locked(m, dev, 0x102u, 0u);
+    if (!rc) rc = swrmWrite8Locked(m, dev, 0x103u, 0u);
+    if (!rc) rc = swrmWrite8Locked(m, dev, 0x105u, 0x02u);
+    for (uint16_t bank = 0u; bank <= 0x10u && !rc; bank += 0x10u) {
+        rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x120u + bank), 0x02u);
+    }
+    if (rc) return rc;
+
+    for (uint32_t bank = 0u; bank < 2u; ++bank) {
+        wr32(m, 0x1224u + 0x40u * bank, 0x01u | (0x02u << 24));
+        wr32(m, 0x1228u + 0x40u * bank, 0x02u);
+        wr32(m, 0x1234u + 0x40u * bank, 0xF0u);
+    }
+    wr32(m, 0x122Cu, 0u);
+
+    // 4. TX macro decimator 0: SWR_MIC1 -> 48 kHz -> TX_CODEC_DMA_TX_3, unmute after analog settling.
+    wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xFu) | 2u);
+    wr32(tx, 0x104u, (rd32(tx, 0x104u) & ~3u) | 1u);
+    wr32(tx, 0x404u, (rd32(tx, 0x404u) & ~((3u << 5) | (3u << 1))) | (2u << 5));
+    wr32(tx, 0x400u, (rd32(tx, 0x400u) & ~0x3Fu) | 4u | 0x10u);
+    wr32(tx, 0x400u, rd32(tx, 0x400u) | 0x20u);
+    IOSleep(100);
+    wr32(tx, 0x400u, rd32(tx, 0x400u) & ~0x10u);
+    return 0;
 }
 
 void configureLpiSwrPins(void) {
@@ -312,6 +442,12 @@ extern "C" int pipa_wcd9380_notify_usb_audio(enum wcd_usbc_audio_mode mode) {
         if (!rc) {
             uint8_t mech = (mode == WCD_USBC_AUDIO_NONE) ? 0u : static_cast<uint8_t>(WCD_MBHC_MECH_INS_MASK);
             (void)swrmWrite8Locked(gWcd.swr2.va, gWcd.txDevNum, WCD_REG_ANA_MBHC_MECH, mech);
+            uint8_t r1 = 0, r2 = 0, r3 = 0;
+            (void)swrmRead8Locked(gWcd.swr2.va, gWcd.txDevNum, WCD_REG_ANA_MBHC_RESULT_1, &r1);
+            (void)swrmRead8Locked(gWcd.swr2.va, gWcd.txDevNum, WCD_REG_ANA_MBHC_RESULT_2, &r2);
+            (void)swrmRead8Locked(gWcd.swr2.va, gWcd.txDevNum, WCD_REG_ANA_MBHC_RESULT_3, &r3);
+            IOLog("PipaWcd9380: [mbhc] usb=%u micbias=0x%x mech=%02x res=%02x/%02x/%02x rc=%d\n",
+                  static_cast<unsigned>(mode), gWcd.micbiasMask, mech, r1, r2, r3, rc);
         }
     }
     updateRow(mode == WCD_USBC_AUDIO_NONE ? "usb-detach" : "usb-attach");
@@ -348,7 +484,13 @@ extern "C" void pipa_wcd9380_probe(void) {
         }
     }
 
-    // Stage 1: read-only snapshot of GPIO 32, LPI pins 0..5, and SWR1/SWR2 HW versions & params.
+    // When stage >= 2 and re-probing after ADSP LPASS vote, gate on VA/TX macro clocks before reading SWR2.
+    if (stage >= 2u && pipa_wcd9380_stage_done >= 1u) {
+        enableMacroClocks();
+        IOSleep(2);
+    }
+
+    // Stage 1: snapshot of GPIO 32, LPI pins 0..5, and SWR1/SWR2 HW versions & params.
     uint32_t rstIo = rd32(gWcd.tlmmSouth.va, WCD_GPIO_RESET * WCD_TLMM_STRIDE + 4u);
     gWcd.swr1Ver = rd32(gWcd.swr1.va, SWRM_COMP_HW_VERSION);
     gWcd.swr2Ver = rd32(gWcd.swr2.va, SWRM_COMP_HW_VERSION);
@@ -363,8 +505,8 @@ extern "C" void pipa_wcd9380_probe(void) {
     updateRow("snap");
     if (stage < 2u) return;
 
-    // Stage 2: configure LPI SWR pins, pulse WCD9380 reset, verify SWR1/SWR2 v1.5.1 and DevID enumeration.
-    if (gWcd.swr1Ver != SWRM_VERSION_1_5_1 || gWcd.swr2Ver != SWRM_VERSION_1_5_1) {
+    // Stage 2: configure LPI SWR pins, pulse WCD9380 reset, start SWR2 v1.5.1 master, and enumerate WCD9380 TX slave.
+    if (gWcd.swr2Ver != SWRM_VERSION_1_5_1) {
         pipa_wcd9380_error = -15;
         updateRow("swr-ver-mismatch");
         IOLog("PipaWcd9380: expected SWRM v1.5.1 (0x%08x), got swr1=0x%08x swr2=0x%08x\n",
@@ -374,14 +516,21 @@ extern "C" void pipa_wcd9380_probe(void) {
 
     configureLpiSwrPins();
     pulseWcdResetGpio();
+    initSwrMaster(gWcd.swr2.va);
+    if (gWcd.swr1Ver == SWRM_VERSION_1_5_1) initSwrMaster(gWcd.swr1.va);
 
-    gWcd.rxDevNum = findWcdSlave(gWcd.swr1.va, WCD_SDW_RX_INSTANCE);
-    gWcd.txDevNum = findWcdSlave(gWcd.swr2.va, WCD_SDW_TX_INSTANCE);
-    if (!gWcd.rxDevNum || !gWcd.txDevNum) {
+    for (unsigned wait = 0u; wait < 100u && !gWcd.txDevNum; ++wait) {
+        IOSleep(5);
+        gWcd.txDevNum = findWcdSlave(gWcd.swr2.va, WCD_SDW_TX_INSTANCE);
+        if (gWcd.swr1Ver == SWRM_VERSION_1_5_1 && !gWcd.rxDevNum) {
+            gWcd.rxDevNum = findWcdSlave(gWcd.swr1.va, WCD_SDW_RX_INSTANCE);
+        }
+    }
+    if (!gWcd.txDevNum) {
         pipa_wcd9380_error = -16;
         updateRow("sdw-not-enum");
-        IOLog("PipaWcd9380: WCD9380 SoundWire slaves not enumerated (rx=%u tx=%u)\n",
-              gWcd.rxDevNum, gWcd.txDevNum);
+        IOLog("PipaWcd9380: WCD9380 SoundWire TX slave not enumerated (rx=%u tx=%u slv=%08x)\n",
+              gWcd.rxDevNum, gWcd.txDevNum, rd32(gWcd.swr2.va, SWRM_MCP_SLV_STATUS));
         return;
     }
     pipa_wcd9380_stage_done = 2u;
@@ -408,6 +557,7 @@ extern "C" void pipa_wcd9380_probe(void) {
     if (rc) {
         pipa_wcd9380_error = rc;
         updateRow("codec-fail");
+        IOLog("PipaWcd9380: stage3 codec-fail rc=%d fifo_st=%08x\n", rc, rd32(gWcd.swr2.va, SWRM_CMD_FIFO_STATUS));
         return;
     }
     pipa_wcd9380_stage_done = 3u;
@@ -436,11 +586,12 @@ extern "C" void pipa_wcd9380_probe(void) {
 
 extern "C" int pipa_wcd9380_capture_set(int active) {
     pipa_wcd9380_capture_active = active ? 1u : 0u;
-    if (!gWcd.hwReady) return active ? -19 : 0;
-    // Enable MICBIAS1 + MICBIAS3 (bits 0 and 2 -> internal primary/front AMICs) during capture.
-    const uint32_t mask = active ? ((1u << 0) | (1u << 2)) : 0u;
-    int rc = pipa_wcd9380_set_micbias(mask);
+    if (!gWcd.lock || !gWcd.hwReady) return active ? -19 : 0;
+    IOLockLock(gWcd.lock);
+    int rc = configureMicCapturePathLocked(active != 0);
+    updateRow(active ? "mic-on" : "mic-off");
+    IOLockUnlock(gWcd.lock);
     if (gService) gService->publishTelemetry();
-    IOLog("PipaWcd9380: [mic] capture=%d micbias=0x%x rc=%d\n", active ? 1 : 0, mask, rc);
+    IOLog("PipaWcd9380: [mic] capture=%d micbias=0x%x rc=%d\n", active ? 1 : 0, gWcd.micbiasMask, rc);
     return rc;
 }

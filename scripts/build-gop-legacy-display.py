@@ -95,6 +95,13 @@ if not _have_full_inputs:
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
+    # Compile PipaPenCharger wireless reverse-TX charger (nuvolta,rx1665) for macOS 27; stylus HID stays in PipaMacHidInput.
+    if (ROOT/'kits/pipa/PipaPenCharger.cpp').is_file():
+        _pen_src=ROOT/'kits/pipa/PipaPenCharger.cpp'
+        _pen_o=fp_dir/'PipaPenCharger.o'
+        _cxx(_pen_src,_pen_o,extra=('-DPIPA_PEN_NO_HID_DEVICE=1',))
+        objs.append(_pen_o)
+        src_hashes[str(_pen_src.relative_to(ROOT))]=sha(_pen_src)
     for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
@@ -1316,7 +1323,6 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         weak_lines.append(
             'F void native_keystore_probe(void) {}\n'
             'F void native_gestures_probe(void) {}\n'
-            'F void pipa_pen_charger_probe(void) {}\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
             'F void native_flip_probe(void) {}\n'

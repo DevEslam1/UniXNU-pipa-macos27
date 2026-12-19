@@ -80,7 +80,23 @@ uint64_t nowMs() {
 
 } // namespace
 
-// Combined HID descriptor: Report ID 1 = Boot Keyboard (8B payload), Report ID 4 = Relative Pointer + Wheel (4B payload).
+// UniXNU-compliant HID descriptor (unixnu.com/porting/input §6):
+//   Report ID 1: Boot Keyboard (8B) + Output LEDs (Caps Lock)
+//   Report ID 2: Keyboard Power (0x07/0x66) Input + Feature (1B) -> sets KeyboardEnabled on fold/close
+//   Report ID 3: Consumer Control (0x0C/0x01, 2B) -> Nanosic media/brightness/volume keys
+//   Report ID 4: Relative Mouse + Scroll Wheel (4B) -> macOS pointer/scroll
+//   Report ID 5: HID Touch Pad (0x0D/0x05) + 3x Finger (0x0D/0x22) in cm (Unit 0x11) -> iPadOS SmartCoverServiceFilter
+#define PIPA_KBD_TP_FINGER_DESC \
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x00, \
+    0x09, 0x42, 0x09, 0x47, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, \
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03, \
+    0x09, 0x51, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, \
+    0x05, 0x01, 0x55, 0x0e, 0x65, 0x11, \
+    0x09, 0x30, 0x35, 0x00, 0x46, 0xe8, 0x03, 0x15, 0x00, 0x26, 0x3f, 0x0b, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
+    0x09, 0x31, 0x35, 0x00, 0x46, 0x71, 0x02, 0x15, 0x00, 0x26, 0x07, 0x07, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, \
+    0x55, 0x00, 0x65, 0x00, 0x35, 0x00, 0x45, 0x00, \
+    0xc0
+
 static const uint8_t kKbdHidDescriptor[] = {
     // Report ID 1: Keyboard (matches ShengHidInput/NativeHidInput.cpp)
     0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
@@ -92,8 +108,19 @@ static const uint8_t kKbdHidDescriptor[] = {
     // Output LED report (Caps Lock = bit 1)
     0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x91, 0x02,
     0x75, 0x03, 0x95, 0x01, 0x91, 0x03,
+    // Report ID 2: Keyboard Power (0x07/0x66) Input + Feature for KeyboardEnabled
+    0x85, 0x02,
+    0x05, 0x07, 0x09, 0x66, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+    0x05, 0x07, 0x09, 0x66, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0xb1, 0x02,
+    0x75, 0x07, 0x95, 0x01, 0xb1, 0x03,
     0xc0,
-    // Report ID 4: Relative Mouse + Scroll Wheel (synthesized from Nanosic 3-finger touchpad)
+    // Report ID 3: Consumer Control (16-bit usage)
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03,
+    0x19, 0x00, 0x2a, 0xff, 0x03, 0x15, 0x00, 0x26, 0xff, 0x03,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+    0xc0,
+    // Report ID 4: Relative Mouse + Scroll Wheel (macOS pointer/scroll)
     0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x04,
     0x09, 0x01, 0xa1, 0x00,
     0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01,
@@ -102,7 +129,18 @@ static const uint8_t kKbdHidDescriptor[] = {
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
     0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
     0xc0, 0xc0,
+    // Report ID 5: HID Touch Pad (0x0D/0x05) + 3x Finger (0x0D/0x22) in centimetres (Unit 0x11)
+    0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x05,
+    PIPA_KBD_TP_FINGER_DESC,
+    PIPA_KBD_TP_FINGER_DESC,
+    PIPA_KBD_TP_FINGER_DESC,
+    0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+    0x09, 0x56, 0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+    0xc0,
 };
+#undef PIPA_KBD_TP_FINGER_DESC
 
 class PipaKeyboardHid : public IOHIDDevice {
     OSDeclareDefaultStructors(PipaKeyboardHid)
@@ -117,6 +155,19 @@ public:
         *out = IOBufferMemoryDescriptor::withBytes(kKbdHidDescriptor, sizeof kKbdHidDescriptor, kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
     }
+#ifndef PIPA_KBD_HAVE_MACOS27_HID_ABI
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
+        const uint8_t reportID = static_cast<uint8_t>(options & 0xffu);
+        if (report && reportType == kIOHIDReportTypeFeature && (reportID == 2u || reportID == 0u)) {
+            kbd_hid_power_report pr = { 2u, coverEnabled ? 1u : 0u };
+            const size_t n = report->getLength() < sizeof pr ? report->getLength() : sizeof pr;
+            report->writeBytes(0, &pr, n);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
+#endif
+    volatile uint8_t coverEnabled = 1u;
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
         (void)options;
         if (reportType == kIOHIDReportTypeOutput && report && report->getLength() >= 1u) {
@@ -148,6 +199,7 @@ struct KbdState {
     uint8_t verRsp[16] = {};
     uint32_t vregsVoted = 0;
     bool busReady = false;
+    uint8_t coverEnabled = 1u;
     kbd_tp_tracker tp = {};
 };
 
@@ -301,7 +353,10 @@ int nanosicReadPacket(uint8_t prefix, uint8_t out[KBD_NANOSIC_READ_LEN]) {
 }
 
 void resetAndWakeNanosic(uintptr_t tlmm) {
-    // nanosic_803.c:448-458: reset/sleep/vdd low -> 100 ms -> vdd high -> 2 ms -> reset & sleep high.
+    // Verified against pipa-mainline/linux commits 44dbf525 & c7aa5a82:
+    //   reset-gpios (141) = GPIO_ACTIVE_LOW (LOW = assert reset, HIGH = release)
+    //   sleep-gpios (155) = GPIO_ACTIVE_LOW (LOW = assert sleep, HIGH = awake)
+    //   vdd-gpios   (127) = GPIO_ACTIVE_HIGH
     wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_RESET), 0u);
     wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_SLEEP), 0u);
     wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_VDD), 0u);
@@ -312,12 +367,23 @@ void resetAndWakeNanosic(uintptr_t tlmm) {
     wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_SLEEP), KBD_TLMM_IO_OUT);
     IOSleep(25u);
 
-    // Wakeup check (nanosic_803.c:141-163): if IRQ pin stays low, pulse reset once more and allow 500 ms settle.
-    if (!(rd32(tlmm, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN)) {
-        wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_RESET), 0u);
-        IOSleep(100u);
-        wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_RESET), KBD_TLMM_IO_OUT);
-        IOSleep(500u);
+    // Wakeup check (pipa-mainline/linux c7aa5a82): chip is asleep while IRQ stays HIGH;
+    // retry twice waiting for IRQ LOW, otherwise pulse active-low reset for 100 ms + 500 ms settle.
+    if (rd32(tlmm, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN) {
+        bool awake = false;
+        for (unsigned retry = 0; retry < 2u; ++retry) {
+            if (!(rd32(tlmm, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN)) {
+                awake = true;
+                break;
+            }
+            IOSleep(1u);
+        }
+        if (!awake) {
+            wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_RESET), 0u);
+            IOSleep(100u);
+            wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_RESET), KBD_TLMM_IO_OUT);
+            IOSleep(500u);
+        }
     }
 }
 
@@ -449,25 +515,82 @@ void kbdThread(void *, wait_result_t) {
     native_kbd_stage_done = KBD_STAGE_ACTIVE;
     formatRows("stage4-running");
 
+    // Publish initial Keyboard Power (0x07/0x66) state from Hall sensors (unixnu.com/porting/input §6).
+    gKbd.hallN = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_N)) & KBD_TLMM_IO_IN;
+    gKbd.hallS = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_S)) & KBD_TLMM_IO_IN;
+    gKbd.coverEnabled = static_cast<uint8_t>(kbd_cover_enabled(gKbd.hallN, gKbd.hallS));
+    if (gKbd.hid) gKbd.hid->coverEnabled = gKbd.coverEnabled;
+    {
+        kbd_hid_power_report pr = { 2u, gKbd.coverEnabled };
+        emitReport(reinterpret_cast<const uint8_t *>(&pr), sizeof pr);
+    }
+
     uint64_t lastTpMs = 0;
+    bool tpActive = false;
     uint32_t prevIrq = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN;
     for (;;) {
+        // Gate keyboard & touchpad input on Hall lid/folio sensors and notify KeyboardEnabled changes.
+        uint32_t hallN = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_N)) & KBD_TLMM_IO_IN;
+        uint32_t hallS = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_S)) & KBD_TLMM_IO_IN;
+        uint8_t coverNow = static_cast<uint8_t>(kbd_cover_enabled(hallN, hallS));
+        if (coverNow != gKbd.coverEnabled) {
+            gKbd.hallN = hallN;
+            gKbd.hallS = hallS;
+            gKbd.coverEnabled = coverNow;
+            if (gKbd.hid) gKbd.hid->coverEnabled = coverNow;
+            if (!coverNow) {
+                // Cover folded/closed: release any held keys and lift touchpad contacts cleanly.
+                kbd_hid_keyboard_report emptyKey = { 1u, 0u, 0u, {} };
+                emitReport(reinterpret_cast<const uint8_t *>(&emptyKey), sizeof emptyKey);
+                if (tpActive || gKbd.tp.tracking) {
+                    kbd_touchpad_frame emptyTp = {};
+#ifndef PIPA_KBD_HAVE_MACOS27_HID_ABI
+                    kbd_hid_touchpad_report tr;
+                    kbd_tp_to_hid_touchpad(&emptyTp, static_cast<uint16_t>((nowMs() * 10u) & 0xffffu), &tr);
+                    emitReport(reinterpret_cast<const uint8_t *>(&tr), sizeof tr);
+#else
+                    kbd_hid_mouse_report mr;
+                    if (kbd_tp_to_mouse(&gKbd.tp, &emptyTp, &mr)) {
+                        emitReport(reinterpret_cast<const uint8_t *>(&mr), sizeof mr);
+                    }
+#endif
+                    tpActive = false;
+                }
+            }
+            kbd_hid_power_report pr = { 2u, coverNow };
+            emitReport(reinterpret_cast<const uint8_t *>(&pr), sizeof pr);
+        }
+
         uint32_t irqNow = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN;
         if (irqNow && !prevIrq) {
             uint8_t pkt[KBD_NANOSIC_READ_LEN] = {};
             if (nanosicReadPacket(KBD_I2C_ADDR, pkt) == 0) {
                 native_kbd_packets = native_kbd_packets + 1u;
-                kbd_parsed_packet ev;
-                enum kbd_event_kind kind = kbd_parse_packet(pkt, sizeof pkt, &ev);
-                if (kind == KBD_EVT_KEYBOARD) {
-                    emitReport(reinterpret_cast<const uint8_t *>(&ev.kbd), sizeof ev.kbd);
-                    native_kbd_key_reports = native_kbd_key_reports + 1u;
-                } else if (kind == KBD_EVT_TOUCHPAD) {
-                    lastTpMs = nowMs();
-                    kbd_hid_mouse_report mr;
-                    if (kbd_tp_to_mouse(&gKbd.tp, &ev.tp, &mr)) {
-                        emitReport(reinterpret_cast<const uint8_t *>(&mr), sizeof mr);
+                if (gKbd.coverEnabled) {
+                    kbd_parsed_packet ev;
+                    enum kbd_event_kind kind = kbd_parse_packet(pkt, sizeof pkt, &ev);
+                    if (kind == KBD_EVT_KEYBOARD) {
+                        emitReport(reinterpret_cast<const uint8_t *>(&ev.kbd), sizeof ev.kbd);
+                        native_kbd_key_reports = native_kbd_key_reports + 1u;
+                    } else if (kind == KBD_EVT_CONSUMER) {
+                        kbd_hid_consumer_report cr = { 3u, ev.consumer_usage };
+                        emitReport(reinterpret_cast<const uint8_t *>(&cr), sizeof cr);
+                        native_kbd_key_reports = native_kbd_key_reports + 1u;
+                    } else if (kind == KBD_EVT_TOUCHPAD) {
+                        lastTpMs = nowMs();
+                        tpActive = (ev.tp.count != 0u || ev.tp.buttons != 0u);
+#ifndef PIPA_KBD_HAVE_MACOS27_HID_ABI
+                        kbd_hid_touchpad_report tr;
+                        kbd_tp_to_hid_touchpad(&ev.tp, static_cast<uint16_t>((lastTpMs * 10u) & 0xffffu), &tr);
+                        emitReport(reinterpret_cast<const uint8_t *>(&tr), sizeof tr);
                         native_kbd_tp_reports = native_kbd_tp_reports + 1u;
+#else
+                        kbd_hid_mouse_report mr;
+                        if (kbd_tp_to_mouse(&gKbd.tp, &ev.tp, &mr)) {
+                            emitReport(reinterpret_cast<const uint8_t *>(&mr), sizeof mr);
+                            native_kbd_tp_reports = native_kbd_tp_reports + 1u;
+                        }
+#endif
                     }
                 }
             }
@@ -475,12 +598,19 @@ void kbdThread(void *, wait_result_t) {
         prevIrq = irqNow;
 
         // Touchpad inactivity release after 75 ms (nanosic_803.c:27, 318-330).
-        if (gKbd.tp.tracking && (nowMs() - lastTpMs) >= KBD_NANOSIC_TP_TIMEOUT_MS) {
+        if ((tpActive || gKbd.tp.tracking) && (nowMs() - lastTpMs) >= KBD_NANOSIC_TP_TIMEOUT_MS) {
             kbd_touchpad_frame empty = {};
+#ifndef PIPA_KBD_HAVE_MACOS27_HID_ABI
+            kbd_hid_touchpad_report tr;
+            kbd_tp_to_hid_touchpad(&empty, static_cast<uint16_t>((nowMs() * 10u) & 0xffffu), &tr);
+            emitReport(reinterpret_cast<const uint8_t *>(&tr), sizeof tr);
+#else
             kbd_hid_mouse_report mr;
             if (kbd_tp_to_mouse(&gKbd.tp, &empty, &mr)) {
                 emitReport(reinterpret_cast<const uint8_t *>(&mr), sizeof mr);
             }
+#endif
+            tpActive = false;
         }
         IOSleep(4u);
     }
