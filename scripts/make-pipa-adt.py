@@ -96,7 +96,7 @@ def macos_product_properties():
         ('allow-32bit-apps', struct.pack('<I', 1)),
         ('oled-display', struct.pack('<I', 1)),
         ('has-round-cornered-mac-display', struct.pack('<I', 1)),
-        ('partially-occluded-display', struct.pack('<I', 1)),
+        ('partially-occluded-display', struct.pack('<I', 0)),
         ('supports-burnin-mitigation', struct.pack('<I', 1)),
         ('display-mirroring', struct.pack('<I', 1)),
         ('sandman-support', struct.pack('<I', 1)),

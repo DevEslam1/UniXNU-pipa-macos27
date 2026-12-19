@@ -1,0 +1,187 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index fe15901..455f40b 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -421,25 +421,48 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+     native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
+     IOReturn status;
+     if(method==NativeAdrenoMethodWaitFence && connection->live_ && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
+-        /* int-147: a fence wait polls under the lock but pauses outside it. int-146 slept inside the lock (up to the caller's 1 ms slice per
+-         * call), so every other thread's submit, map or allocation waited for the GPU to finish unrelated work: a frame could not be queued
+-         * while the previous one ran. Each poll is the core's own zero-timeout wait (same checks, retirement and statistics); the pause is the
+-         * board's (until the next GPU interrupt, at most 100 us). */
++        /* Fence wait sleeps outside g.lock using fence-aware sleep (re-checking fence_[1] after arming the wait queue)
++         * in <=10ms slices. dispatch() under g.lock only runs on completion, real caller timeout, or >=50ms stall. */
+         NativeAdrenoAbiWaitFence poll{};
+         memcpy(&poll,input,sizeof(poll));
+         const uint64_t timeout_us=poll.timeout_ns/1000,began=g.clock.now_us(g.clock.cookie);
++        const uint32_t fence=(uint32_t)poll.fence;
+         poll.timeout_ns=0;
+-        uint64_t waited=0;
+-        for(;;) {
+-            /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
+-            IOLockLock(g.lock);
+-            status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
+-            IOLockUnlock(g.lock);
+-            waited=g.clock.now_us(g.clock.cookie)-began;
+-            if(status!=kIOReturnTimeout || waited>=timeout_us)break;
+-            native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
+-            if(!g.clock.idle || g.clock.idle(g.clock.cookie))break;
++        uint64_t waited=0,next_stall_us=50000;
++        struct WaitCtx {NativeAdrenoRing *ring;uint32_t fence;} wctx{g.ring,fence};
++        auto done_fn=[](void *ctx)->bool {
++            const WaitCtx *w=static_cast<const WaitCtx *>(ctx);
++            return w->ring->fencePassed(w->fence);
++        };
++        const bool valid_fence=g.ring && fence && fence<=g.ring->lastSubmitted();
++        if(valid_fence && timeout_us && !g.ring->fencePassed(fence)) {
++            for(;;) {
++                waited=g.clock.now_us(g.clock.cookie)-began;
++                if(!connection->live_ || g.ring->fencePassed(fence) || waited>=timeout_us)break;
++                if(waited>=next_stall_us) {
++                    NativeAdrenoAbiWaitFence stall_req=poll;
++                    stall_req.timeout_ns=1000;   /* non-zero: record real >=50ms stall and run noteStall() */
++                    const NativeAdrenoRingClock no_sleep{g.clock.cookie,g.clock.now_us,nullptr,nullptr};
++                    IOLockLock(g.lock);
++                    status=connection->live_?connection->core_->dispatch(method,&stall_req,sizeof(stall_req),output,output_size,&no_sleep):kIOReturnNotReady;
++                    IOLockUnlock(g.lock);
++                    if(status!=kIOReturnTimeout)goto wait_done;
++                    next_stall_us=waited+50000;
++                }
++                uint64_t rem=timeout_us-waited;
++                if(next_stall_us>waited && next_stall_us-waited<rem)rem=next_stall_us-waited;
++                const uint32_t slice=rem>10000?10000u:(uint32_t)rem;
++                native_adreno_wait_outer[2]=native_adreno_wait_outer[2]+1;
++                if(g.clock.sleep_fence) {
++                    if(g.clock.sleep_fence(g.clock.cookie,done_fn,&wctx,slice))break;
++                } else if(!g.clock.idle || g.clock.idle(g.clock.cookie))break;
++            }
+         }
++        IOLockLock(g.lock);
++        status=connection->live_?connection->core_->dispatch(method,&poll,sizeof(poll),output,output_size,&g.clock):kIOReturnNotReady;
++        IOLockUnlock(g.lock);
++    wait_done:
++        waited=g.clock.now_us(g.clock.cookie)-began;
+         native_adreno_wait_outer[0]=native_adreno_wait_outer[0]+1;native_adreno_wait_outer[1]=native_adreno_wait_outer[1]+waited;
+         if(waited>native_adreno_wait_outer[3])native_adreno_wait_outer[3]=waited;
+     } else {
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index b3c77be..f8b9a8a 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -343,6 +343,21 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+     if(reset)reset_pending_=false;
+     return kIOReturnSuccess;
+ }
++bool NativeAdrenoRing::fencePassed(uint32_t fence) const
++{
++    if(!attached_ || poisoned_ || !fence_ || !fence)return true;
++    if(cache_.acquire)(void)cache_.acquire(cache_.cookie,fence_,fence_bytes_);
++    const uint32_t value=fence_[1];
++    return value>=fence || value>seqno_;
++}
++namespace {
++struct RingWaitCtx {const NativeAdrenoRing *ring;uint32_t fence;};
++bool ringWaitDone(void *ctx)
++{
++    const RingWaitCtx *w=static_cast<const RingWaitCtx *>(ctx);
++    return w->ring->fencePassed(w->fence);
++}
++}
+ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
+     const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t *observed)
+ {
+@@ -357,8 +372,14 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
+         if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}
+         if(value>=fence)return NativeAdrenoRingFenceComplete;
+         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
++        const uint64_t elapsed=clock->now_us(clock->cookie)-start;
++        if(elapsed>=timeout_us)return NativeAdrenoRingFenceTimeout;
++        if(clock->sleep_fence) {
++            const uint64_t rem=timeout_us-elapsed;
++            const uint32_t slice=rem>10000?10000u:(uint32_t)rem;
++            RingWaitCtx wctx{this,fence};
++            if(clock->sleep_fence(clock->cookie,ringWaitDone,&wctx,slice))return NativeAdrenoRingFenceTimeout;
++        } else if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+     }
+ }
+ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
+@@ -375,7 +396,13 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
+         if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
+             return NativeAdrenoRingFenceComplete;}
+         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
+-        if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
++        const uint64_t elapsed=clock->now_us(clock->cookie)-start;
++        if(elapsed>=timeout_us)return NativeAdrenoRingFenceTimeout;
++        if(clock->sleep_fence) {
++            const uint64_t rem=timeout_us-elapsed;
++            const uint32_t slice=rem>10000?10000u:(uint32_t)rem;
++            RingWaitCtx wctx{this,fence};
++            if(clock->sleep_fence(clock->cookie,ringWaitDone,&wctx,slice))return NativeAdrenoRingFenceTimeout;
++        } else if(clock->idle && clock->idle(clock->cookie))return NativeAdrenoRingFenceTimeout;
+     }
+ }
+diff --git a/NativeAdrenoRing.h b/NativeAdrenoRing.h
+index 093c46b..36587c3 100644
+--- a/NativeAdrenoRing.h
++++ b/NativeAdrenoRing.h
+@@ -40,6 +40,9 @@ struct NativeAdrenoRingClock {
+     uint64_t (*now_us)(void *);
+     /* Optional; may sleep. Never used before a successful submit. */
+     int (*idle)(void *);
++    /* Optional fence-aware sleep: arms the wait queue, re-checks done(done_ctx),
++     * and blocks for at most timeout_us so no GPU IRQ wakeup is lost. */
++    int (*sleep_fence)(void *cookie,bool (*done)(void *),void *done_ctx,uint32_t timeout_us)=nullptr;
+ };
+ enum NativeAdrenoRingFence {
+     NativeAdrenoRingFenceComplete = 0,
+@@ -110,6 +113,8 @@ public:
+      * this ring issued are accepted. Never writes a register. */
+     NativeAdrenoRingFence observeFence(uint32_t fence,const NativeAdrenoRingClock *,
+         uint32_t timeout_us,uint32_t *observed);
++    /* Lock-free check of the hardware fence word in memory (for fence-aware sleep re-check). */
++    bool fencePassed(uint32_t fence) const;
+     /* Reads the CP's state for a fence that stopped advancing into out[NativeAdrenoRingStallWords]: RBBM_STATUS..STATUS3,
+      * RBBM_INT_0_STATUS, CP_HW_FAULT, CP_STATUS_1, CP_PROTECT_STATUS, CP_RB_RPTR, CP_RB_WPTR, CP_IB1_BASE (lo, hi),
+      * CP_IB1_REM_SIZE, CP_IB2_BASE (lo, hi), CP_IB2_REM_SIZE, CP_BV_RB_RPTR, CP_BV_IB1_BASE lo, CP_BV_IB1_REM_SIZE,
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index 827150e..3a1e0cf 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -361,10 +361,12 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
+         if(passed==NativeAdrenoRingFencePoisoned)return poison();
+         if(passed==NativeAdrenoRingFenceArgument) {native_adreno_fence_wait[7]=fence;return kIOReturnBadArgument;}
+         if(passed==NativeAdrenoRingFenceTimeout) {
+-            ++stats_.timeouts;
+-            native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;
+-            native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();
+-            noteStall(observed,clock);
++            if(timeout_us) {
++                ++stats_.timeouts;
++                native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;
++                native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();
++                noteStall(observed,clock);
++            }
+             return kIOReturnTimeout;
+         }
+         return kIOReturnSuccess;
+@@ -373,10 +375,12 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
+     if(result==NativeAdrenoRingFencePoisoned)return poison();
+     if(result==NativeAdrenoRingFenceArgument) {native_adreno_fence_wait[7]=fence;return kIOReturnBadArgument;}
+     if(result==NativeAdrenoRingFenceTimeout) {
+-        ++stats_.timeouts;
+-        native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;
+-        native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();
+-        noteStall(observed,clock);
++        if(timeout_us) {
++            ++stats_.timeouts;
++            native_adreno_fence_wait[1]=native_adreno_fence_wait[1]+1;native_adreno_fence_wait[2]=fence;native_adreno_fence_wait[3]=observed;
++            native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();
++            noteStall(observed,clock);
++        }
+         return kIOReturnTimeout;
+     }
+     IOReturn status=release(*job);

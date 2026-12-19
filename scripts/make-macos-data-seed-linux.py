@@ -283,7 +283,111 @@ class FsNode:
     blkcnt: int = 0
 
 
-def build_fs_tree(skip_setup: bool = True) -> Tuple[FsNode, FsNode, List[FsNode], int]:
+KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
+
+
+def _kcpassword(password: str) -> bytes:
+    """/private/etc/kcpassword as loginwindow reads it (XORed with cyclic key, padded to 12 bytes)."""
+    data = password.encode("utf-8") + b"\x00"
+    data += bytes(-len(data) % 12)
+    return bytes(b ^ KCPASSWORD_KEY[i % len(KCPASSWORD_KEY)] for i, b in enumerate(data))
+
+
+def _apply_user_and_autologin(
+    by_path: Dict[str, FsNode],
+    all_nodes: List[FsNode],
+    alloc_ino,
+    ensure_dir,
+    user_spec: Optional[str],
+    auto_login: bool,
+) -> None:
+    """Seed a local admin user (uid 501, staff/admin), home dir + .skipbuddy, and optional auto-login."""
+    if not user_spec:
+        return
+    if ":" not in user_spec:
+        raise ValueError("--user must be in NAME:PASSWORD format")
+    name, password = user_spec.split(":", 1)
+    if not name or "/" in name:
+        raise ValueError(f"Invalid username in --user: {name!r}")
+
+    def put_file(rel: str, data: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
+        if rel in by_path:
+            node = by_path[rel]
+            node.kind = "file"
+            node.target = ""
+            node.data = data
+            node.mode = mode
+            node.uid = uid
+            node.gid = gid
+            return
+        parent_rel, _, fname = rel.rpartition("/")
+        parent = ensure_dir(parent_rel)
+        node = FsNode(
+            ino=alloc_ino(), parent_ino=parent.ino, name=fname, kind="file",
+            mode=mode, uid=uid, gid=gid, data=data,
+        )
+        parent.children.append(node)
+        by_path[rel] = node
+        all_nodes.append(node)
+
+    uid, gid = 501, 20
+    salt, iterations = os.urandom(32), 50000
+    entropy = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, iterations, 128)
+    shadow = plistlib.dumps(
+        {"SALTED-SHA512-PBKDF2": {"entropy": entropy, "iterations": iterations, "salt": salt}},
+        fmt=plistlib.FMT_BINARY,
+    )
+    guid = str(uuid.uuid4()).upper()
+    user_record = {
+        "name": [name],
+        "realname": [name],
+        "uid": [str(uid)],
+        "gid": [str(gid)],
+        "home": [f"/Users/{name}"],
+        "shell": ["/bin/zsh"],
+        "generateduid": [guid],
+        "passwd": ["********"],
+        "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+        "ShadowHashData": [shadow],
+        "_writers_passwd": [name],
+        "_writers_realname": [name],
+        "_writers_hint": [name],
+    }
+    put_file(
+        f"private/var/db/dslocal/nodes/Default/users/{name}.plist",
+        plistlib.dumps(user_record, fmt=plistlib.FMT_BINARY),
+        0o600,
+    )
+
+    for group in ("admin", "staff"):
+        grel = f"private/var/db/dslocal/nodes/Default/groups/{group}.plist"
+        if grel in by_path and by_path[grel].data:
+            rec = plistlib.loads(by_path[grel].data)
+            rec["users"] = [u for u in rec.get("users", []) if u != name] + [name]
+            rec["groupmembers"] = [g for g in rec.get("groupmembers", []) if g != guid] + [guid]
+            put_file(grel, plistlib.dumps(rec, fmt=plistlib.FMT_BINARY), 0o600)
+
+    home_rel = f"Users/{name}"
+    ensure_dir(home_rel, mode=0o750, uid=uid, gid=gid)
+    for sub in ("Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"):
+        ensure_dir(f"{home_rel}/{sub}", mode=0o700, uid=uid, gid=gid)
+    ensure_dir(f"{home_rel}/Public", mode=0o755, uid=uid, gid=gid)
+    ensure_dir(f"{home_rel}/Public/Drop Box", mode=0o733, uid=uid, gid=gid)
+    put_file(f"{home_rel}/.skipbuddy", b"", 0o644, uid=uid, gid=gid)
+
+    if auto_login:
+        lw_rel = "Library/Preferences/com.apple.loginwindow.plist"
+        prefs = plistlib.loads(by_path[lw_rel].data) if (lw_rel in by_path and by_path[lw_rel].data) else {}
+        prefs["autoLoginUser"] = name
+        put_file(lw_rel, plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY), 0o644)
+        put_file("private/etc/kcpassword", _kcpassword(password), 0o600)
+
+
+def build_fs_tree(
+    skip_setup: bool = True,
+    user_spec: Optional[str] = None,
+    auto_login: bool = False,
+) -> Tuple[FsNode, FsNode, List[FsNode], int]:
     """Construct the in-memory macOS Data directory, symlink, and file hierarchy."""
     root = FsNode(ino=APFS_ROOT_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="root", kind="dir", mode=0o755)
     priv = FsNode(ino=APFS_PRIV_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="private-dir", kind="dir", mode=0o755)
@@ -338,6 +442,13 @@ def build_fs_tree(skip_setup: bool = True) -> Tuple[FsNode, FsNode, List[FsNode]
         mp_dir.children.append(skip_plist)
         all_nodes.append(skip_plist)
 
+    def _alloc_ino() -> int:
+        nonlocal next_ino
+        v_ino = next_ino
+        next_ino += 1
+        return v_ino
+
+    _apply_user_and_autologin(by_path, all_nodes, _alloc_ino, ensure_dir, user_spec, auto_login)
     return root, priv, all_nodes, next_ino
 
 
@@ -448,6 +559,8 @@ def build_fs_tree_from_template(
     liblzfse_a: Path,
     zig_bin: Path,
     skip_setup: bool = True,
+    user_spec: Optional[str] = None,
+    auto_login: bool = False,
 ) -> Tuple[FsNode, FsNode, List[FsNode], int]:
     """Build macOS Data tree from /System/Library/Templates/Data inside an OS APFS or SHNGROOT image.
 
@@ -619,6 +732,125 @@ def build_fs_tree_from_template(
             by_path[plist_rel] = skip_plist
             all_nodes.append(skip_plist)
 
+    def _alloc_ino() -> int:
+        nonlocal next_ino
+        v_ino = next_ino
+        next_ino += 1
+        return v_ino
+
+    _apply_user_and_autologin(by_path, all_nodes, _alloc_ino, ensure_dir, user_spec, auto_login)
+    return root, priv, all_nodes, next_ino
+
+
+def build_fs_tree_from_dbr(
+    source_dbr: Path,
+    apfs_py_dir: Path,
+    packed_ramdisk_mod,
+    work_dir: Path,
+    skip_setup: bool = True,
+    user_spec: Optional[str] = None,
+    auto_login: bool = False,
+) -> Tuple[FsNode, FsNode, List[FsNode], int]:
+    """Clone an existing DBRDISK1 Data seed's APFS tree and apply user/auto-login overlays."""
+    sys.path.insert(0, str(apfs_py_dir))
+    import apfs as apfs_mod  # type: ignore
+
+    src_raw = work_dir / "source-dbr.raw"
+    unpack_dbr_to_sparse(source_dbr, src_raw, packed_ramdisk_mod)
+    try:
+        root = FsNode(ino=APFS_ROOT_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="root", kind="dir", mode=0o755)
+        priv = FsNode(ino=APFS_PRIV_DIR_INO_NUM, parent_ino=APFS_ROOT_DIR_PARENT, name="private-dir", kind="dir", mode=0o755)
+        by_path: Dict[str, FsNode] = {"": root}
+        all_nodes: List[FsNode] = [root, priv]
+        next_ino = APFS_MIN_USER_INO_NUM
+
+        def ensure_dir(rel: str, mode: int = 0o755, uid: int = 0, gid: int = 0) -> FsNode:
+            nonlocal next_ino
+            if rel in by_path:
+                return by_path[rel]
+            parent_rel, _, name = rel.rpartition("/")
+            parent = ensure_dir(parent_rel)
+            node = FsNode(ino=next_ino, parent_ino=parent.ino, name=name, kind="dir", mode=mode, uid=uid, gid=gid)
+            next_ino += 1
+            parent.children.append(node)
+            by_path[rel] = node
+            all_nodes.append(node)
+            return node
+
+        def add_node(parent: FsNode, rel: str, node: FsNode) -> FsNode:
+            parent.children.append(node)
+            by_path[rel] = node
+            all_nodes.append(node)
+            return node
+
+        c = apfs_mod.Container(str(src_raw))
+        try:
+            v = c.volumes()[0]
+
+            def walk(ino_id: int, rel: str, parent_node: FsNode) -> None:
+                nonlocal next_ino
+                for name, child_id, _dtype in v.dir_entries(ino_id):
+                    if name in (".", ".."):
+                        continue
+                    crel = f"{rel}/{name}" if rel else name
+                    ino = v.inode(child_id)
+                    kind = ino.mode & apfs_mod.S_IFMT
+                    perm = ino.mode & 0o7777
+                    uid = ino.owner
+                    gid = ino.group
+                    if kind == apfs_mod.S_IFDIR:
+                        dnode = FsNode(ino=next_ino, parent_ino=parent_node.ino, name=name, kind="dir", mode=perm, uid=uid, gid=gid)
+                        next_ino += 1
+                        add_node(parent_node, crel, dnode)
+                        walk(child_id, crel, dnode)
+                    elif kind == apfs_mod.S_IFLNK:
+                        raw_tgt = v.xattr_bytes(child_id, apfs_mod.SYMLINK_EA_NAME)
+                        if not raw_tgt:
+                            raise ValueError(f"Symlink {crel} missing {apfs_mod.SYMLINK_EA_NAME} xattr")
+                        target = raw_tgt.rstrip(b"\x00").decode("utf-8")
+                        snode = FsNode(ino=next_ino, parent_ino=parent_node.ino, name=name, kind="symlink", mode=perm or 0o777, uid=uid, gid=gid, target=target)
+                        next_ino += 1
+                        add_node(parent_node, crel, snode)
+                    elif kind == apfs_mod.S_IFREG:
+                        data = ino.contents()
+                        fnode = FsNode(ino=next_ino, parent_ino=parent_node.ino, name=name, kind="file", mode=perm, uid=uid, gid=gid, data=data)
+                        next_ino += 1
+                        add_node(parent_node, crel, fnode)
+
+            walk(APFS_ROOT_DIR_INO_NUM, "", root)
+        finally:
+            c.close()
+    finally:
+        src_raw.unlink(missing_ok=True)
+
+    for rel, mode, uid, gid in MACOS_DATA_DIRS:
+        ensure_dir(rel, mode=mode, uid=uid, gid=gid)
+
+    if skip_setup:
+        db_dir = ensure_dir("private/var/db")
+        if "private/var/db/.AppleSetupDone" not in by_path:
+            setup_done = FsNode(ino=next_ino, parent_ino=db_dir.ino, name=".AppleSetupDone", kind="file", mode=0o644, uid=0, gid=0, data=b"")
+            next_ino += 1
+            db_dir.children.append(setup_done)
+            by_path["private/var/db/.AppleSetupDone"] = setup_done
+            all_nodes.append(setup_done)
+        mp_dir = ensure_dir("Library/Managed Preferences")
+        plist_rel = "Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+        if plist_rel not in by_path:
+            plist_bytes = plistlib.dumps({"SkipSetupItems": SETUP_SKIP_ITEMS}, fmt=plistlib.FMT_XML)
+            skip_plist = FsNode(ino=next_ino, parent_ino=mp_dir.ino, name="com.apple.SetupAssistant.managed.plist", kind="file", mode=0o644, uid=0, gid=0, data=plist_bytes)
+            next_ino += 1
+            mp_dir.children.append(skip_plist)
+            by_path[plist_rel] = skip_plist
+            all_nodes.append(skip_plist)
+
+    def _alloc_ino() -> int:
+        nonlocal next_ino
+        v_ino = next_ino
+        next_ino += 1
+        return v_ino
+
+    _apply_user_and_autologin(by_path, all_nodes, _alloc_ino, ensure_dir, user_spec, auto_login)
     return root, priv, all_nodes, next_ino
 
 
@@ -972,6 +1204,11 @@ def populate_apfs_image(
     raw_path: Path,
     skip_setup: bool = True,
     *,
+    user_spec: Optional[str] = None,
+    auto_login: bool = False,
+    from_dbr: Optional[Path] = None,
+    packed_ramdisk_mod=None,
+    work_dir: Optional[Path] = None,
     template_from: Optional[Path] = None,
     template_offset: Optional[int] = None,
     apfs_py_dir: Path = Path("/run/media/eslam/linux/mac/unixnu-deps/hakios-xnu-kernel/tools/apfs"),
@@ -1121,12 +1358,20 @@ def populate_apfs_image(
         cat_root_bno = struct.unpack_from("<Q", vol_omap_root, BLOCK_SIZE - BTREE_INFO_SIZE - vv0_off + 8)[0]
 
         # 4. Build in-memory macOS Data tree and allocate contiguous data blocks for non-empty files
-        if template_from is not None:
+        if from_dbr is not None:
+            root_node, priv_node, all_nodes, next_ino = build_fs_tree_from_dbr(
+                from_dbr, apfs_py_dir, packed_ramdisk_mod, work_dir or raw_path.parent,
+                skip_setup=skip_setup, user_spec=user_spec, auto_login=auto_login,
+            )
+        elif template_from is not None:
             root_node, priv_node, all_nodes, next_ino = build_fs_tree_from_template(
-                template_from, template_offset, apfs_py_dir, liblzfse_a, zig_bin, skip_setup=skip_setup
+                template_from, template_offset, apfs_py_dir, liblzfse_a, zig_bin,
+                skip_setup=skip_setup, user_spec=user_spec, auto_login=auto_login,
             )
         else:
-            root_node, priv_node, all_nodes, next_ino = build_fs_tree(skip_setup=skip_setup)
+            root_node, priv_node, all_nodes, next_ino = build_fs_tree(
+                skip_setup=skip_setup, user_spec=user_spec, auto_login=auto_login,
+            )
 
         extref_records: List[Tuple[Tuple[int, int, int, str], bytes, bytes]] = []
         file_blocks_alloc = 0
@@ -1382,6 +1627,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--volume-uuid", type=uuid.UUID, default=None, help="APFS Data volume UUID (default: fresh UUID4)")
     ap.add_argument("--container-uuid", type=uuid.UUID, default=None, help="APFS container UUID (default: fresh UUID4)")
     ap.add_argument("--no-skip-setup", action="store_true", help="Omit .AppleSetupDone and SetupAssistant managed plist")
+    ap.add_argument("--user", default=None, help="Seed local admin user (NAME:PASSWORD, uid 501)")
+    ap.add_argument("--auto-login", action="store_true", help="Configure automatic login for --user (loginwindow.plist + kcpassword)")
     ap.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing output file")
     ap.add_argument("--apfsprogs-dir", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-work/apfsprogs"),
                     help="Directory containing compiled mkapfs/mkapfs and apfsck/apfsck")
@@ -1389,6 +1636,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="Path to UniXNU checkout (for packed_ramdisk.py and runtime.py)")
     ap.add_argument("--sparse-tmp-dir", type=Path, default=Path("/run/media/eslam/linux/mac/unixnu-work"),
                     help="ext4 directory supporting sparse files for temporary raw APFS creation")
+    ap.add_argument("--from-dbr", type=Path, default=None,
+                    help="Clone existing DBRDISK1 Data seed tree and overlay --user/--auto-login")
     ap.add_argument("--template-from", type=Path, default=None,
                     help="macOS OS APFS image or SHNGROOT userdata-root.img containing /System/Library/Templates/Data")
     ap.add_argument("--template-offset", type=int, default=None,
@@ -1445,6 +1694,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         pop_info = populate_apfs_image(
             raw_img,
             skip_setup=not args.no_skip_setup,
+            user_spec=args.user,
+            auto_login=args.auto_login,
+            from_dbr=args.from_dbr,
+            packed_ramdisk_mod=packed_ramdisk,
+            work_dir=work,
             template_from=args.template_from,
             template_offset=args.template_offset,
             apfs_py_dir=args.apfs_py_dir,
