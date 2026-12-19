@@ -66,6 +66,9 @@ volatile uint32_t pipa_bt_tx_bytes;
 volatile uint32_t pipa_bt_rx_bytes;
 volatile int pipa_bt_error;
 
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 namespace {
 
 constexpr uint32_t kPollLimit = 50000u;
@@ -78,7 +81,6 @@ struct Region {
 struct BtState {
     Region gccLow, gccVote, gccWrap0, gccCore0, tlmmNorth, se;
     IOLock *lock = nullptr;
-    IOLock *serialLock = nullptr;
     bool uartReady = false;
     bool flowEnabled = true;
     unsigned rxBytesPerWord = 4;
@@ -94,19 +96,6 @@ struct BtState {
     bool nvmLoaded = false;
     bool controllerReady = false; // the reset after the NVM was answered at the operating baud rate
     uint32_t loopbackOk = 0;
-
-    // Serial stream state & RX ring buffer (guarded by serialLock).
-    struct bt_rx_ring rxRing = {};
-    uint32_t serialState = 0;
-    uint32_t serialDataRate = BT_OPER_BAUD * 2u;
-    uint32_t serialDataSize = 16u; // 8 bits * 2
-    uint32_t serialStopBits = 2u;  // 1 stop bit * 2
-    uint32_t serialIntegrity = 1u; // PD_RS232_PARITY_NONE
-    uint32_t serialFlowCtrl = BT_PD_RS232_A_CTS | BT_PD_RS232_A_RFR;
-    uint32_t serialXon = 0x11u;
-    uint32_t serialXoff = 0x13u;
-    uint32_t serialLatency = 0u;
-    bool rxThreadRunning = false;
 };
 
 BtState gBt;
@@ -316,6 +305,10 @@ int geniUartConfigure(uintptr_t se, uint32_t baud, bool flowControl, bool loopba
     return 0;
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
+__attribute__((noinline))
 int uartWriteLocked(const uint8_t *data, size_t len) {
     if (!gBt.se.va || !data || len == 0) return -20;
     uintptr_t se = gBt.se.va;
@@ -372,17 +365,9 @@ int uartWriteLocked(const uint8_t *data, size_t len) {
     return 0;
 }
 
-struct VersionRxTrace {
-    struct Sample {
-        uint32_t fifo;
-        uint32_t irq;
-    };
-    Sample samples[8];
-    unsigned count;
-};
-
 // Non-blocking drain of all currently available bytes from the GENI SE6 RX FIFO.
-size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap, VersionRxTrace *trace = nullptr) {
+__attribute__((noinline))
+size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap) {
     if (!gBt.se.va || !buf || cap == 0) return 0u;
     uintptr_t se = gBt.se.va;
     size_t got = 0u;
@@ -393,9 +378,6 @@ size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap, VersionRxTrace *trace = nu
         uint32_t lastValid = (rxStat >> BT_GENI_RX_LAST_VALID_SHIFT) & 0x7u;
         bool hasLast = (rxStat & BT_GENI_RX_LAST_BIT) != 0;
         if (wc == 0u) break;
-        if (trace && trace->count < sizeof trace->samples / sizeof trace->samples[0]) {
-            trace->samples[trace->count++] = {rxStat, rd32(se, BT_GENI_S_IRQ_STATUS)};
-        }
 
         for (uint32_t w = 0; w < wc && got < cap; ++w) {
             uint32_t word = rd32(se, BT_GENI_RX_FIFO0);
@@ -411,8 +393,12 @@ size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap, VersionRxTrace *trace = nu
     }
     return got;
 }
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 
-int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs, VersionRxTrace *trace = nullptr) {
+__attribute__((noinline))
+int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs) {
     if (!gBt.se.va || !buf || cap == 0) return -20;
     uintptr_t se = gBt.se.va;
     size_t got = 0;
@@ -420,7 +406,7 @@ int uartReadLocked(uint8_t *buf, size_t cap, unsigned timeoutMs, VersionRxTrace 
     const unsigned limitUs = timeoutMs * 1000u;
 
     while (got < cap && elapsedUs < limitUs) {
-        size_t n = uartDrainRxNowLocked(buf + got, cap - got, trace);
+        size_t n = uartDrainRxNowLocked(buf + got, cap - got);
         if (n > 0u) {
             got += n;
             continue;
@@ -534,51 +520,11 @@ int mapHardware(void) {
     return 0;
 }
 
-#ifdef PIPA_BT_HAVE_MACOS27_SERIAL_ABI
-// Drain hardware UART RX FIFO into gBt.rxRing and wake IOSerialBSDClient::rxFunc waiters.
-void drainUartIntoRing(void) {
-    if (!gBt.lock || !gBt.serialLock || !gBt.uartReady) return;
-    uint8_t tmp[256];
-    IOLockLock(gBt.lock);
-    size_t got = uartDrainRxNowLocked(tmp, sizeof tmp);
-    IOLockUnlock(gBt.lock);
-    if (got == 0u) return;
-
-    IOLockLock(gBt.serialLock);
-    uint32_t pushed = bt_rx_ring_push(&gBt.rxRing, tmp, static_cast<uint32_t>(got));
-    if (pushed > 0u) {
-        gBt.serialState = bt_serial_update_rx_state(gBt.serialState, bt_rx_ring_count(&gBt.rxRing));
-        IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-    }
-    IOLockUnlock(gBt.serialLock);
-}
-
-void btRxPollThread(void *arg, int waitResult) {
-    (void)arg;
-    (void)waitResult;
-    for (;;) {
-        IOLockLock(gBt.serialLock);
-        bool keepGoing = (gBt.serialState & BT_PD_S_ACQUIRED) != 0u;
-        if (!keepGoing) {
-            gBt.rxThreadRunning = false;
-            IOLockUnlock(gBt.serialLock);
-            return;
-        }
-        IOLockUnlock(gBt.serialLock);
-
-        drainUartIntoRing();
-        IOSleep(2u);
-    }
-}
-#endif
-
 } // namespace
 
 #ifdef PIPA_BT_HAVE_MACOS27_SERIAL_ABI
-// Real macOS 27.3 (26C5035r) IOSerialFamily::IORS232SerialStreamSync subclass.
-// Publishing this service with IOTTYBaseName="BLTH" and IOTTYSuffix="" causes
-// IOSerialBSDClient to attach automatically and expose /dev/cu.BLTH & /dev/tty.BLTH
-// for macOS bluetoothd HCI H4 transport.
+// Minimal IORS232SerialStreamSync ABI stub preserving the verified 301-slot vtable & PAC diversities
+// for build-gop-legacy-display.py; live /dev/cu.BLTH traffic runs through PipaBluetoothTty.c.
 class PipaBluetoothSerial : public IORS232SerialStreamSync {
     OSDeclareDefaultStructors(PipaBluetoothSerial)
 
@@ -604,331 +550,38 @@ public:
 
 OSDefineMetaClassAndStructors(PipaBluetoothSerial, IORS232SerialStreamSync)
 
-namespace {
-PipaBluetoothSerial *gSerial = nullptr;
-} // namespace
-
-bool PipaBluetoothSerial::attach(IOService *provider) {
-    // Bypass IOSerialStreamSync::attach()'s IOSerialDriverSync cast (same pattern as IOUserSerial).
-    return IOService::attach(provider);
-}
-
-bool PipaBluetoothSerial::start(IOService *provider) {
-    if (!IOService::start(provider)) return false;
-    setName("PipaBluetoothSerial");
-    // Properties read by IOSerialBSDClient::createDevNodes() -> /dev/cu.BLTH & /dev/tty.BLTH.
-    setProperty("IOTTYBaseName", "BLTH");
-    setProperty("IOTTYSuffix", "");
-    setProperty("IOTTYDevice", "BLTH");
-    setProperty("IOSerialBSDClientType", "IORS232SerialStream");
-    setProperty("Transport", "UART");
-    setProperty("Protocol", "H4");
-    setProperty("BaudRate", static_cast<uint64_t>(gBt.currentBaud), 32);
-    setProperty("VendorID", 0x05C6ULL, 32);  // Qualcomm
-    setProperty("ProductID", 0x6390ULL, 32); // QCA6390
-    setProperty("IOBuiltin", kOSBooleanTrue);
-    static const uint8_t kBtAddr[6] = {0x02u, 0x50u, 0x49u, 0x50u, 0x41u, 0xB7u};
-    if (OSData *addrData = OSData::withBytes(kBtAddr, sizeof kBtAddr)) {
-        setProperty("local-mac-address", addrData);
-        addrData->release();
-    }
-    registerService();
-    return true;
-}
-
-void PipaBluetoothSerial::stop(IOService *provider) {
-    (void)releasePort();
-    IOService::stop(provider);
-}
-
-void PipaBluetoothSerial::free() {
-    IORS232SerialStreamSync::free();
-}
-
-IOReturn PipaBluetoothSerial::acquirePort(bool sleep) {
-    (void)sleep;
-    if (!gBt.serialLock || !gBt.uartReady) return kIOReturnNotReady;
-
-    IOLockLock(gBt.serialLock);
-    if (gBt.serialState & BT_PD_S_ACQUIRED) {
-        IOLockUnlock(gBt.serialLock);
-        return kIOReturnExclusiveAccess;
-    }
-    bt_rx_ring_reset(&gBt.rxRing);
-    gBt.serialDataRate = gBt.currentBaud * 2u;
-    gBt.serialState = BT_PD_S_ACQUIRED | BT_PD_S_ACTIVE |
-                      BT_PD_S_TX_ENABLE | BT_PD_S_RX_ENABLE |
-                      BT_PD_S_TXQ_EMPTY | BT_PD_S_TXQ_LOW_WATER |
-                      BT_PD_S_RXQ_EMPTY | BT_PD_S_RXQ_LOW_WATER |
-                      BT_PD_RS232_S_CTS | BT_PD_RS232_S_DSR |
-                      BT_PD_RS232_S_CAR | BT_PD_RS232_S_RTS | BT_PD_RS232_S_DTR;
-    bool needThread = !gBt.rxThreadRunning;
-    if (needThread) gBt.rxThreadRunning = true;
-    IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-    IOLockUnlock(gBt.serialLock);
-
-    if (needThread) {
-        thread_t th = nullptr;
-        if (kernel_thread_start(btRxPollThread, nullptr, &th) == KERN_SUCCESS) {
-            thread_deallocate(th);
-        } else {
-            IOLockLock(gBt.serialLock);
-            gBt.rxThreadRunning = false;
-            IOLockUnlock(gBt.serialLock);
-        }
-    }
-    IOLog("PipaBluetoothSerial: acquirePort (/dev/cu.BLTH active, baud=%u)\n", gBt.currentBaud);
-    return kIOReturnSuccess;
-}
-
-IOReturn PipaBluetoothSerial::releasePort() {
-    if (!gBt.serialLock) return kIOReturnSuccess;
-    IOLockLock(gBt.serialLock);
-    gBt.serialState &= ~(BT_PD_S_ACQUIRED | BT_PD_S_ACTIVE | BT_PD_S_RX_EVENT);
-    bt_rx_ring_reset(&gBt.rxRing);
-    IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-    IOLockUnlock(gBt.serialLock);
-    IOLog("PipaBluetoothSerial: releasePort (tx=%u rx=%u)\n", pipa_bt_tx_bytes, pipa_bt_rx_bytes);
-    return kIOReturnSuccess;
-}
-
-IOReturn PipaBluetoothSerial::setState(UInt32 state, UInt32 mask) {
-    if (!gBt.serialLock) return kIOReturnNotReady;
-    IOLockLock(gBt.serialLock);
-    // Preserve hardware-owned status bits except explicit RX_EVENT acknowledgement from IOSerialBSDClient::rxFunc.
-    uint32_t writable = BT_PD_S_RX_EVENT | BT_PD_S_TX_ENABLE | BT_PD_S_RX_ENABLE |
-                        BT_PD_RS232_S_DTR | BT_PD_RS232_S_RTS;
-    uint32_t effMask = mask & writable;
-    uint32_t prev = gBt.serialState;
-    gBt.serialState = (gBt.serialState & ~effMask) | (state & effMask);
-    // If RX ring still has unread bytes, keep RX_EVENT asserted so rxFunc drains everything.
-    if (bt_rx_ring_count(&gBt.rxRing) > 0u && !(effMask & BT_PD_S_RX_EVENT)) {
-        gBt.serialState |= BT_PD_S_RX_EVENT;
-    }
-    if (gBt.serialState != prev) {
-        IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-    }
-    IOLockUnlock(gBt.serialLock);
-    return kIOReturnSuccess;
-}
-
-UInt32 PipaBluetoothSerial::getState() {
-    if (!gBt.serialLock) return 0u;
-    drainUartIntoRing();
-    IOLockLock(gBt.serialLock);
-    gBt.serialState = bt_serial_update_rx_state(gBt.serialState, bt_rx_ring_count(&gBt.rxRing));
-    UInt32 st = gBt.serialState;
-    IOLockUnlock(gBt.serialLock);
-    return st;
-}
-
-IOReturn PipaBluetoothSerial::watchState(UInt32 *state, UInt32 mask) {
-    if (!state || !gBt.serialLock) return kIOReturnBadArgument;
-
-    IOLockLock(gBt.serialLock);
-    for (;;) {
-        if ((gBt.serialState & BT_PD_S_ACQUIRED) == 0u) {
-            *state = gBt.serialState;
-            IOLockUnlock(gBt.serialLock);
-            return kIOReturnOffline;
-        }
-        gBt.serialState = bt_serial_update_rx_state(gBt.serialState, bt_rx_ring_count(&gBt.rxRing));
-        if (((*state ^ gBt.serialState) & mask) != 0u) {
-            *state = gBt.serialState;
-            IOLockUnlock(gBt.serialLock);
-            return kIOReturnSuccess;
-        }
-        AbsoluteTime deadline;
-        clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
-        int waitRc = IOLockSleepDeadline(gBt.serialLock, &gBt.serialState, deadline, THREAD_ABORTSAFE);
-        if (waitRc == THREAD_INTERRUPTED) {
-            *state = gBt.serialState;
-            IOLockUnlock(gBt.serialLock);
-            return kIOReturnAborted;
-        }
-    }
-}
-
-UInt32 PipaBluetoothSerial::nextEvent() {
-    return BT_PD_E_EOQ;
-}
-
-IOReturn PipaBluetoothSerial::executeEvent(UInt32 event, UInt32 data) {
-    if (!gBt.serialLock) return kIOReturnNotReady;
-    switch (event) {
-        case BT_PD_E_ACTIVE:
-            IOLockLock(gBt.serialLock);
-            if (data) gBt.serialState |= BT_PD_S_ACTIVE;
-            else gBt.serialState &= ~BT_PD_S_ACTIVE;
-            IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-            IOLockUnlock(gBt.serialLock);
-            return kIOReturnSuccess;
-        case BT_PD_E_DATA_RATE: {
-            uint32_t reqBaud = data >> 1; // IOSerial passes half-bits/second
-            IOLockLock(gBt.serialLock);
-            gBt.serialDataRate = data;
-            IOLockUnlock(gBt.serialLock);
-            // Keep QCA6390 operating baud (3.0 Mbps) unless userspace explicitly requests a valid QCA UART baud.
-            if (reqBaud >= 115200u && reqBaud != gBt.currentBaud && bt_qca_baud_code(reqBaud) >= 0 && gBt.lock && gBt.se.va) {
-                IOLockLock(gBt.lock);
-                (void)geniUartConfigure(gBt.se.va, reqBaud, gBt.flowEnabled, false);
-                IOLockUnlock(gBt.lock);
-            }
-            return kIOReturnSuccess;
-        }
-        case BT_PD_E_FLOW_CONTROL: {
-            bool flow = (data & (BT_PD_RS232_A_CTS | BT_PD_RS232_A_RFR)) != 0u;
-            IOLockLock(gBt.serialLock);
-            gBt.serialFlowCtrl = data;
-            IOLockUnlock(gBt.serialLock);
-            if (gBt.lock && gBt.se.va && flow != gBt.flowEnabled) {
-                IOLockLock(gBt.lock);
-                wr32(gBt.se.va, BT_UART_TX_TRANS_CFG, flow ? 0u : BT_UART_CTS_MASK);
-                gBt.flowEnabled = flow;
-                IOLockUnlock(gBt.lock);
-            }
-            return kIOReturnSuccess;
-        }
-        case BT_PD_E_RXQ_FLUSH: {
-            uint8_t sink[128];
-            if (gBt.lock && gBt.se.va) {
-                IOLockLock(gBt.lock);
-                (void)uartDrainRxNowLocked(sink, sizeof sink);
-                IOLockUnlock(gBt.lock);
-            }
-            IOLockLock(gBt.serialLock);
-            bt_rx_ring_reset(&gBt.rxRing);
-            gBt.serialState = bt_serial_update_rx_state(gBt.serialState, 0u);
-            IOLockWakeup(gBt.serialLock, &gBt.serialState, false);
-            IOLockUnlock(gBt.serialLock);
-            return kIOReturnSuccess;
-        }
-        case BT_PD_E_TXQ_FLUSH:
-            return kIOReturnSuccess;
-        case BT_PD_E_DATA_SIZE:
-            gBt.serialDataSize = data;
-            return kIOReturnSuccess;
-        case BT_PD_E_DATA_INTEGRITY:
-            gBt.serialIntegrity = data;
-            return kIOReturnSuccess;
-        case BT_PD_RS232_E_STOP_BITS:
-            gBt.serialStopBits = data;
-            return kIOReturnSuccess;
-        case BT_PD_E_DATA_LATENCY:
-            gBt.serialLatency = data;
-            return kIOReturnSuccess;
-        case BT_PD_RS232_E_XON_BYTE:
-            gBt.serialXon = data & 0xFFu;
-            return kIOReturnSuccess;
-        case BT_PD_RS232_E_XOFF_BYTE:
-            gBt.serialXoff = data & 0xFFu;
-            return kIOReturnSuccess;
-        case BT_PD_E_RXQ_SIZE:
-        case BT_PD_E_TXQ_SIZE:
-        case BT_PD_E_RXQ_HIGH_WATER:
-        case BT_PD_E_RXQ_LOW_WATER:
-        case BT_PD_E_TXQ_HIGH_WATER:
-        case BT_PD_E_TXQ_LOW_WATER:
-        case BT_PD_RS232_E_LINE_BREAK:
-        case BT_PD_E_DELAY:
-            return kIOReturnSuccess;
-        default:
-            return kIOReturnSuccess;
-    }
-}
-
-IOReturn PipaBluetoothSerial::requestEvent(UInt32 event, UInt32 *data) {
-    if (!data) return kIOReturnBadArgument;
-    switch (event) {
-        case BT_PD_E_ACTIVE:         *data = (gBt.serialState & BT_PD_S_ACTIVE) ? 1u : 0u; break;
-        case BT_PD_E_DATA_RATE:      *data = gBt.currentBaud * 2u; break;
-        case BT_PD_E_DATA_SIZE:      *data = gBt.serialDataSize; break;
-        case BT_PD_E_DATA_INTEGRITY: *data = gBt.serialIntegrity; break;
-        case BT_PD_RS232_E_STOP_BITS:*data = gBt.serialStopBits; break;
-        case BT_PD_E_FLOW_CONTROL:   *data = gBt.serialFlowCtrl; break;
-        case BT_PD_E_RXQ_SIZE:       *data = BT_RX_RING_SIZE; break;
-        case BT_PD_E_TXQ_SIZE:       *data = BT_GENI_MAX_TX_CHUNK; break;
-        case BT_PD_E_DATA_LATENCY:   *data = gBt.serialLatency; break;
-        case BT_PD_RS232_E_XON_BYTE: *data = gBt.serialXon; break;
-        case BT_PD_RS232_E_XOFF_BYTE:*data = gBt.serialXoff; break;
-        default:                     *data = 0u; break;
-    }
-    return kIOReturnSuccess;
-}
-
-IOReturn PipaBluetoothSerial::enqueueEvent(UInt32 event, UInt32 data, bool sleep) {
-    (void)sleep;
-    return executeEvent(event, data);
-}
-
-IOReturn PipaBluetoothSerial::dequeueEvent(UInt32 *event, UInt32 *data, bool sleep) {
-    (void)sleep;
-    if (event) *event = BT_PD_E_EOQ;
-    if (data) *data = 0u;
-    return kIOReturnSuccess;
-}
-
-IOReturn PipaBluetoothSerial::enqueueData(UInt8 *buffer, UInt32 size, UInt32 *count, bool sleep) {
-    (void)sleep;
-    if (count) *count = 0u;
-    if (!buffer || !count) return kIOReturnBadArgument;
-    if (size == 0u) return kIOReturnSuccess;
-    if (!gBt.lock || !gBt.uartReady) return kIOReturnNotReady;
-
-    IOLockLock(gBt.lock);
-    int rc = uartWriteLocked(buffer, size);
-    IOLockUnlock(gBt.lock);
-    if (rc != 0) return kIOReturnIOError;
-
-    *count = size;
-    pipa_bt_tx_bytes = pipa_bt_tx_bytes + size;
-    return kIOReturnSuccess;
-}
-
-IOReturn PipaBluetoothSerial::dequeueData(UInt8 *buffer, UInt32 size, UInt32 *count, UInt32 min) {
-    if (count) *count = 0u;
-    if (!buffer || !count || !gBt.serialLock) return kIOReturnBadArgument;
-    if (size == 0u) return kIOReturnSuccess;
-    if (min > size) min = size;
-
-    UInt32 total = 0u;
-    for (unsigned attempt = 0; attempt < 20u; ++attempt) {
-        drainUartIntoRing();
-        IOLockLock(gBt.serialLock);
-        uint32_t popped = bt_rx_ring_pop(&gBt.rxRing, buffer + total, size - total);
-        total += popped;
-        gBt.serialState = bt_serial_update_rx_state(gBt.serialState, bt_rx_ring_count(&gBt.rxRing));
-        bool active = (gBt.serialState & BT_PD_S_ACQUIRED) != 0u;
-        if (total >= min || !active) {
-            IOLockUnlock(gBt.serialLock);
-            break;
-        }
-        AbsoluteTime deadline;
-        clock_interval_to_deadline(5u, kMillisecondScale, &deadline);
-        int waitRc = IOLockSleepDeadline(gBt.serialLock, &gBt.serialState, deadline, THREAD_ABORTSAFE);
-        IOLockUnlock(gBt.serialLock);
-        if (waitRc == THREAD_INTERRUPTED) break;
-    }
-
-    *count = total;
-    if (total > 0u) pipa_bt_rx_bytes = pipa_bt_rx_bytes + total;
-    return kIOReturnSuccess;
-}
+bool PipaBluetoothSerial::attach(IOService *p) { return IOService::attach(p); }
+bool PipaBluetoothSerial::start(IOService *p) { (void)p; return false; }
+void PipaBluetoothSerial::stop(IOService *p) { IOService::stop(p); }
+void PipaBluetoothSerial::free() { IORS232SerialStreamSync::free(); }
+IOReturn PipaBluetoothSerial::acquirePort(bool) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::releasePort() { return kIOReturnSuccess; }
+IOReturn PipaBluetoothSerial::setState(UInt32, UInt32) { return kIOReturnUnsupported; }
+UInt32 PipaBluetoothSerial::getState() { return 0u; }
+IOReturn PipaBluetoothSerial::watchState(UInt32 *, UInt32) { return kIOReturnUnsupported; }
+UInt32 PipaBluetoothSerial::nextEvent() { return BT_PD_E_EOQ; }
+IOReturn PipaBluetoothSerial::executeEvent(UInt32, UInt32) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::requestEvent(UInt32, UInt32 *) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::enqueueEvent(UInt32, UInt32, bool) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::dequeueEvent(UInt32 *, UInt32 *, bool) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::enqueueData(UInt8 *, UInt32, UInt32 *, bool) { return kIOReturnUnsupported; }
+IOReturn PipaBluetoothSerial::dequeueData(UInt8 *, UInt32, UInt32 *, UInt32) { return kIOReturnUnsupported; }
 #endif // PIPA_BT_HAVE_MACOS27_SERIAL_ABI
 
 namespace {
 
-const uint8_t kBtAddressLe[6] = { 0xB7, 0x41, 0x50, 0x49, 0x50, 0x02 };
+// Network (MSB-first) unicast locally-administered address 02:50:49:50:41:B7 and its HCI wire (LSB-first) form.
+// IORegistry local-mac-address and QCA EDL_WRITE_BD_ADDR (0xFC14) take network order; NVM tag 2 and HCI Read_BD_ADDR (0x1009) use LSB-first.
+const uint8_t kBtAddressBe[6] = { 0x02u, 0x50u, 0x49u, 0x50u, 0x41u, 0xB7u };
+const uint8_t kBtAddressLe[6] = { 0xB7u, 0x41u, 0x50u, 0x49u, 0x50u, 0x02u };
 
 // What bluetoothd reads to choose its transport (as UniXNU-sheng package/BluetoothProbe.cpp address(), 632d260): a service named
 // "bluetooth" with transport-encoding 1 (H4 on a serial line); without it the daemon assumes Apple's PCIe part and looks for that
 // part's firmware. local-mac-address is in network order.
 void publishRadio() {
-    uint8_t address[6];
-    for (unsigned i = 0; i < 6; ++i) address[i] = kBtAddressLe[5 - i];
     const uint32_t encoding = 1, speed = BT_OPER_BAUD;
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-        chosen->setProperty("mac-address-bluetooth0", address, sizeof address);
+        chosen->setProperty("mac-address-bluetooth0", const_cast<uint8_t *>(kBtAddressBe), sizeof kBtAddressBe);
         chosen->release();
     }
     IOService *radio = new IOService, *provider = IOService::getPlatform();
@@ -938,28 +591,38 @@ void publishRadio() {
         ok = radio->setProperty("device_type", "bluetooth") &&
              radio->setProperty("transport-encoding", const_cast<uint32_t *>(&encoding), sizeof encoding) &&
              radio->setProperty("transport-speed", const_cast<uint32_t *>(&speed), sizeof speed) &&
-             radio->setProperty("local-mac-address", address, sizeof address) && radio->attach(provider);
+             radio->setProperty("local-mac-address", const_cast<uint8_t *>(kBtAddressBe), sizeof kBtAddressBe) &&
+             radio->attach(provider);
     }
     if (ok) radio->registerService(); else if (radio) radio->release();
     IOLog("PipaBluetooth: radio service %s\n", ok ? "published" : "NOT published");
 }
 
-// Collect a command's reply until its Command Complete is there or the controller has been quiet for 500 ms.
+// Collect a command's reply until its Command Complete arrives (or any whole H4 packet when opcode == 0),
+// stripping inter-packet Qualcomm IBS bytes and answering controller WAKE_IND (0xFD) with WAKE_ACK (0xFC).
 int commandReplyLocked(uint8_t *rx, size_t cap, uint16_t opcode) {
-    int got = 0;
-    while (static_cast<size_t>(got) < cap) {
-        const int n = uartReadLocked(rx + got, cap - static_cast<size_t>(got), 500u);
+    struct bt_h4_walk w = {};
+    const uint8_t ack = BT_IBS_WAKE_ACK;
+    size_t got = 0u;
+    for (unsigned polls = 0u; polls < 16u && got < cap; ++polls) {
+        const int n = uartReadLocked(rx + got, cap - got, 150u);
         if (n <= 0) break;
-        got += n;
-        if (bt_find_cmd_complete(rx, static_cast<size_t>(got), opcode) >= 0) break;
+        unsigned saw = 0u;
+        got += bt_h4_pass(&w, rx + got, static_cast<size_t>(n), &saw);
+        if (saw & BT_IBS_SAW_WAKE) (void)uartWriteLocked(&ack, 1u);
+        if (opcode == 0u) {
+            if (got > 0u && bt_h4_between(&w)) break;
+        } else if (bt_find_cmd_complete(rx, got, opcode) >= 0) {
+            break;
+        }
     }
-    return got;
+    return static_cast<int>(got);
 }
 
 // The serial device /dev/cu.BLTH (PipaBluetoothTty.c): this thread owns the UART and moves the bytes of both directions.
 volatile uint32_t gTtyWake, gTtyPower; // gTtyPower: 1 on requested, 2 off requested
 volatile uint64_t gTtyRx, gTtyTx;
-volatile uint32_t gTtyTxErrors;
+volatile uint32_t gTtyTxErrors, gTtyRxErrors;
 void ttyWake(void *) {
     __atomic_store_n(&gTtyWake, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTtyWake);
@@ -969,13 +632,320 @@ int ttyPower(void *, bool on) {
     ttyWake(nullptr);
     return 0;
 }
+// Bounded Qualcomm IBS wake handshake for bring-up commands sent after post-NVM HCI_Reset.
+__attribute__((noinline))
+void ibsWakeLocked(void) {
+    uint8_t b[32];
+    const uint8_t wake = BT_IBS_WAKE_IND;
+    const uint8_t ack = BT_IBS_WAKE_ACK;
+    for (unsigned tries = 0; tries < 5u; ++tries) {
+        (void)uartWriteLocked(&wake, 1u);
+        const int n = uartReadLocked(b, sizeof b, 40u);
+        bool gotAck = false, sawWake = false;
+        for (int i = 0; i < n; ++i) {
+            if (b[i] == BT_IBS_WAKE_ACK) gotAck = true;
+            if (b[i] == BT_IBS_WAKE_IND) sawWake = true;
+        }
+        if (sawWake) (void)uartWriteLocked(&ack, 1u);
+        if (gotAck) break;
+    }
+}
+
 // In-band sleep (BluetoothBoard.h): answer the controller's wake bytes, wake it before our first packet, and never tell it that we sleep,
 // so it stays awake for what we send. [0] its wakes, [1] its sleeps, [2] its answers, [3] our wakes without an answer
 volatile uint32_t gTtyIbs[4];
+constexpr uint32_t kHciTraceMax = 192u;
+constexpr uint32_t kAclTraceMax = 36u;
+constexpr uint32_t kConnAclTraceMax = 12u;
+constexpr uint32_t kLeRetryTraceMax = 4u;
+struct HciTraceState {
+    uint32_t count;
+    uint32_t aclTraceCount;
+    uint32_t connAclTrace;
+    uint32_t aclTxPkts;
+    uint32_t aclRxPkts;
+    uint32_t aclAckPkts;
+    uint64_t lastAclTxNs;
+    uint64_t lastAclRxNs;
+    uint16_t lastTxCid;
+    uint16_t lastRxCid;
+    uint8_t lastTxOp;
+    uint8_t lastRxOp;
+    uint32_t le2043Count;
+    uint32_t le200eCount;
+    uint32_t leScanCount;
+    uint32_t leFalCount;
+    uint32_t le0aSameCount;
+    uint32_t le0aCancelCount;
+    uint32_t le3eCount;
+    uint8_t leLastPeer[6];
+    bool hasLeLastPeer;
+    struct bt_h4_walk rxEvtWalk;
+    uint8_t evtBuf[36];
+    uint8_t evtHave;
+    bool inEvt;
+    bool inRxAcl;
+    uint8_t rxAclBuf[9];
+    uint8_t rxAclHave;
+    struct bt_h4_walk txCmdWalk;
+    uint8_t cmdBuf[48];
+    uint8_t cmdHave;
+    bool inCmd;
+    bool inTxAcl;
+    uint8_t txAclBuf[9];
+    uint8_t txAclHave;
+};
+static inline uint16_t rdLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8));
+}
+static inline uint32_t rdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+__attribute__((noinline))
+void walkH4NoInline(struct bt_h4_walk *w, const uint8_t *data, size_t n) {
+    bt_h4_walk_bytes(w, data, n);
+}
+__attribute__((noinline))
+void logAclPkt(HciTraceState *ts, bool isTx, const uint8_t *a, uint8_t have) {
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint16_t hdr = (have >= 2u) ? rdLe16(a) : 0u;
+    const uint8_t pb = (hdr >> 12) & 0x03u;
+    const uint16_t cid = (have >= 8u && pb != 1u) ? rdLe16(a + 6) : 0u;
+    const uint8_t op = (have >= 9u && pb != 1u) ? a[8] : 0u;
+    if (isTx) {
+        ++ts->aclTxPkts;
+        ts->lastAclTxNs = nowNs;
+        if (cid) { ts->lastTxCid = cid; ts->lastTxOp = op; }
+    } else {
+        ++ts->aclRxPkts;
+        ts->lastAclRxNs = nowNs;
+        if (cid) { ts->lastRxCid = cid; ts->lastRxOp = op; }
+    }
+    if (have < 4u || ts->aclTraceCount >= kAclTraceMax || ts->connAclTrace >= kConnAclTraceMax) return;
+    const uint16_t h = hdr & 0x0FFFu;
+    const uint16_t len = rdLe16(a + 2);
+    // Log L2CAP start frames (pb != 1) or unexpected QCA diag handle 0x2EDC; never log payload/key material.
+    if (pb == 1u && hdr != 0x2EDCu) return;
+    ++ts->aclTraceCount;
+    ++ts->connAclTrace;
+    const uint16_t l2 = (have >= 6u) ? rdLe16(a + 4) : 0u;
+    IOLog("BT: hci acl %s h=0x%04x pb=%u len=%u cid=0x%04x l2=%u op=0x%02x\n",
+          isTx ? "tx" : "rx", h, pb, len, cid, l2, op);
+}
+__attribute__((noinline))
+void logTxCmd(HciTraceState *ts) {
+    const uint8_t *c = ts->cmdBuf;
+    const size_t len = ts->cmdHave;
+    if (len < 3u || ts->count >= kHciTraceMax) return;
+    const uint16_t op = rdLe16(c);
+    if (!bt_hci_should_trace_cmd(op)) return;
+    const uint8_t *p = c + 3;
+    if (op == 0x2043u) {
+        if (++ts->le2043Count > kLeRetryTraceMax) return;
+        ++ts->count;
+        if (len >= 25u) {
+            IOLog("BT: tx 0x2043 fp=%u own=%u pt=%u peer=%02x:%02x:%02x:%02x:%02x:%02x phys=0x%02x si=%u sw=%u ci=%u..%u lat=%u sto=%u\n",
+                  p[0], p[1], p[2], p[8], p[7], p[6], p[5], p[4], p[3], p[9],
+                  rdLe16(p + 10), rdLe16(p + 12), rdLe16(p + 14), rdLe16(p + 16), rdLe16(p + 18), rdLe16(p + 20));
+            return;
+        }
+    } else if (op == 0x200Eu) {
+        if (++ts->le200eCount > kLeRetryTraceMax) return;
+        ++ts->count;
+    } else if (op == 0x2011u && len >= 10u) {
+        if (++ts->leFalCount > kLeRetryTraceMax) return;
+        ++ts->count;
+        IOLog("BT: tx 0x2011 at=%u peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
+              p[0], p[6], p[5], p[4], p[3], p[2], p[1]);
+        return;
+    } else if (op == 0x2041u && len >= 6u) {
+        if (++ts->leScanCount > kLeRetryTraceMax) return;
+        ++ts->count;
+        IOLog("BT: tx 0x2041 own=%u fp=%u phys=0x%02x\n", p[0], p[1], p[2]);
+        return;
+    } else if (op == 0x2042u && len >= 9u) {
+        if (++ts->leScanCount > kLeRetryTraceMax) return;
+        ++ts->count;
+        IOLog("BT: tx 0x2042 en=%u dup=%u dur=%u per=%u\n", p[0], p[1], rdLe16(p + 2), rdLe16(p + 4));
+        return;
+    } else if (op == 0x2005u && len >= 9u) {
+        ++ts->count;
+        IOLog("BT: tx 0x2005 rnd=%02x:%02x:%02x:%02x:%02x:%02x\n",
+              p[5], p[4], p[3], p[2], p[1], p[0]);
+        return;
+    } else if (op == 0x200Du && len >= 20u) {
+        ++ts->count;
+        IOLog("BT: tx 0x200d fp=%u pt=%u peer=%02x:%02x:%02x:%02x:%02x:%02x own=%u ci=%u..%u\n",
+              p[4], p[5], p[11], p[10], p[9], p[8], p[7], p[6], p[12], rdLe16(p + 13), rdLe16(p + 15));
+        return;
+    } else if (op == 0x0405u && len >= 9u) {
+        ++ts->count;
+        IOLog("BT: tx 0x0405 peer=%02x:%02x:%02x:%02x:%02x:%02x\n",
+              p[5], p[4], p[3], p[2], p[1], p[0]);
+        return;
+    } else if (op == 0x042Bu && len >= 12u) {
+        ++ts->count;
+        IOLog("BT: tx 0x042b io=%u oob=%u auth=0x%02x\n", p[6], p[7], p[8]);
+        return;
+    } else if (op == 0x0406u && len >= 6u) {
+        ++ts->count;
+        IOLog("BT: tx 0x0406 h=0x%04x r=0x%02x\n", rdLe16(p), p[2]);
+        return;
+    } else if ((op == 0x0C37u || op == 0x080Du) && len >= 7u) {
+        ++ts->count;
+        IOLog("BT: tx 0x%04x h=0x%04x v=0x%04x\n", op, rdLe16(p), rdLe16(p + 2));
+        return;
+    } else if (op == 0x080Fu && len >= 5u) {
+        ++ts->count;
+        IOLog("BT: tx 0x080f v=0x%04x\n", rdLe16(p));
+        return;
+    } else if (op == 0x0803u && len >= 9u) {
+        ++ts->count;
+        IOLog("BT: tx 0x0803 h=0x%04x max=%u min=%u\n", rdLe16(p), rdLe16(p + 2), rdLe16(p + 4));
+        return;
+    } else {
+        ++ts->count;
+    }
+    IOLog("BT: tx cmd=0x%04x plen=%u\n", op, c[2]);
+}
+__attribute__((noinline))
+void traceTxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t b = data[i];
+        const bool wasBetween = bt_h4_between(&ts->txCmdWalk);
+        walkH4NoInline(&ts->txCmdWalk, &b, 1u);
+        if (wasBetween) {
+            ts->inCmd = (b == BT_HCI_PKT_CMD);
+            ts->cmdHave = 0u;
+            ts->inTxAcl = (b == BT_HCI_PKT_ACL);
+            ts->txAclHave = 0u;
+        } else if (ts->inCmd) {
+            if (ts->cmdHave < sizeof ts->cmdBuf) ts->cmdBuf[ts->cmdHave++] = b;
+            if (bt_h4_between(&ts->txCmdWalk)) {
+                logTxCmd(ts);
+                ts->inCmd = false;
+                ts->cmdHave = 0u;
+            }
+        } else if (ts->inTxAcl) {
+            if (ts->txAclHave < sizeof ts->txAclBuf) ts->txAclBuf[ts->txAclHave++] = b;
+            if (bt_h4_between(&ts->txCmdWalk)) {
+                logAclPkt(ts, true, ts->txAclBuf, ts->txAclHave);
+                ts->inTxAcl = false;
+                ts->txAclHave = 0u;
+            }
+        }
+    }
+}
+__attribute__((noinline))
+void logRxEvent(HciTraceState *ts) {
+    const uint8_t *e = ts->evtBuf;
+    const size_t len = ts->evtHave;
+    if (len >= 3u && e[0] == 0x13u) {
+        ts->aclAckPkts += bt_hci_num_completed_pkts(e, len);
+        return;
+    }
+    if (ts->count >= kHciTraceMax || !bt_hci_should_trace_evt(e, len)) return;
+    const uint8_t code = e[0];
+    if (code == 0x03u && len >= 3u && e[2] == 0x00u) ts->connAclTrace = 0u;
+    if (code == 0x3Eu && len >= 4u && e[2] == 0x0Au) {
+        if (e[3] == 0x00u && len >= 14u) {
+            ts->connAclTrace = 0u;
+            if (ts->hasLeLastPeer && memcmp(ts->leLastPeer, e + 8, 6u) == 0) {
+                if (++ts->le0aSameCount > kLeRetryTraceMax) return;
+            } else {
+                memcpy(ts->leLastPeer, e + 8, 6u);
+                ts->hasLeLastPeer = true;
+                ts->le0aSameCount = 1u;
+            }
+        } else if (e[3] == 0x02u && ++ts->le0aCancelCount > kLeRetryTraceMax) {
+            return;
+        }
+    }
+    if (code == 0x05u && len >= 6u && e[5] == 0x3Eu && ++ts->le3eCount > kLeRetryTraceMax) return;
+    ++ts->count;
+    if (code == 0x0Eu && len >= 6u) {
+        const uint16_t op = rdLe16(e + 3);
+        if (op == 0x1009u && len >= 12u) {
+            IOLog("BT: rx cc op=0x1009 st=0x%02x bd=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                  e[5], e[11], e[10], e[9], e[8], e[7], e[6]);
+        } else {
+            IOLog("BT: rx cc op=0x%04x st=0x%02x\n", op, e[5]);
+        }
+    } else if (code == 0x0Fu && len >= 6u) {
+        const uint16_t op = rdLe16(e + 4);
+        IOLog("BT: rx cs op=0x%04x st=0x%02x\n", op, e[2]);
+    } else if (code == 0x3Eu && len >= 4u) {
+        const uint16_t h = len >= 6u ? rdLe16(e + 4) : 0u;
+        if (e[2] == 0x0Au && len >= 33u) {
+            IOLog("BT: rx le sub=0x0a st=0x%02x h=0x%04x r=%u pt=%u peer=%02x:%02x:%02x:%02x:%02x:%02x ci=%u sca=%u\n",
+                  e[3], h, e[6], e[7], e[13], e[12], e[11], e[10], e[9], e[8], rdLe16(e + 26), e[32]);
+        } else {
+            IOLog("BT: rx le sub=0x%02x st=0x%02x h=0x%04x\n", e[2], e[3], h);
+        }
+    } else if (code == 0x32u && len >= 11u) {
+        IOLog("BT: rx evt=0x32 io=%u oob=%u auth=0x%02x\n", e[8], e[9], e[10]);
+    } else if (code == 0x33u && len >= 12u) {
+        IOLog("BT: rx evt=0x33 num=%06u\n", rdLe32(e + 8));
+    } else if (code == 0x12u && len >= 10u) {
+        IOLog("BT: rx evt=0x12 st=0x%02x role=%u\n", e[2], e[9]);
+    } else if (code == 0x14u && len >= 8u) {
+        IOLog("BT: rx evt=0x14 st=0x%02x h=0x%04x mode=%u ivl=%u\n", e[2], rdLe16(e + 3), e[5], rdLe16(e + 6));
+    } else if (code == 0x38u && len >= 6u) {
+        IOLog("BT: rx evt=0x38 h=0x%04x to=%u\n", rdLe16(e + 2), rdLe16(e + 4));
+    } else if (code == 0x05u && len >= 6u && e[5] != 0x3Eu) {
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const uint32_t txIdle = (ts->lastAclTxNs && nowNs > ts->lastAclTxNs)
+                                    ? static_cast<uint32_t>((nowNs - ts->lastAclTxNs) / 1000000ull) : 0u;
+        const uint32_t rxIdle = (ts->lastAclRxNs && nowNs > ts->lastAclRxNs)
+                                    ? static_cast<uint32_t>((nowNs - ts->lastAclRxNs) / 1000000ull) : 0u;
+        IOLog("BT: rx evt=0x05 st=0x%02x h=0x%04x x=0x%02x acl=%u/%u ack=%u idle=%u/%u last=%04x:%02x/%04x:%02x err=%u/%u ibs=%u/%u/%u/%u\n",
+              e[2], rdLe16(e + 3), e[5], ts->aclTxPkts, ts->aclRxPkts, ts->aclAckPkts, txIdle, rxIdle,
+              ts->lastTxCid, ts->lastTxOp, ts->lastRxCid, ts->lastRxOp, gTtyTxErrors, gTtyRxErrors,
+              gTtyIbs[0], gTtyIbs[1], gTtyIbs[2], gTtyIbs[3]);
+    } else if ((code == 0x03u || code == 0x05u || code == 0x06u || code == 0x08u) && len >= 5u) {
+        const uint16_t h = rdLe16(e + 3);
+        const uint8_t extra = len >= 6u ? e[5] : 0u;
+        IOLog("BT: rx evt=0x%02x st=0x%02x h=0x%04x x=0x%02x\n", code, e[2], h, extra);
+    } else {
+        IOLog("BT: rx evt=0x%02x plen=%u p0=0x%02x\n", code, len >= 2u ? e[1] : 0u, len >= 3u ? e[2] : 0u);
+    }
+}
+__attribute__((noinline))
+void traceRxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t b = data[i];
+        const bool wasBetween = bt_h4_between(&ts->rxEvtWalk);
+        walkH4NoInline(&ts->rxEvtWalk, &b, 1u);
+        if (wasBetween) {
+            ts->inEvt = (b == BT_HCI_PKT_EVT);
+            ts->evtHave = 0u;
+            ts->inRxAcl = (b == BT_HCI_PKT_ACL);
+            ts->rxAclHave = 0u;
+        } else if (ts->inEvt) {
+            if (ts->evtHave < sizeof ts->evtBuf) ts->evtBuf[ts->evtHave++] = b;
+            if (bt_h4_between(&ts->rxEvtWalk)) {
+                logRxEvent(ts);
+                ts->inEvt = false;
+                ts->evtHave = 0u;
+            }
+        } else if (ts->inRxAcl) {
+            if (ts->rxAclHave < sizeof ts->rxAclBuf) ts->rxAclBuf[ts->rxAclHave++] = b;
+            if (bt_h4_between(&ts->rxEvtWalk)) {
+                logAclPkt(ts, false, ts->rxAclBuf, ts->rxAclHave);
+                ts->inRxAcl = false;
+                ts->rxAclHave = 0u;
+            }
+        }
+    }
+}
 void btTtyThread(void *, int) {
     static uint8_t rx[512], tx[512];
-    static bt_h4_walk rxWalk, txWalk;
-    bool answerWake = false, hostAwake = false, askedWake = false;
+    static bt_h4_walk rxWalk;
+    static HciTraceState hciTrace;
+    bool answerWake = false, hostAwake = false, askedWake = false, wasActive = false;
     uint64_t wakeAt = 0;
     unsigned wakeTries = 0;
     size_t held = 0;
@@ -983,14 +953,61 @@ void btTtyThread(void *, int) {
     const int error = gBt.controllerReady ? 0 : EIO;
     qbt_transport_boot_result(error, "htbtfw20", gBt.currentBaud);
     for (;;) {
-        if (__atomic_exchange_n(&gTtyPower, 0u, __ATOMIC_ACQ_REL)) // the controller stays on: a start answers what the bring-up gave
+        const bool active = qbt_transport_active();
+        if (__atomic_exchange_n(&gTtyPower, 0u, __ATOMIC_ACQ_REL)) { // the controller stays on: a start answers what the bring-up gave
+            if (!active) {
+                held = 0;
+                rxWalk = {};
+                hciTrace.rxEvtWalk = {};
+                hciTrace.inEvt = false;
+                hciTrace.evtHave = 0u;
+                hciTrace.inRxAcl = false;
+                hciTrace.rxAclHave = 0u;
+                hciTrace.txCmdWalk = {};
+                hciTrace.inCmd = false;
+                hciTrace.cmdHave = 0u;
+                hciTrace.inTxAcl = false;
+                hciTrace.txAclHave = 0u;
+                hostAwake = false;
+                askedWake = false;
+                wakeTries = 0;
+            }
             qbt_transport_power_result(true, error, "htbtfw20", gBt.currentBaud);
+        }
+        if (active != wasActive) {
+            wasActive = active;
+            held = 0;
+            rxWalk = {};
+            hciTrace.rxEvtWalk = {};
+            hciTrace.inEvt = false;
+            hciTrace.evtHave = 0u;
+            hciTrace.inRxAcl = false;
+            hciTrace.rxAclHave = 0u;
+            hciTrace.txCmdWalk = {};
+            hciTrace.inCmd = false;
+            hciTrace.cmdHave = 0u;
+            hciTrace.inTxAcl = false;
+            hciTrace.txAclHave = 0u;
+            if (!active) answerWake = false;
+        }
         bool moved = false;
         IOLockLock(gBt.lock);
+        const uint32_t sErr = gBt.se.va ? (rd32(gBt.se.va, BT_GENI_S_IRQ_STATUS) & BT_GENI_S_RX_ERRORS) : 0u;
+        uint32_t sErrFifo = 0u;
+        if (sErr) {
+            sErrFifo = rd32(gBt.se.va, BT_GENI_RX_FIFO_STATUS);
+            wr32(gBt.se.va, BT_GENI_S_IRQ_CLEAR, sErr);
+        }
         const size_t got = held < sizeof rx ? uartDrainRxNowLocked(rx + held, sizeof rx - held) : 0u;
         IOLockUnlock(gBt.lock);
+        if (sErr) {
+            gTtyRxErrors = gTtyRxErrors + 1u;
+            if (gTtyRxErrors <= 8u) IOLog("PipaBluetooth: UART rx err sirq=%08x rxfs=%08x\n", sErr, sErrFifo);
+        }
         unsigned saw = 0;
-        held += bt_h4_pass(&rxWalk, rx + held, got, &saw);
+        const size_t kept = bt_h4_pass(&rxWalk, rx + held, got, &saw);
+        if (active && kept) traceRxBytes(&hciTrace, rx + held, kept);
+        held += kept;
         if (saw & BT_IBS_SAW_WAKE) {answerWake = true; gTtyIbs[0] = gTtyIbs[0] + 1u;}
         if (saw & BT_IBS_SAW_SLEEP) gTtyIbs[1] = gTtyIbs[1] + 1u;
         if (saw & BT_IBS_SAW_ACK) {
@@ -998,7 +1015,7 @@ void btTtyThread(void *, int) {
             if (!hostAwake) IOLog("PipaBluetooth: the controller answered our wake byte (try %u)\n", wakeTries);
             hostAwake = true;
         }
-        if (answerWake && bt_h4_between(&txWalk)) {   // never inside a packet of ours
+        if (answerWake && bt_h4_between(&hciTrace.txCmdWalk)) {   // never inside a packet of ours
             const uint8_t ack = BT_IBS_WAKE_ACK;
             IOLockLock(gBt.lock);
             (void)uartWriteLocked(&ack, 1u);
@@ -1027,15 +1044,19 @@ void btTtyThread(void *, int) {
         }
         gTtyRx = gTtyRx + got;
         if (held) {
-            const uint32_t taken = qbt_transport_receive(rx, static_cast<uint32_t>(held));
-            if (taken) {
-                held -= taken;
-                memmove(rx, rx + taken, held);
-                moved = true;
+            if (!active) {
+                held = 0;
+            } else {
+                const uint32_t taken = qbt_transport_receive(rx, static_cast<uint32_t>(held));
+                if (taken) {
+                    held -= taken;
+                    memmove(rx, rx + taken, held);
+                    moved = true;
+                }
             }
         }
-        if (const uint32_t n = hostAwake ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
-            (void)bt_h4_pass(&txWalk, tx, n, nullptr);
+        if (const uint32_t n = (active && hostAwake) ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
+            traceTxBytes(&hciTrace, tx, n);
             IOLockLock(gBt.lock);
             const int rc = uartWriteLocked(tx, n);
             IOLockUnlock(gBt.lock);
@@ -1052,7 +1073,7 @@ void btTtyThread(void *, int) {
         // A packet's bytes come 3 us apart: stay for 200 us after the last one, then look once a millisecond (20 ms while nobody has it open).
         if (++quiet < 10u) { IODelay(20); continue; }
         uint64_t deadline;
-        clock_interval_to_deadline(qbt_transport_active() ? 1u : 20u, kMillisecondScale, &deadline);
+        clock_interval_to_deadline(active ? 1u : 20u, kMillisecondScale, &deadline);
         assert_wait_deadline((event_t)&gTtyWake, THREAD_UNINT, deadline);
         if (__atomic_exchange_n(&gTtyWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
         thread_block(THREAD_CONTINUE_NULL);
@@ -1064,7 +1085,11 @@ void btBringupThread(void *arg, int waitResult) {
     (void)waitResult;
     uint32_t stage = pipa_bt_stage_req;
 
-    // Stage 3: power-cycle QCA6390 via BT_EN (GPIO 21), issue HCI_Reset and EDL_PATCH_VER_REQ.
+    // Stage 3: wait for shared QCA6390 VRM rails if Wi-Fi bring-up is active (pwrseq-qcom-wcn.c),
+    // then power-cycle QCA6390 via BT_EN (GPIO 21), issue HCI_Reset and EDL_PATCH_VER_REQ.
+    if (native_wifi_stage_req >= 2u) {
+        for (unsigned waited = 0; waited < 50u && native_wifi_stage_done < 2u; ++waited) IOSleep(100);
+    }
     IOLockLock(gBt.lock);
     // Use one character per RX FIFO word during the low-speed version exchange.
     int rc = geniUartConfigure(gBt.se.va, BT_INIT_BAUD, true, false, true);
@@ -1102,27 +1127,16 @@ void btBringupThread(void *arg, int waitResult) {
     // Drain any trailing bytes from HCI_Reset before sending EDL_PATCH_VER_REQ.
     (void)uartDrainRxNowLocked(rx, sizeof rx);
 
-    VersionRxTrace versionRx = {};
     cmdLen = bt_build_qca_ver_req(cmd, sizeof cmd);
     rc = uartWriteLocked(cmd, cmdLen);
-    got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u, &versionRx);
-    int firstGot = got;
-    int more = 0;
+    got = rc ? 0 : uartReadLocked(rx, sizeof rx, 600u);
     bool versionReady = got > 0 && bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) == 0;
     if (!rc && !versionReady && got > 0 && static_cast<size_t>(got) < sizeof rx) {
-        // GENI can end a read before the whole HCI event arrives, even at 17 or more bytes.
-        more = uartReadLocked(rx + got, sizeof rx - static_cast<size_t>(got), 300u, &versionRx);
+        int more = uartReadLocked(rx + got, sizeof rx - static_cast<size_t>(got), 300u);
         if (more > 0) {
             got += more;
             versionReady = bt_parse_qca_ver_evt(rx, static_cast<size_t>(got), &gBt.ver) == 0;
         }
-    }
-    IOLog("PipaBluetooth: version RX first=%d follow=%d fifo=%08x irq=%08x geni=%08x\n",
-          firstGot, more, rd32(gBt.se.va, BT_GENI_RX_FIFO_STATUS),
-          rd32(gBt.se.va, BT_GENI_S_IRQ_STATUS), rd32(gBt.se.va, BT_GENI_STATUS));
-    for (unsigned i = 0; i < versionRx.count; ++i) {
-        IOLog("PipaBluetooth: version RX sample %u fifo=%08x irq=%08x\n",
-              i, versionRx.samples[i].fifo, versionRx.samples[i].irq);
     }
     logHexBytes("QCA ver rx", rx, got);
     if (!versionReady) {
@@ -1178,16 +1192,28 @@ void btBringupThread(void *arg, int waitResult) {
             const uint8_t *nvmSrc = nvmFw;
             if (nvmCopy) {
                 memcpy(nvmCopy, nvmFw, nvmSize);
+                int bdPatched = bt_patch_qca_nvm_bdaddr(nvmCopy, nvmSize, kBtAddressLe);
                 int ibsPatched = bt_patch_qca_nvm_disable_ibs(nvmCopy, nvmSize);
+                int lpoPatched = bt_patch_qca_nvm_sleep_clk(nvmCopy, nvmSize);
+                int coexPatched = bt_patch_qca_nvm_coex(nvmCopy, nvmSize);
                 uint8_t nvmBaud = 0;
                 int uartPatched = bt_patch_qca_nvm_uart(nvmCopy, nvmSize, BT_OPER_BAUD, &nvmBaud);
-                IOLog("PipaBluetooth: NVM IBS tag27 disable patched=%d, UART tag17 patched=%d (baud code %u -> %d)\n",
-                      ibsPatched, uartPatched, nvmBaud, bt_qca_baud_code(BT_OPER_BAUD));
+                IOLog("PipaBluetooth: NVM tag2=%d tag27=%d tag28=%d coex=%d tag17=%d (%u->%d)\n",
+                      bdPatched, ibsPatched, lpoPatched, coexPatched, uartPatched, nvmBaud, bt_qca_baud_code(BT_OPER_BAUD));
                 nvmSrc = nvmCopy;
             }
             if (downloadTlvBlobLocked(nvmSrc, nvmSize, "nvm") == 0) {
                 gBt.nvmLoaded = true;
                 IOSleep(50);
+                (void)uartDrainRxNowLocked(rx, sizeof rx);
+                // Linux btqca.c qca_uart_setup(): disable QCA6390 SoC logging (0xFC17) BEFORE HCI_Reset,
+                // while controller is awake and IBS sleep is inactive.
+                const uint8_t quiet[2] = { BT_QCA_DISABLE_LOG_SUB, 0x00u };
+                cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, BT_QCA_OP_DISABLE_LOG, quiet, sizeof quiet);
+                (void)uartWriteLocked(cmd, cmdLen);
+                int logGot = commandReplyLocked(rx, sizeof rx, BT_QCA_OP_DISABLE_LOG);
+                logHexBytes("disable logging rx", rx, logGot);
+
                 (void)uartDrainRxNowLocked(rx, sizeof rx);
                 cmdLen = bt_build_hci_reset(cmd, sizeof cmd);
                 (void)uartWriteLocked(cmd, cmdLen);
@@ -1197,15 +1223,12 @@ void btBringupThread(void *arg, int waitResult) {
                 IOLog("PipaBluetooth: post-NVM HCI_Reset %s (status %d)\n", resetStatus == 0 ? "ok" : "FAILED", resetStatus);
                 if (resetStatus == 0) {
                     gBt.controllerReady = true;
-                    const uint8_t quiet[2] = { 0x14u, 0x00u };
-                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, BT_QCA_OP_DISABLE_LOG, quiet, sizeof quiet);
+                    // QCA6390 activates IBS sleep after post-NVM HCI_Reset; wake it before post-reset HCI commands.
+                    ibsWakeLocked();
+                    // QCA EDL_WRITE_BD_ADDR (0xFC14) expects network (MSB-first) order (btqca.c baswap); Read_BD_ADDR returns LSB-first.
+                    cmdLen = bt_build_qca_write_bdaddr(cmd, sizeof cmd, kBtAddressBe);
                     (void)uartWriteLocked(cmd, cmdLen);
-                    rstGot = commandReplyLocked(rx, sizeof rx, BT_QCA_OP_DISABLE_LOG);
-                    logHexBytes("disable logging rx", rx, rstGot);
-                    // The NVM's address is a placeholder; give the controller the one PipaBluetooth publishes (low byte first).
-                    cmdLen = bt_build_hci_cmd(cmd, sizeof cmd, BT_QCA_OP_WRITE_BDADDR, kBtAddressLe, sizeof kBtAddressLe);
-                    (void)uartWriteLocked(cmd, cmdLen);
-                    rstGot = uartReadLocked(rx, sizeof rx, 500u);
+                    rstGot = commandReplyLocked(rx, sizeof rx, 0u);
                     logHexBytes("write address rx", rx, rstGot);
                     IOSleep(20);
                     (void)uartDrainRxNowLocked(rx, sizeof rx);
@@ -1265,19 +1288,6 @@ void btBringupThread(void *arg, int waitResult) {
             }
             IOLog("PipaBluetooth: /dev/cu.BLTH (rc=%d, controller %s, baud=%u)\n", rc, gBt.controllerReady ? "ready" : "NOT ready", gBt.currentBaud);
         }
-#ifdef PIPA_BT_HAVE_MACOS27_SERIAL_ABI
-        // IOSerialBSDClient does not attach to this one on the device (perf32: no /dev node); kept for builds without the tty.
-        PipaBluetoothSerial *ser = &qbt_transport_init ? nullptr : new PipaBluetoothSerial;
-        if (ser && ser->IOService::init() && ser->attach(svc) && ser->start(svc)) {
-            gSerial = ser;
-            pipa_bt_serial_ready = 1u;
-            IOLog("PipaBluetooth: published IORS232SerialStreamSync (/dev/cu.BLTH, baud=%u, patch=%u nvm=%u)\n",
-                  gBt.currentBaud, gBt.patchLoaded ? 1u : 0u, gBt.nvmLoaded ? 1u : 0u);
-        } else if (!pipa_bt_serial_ready) {
-            if (ser) ser->release();
-            IOLog("PipaBluetooth: PipaBluetoothSerial publish failed\n");
-        }
-#endif
         pipa_bt_stage_done = 4u;
         updateRow(pipa_bt_serial_ready ? (gBt.nvmLoaded ? "ready-blth-fw" : "ready-blth-rom")
                                        : (gBt.nvmLoaded ? "ready-fw" : "ready-rom"));
@@ -1373,8 +1383,7 @@ extern "C" void pipa_bt_probe(void) {
     if (stage == 0u) return;
 
     gBt.lock = IOLockAlloc();
-    gBt.serialLock = IOLockAlloc();
-    if (!gBt.lock || !gBt.serialLock) {
+    if (!gBt.lock) {
         pipa_bt_error = -1;
         updateRow("lock-fail");
         return;
@@ -1449,3 +1458,6 @@ extern "C" void pipa_bt_probe(void) {
         updateRow("thread-fail");
     }
 }
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif

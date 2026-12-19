@@ -56,6 +56,7 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 | `scripts/rewrite-arm64e-pac.py` | Tier 1 offline static ARM64e PAC/LRCPC/PSTATE rewriter (`scripts/test-rewrite-arm64e-pac.py`, 14 tests) |
 | `scripts/prepare-arm64e-rootfs.py` | One-command Tier 1 rootfs / IPSW / `dyld_shared_cache` staging pipeline (`scripts/test-prepare-arm64e-rootfs.py`, 3 tests) |
 | `scripts/setup-multiboot.py` | Safe `--dry-run`-default GPT multi-OS dual-boot planner (`docs/MULTIBOOT.md`, `scripts/test-multiboot.py`, 7 tests) |
+| `docs/WIFI_BT_HANDOFF.md` | Current macOS 27.3 Wi-Fi, Bluetooth, GPU & Touch hardware status, temporary diagnostics, and next steps |
 | `.github/workflows/ci.yml` | GitHub Actions CI (`host-verify` + conditional `uefi-build`) |
 | `.github/workflows/macos-build.yml` | GitHub Actions Apple Silicon (`macos-26`) workflow building `iPadOS 17.7.11`, `iPadOS 27.0.1`, and `macOS 27.3` with Tier 1 SW-PAC and `boot.img` packing via private release `uefi-pipa-v1` |
 | `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity`, `--ipad27-identity`, `--macos-identity`) |

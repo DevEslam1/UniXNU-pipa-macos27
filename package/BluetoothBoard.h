@@ -160,8 +160,9 @@
 #define BT_GENI_S_CMD_ABORT_DONE  (1u << 5)
 #define BT_GENI_S_RX_WM_IRQ     (1u << 26)
 #define BT_GENI_S_RX_LAST_IRQ   (1u << 27)
+#define BT_GENI_S_RX_ERRORS     ((3u << 9) | (3u << 11) | (1u << 24) | (1u << 25))
 #define BT_GENI_S_IRQ_POLL_MASK (BT_GENI_S_CMD_DONE | BT_GENI_S_CMD_CANCEL_DONE | BT_GENI_S_CMD_ABORT_DONE | \
-                                 BT_GENI_S_RX_WM_IRQ | BT_GENI_S_RX_LAST_IRQ | (1u << 24) | (1u << 25))
+                                 BT_GENI_S_RX_WM_IRQ | BT_GENI_S_RX_LAST_IRQ | BT_GENI_S_RX_ERRORS)
 #define BT_GENI_RX_WC_MASK      0x01FFFFFFu
 #define BT_GENI_RX_LAST_BIT     (1u << 31)
 #define BT_GENI_RX_LAST_VALID_SHIFT 28u
@@ -318,9 +319,13 @@ static const struct bt_rcg_freq kBtS6FreqTable[BT_S6_FREQ_COUNT] = {
 #define BT_QCA_DL_SKIP_VSE      1u
 #define BT_QCA_DL_SKIP_CC       2u
 #define BT_QCA_DL_SKIP_VSE_CC   3u
+#define BT_QCA_NVM_TAG_BDADDR   2u      // Default BD_ADDR in HCI LSB-first wire order
 #define BT_QCA_NVM_TAG_IBS      27u
+#define BT_QCA_NVM_TAG_SLEEP_CLK 28u    // 32 kHz sleep clock / LPO source & calibration
+#define BT_QCA_NVM_TAG_COEX_A1  161u    // QCA6390 WLAN/BT coex arbitration table 1 (byte 0 = enable)
+#define BT_QCA_NVM_TAG_COEX_A2  162u    // QCA6390 WLAN/BT coex arbitration table 2 (byte 0 = enable)
 #define BT_QCA_NVM_TAG_HCI      17u     // UART settings: byte 1 is the baud rate code the controller runs at after the download
-#define BT_QCA_OP_WRITE_BDADDR  0xFC14u // btqca.h EDL_WRITE_BD_ADDR_OPCODE; answered by a vendor event
+#define BT_QCA_OP_WRITE_BDADDR  0xFC14u // btqca.h EDL_WRITE_BD_ADDR_OPCODE; takes network (MSB-first) order, answered by a vendor event
 #define BT_QCA_OP_DISABLE_LOG   0xFC17u // btqca.h QCA_DISABLE_LOGGING, sub-command 0x14
 
 struct bt_uart_clock_choice {
@@ -489,6 +494,16 @@ static inline size_t bt_build_qca_set_baud(uint8_t *buf, size_t cap, uint32_t ba
     return bt_build_hci_cmd(buf, cap, BT_QCA_OP_SET_BAUDRATE, &c, 1u);
 }
 
+// Build EDL_WRITE_BD_ADDR_OPCODE (0xFC14). Per Linux btqca.c qca_set_bdaddr() (baswap) and QcaBluetooth fc81e48,
+// QCA6390/WCN expects the 6-byte public BD_ADDR in network (MSB-first) order on the wire, and Read_BD_ADDR (0x1009)
+// returns it in standard HCI LSB-first order. Rejects all-zero and multicast (MSB bit 0 set) addresses.
+static inline size_t bt_build_qca_write_bdaddr(uint8_t *buf, size_t cap, const uint8_t bdaddr_be[6]) {
+    if (!bdaddr_be) return 0u;
+    if (!(bdaddr_be[0] | bdaddr_be[1] | bdaddr_be[2] | bdaddr_be[3] | bdaddr_be[4] | bdaddr_be[5])) return 0u;
+    if (bdaddr_be[0] & 0x01u) return 0u;
+    return bt_build_hci_cmd(buf, cap, BT_QCA_OP_WRITE_BDADDR, bdaddr_be, 6u);
+}
+
 // Linux btqca.c line 763 & 777: compute soc_ver and firmware ROM revision byte (e.g. 0x10 or 0x20 for QCA6390).
 static inline uint32_t bt_qca_soc_ver(uint32_t soc_id, uint16_t rom_ver) {
     return ((soc_id & 0xFFFFu) << 16) | (uint32_t)rom_ver;
@@ -622,6 +637,74 @@ static inline int bt_patch_qca_nvm_disable_ibs(uint8_t *nvm, size_t len) {
     return patched;
 }
 
+// Switch QCA6390 NVM tag 28 from Android SM8250 external PMIC sleep clock (0x09, 0x02) to mainline
+// QCA6390 hw2.0 internal LPO (0x01, 0x01, matching linux-firmware htnv20.bin where bytes 2..19 are
+// identical). Prevents baseband/LE sleep-clock drift (Classic 0x08 / BLE 0x3e) when no PMIC sleep
+// clock vote is active. Returns number of tags patched (>=0), or <0 on malformed TLV.
+static inline int bt_patch_qca_nvm_sleep_clk(uint8_t *nvm, size_t len) {
+    if (!nvm || len < 4u || nvm[0] != BT_QCA_TLV_TYPE_NVM) return -1;
+    uint32_t plen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+    if ((size_t)plen + 4u != len) return -2;
+
+    int patched = 0;
+    size_t off = 4u;
+    while (off + 12u <= len) {
+        uint16_t tid  = (uint16_t)((uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8));
+        uint16_t tlen = (uint16_t)((uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8));
+        off += 12u;
+        if (off + (size_t)tlen > len) return -3;
+        if (tid == BT_QCA_NVM_TAG_SLEEP_CLK && tlen >= 2u) {
+            if (nvm[off] == 0x09u && nvm[off + 1u] == 0x02u) {
+                nvm[off] = 0x01u;
+                nvm[off + 1u] = 0x01u;
+                patched++;
+            }
+        }
+        off += (size_t)tlen;
+    }
+    return patched;
+}
+
+// Clear QCA6390 Android-only WLAN/BT coex enable flags (NVM tags 161 & 162 byte 0: 0x01 -> 0x00,
+// matching mainline linux-firmware htnv20.bin where bytes 1..end are identical) so BT does not
+// stall/starve against mismatched Windows amss.bin / unconfigured ath11k WMI_COEX.
+// Returns number of tags patched (>=0), or <0 on malformed TLV.
+static inline int bt_patch_qca_nvm_coex(uint8_t *nvm, size_t len) {
+    if (!nvm || len < 4u || nvm[0] != BT_QCA_TLV_TYPE_NVM) return -1;
+    uint32_t plen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+    if ((size_t)plen + 4u != len) return -2;
+
+    int patched = 0;
+    size_t off = 4u;
+    while (off + 12u <= len) {
+        uint16_t tid  = (uint16_t)((uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8));
+        uint16_t tlen = (uint16_t)((uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8));
+        off += 12u;
+        if (off + (size_t)tlen > len) return -3;
+        if ((tid == BT_QCA_NVM_TAG_COEX_A1 || tid == BT_QCA_NVM_TAG_COEX_A2) && tlen >= 1u) {
+            if (nvm[off] == 0x01u) {
+                nvm[off] = 0x00u;
+                patched++;
+            }
+        }
+        off += (size_t)tlen;
+    }
+    return patched;
+}
+
+// Sum completed packet counts in an HCI Number_Of_Completed_Packets event (0x13, without H4 indicator).
+static inline uint32_t bt_hci_num_completed_pkts(const uint8_t *evt, size_t len) {
+    if (!evt || len < 3u || evt[0] != 0x13u) return 0u;
+    const uint8_t n = evt[2];
+    uint32_t total = 0u;
+    for (uint8_t i = 0u; i < n; ++i) {
+        const size_t off = 3u + (size_t)i * 4u;
+        if (off + 4u > len) break;
+        total += (uint32_t)evt[off + 2u] | ((uint32_t)evt[off + 3u] << 8);
+    }
+    return total;
+}
+
 // Qualcomm in-band sleep (IBS) on an H4 line: between packets either side sends one byte, FE "I sleep", FD "wake up" (repeated until it is
 // answered) or FC "I am awake". The controller does this even with the NVM's sleep bits clear (measured 2026-12-11: FD every 500 ms).
 // These bytes are not H4 packets, so the host stack must not see them. A walker follows the packets of one direction, because the same
@@ -668,6 +751,126 @@ static inline size_t bt_h4_pass(struct bt_h4_walk *w, uint8_t *data, size_t n, u
     }
     return kept;
 }
+// Read-only H4 packet-boundary walker for host TX (never strips or mutates bytes).
+static inline void bt_h4_walk_bytes(struct bt_h4_walk *w, const uint8_t *data, size_t n) {
+    if (!w || !data) return;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t b = data[i];
+        if (!w->type) {
+            if (bt_h4_header(b)) {w->type = b; w->have = 0; w->left = 0;}
+        } else if (w->have < bt_h4_header(w->type)) {
+            w->header[w->have++] = b;
+            if (w->have == bt_h4_header(w->type)) {
+                const uint8_t *h = w->header;
+                w->left = w->type == 1u || w->type == 3u ? h[2] : w->type == 4u ? h[1] :
+                          ((uint32_t)h[2] | (uint32_t)h[3] << 8) & (w->type == 5u ? 0x3fffu : 0xffffu);
+                if (!w->left) w->type = 0;
+            }
+        } else if (--w->left == 0u) {
+            w->type = 0;
+        }
+    }
+}
+
+// Patch NVM tag 2 (EDL_TAG_ID_BD_ADDR, 6 bytes in HCI LSB-first wire order) so the controller's
+// default unicast BD_ADDR matches local-mac-address even across subsequent HCI_Reset commands.
+static inline int bt_patch_qca_nvm_bdaddr(uint8_t *nvm, size_t len, const uint8_t bdaddr_le[6]) {
+    if (!nvm || !bdaddr_le || len < 4u || nvm[0] != BT_QCA_TLV_TYPE_NVM) return -1;
+    if (!(bdaddr_le[0] | bdaddr_le[1] | bdaddr_le[2] | bdaddr_le[3] | bdaddr_le[4] | bdaddr_le[5])) return -1;
+    if (bdaddr_le[5] & 0x01u) return -1; // MSB bit 0 is multicast
+    uint32_t plen = (uint32_t)nvm[1] | ((uint32_t)nvm[2] << 8) | ((uint32_t)nvm[3] << 16);
+    if ((size_t)plen + 4u != len) return -2;
+    int patched = 0;
+    size_t off = 4u;
+    while (off + 12u <= len) {
+        uint16_t tid  = (uint16_t)((uint16_t)nvm[off] | ((uint16_t)nvm[off + 1u] << 8));
+        uint16_t tlen = (uint16_t)((uint16_t)nvm[off + 2u] | ((uint16_t)nvm[off + 3u] << 8));
+        off += 12u;
+        if (off + (size_t)tlen > len) return -3;
+        if (tid == BT_QCA_NVM_TAG_BDADDR && tlen == 6u) {
+            for (unsigned i = 0; i < 6u; ++i) nvm[off + i] = bdaddr_le[i];
+            patched++;
+        }
+        off += (size_t)tlen;
+    }
+    return patched;
+}
+
+// Low-noise HCI connection/pairing/error trace predicates (excludes discovery/adv spam and key material).
+static inline int bt_hci_should_trace_cmd(uint16_t opcode) {
+    switch (opcode) {
+        case 0x0C03u: // HCI_Reset
+        case 0x0C37u: // Write_Link_Supervision_Timeout
+        case 0x0405u: // Create_Connection
+        case 0x0406u: // Disconnect
+        case 0x0409u: // Accept_Connection_Request
+        case 0x040Au: // Reject_Connection_Request
+        case 0x040Bu: // Link_Key_Request_Reply
+        case 0x040Cu: // Link_Key_Request_Negative_Reply
+        case 0x0411u: // Authentication_Requested
+        case 0x0413u: // Set_Connection_Encryption
+        case 0x042Bu: // IO_Capability_Request_Reply
+        case 0x042Cu: // User_Confirmation_Request_Reply
+        case 0x042Du: // User_Confirmation_Request_Negative_Reply
+        case 0x042Eu: // User_Passkey_Request_Reply
+        case 0x042Fu: // User_Passkey_Request_Negative_Reply
+        case 0x0434u: // IO_Capability_Request_Negative_Reply
+        case 0x0803u: // Sniff_Mode
+        case 0x0804u: // Exit_Sniff_Mode
+        case 0x080Bu: // Switch_Role
+        case 0x080Du: // Write_Link_Policy_Settings
+        case 0x080Fu: // Write_Default_Link_Policy_Settings
+        case 0x1408u: // Read_Encryption_Key_Size
+        case 0x2005u: // LE_Set_Random_Address
+        case 0x200Du: // LE_Create_Connection
+        case 0x200Eu: // LE_Create_Connection_Cancel
+        case 0x2011u: // LE_Add_Device_To_Filter_Accept_List
+        case 0x2019u: // LE_Enable_Encryption
+        case 0x201Au: // LE_Long_Term_Key_Request_Reply
+        case 0x201Bu: // LE_Long_Term_Key_Request_Negative_Reply
+        case 0x2041u: // LE_Set_Extended_Scan_Parameters
+        case 0x2042u: // LE_Set_Extended_Scan_Enable
+        case 0x2043u: // LE_Extended_Create_Connection
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static inline int bt_hci_should_trace_evt(const uint8_t *evt, size_t len) {
+    if (!evt || len < 2u) return 0;
+    const uint8_t code = evt[0];
+    switch (code) {
+        case 0x03u: // Connection Complete
+        case 0x04u: // Connection Request
+        case 0x05u: // Disconnection Complete
+        case 0x06u: // Authentication Complete
+        case 0x08u: // Encryption Change
+        case 0x10u: // Hardware Error
+        case 0x12u: // Role Change
+        case 0x14u: // Mode Change
+        case 0x17u: // Link Key Request
+        case 0x18u: // Link Key Notification
+        case 0x31u: // IO Capability Request
+        case 0x32u: // IO Capability Response
+        case 0x33u: // User Confirmation Request
+        case 0x36u: // Simple Pairing Complete
+        case 0x38u: // Link Supervision Timeout Changed
+            return 1;
+        case 0x0Eu: // Command Complete: log Read_BD_ADDR (0x1009) or any non-zero status
+            if (len >= 6u) {
+                uint16_t op = (uint16_t)((uint16_t)evt[3] | ((uint16_t)evt[4] << 8));
+                return (op == 0x1009u || evt[5] != 0u) ? 1 : 0;
+            }
+            return 0;
+        case 0x0Fu: // Command Status: log non-zero status only
+            return (len >= 6u && evt[2] != 0u) ? 1 : 0;
+        case 0x3Eu: // LE Meta: connection & LTK events only (never advertising reports 0x02/0x0D)
+            return (len >= 3u && (evt[2] == 0x01u || evt[2] == 0x05u || evt[2] == 0x0Au)) ? 1 : 0;
+        default:
+            return 0;
+    }
+}
 
 // Linux v6.6 btqca.c qca_tlv_check_data: the baud rate in the NVM's HCI tag is replaced by the one the host uses. The shipped
 // htnv20.bin holds 0x11 (3.2 Mbaud), so without this the controller leaves the host's rate with the next HCI_Reset. Its in-band sleep
@@ -695,10 +898,16 @@ static inline int bt_patch_qca_nvm_uart(uint8_t *nvm, size_t len, uint32_t baud,
     return found;
 }
 
-// Find the Command Complete event of opcode in a run of H4 event packets. Returns its status byte, or -1 when there is none.
+// Find the Command Complete event of opcode in a run of H4 event packets, skipping any inter-packet
+// Qualcomm IBS bytes (0xFC..0xFE). Returns its status byte, or -1 when there is none.
 static inline int bt_find_cmd_complete(const uint8_t *rx, size_t len, uint16_t opcode) {
     size_t off = 0u;
-    while (rx && off + 3u <= len && rx[off] == 0x04u) {
+    while (rx && off < len) {
+        if (rx[off] >= BT_IBS_WAKE_ACK && rx[off] <= BT_IBS_SLEEP_IND) {
+            off++;
+            continue;
+        }
+        if (off + 3u > len || rx[off] != 0x04u) return -1;
         size_t total = 3u + (size_t)rx[off + 2u];
         if (off + total > len) return -1;
         if (rx[off + 1u] == 0x0eu && rx[off + 2u] >= 4u &&

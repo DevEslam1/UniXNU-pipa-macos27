@@ -52,6 +52,19 @@
 #define TB_GPIO_SPI_FIRST 8                   // DTS qupv3_se4_spi_active: gpio8/9/10 (data and clock), ts_cs_active: gpio11; all NORTH
 #define TB_GPIO_SPI_CS 11
 #define TB_GPIO_IRQ 39                        // DTS novatek,irq-gpio = <&tlmm 39 0x2001> (rising edge); SOUTH
+// SM8250 TLMM summary interrupt: SPI 208 (GIC INTID 240, level-high). pinctrl-sm8250.c intr_cfg bits:
+// enable 0, polarity 1, detection 3:2 (1 = rising edge), raw status 4, target 7:5 (3 = KPSS/APSS); intr_status bit 0.
+#define TB_TLMM_SUMMARY_SPI 208u
+#define TB_TLMM_SUMMARY_INTID (32u + TB_TLMM_SUMMARY_SPI)
+#define TB_TLMM_INTR_CFG 0x8u
+#define TB_TLMM_INTR_STATUS 0xcu
+#define TB_TLMM_INTR_ENABLE (1u << 0)
+#define TB_TLMM_INTR_POL_HIGH (1u << 1)
+#define TB_TLMM_INTR_DECT_RISE (1u << 2)
+#define TB_TLMM_INTR_RAW_EN (1u << 4)
+#define TB_TLMM_INTR_TARGET_KPSS (3u << 5)
+#define TB_TLMM_CFG_RISE_POLL (TB_TLMM_INTR_RAW_EN | TB_TLMM_INTR_DECT_RISE | TB_TLMM_INTR_POL_HIGH)
+#define TB_TLMM_CFG_RISE_IRQ (TB_TLMM_INTR_TARGET_KPSS | TB_TLMM_CFG_RISE_POLL | TB_TLMM_INTR_ENABLE)
 #define TB_FUNC_QUP4 1                        // pinctrl-sm8250.c PINGROUP(8..11, NORTH, qup4, ...): function slot 1
 #define TB_DRIVE_6MA 2                        // DTS drive-strength = <6>, bias-disable
 // The vendor driver sets SPI_MODE_0 (nt36xxx nvt_ts_probe); DTS spi-max-frequency = <9600000> (elish runs its panel at 19.2 MHz).

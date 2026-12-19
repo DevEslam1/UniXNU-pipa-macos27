@@ -1003,6 +1003,9 @@ static inline int wpb_wlan_mac_valid(const uint8_t mac[WPB_WLAN_MAC_LEN]) {
     return (or_all != 0u) && (and_all != 0xffu);
 }
 
+// Fixed salt so derived MAC is distinct from raw hardware serials while staying deterministic per device.
+#define WPB_WLAN_MAC_SALT 0x50495041574c414eULL
+
 // Derive a deterministic locally-administered unicast MAC (02:xx:xx:xx:xx:xx) for early boot before wlan_mac.bin is read.
 static inline void wpb_wlan_derive_fallback_mac(uint64_t seed, uint8_t mac_out[WPB_WLAN_MAC_LEN]) {
     if (!mac_out) return;
@@ -1021,6 +1024,36 @@ static inline void wpb_wlan_derive_fallback_mac(uint64_t seed, uint8_t mac_out[W
         mac_out[0] = 0x02u;
         mac_out[5] = 0x01u;
     }
+}
+
+// Derive one persistent locally-administered unicast MAC from DT /chosen/unique-chip-id (or salt alone if absent).
+static inline void wpb_wlan_derive_persistent_mac(const uint8_t *unique_chip_id, size_t len,
+                                                  uint8_t mac_out[WPB_WLAN_MAC_LEN]) {
+    uint64_t seed = WPB_WLAN_MAC_SALT;
+    if (unique_chip_id && len > 0u) {
+        size_t n = len < 8u ? len : 8u;
+        uint64_t chip = 0u;
+        for (size_t i = 0; i < n; ++i) chip |= (uint64_t)unique_chip_id[i] << (i * 8u);
+        seed ^= chip;
+    }
+    wpb_wlan_derive_fallback_mac(seed, mac_out);
+}
+
+// Format a persistent wlan_mac.bin payload ("Intf0MacAddress=XXXXXXXXXXXX\n") for nw_board_mac(). Returns byte length, or 0 on error.
+static inline size_t wpb_wlan_format_mac_bin(const uint8_t mac[WPB_WLAN_MAC_LEN], char *buf, size_t cap) {
+    static const char prefix[] = "Intf0MacAddress=";
+    static const char hex[] = "0123456789ABCDEF";
+    const size_t total = (sizeof(prefix) - 1u) + WPB_WLAN_MAC_LEN * 2u + 1u; // 29 bytes + NUL
+    if (!wpb_wlan_mac_valid(mac) || !buf || cap < total + 1u) return 0u;
+    for (size_t i = 0; i < sizeof(prefix) - 1u; ++i) buf[i] = prefix[i];
+    size_t pos = sizeof(prefix) - 1u;
+    for (size_t i = 0; i < WPB_WLAN_MAC_LEN; ++i) {
+        buf[pos++] = hex[(mac[i] >> 4) & 0xfu];
+        buf[pos++] = hex[mac[i] & 0xfu];
+    }
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
+    return pos;
 }
 
 // Build a validated Darwin IO80211Controller / IONetworkInterface descriptor.

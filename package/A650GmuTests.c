@@ -30,7 +30,9 @@ static void respond(void)
     unsigned at = s[16];
     uint32_t header = s[1024 + at];
     static const unsigned ids[5] = {4, 3, 14, 10, 30}, words[5] = {59, 160, 2, 1, 4};
-    CHECK(f.commands < 5 && (header & 255) == ids[f.commands] && ((header >> 8) & 255) == words[f.commands]);
+    const unsigned want_id = f.commands < 5 ? ids[f.commands] : 30u;
+    const unsigned want_words = f.commands < 5 ? words[f.commands] : 4u;
+    CHECK((header & 255) == want_id && ((header >> 8) & 255) == want_words);
     ++f.commands;
     s[16] = s[17];
     at = s[29];
@@ -169,6 +171,39 @@ int main(int argc, char **argv)
         CHECK(gx.vote_status == AdrenoHfiSuccess && gx.gx_before == 0xc0 && gx.gx_after == 0 && gx.oob_polls == 1);
         CHECK(!(*core(0x5192) & (1u << 31)));
         printf("gx: vote %u, ack after %u polls, status %08x > %08x\n", gx.vote_status, gx.oob_polls, gx.gx_before, gx.gx_after);
+        /* Dynamic perf vote via HFI (msg 30) without re-running OOB GPU_SET. */
+        uint32_t vst = 0, verr = 0;
+        CHECK(A650GmuSetPerfLevel(&device, 0, &vst, &verr) == A650GmuArgument);
+        CHECK(A650GmuSetPerfLevel(&device, 8, &vst, &verr) == A650GmuArgument);
+        CHECK(A650GmuSetPerfLevel(&device, 5, &vst, &verr) == A650GmuSuccess && vst == AdrenoHfiSuccess && verr == 0 && f.commands == 6);
+        CHECK(A650GmuSetPerfLevel(&device, 7, &vst, &verr) == A650GmuSuccess && f.commands == 7);
+    }
+    /* DCVS policy: 8-tick hysteresis down-scale (7->5->3), fast ramp on >=15% load or boost, thermal cap 88 C -> perf 5 / release 80 C. */
+    {
+        A650GmuDcvs dcvs;
+        A650GmuDcvsInit(&dcvs, 3, 7, 7);
+        CHECK(dcvs.min_level == 3 && dcvs.max_level == 7 && dcvs.cur_level == 7);
+        /* 7 idle ticks hold level 7; 8th drops to 5; 7 more hold 5; 8th drops to min_level (3). */
+        for (int i = 0; i < 7; ++i) CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 64000) == 7);
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 0, 0, 64000); CHECK(dcvs.cur_level == 5);
+        for (int i = 0; i < 7; ++i) CHECK(A650GmuDcvsStep(&dcvs, 100, 0, 64000) == 5);
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 100, 0, 64000); CHECK(dcvs.cur_level == 3);
+        CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 64000) == 3);
+        /* >= 15% busy ramps straight to max_level (7). */
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 150, 0, 64000); CHECK(dcvs.cur_level == 7);
+        /* Boost from idle floor jumps straight to max_level (7). */
+        dcvs.cur_level = 3;
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 0, 1, 64000); CHECK(dcvs.cur_level == 7);
+        /* Thermal guard: 84.9 C does NOT cap; >= 88 C caps to perf 5 (not 1); holds at 82 C; releases at <= 80 C. */
+        CHECK(A650GmuDcvsStep(&dcvs, 500, 1, 84900) == 7 && dcvs.thermal_capped == 0);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 88000) == 5 && dcvs.thermal_capped == 1);
+        dcvs.cur_level = 5;
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 82000) == 5 && dcvs.thermal_capped == 1);
+        CHECK(A650GmuDcvsStep(&dcvs, 500, 0, 80000) == 7 && dcvs.thermal_capped == 0);
+        /* Respects max_level cap (e.g. pipa-gpu-perf=4). */
+        A650GmuDcvsInit(&dcvs, 3, 4, 7);
+        CHECK(dcvs.cur_level == 4 && A650GmuDcvsStep(&dcvs, 800, 1, 50000) == 4);
+        CHECK(A650GmuDcvsStep(&dcvs, 800, 1, 88000) == 4 && dcvs.thermal_capped == 1);
     }
     /* GX without a completed cold start is refused; a GPU_SET that is never acknowledged times out. */
     {

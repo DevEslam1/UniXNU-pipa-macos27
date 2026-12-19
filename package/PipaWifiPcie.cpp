@@ -16,6 +16,7 @@
 // expectations documented in hakios-xnu-kernel (https://github.com/oosexgang/hakios-xnu-kernel, NOTICE.md, APSL-2.0:
 // drivers/iokit/BoardWLAN.cpp & drivers/iokit/MiniIONetworkStack.cpp) and ios-sapphire patches 0157/0158.
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -659,6 +660,7 @@ void smmuWr(void *ctx, unsigned off, uint32_t val) {
 
 // Diagnostics for the BHI download (called from the MHI status poll): the SMMU's global fault state, the shared bypass bank's fault
 // state, and PCIe0's PARF interrupt status, LTSSM and the root port's PCI status word, to see a fault latched before a reset.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 extern "C" void pipa_wifi_fault_snapshot(unsigned poll) {
     if (!gWifi.smmu.va || !gWifi.parf.va || !gWifi.dbi.va) return;
     const uintptr_t smmu = gWifi.smmu.va;
@@ -892,6 +894,7 @@ unsigned enableWifiRegulators() {
     IODelay(2000u);
     return ok;
 }
+#pragma clang attribute pop
 
 // ---- Ath12kWifi / PipaAth11kWifi lx_platform & nw_board callbacks ----
 
@@ -1100,6 +1103,7 @@ CachedFwSlot gAddonFwCache[] = {
 };
 bool gAddonFwPreloaded = false;
 
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 voidpf wifiZalloc(voidpf opaque, uInt items, uInt size) {
     (void)opaque;
     size_t payload = static_cast<size_t>(items) * static_cast<size_t>(size);
@@ -1317,6 +1321,27 @@ void preloadWifiFwFromAddon() {
     }
 }
 
+void wifiDerivePersistentMac(uint8_t out[WPB_WLAN_MAC_LEN]) {
+    static bool cached = false;
+    static uint8_t persistent[WPB_WLAN_MAC_LEN] = {};
+    if (!cached) {
+        const uint8_t *raw = nullptr;
+        size_t len = 0;
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            if (OSData *chip = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+                raw = static_cast<const uint8_t *>(chip->getBytesNoCopy());
+                len = chip->getLength();
+            }
+            wpb_wlan_derive_persistent_mac(raw, len, persistent);
+            chosen->release();
+        } else {
+            wpb_wlan_derive_persistent_mac(nullptr, 0u, persistent);
+        }
+        cached = true;
+    }
+    memcpy(out, persistent, WPB_WLAN_MAC_LEN);
+}
+
 int platFwGet(const char *name, const uint8_t **data, size_t *size) {
     if (!name || !data || !size) return -22;
     if (gFwLoader && gFwLoader(name, data, size) == 0) return 0;
@@ -1365,10 +1390,28 @@ int platFwGet(const char *name, const uint8_t **data, size_t *size) {
             return 0;
         }
     }
+    if (strcmp(base, "wlan_mac.bin") == 0) {
+        static char synthMacBin[32];
+        static size_t synthMacLen = 0;
+        if (!synthMacLen) {
+            uint8_t mac[WPB_WLAN_MAC_LEN];
+            wifiDerivePersistentMac(mac);
+            synthMacLen = wpb_wlan_format_mac_bin(mac, synthMacBin, sizeof synthMacBin);
+        }
+        if (synthMacLen > 0u) {
+            *data = reinterpret_cast<const uint8_t *>(synthMacBin);
+            *size = synthMacLen;
+            if ((__atomic_fetch_or(&gWifi.fwServedMask, 1u << 4, __ATOMIC_RELAXED) & (1u << 4)) == 0u) {
+                IOLog("PipaWifiPcie: fw wlan_mac.bin -> %zu bytes (persistent board MAC)\n", synthMacLen);
+            }
+            return 0;
+        }
+    }
     return -2; // -ENOENT (e.g. optional firmware-2.bin -> ath11k falls back to amss.bin + m3.bin)
 }
 
 void platPreemptDisable(void) {}
+#pragma clang attribute pop
 void platPreemptEnable(void) {}
 
 // PCIe config space accessors matching nw_abi.h:31-32: bit 31 selects offsets relative to the PCIe capability.
@@ -1456,7 +1499,7 @@ nw_board gBoard = {
     0,  // pci_mrrs: 0 = default 512
 };
 
-void formatRows(unsigned phyPolls, const char *status) {
+__attribute__((noinline, minsize)) void formatRows(unsigned phyPolls, const char *status) {
     snprintf(native_wifi_rows[0], sizeof native_wifi_rows[0],
              "wifi req=%u done=%u err=%d %s | gdsc=%08x vote=%08x vregs=%u/%u",
              native_wifi_stage_req, native_wifi_stage_done, native_wifi_error, status ? status : "",
@@ -1487,6 +1530,9 @@ void formatRows(unsigned phyPolls, const char *status) {
              gWifi.txQueued, gWifi.txDropped, gWifi.rxFrames);
 }
 
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 void wifiThread(void *, wait_result_t) {
     unsigned phyPolls = 0;
     const unsigned req = native_wifi_stage_req;
@@ -1790,9 +1836,17 @@ void wifiThread(void *, wait_result_t) {
 
     // Wireless worker loop (matches Ath12kWifi README: poll MSI, step, sleep bounded by nw_wifi_wait_ms).
     uint32_t rowTicks = 0;
+    bool macApplied = false;
     for (;;) {
         platPoll();
         int active = nw_wifi_step();
+        if (!macApplied && &pipa_eth_ifname && &pipa_eth_apply_mac) {
+            char ifn[16] = {};
+            if (pipa_eth_ifname(ifn) && pipa_eth_apply_mac() == 0) {
+                macApplied = true;
+            }
+        }
+        if (&pipa_airport_tick) pipa_airport_tick();
         if ((++rowTicks & 0xffu) == 0u) formatRows(phyPolls, "stage5-ath11k-running");
         if (active || __atomic_exchange_n(&gWifi.wakePending, 0u, __ATOMIC_ACQ_REL) != 0u) continue;
         unsigned waitMs = (&nw_wifi_wait_ms) ? nw_wifi_wait_ms(10u) : 5u;
@@ -1926,6 +1980,9 @@ extern "C" void native_wifi_probe(void) {
     if (kernel_thread_start(wifiThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_wifi_error = -12;
 }
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 
 extern "C" const struct nw_board *pipa_wifi_board(void) {
     return gWifi.ready ? &gBoard : nullptr;
@@ -1961,8 +2018,12 @@ extern "C" int pipa_wifi_tx_mbuf(struct __mbuf *m) {
 }
 
 extern "C" int pipa_wifi_get_mac(uint8_t mac_out[6]) {
-    if (!mac_out || !gWifi.hasMac) return -ENOENT;
-    memcpy(mac_out, gWifi.mac, 6u);
+    if (!mac_out) return -EINVAL;
+    if (gWifi.hasMac && wpb_wlan_mac_valid(gWifi.mac)) {
+        memcpy(mac_out, gWifi.mac, 6u);
+    } else {
+        wifiDerivePersistentMac(mac_out);
+    }
     return 0;
 }
 

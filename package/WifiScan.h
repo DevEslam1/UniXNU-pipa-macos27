@@ -13,7 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define SHENG_WIFI_CAPS_BYTES 12u
+#define SHENG_WIFI_CAPS_BYTES 23u
 // AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks, and
 // the end of a scan reported by the scan-done event.
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u

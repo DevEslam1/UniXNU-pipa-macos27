@@ -37,6 +37,9 @@ void nw_wifi_disconnect(void) __attribute__((weak_import));
 void nw_wifi_power(int enabled) __attribute__((weak_import));
 int pipa_kev_post(struct kev_msg *) __asm__("_kev_post_msg");   // the header declares it without C linkage
 }
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 
 namespace {
 
@@ -55,14 +58,15 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kRadioInfo = 54, kMcs = 57, kIe = 85, kScanReqMultiple = 86, kScanCacheClear = 90, kVirtualIfRole = 96, kVirtualIfParent = 97,
+  kCurrentNetwork = 103, kPowerDebugInfo = 115, kChannelsInfo = 207, kHwSupportedChannels = 254, kNss = 353, kUsbHostNotification = 363, kAbortScan = 382,
+  kOsFeatureFlags = 469, kInfraEnumerated = 512, kProtocolCleanupComplete = 560, kOsEligibility = 575,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -93,6 +97,7 @@ struct assoc_request27 {                                                        
   assoc_parameters network; uint8_t rest[0x290 - 0x8c];
 };
 struct link_event { uint8_t down, unused0[3]; int32_t rssi; uint16_t snr, noise; uint8_t unused1[4]; uint8_t involuntary, unused2[3]; uint32_t reason, subreason; uint8_t unused3[4]; };
+struct driver_available_event { uint32_t version, reason, available, unused, subreason, flags, reserved; char reason_str[220]; };
 static_assert(sizeof(scan_result) == SHENG_WIFI_SCAN_RESULT_BYTES && __builtin_offsetof(scan_result, ssid_length) == 0x60 &&
               __builtin_offsetof(scan_result, age_ms) == 0x84 && __builtin_offsetof(scan_result, elements) == SHENG_WIFI_SCAN_ELEMENTS &&
               __builtin_offsetof(scan_result, timestamp) == SHENG_WIFI_SCAN_TIMESTAMP, "scan result layout");
@@ -103,6 +108,12 @@ static_assert(sizeof(assoc_request) == 592 && __builtin_offsetof(assoc_request, 
 static_assert(sizeof(assoc_request27) == 656 && __builtin_offsetof(assoc_request27, network) == 0x10, "24A446 association layout");
 static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
+static_assert(sizeof(driver_available_event) == 0xf8 &&
+              __builtin_offsetof(driver_available_event, reason) == 0x04 &&
+              __builtin_offsetof(driver_available_event, available) == 0x08 &&
+              __builtin_offsetof(driver_available_event, subreason) == 0x10 &&
+              __builtin_offsetof(driver_available_event, flags) == 0x14 &&
+              __builtin_offsetof(driver_available_event, reason_str) == 0x1c, "driver available event layout");
 
 bool gPower = true;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
@@ -116,6 +127,12 @@ unsigned gScanCursor, gScanning;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
+// airportd _bsdDriver_init finishes probing with SET kInfraEnumerated (512) right before registering event 55 monitoring.
+// If en0 attached before airportd started, _initAttachedAirPortInterfaces pre-sets node->isDriverAvailable=1, so _bsd_80211_event_callback
+// skips auto-join/country/processDriverAvailability: unless event 55 transitions 1->0->1 (reason 0xe0822803 skips Watchdog ABC).
+uint32_t gDriverAvailState; // 0 = idle, 1 = post unavailable, 2 = post available, 3 = posted
+uint64_t gDriverAvailDueMs;
+uint64_t gNextStatusMs;
 bool gUserJoin;         // the wireless daemon joined, left or switched the radio itself: the unattended join steps aside
 uint32_t gLogged[512 / 32];
 // The first requests that change the radio, with the seconds since boot: the RAM log overwrites early lines, the auto join prints
@@ -144,6 +161,26 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = pipa_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "PipaAirport: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+}
+void maybe_post_driver_available() {
+  uint32_t state = __atomic_load_n(&gDriverAvailState, __ATOMIC_ACQUIRE);
+  if (state != 1u && state != 2u) return;
+  const uint64_t now = continuous_ms();
+  if (now < __atomic_load_n(&gDriverAvailDueMs, __ATOMIC_ACQUIRE)) return;
+  char name[16] = {};
+  if (!pipa_eth_ifname(name)) return;
+  if (state == 1u) __atomic_store_n(&gDriverAvailDueMs, now + 50u, __ATOMIC_RELEASE);
+  if (!__atomic_compare_exchange_n(&gDriverAvailState, &state, state + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  driver_available_event ev{};
+  ev.version = 1;
+  if (state == 1u) {
+    ev.reason = 0xe0822803u;
+    strlcpy(ev.reason_str, "driver init", sizeof ev.reason_str);
+  } else {
+    ev.available = 1;
+    strlcpy(ev.reason_str, "driver ready", sizeof ev.reason_str);
+  }
+  post_event(kEvDriverAvailable, &ev, sizeof ev);
 }
 // The link as the network configuration sees it (the family posts the link events and sets the interface's flags).
 void post_link(bool up) {
@@ -200,7 +237,14 @@ void visible_status(nw_wifi_status &st) {
 }
 
 // ---- what the module tells us ----
-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+void on_scan_done() {
+  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+  gScanCursor = 0;
+  static unsigned scanDoneCount;
+  const unsigned n = ++scanDoneCount;
+  if (n <= 16 || (n % 10u) == 0u) log(6, "PipaAirport: on_scan_done #%u (bss=%d)", n, nw_wifi_bss_count());
+  post_event(kEvScanDone, nullptr, 0);
+}
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
@@ -361,7 +405,11 @@ int apple80211(bool set, apple80211req &rq) {
         gKeepJoin = false; disconnect_user(); gKeepJoin = keep; gUserJoin = user || !keep;
       }
       gPower = on;
-      if (on && !was && gKeepJoin) gLinkSuppressed = false;
+      if (on) {
+        nw_wifi_status current;
+        nw_wifi_status_get(&current);
+        if (!was || gKeepJoin || current.state < NW_STA_AUTH) gLinkSuppressed = false;
+      }
       nw_wifi_power(gPower); pipa_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0;
     }
     case kScanReq: case kScanReqMultiple: {
@@ -451,13 +499,25 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "PipaAirport: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
-    case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
-    default: return EOPNOTSUPP;
+    default: {
+      // No-op Apple80211 setters accepted so airportd/CoreWiFi power-on & pre-scan setup proceed (kAbortScan: running scan finishes naturally).
+      static const uint16_t kAcceptedSets[] = {
+        kAuthType, kCipherKey, kPowerSave, kLocale, kCountryCode, kIe, kScanCacheClear,
+        kUsbHostNotification, kAbortScan, kOsFeatureFlags, kInfraEnumerated,
+        kProtocolCleanupComplete, kOsEligibility,
+      };
+      for (uint16_t t : kAcceptedSets) if (type == t) return 0;
+      return EOPNOTSUPP;
+    }
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower: {
+    w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0;
+    static unsigned pwrLogged;
+    if (pwrLogged++ < 8) log(6, "PipaAirport: get kPower w=%u,%u,%u gPower=%d state=%u", w[0], w[1], w[2], gPower ? 1 : 0, st.state);
+    return copy_out(rq, w, 24);
+  }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed || joined_keyed(st) ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
@@ -472,15 +532,45 @@ int apple80211(bool set, apple80211req &rq) {
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
+  case kMcs: return answer_value(rq, st.state == NW_STA_UP ? 7 : 0);
+  case kNss: return answer_value(rq, st.state == NW_STA_UP ? 2 : 0);
   case kTxPower: return answer_value(rq, 15);
+  case kVirtualIfRole:                               // primary IO80211InfraInterface is not an IO80211VirtualInterface (ENXIO in IO80211Family)
+  case kVirtualIfParent: return ENXIO;               // primary interface has no virtual parent
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6390"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
-  case kCountryCode: { char cc[3]; country(cc); return answer_bytes(rq, cc, 3); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
+  case kCountryCode: {
+    char cc[3];
+    country(cc);
+    static unsigned ccLogged;
+    if (ccLogged++ < 16) {
+      log(6, "PipaAirport: countryCode cc=%c%c (bss=%d, req_len=%u, req_data=%d)",
+          cc[0], cc[1], nw_wifi_bss_count(), rq.req_len, rq.req_data ? 1 : 0);
+    }
+    if (rq.req_kernel && !rq.req_data) {
+      // PipaWifiUserClient leaves req_len=0 when room <= 4 and copies min(4, room) bytes from req_val.
+      rq.req_val = static_cast<int32_t>(
+          static_cast<uint32_t>(static_cast<uint8_t>(cc[0])) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(cc[1])) << 8) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(cc[2])) << 16));
+      return 0;
+    }
+    return answer_bytes(rq, cc, 3);
+  }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
     static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
-    out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+    out.chans.count = n;
+    static unsigned chanLogged;
+    if (chanLogged++ < 16 && n > 0) {
+      log(6, "PipaAirport: supportedChannels type=%d ver=%u count=%u first=(v=%u,ch=%u,fl=0x%x) last=(v=%u,ch=%u,fl=0x%x) req_len=%u",
+          type, out.chans.version, out.chans.count,
+          out.chans.list[0].version, out.chans.list[0].channel, out.chans.list[0].flags,
+          out.chans.list[n - 1].version, out.chans.list[n - 1].channel, out.chans.list[n - 1].flags,
+          rq.req_len);
+    }
+    return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
     nw_bss_info b; const int count = nw_wifi_bss_count();
@@ -500,6 +590,7 @@ int apple80211(bool set, apple80211req &rq) {
       return copy_out(rq, &out.res, sizeof out.res);
     }
     return ENOENT; }
+  case kPowerDebugInfo: return copy_out(rq, out.raw, 2600);
   default: return EOPNOTSUPP;
   }
 }
@@ -510,12 +601,21 @@ int handle(bool kernel, unsigned long cmd, apple80211req &rq) {
       !&nw_wifi_disconnect || !&nw_wifi_power) return ENXIO;
   const bool set = cmd == PIPA_SIOCSA80211;
   const uint32_t len = rq.req_len; const int32_t val = rq.req_val; const int type = rq.req_type;
+  if (kernel && set && type == kInfraEnumerated) {
+    char ifn[16] = {};
+    if (pipa_eth_ifname(ifn)) {
+      // _bsdDriver_init registers Apple80211StartMonitoringEvent(55) immediately after SET 512; drive 1->0->1 after 200 ms.
+      __atomic_store_n(&gDriverAvailDueMs, continuous_ms() + 200u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gDriverAvailState, 1u, __ATOMIC_RELEASE);
+    }
+  }
+  maybe_post_driver_available();
   const int e = apple80211(set, rq);
-  // every request with its answer, for the first few hundred; then a type's first one and those of a join
+  // every request with its answer, for the first few hundred; then all sets, a type's first one, and joins
   static unsigned shown;
   const bool first = type >= 0 && type < 512 && !(gLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < 512) gLogged[type / 32] |= 1u << (type % 32);
-  if (shown < 200 || first || type == kAssociate || type == kAssociateResult || type == kDisassociate) {
+  if (shown < 200 || set || first || type == kAssociate || type == kAssociateResult || type == kDisassociate) {
     ++shown;
     log(6, "PipaAirport: %s %s type %d len %u val %d -> %d (len %u val %d)", kernel ? "uc" : "ioctl", set ? "set" : "get", type, len,
         val, e, rq.req_len, rq.req_val);
@@ -543,13 +643,27 @@ extern "C" int pipa_airport_request(unsigned long cmd, void *req, void *buffer, 
 extern "C" void pipa_airport_start(unsigned autoJoin) { gKeepJoin = autoJoin == 2; }
 extern "C" int pipa_airport_user_join(void) { return gUserJoin ? 1 : 0; }
 extern "C" void pipa_airport_history(void) {
-  char line[180]; size_t at = 0; line[0] = 0;
+  char line[180], ifn[16] = {}; size_t at = 0; line[0] = 0;
+  const bool named = pipa_eth_ifname(ifn) != 0;
   for (unsigned i = 0, n = MIN(gHistoryCount, 24u); i < n && at < sizeof line - 10; i++)
     at += static_cast<size_t>(snprintf(line + at, sizeof line - at, " %c@%u", gHistory[i].what ? gHistory[i].what : '?', gHistory[i].at));
-  log(6, "PipaAirport: requests %u:%s power=%d hidden=%d user=%d keep=%d", gHistoryCount, line, gPower, gLinkSuppressed, gUserJoin, gKeepJoin);
+  log(6, "PipaAirport: if=%s avail=%u requests %u:%s power=%d hidden=%d user=%d keep=%d",
+      named ? ifn : "-", __atomic_load_n(&gDriverAvailState, __ATOMIC_RELAXED),
+      gHistoryCount, line, gPower, gLinkSuppressed, gUserJoin, gKeepJoin);
 }
 extern "C" int pipa_airport_link_hidden(void) { return !gPower || gLinkSuppressed ? 1 : 0; }
 extern "C" void pipa_airport_scan_done(void) { on_scan_done(); }
 extern "C" void pipa_airport_connect_done(int result) { on_connect_done(result); }
 extern "C" void pipa_airport_link_lost(int reason) { on_link_lost(reason); }
 extern "C" void pipa_airport_link_update(const struct nw_wifi_status *status) { on_link_update(status); }
+extern "C" void pipa_airport_tick(void) {
+  maybe_post_driver_available();
+  const uint64_t now = continuous_ms();
+  if (__atomic_load_n(&gDriverAvailState, __ATOMIC_RELAXED) != 0u && now >= gNextStatusMs) {
+    gNextStatusMs = now + 120000u;
+    pipa_airport_history();
+  }
+}
+#ifdef __clang__
+#pragma clang attribute pop
+#endif

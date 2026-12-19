@@ -292,6 +292,7 @@ class PipaMacHidInput : public IOHIDDevice {
 
     uint32_t lastSeq = 0;
     bool wasDown = false;
+    bool invertPointerY = true;  // macOS 27.3 AppleUserHIDEventDriver maps Abs Mouse Y=0 to bottom (pipa-touch-flipy=0 to disable)
     uint16_t lastX = 0;
     uint16_t lastY = 0;
 
@@ -302,13 +303,15 @@ class PipaMacHidInput : public IOHIDDevice {
     }
 
     IOReturn sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y) {
+        const uint16_t clampedY = y > 32767u ? 32767u : y;
+        const uint16_t outY = invertPointerY ? static_cast<uint16_t>(32767u - clampedY) : clampedY;
         unsigned char report[6] = {
             3,
             buttons,
             static_cast<unsigned char>(x & 0xffu),
             static_cast<unsigned char>((x >> 8) & 0xffu),
-            static_cast<unsigned char>(y & 0xffu),
-            static_cast<unsigned char>((y >> 8) & 0xffu),
+            static_cast<unsigned char>(outY & 0xffu),
+            static_cast<unsigned char>((outY >> 8) & 0xffu),
         };
         IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
         IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
@@ -369,9 +372,14 @@ class PipaMacHidInput : public IOHIDDevice {
         scrollApply(o);
         if (dragging) {
             const uint16_t x = scaleCoord(scroll.x, 30480), y = scaleCoord(scroll.y, 20320);
-            if (x != lastX || y != lastY) sendPointerReport(1, x, y);
-            lastX = x;
-            lastY = y;
+            const int dx = static_cast<int>(x) - static_cast<int>(lastX);
+            const int dy = static_cast<int>(y) - static_cast<int>(lastY);
+            // Half-pixel deadzone (~6/32767) filters single-LSB capacitive noise while holding still.
+            if (dx >= 6 || dx <= -6 || dy >= 6 || dy <= -6) {
+                sendPointerReport(1, x, y);
+                lastX = x;
+                lastY = y;
+            }
         }
     }
 
@@ -623,6 +631,8 @@ public:
             IOLog("PipaTouch: native %s on\n", penRole ? "pen" : "touch screen");
             return true;
         }
+        unsigned flipY = 1;
+        if (PE_parse_boot_argn("pipa-touch-flipy", &flipY, sizeof(flipY))) invertPointerY = flipY != 0;
         unsigned percent = 0;
         if (PE_parse_boot_argn("pipa-scroll", &percent, sizeof(percent)) && percent <= 400) scrollPercent = percent;
         scroll.scale = static_cast<int>(scrollPercent);

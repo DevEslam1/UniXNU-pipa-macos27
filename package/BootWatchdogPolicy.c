@@ -9,6 +9,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/dirent.h>
+#include <sys/sysctl.h>
 #include <pexpert/pexpert.h>
 #else
 #include <errno.h>
@@ -196,7 +197,11 @@ static int sheng_boot_setup_reset(proc_t p, uint64_t scratch) {
  return 0;
 }
 
-static void pipa_unlink_if_exists(proc_t p, uint64_t scratch, const char *path) {
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+
+__attribute__((noinline)) static void pipa_unlink_if_exists(proc_t p, uint64_t scratch, const char *path) {
  int32_t result = 0;
  size_t len = strlen(path) + 1U;
  if (len > 512U) return;
@@ -210,7 +215,7 @@ static char pipa_dent_buf[1024];
 static char pipa_pref_path[256];
 static char pipa_users[8][64];
 
-static void pipa_unlink_prefix_in_dir(proc_t p, uint64_t scratch, const char *dir, const char *prefix) {
+__attribute__((noinline)) static void pipa_unlink_prefix_in_dir(proc_t p, uint64_t scratch, const char *dir, const char *prefix) {
  int32_t fd = -1, result = 0;
  size_t dlen = strlen(dir) + 1U, plen = strlen(prefix);
  if (dlen > 512U || copyout(dir, scratch, dlen) != 0) return;
@@ -290,9 +295,108 @@ static void pipa_reset_display_prefs(proc_t p, uint64_t scratch) {
  }
 }
 
+// One-time reset of stale SystemConfiguration plists from pre-persistent-MAC boots so configd binds en0 cleanly.
+// Preserves com.apple.wifi.known-networks.plist and skips future boots via an O_CREAT|O_EXCL sentinel.
+static void pipa_reset_wifi_net_prefs(proc_t p, uint64_t scratch) {
+ static const char sc_dir[] = "/Library/Preferences/SystemConfiguration";
+ static const char sentinel[] = "/Library/Preferences/SystemConfiguration/.pipa-wifi-netreset-v3";
+ int32_t result = 0;
+ if (copyout(sc_dir, scratch, sizeof(sc_dir)) == 0) {
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  int mk_err = mkdir(p, &md, &result);
+  if (mk_err && mk_err != EEXIST) return;
+ }
+ if (copyout(sentinel, scratch, sizeof(sentinel)) != 0) return;
+ struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+ if (open(p, &op, &result) != 0) return;
+ struct close_args cl = {.fd = result};
+ (void)sys_close(p, &cl, &result);
+ pipa_unlink_prefix_in_dir(p, scratch, sc_dir, "NetworkInterfaces.plist");
+ pipa_unlink_prefix_in_dir(p, scratch, sc_dir, "preferences.plist");
+ pipa_unlink_prefix_in_dir(p, scratch, sc_dir, "com.apple.airport.preferences.plist");
+}
+
+static int pipa_klog_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+ char buf[240];
+ memset(buf, 0, sizeof(buf));
+ if (req->newptr) {
+  size_t n = req->newlen < sizeof(buf) - 1U ? req->newlen : sizeof(buf) - 1U;
+  int err = SYSCTL_IN(req, buf, n);
+  if (err) return err;
+  buf[n] = '\0';
+  printf("PIPA_AP_LOG: %s\n", buf);
+  return 0;
+ }
+ return SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, pipa_klog, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, pipa_klog_sysctl, "A", "temporary userspace klog");
+
+static void pipa_install_airport_diag_plist(proc_t p, uint64_t scratch) {
+ static const char dir[] = "/Library/LaunchDaemons";
+ static const char path[] = "/Library/LaunchDaemons/org.unixnu.airportdiag.plist";
+ static const char plist[] =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<plist version=\"1.0\"><dict>"
+  "<key>Label</key><string>org.unixnu.airportdiag</string>"
+  "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>"
+  "<string>/bin/sleep 45;/usr/sbin/sysctl -w kern.pipa_klog=\"+=45s\";"
+  "(/bin/ps -ax|/usr/bin/grep -iE 'airport|wifi|configd';"
+  "echo 'show State:/Network/Interface/en0/Link'|/usr/sbin/scutil;"
+  "echo 'list State:/Network/Interface/en0/.*'|/usr/sbin/scutil)2&gt;&amp;1|"
+  "while IFS= read -r l;do /usr/sbin/sysctl -w kern.pipa_klog=\"$l\"&gt;/dev/null;done;"
+  "/usr/sbin/sysctl -w kern.pipa_klog=\"=end\"</string></array>"
+  "<key>RunAtLoad</key><true/></dict></plist>\n";
+ int32_t result = 0;
+ int fd = -1;
+ int error = copyout(dir, scratch, sizeof(dir));
+ if (error) goto out;
+ {
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  error = mkdir(p, &md, &result);
+  if (error && error != EEXIST) goto out;
+ }
+ if ((error = copyout(path, scratch, sizeof(path)))) goto out;
+ {
+  struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+  if ((error = open(p, &op, &result))) goto out;
+  fd = result;
+ }
+ {
+  const size_t total = sizeof(plist) - 1U;
+  for (size_t off = 0; off < total;) {
+   size_t chunk = total - off;
+   if (chunk > 512U) chunk = 512U;
+   if ((error = copyout(plist + off, scratch + 0x200, chunk))) goto out;
+   struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = chunk};
+   user_ssize_t written = 0;
+   if ((error = write(p, &wr, &written))) goto out;
+   if (written != (user_ssize_t)chunk) { error = EIO; goto out; }
+   off += chunk;
+  }
+ }
+ {
+  struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+  if ((error = fchown(p, &owner, &result))) goto out;
+  struct fchmod_args mode = {.fd = fd, .mode = 0644};
+  if ((error = fchmod(p, &mode, &result))) goto out;
+  struct fsync_args sync = {.fd = fd};
+  error = fsync(p, &sync, &result);
+ }
+out:
+ if (fd >= 0) {
+  struct close_args cl = {.fd = fd};
+  int e = sys_close(p, &cl, &result);
+  if (!error) error = e;
+ }
+ printf("pipa airport diag plist: %d\n", error);
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p = process;
  pipa_reset_display_prefs(p, scratch);
+ pipa_reset_wifi_net_prefs(p, scratch);
+ pipa_install_airport_diag_plist(p, scratch);
  int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
  int32_t result = 0;
  PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
@@ -386,4 +490,7 @@ done:
  printf("sheng bring-up watchdogd launch policy: %d (trim=%d, bytes=%zu)\n", error, trim, policy_len);
  return error;
 }
+#ifdef __clang__
+#pragma clang attribute pop
+#endif
 #endif

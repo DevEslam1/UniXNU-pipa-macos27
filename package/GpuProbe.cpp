@@ -36,6 +36,7 @@
 // every UCHE read ended in UCHE_OOB_ACCESS and Metal's frames were all zero (see the README).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
@@ -430,10 +431,16 @@ void rpmhVoteDdr() {
     changed();
 }
 
+unsigned gInitialPerf = 7;
+IOLock *gGmuHfiLock;
+A650GmuDcvs gDcvs;
+bool gDcvsEnabled;
+
 void gxOn() {
     unsigned perf = 7;   // 670 MHz, the top level (it was board.toml's pipa-gpu-perf=7 until 2026-10-25)
     PE_parse_boot_argn("pipa-gpu-perf", &perf, sizeof perf);
     if (perf < 1 || perf > 7) perf = 7;
+    gInitialPerf = perf;
     native_gpu_step = 100;
     A650GmuGxResult &g = native_gpu_gx;
     const A650GmuStatus status = A650GmuPowerGx(&gDevice, perf, &g);
@@ -499,11 +506,30 @@ int naIdle(void *) {
     }
     return 0;
 }
+int naSleepFence(void *, bool (*done)(void *), void *done_ctx, uint32_t timeout_us) {
+    if (done && done(done_ctx)) return 0;
+    if (gIrqAttached && ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+        const uint32_t slice = timeout_us ? (timeout_us < 10000u ? timeout_us : 10000u) : 100u;
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(slice, NSEC_PER_USEC, &deadline);
+        assert_wait_deadline(event_t(&gIrqCount), THREAD_UNINT, deadline);
+        if (done && done(done_ctx)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return 0;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+        native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
+    } else {
+        IODelay(20);
+        native_gpu_idle_spins = native_gpu_idle_spins + 1;
+    }
+    return 0;
+}
 void naProgress(uint32_t step) {native_gpu_step = 110 + step;}
 // No AHB fence status: the A650's GMU runs without IFPC here, so the GPU domain stays up and a WPTR write is not dropped.
 NativeAdrenoRingIo gRio{nullptr, naWrite, naRead, naBarrier, nullptr, nullptr};
 NativeAdrenoRingCache gCache{nullptr, naPublish, naAcquire};
-NativeAdrenoRingClock gClock{nullptr, naNow, naIdle};
+NativeAdrenoRingClock gClock{nullptr, naNow, naIdle, naSleepFence};
 void gw(uint32_t dword, uint32_t value) {naWrite(nullptr, dword, value);}
 void gw64(uint32_t dword, uint64_t value) {gw(dword, uint32_t(value)); gw(dword + 1, uint32_t(value >> 32));}
 uint32_t smmuRead(uint32_t at) {return *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + at);}
@@ -1310,23 +1336,77 @@ void hangRows(unsigned t) {
     changed();
 }
 
+extern "C" volatile int32_t native_thermal_stats[16] __attribute__((weak_import));
+extern "C" volatile uint32_t native_touch_seq __attribute__((weak_import));
+
+uint64_t readBusyCounter() {
+    uint32_t lo = 0, hi = 0, hi2 = 0;
+    gmuRead(nullptr, A650GmuCore, 0x5045 * 4, &hi);
+    gmuRead(nullptr, A650GmuCore, 0x5044 * 4, &lo);
+    gmuRead(nullptr, A650GmuCore, 0x5045 * 4, &hi2);
+    if (hi2 != hi) gmuRead(nullptr, A650GmuCore, 0x5044 * 4, &lo);
+    return uint64_t(hi2) << 32 | lo;
+}
+
+void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t &lastTouch, unsigned &boostTicks) {
+    if (!gDcvsEnabled || !gGmuHfiLock) return;
+    const uint64_t busy = readBusyCounter();
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint32_t permille = lastNs && ns > lastNs && busy >= lastBusy
+        ? uint32_t((busy - lastBusy) * 1000000000ull / 19200000ull * 1000 / (ns - lastNs)) : 0;
+    lastBusy = busy; lastNs = ns;
+    const uint32_t sub = gSubmit ? gSubmit->stats().submissions : 0;
+    const uint32_t touch = &native_touch_seq ? native_touch_seq : 0;
+    if (touch != lastTouch) {lastTouch = touch; boostTicks = 10;}        // 500 ms touch boost
+    if (sub != lastSub && boostTicks < 5) boostTicks = 5;                // 250 ms active submission boost
+    lastSub = sub;
+    const int boosted = boostTicks > 0;
+    if (boostTicks) --boostTicks;
+    int32_t tempMc = 0;
+    if (&native_thermal_stats && native_thermal_stats[4] > 0) {
+        tempMc = native_thermal_stats[2];   // GPU temperature only (do not cap GPU on CPU boot heat)
+    }
+    const unsigned want = A650GmuDcvsStep(&gDcvs, permille, boosted, tempMc);
+    if (want != gDcvs.cur_level) {
+        uint32_t vst = 0, verr = 0;
+        IOLockLock(gGmuHfiLock);
+        const A650GmuStatus rc = A650GmuSetPerfLevel(&gDevice, want, &vst, &verr);
+        IOLockUnlock(gGmuHfiLock);
+        if (rc == A650GmuSuccess) {
+            gDcvs.cur_level = want;
+            ++gDcvs.changes;
+        } else if (++gDcvs.errors >= 3) {
+            gDcvsEnabled = false;
+            IOLog("gpu dcvs: off (rc=%u st=%u err=%x)\n", rc, vst, verr);
+        }
+    }
+}
+
 // The live row, every 2 s once the device is published: interrupts (count, last status, all seen, masked), submissions (submitted,
 // completed, timeouts, poisoned), user clients opened/closed, the BO pool (MiB in use, peak, size; BOs that did not fit and fell
-// back to scattered pages, scattered BOs in all), and the GPU's busy share of the last beat in per mille. Only changed values reach
-// the log. (The fence waits that slept or spun, native_gpu_idle_sleeps/spins, made way for the pool's figures.)
+// back to scattered pages, scattered BOs in all), and the GPU's busy share of the last beat in per mille + active perf level.
 [[noreturn]] void heartbeat() {
+    unsigned dcvsArg = 1;
+    PE_parse_boot_argn("pipa-gpu-dcvs", &dcvsArg, sizeof dcvsArg);
+    const unsigned minLevel = gInitialPerf < 3 ? gInitialPerf : 3u;
+    A650GmuDcvsInit(&gDcvs, minLevel, gInitialPerf, gInitialPerf);
+    if (dcvsArg) {
+        gGmuHfiLock = IOLockAlloc();
+        gDcvsEnabled = gGmuHfiLock != nullptr;
+    }
     uint32_t lastRptr = ~0u, lastIb1 = ~0u, lastRem1 = ~0u;
     uint64_t lastBusy = 0, lastNs = 0;
+    uint64_t dcvsBusy = readBusyCounter(), dcvsNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &dcvsNs);
+    uint32_t dcvsSub = gSubmit ? gSubmit->stats().submissions : 0;
+    uint32_t dcvsTouch = &native_touch_seq ? native_touch_seq : 0;
+    unsigned boostTicks = 0;
     for (unsigned t = 0;; t += 2) {
         // The GMU's busy counter as Linux's a6xx_gpu_busy reads it: GMU_CX_GMU_POWER_COUNTER_XOCLK_0 (0x5044/0x5045), 19.2 MHz
         // ticks while the GPU is busy (hw_init writes 0x20, Linux's BIT(5), into POWER_COUNTER_SELECT_0's low byte), against the time
         // since the last beat.
-        uint32_t lo = 0, hi = 0, hi2 = 0;
-        gmuRead(nullptr, A650GmuCore, 0x5045 * 4, &hi);
-        gmuRead(nullptr, A650GmuCore, 0x5044 * 4, &lo);
-        gmuRead(nullptr, A650GmuCore, 0x5045 * 4, &hi2);
-        if (hi2 != hi) gmuRead(nullptr, A650GmuCore, 0x5044 * 4, &lo);
-        const uint64_t busy = uint64_t(hi2) << 32 | lo;
+        const uint64_t busy = readBusyCounter();
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
         const uint32_t permille = lastNs && ns > lastNs && busy >= lastBusy
@@ -1340,10 +1420,10 @@ void hangRows(unsigned t) {
         const uint32_t opened = native_adreno_publish_stats(&closed);
         char line[sizeof native_gpu_rows[0]];
         snprintf(line, sizeof line,
-            "LIVE irq%u last%x seen%x m%u | sub %u/%u t%u p%u | uc %u/%u | pool %u/%u/%u fb%u sc%u | busy %u",
+            "LIVE irq%u last%x seen%x m%u | sub %u/%u t%u p%u | uc %u/%u | pool %u/%u/%u fb%u sc%u | busy %u lv%u",
             gIrqCount, gIrqLast, gIrqSeen, gIrqMasked, st.submissions, st.completed, st.timeouts, st.poisoned_jobs, opened, closed,
             native_adreno_pool_stats[3], native_adreno_pool_stats[4], native_adreno_pool_stats[0], native_adreno_pool_stats[2],
-            native_adreno_pool_stats[5], permille);
+            native_adreno_pool_stats[5], permille, gDcvs.cur_level);
         // The idle counters move on every fence wait: refresh the row only when the work itself changed.
         static uint32_t lastSub = ~0u, lastOpened = ~0u, lastIrqMasked = ~0u;
         if (st.submissions != lastSub || opened != lastOpened || gIrqMasked != lastIrqMasked || t % 30 == 0) {
@@ -1367,7 +1447,14 @@ void hangRows(unsigned t) {
         submitRow();
         static bool oobDumped;
         if (!oobDumped && (gIrqSeen & (1u << 24))) {oobDumped = true; regDump("oob");}   // RBBM_INT_0 UCHE_OOB_ACCESS
-        IOSleep(2000);
+        if (gDcvsEnabled) {
+            for (unsigned i = 0; i < 40; ++i) {
+                IOSleep(50);
+                dcvsTick(dcvsBusy, dcvsNs, dcvsSub, dcvsTouch, boostTicks);
+            }
+        } else {
+            IOSleep(2000);
+        }
     }
 }
 

@@ -23,6 +23,9 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <miscfs/devfs/devfs.h>
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
 extern kern_return_t thread_terminate(thread_t);
 #define BT_TTY_FIFO 8192u
 #define BT_TTY_NAME "cu.BLTH"
@@ -421,3 +424,6 @@ void qbt_transport_boot_result(int error,const char *firmware,uint32_t speed)
 {
     qbt_transport_power_result(true,error,firmware,speed);
 }
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif

@@ -64,7 +64,7 @@ void pipa_eth_rx_packet(void *context, size_t length, pipa_wifi_pkt_reader_fn re
 void pipa_eth_rx_flush(void) __attribute__((weak_import));
 void pipa_eth_set_link(int up, uint64_t speed_bps) __attribute__((weak_import));
 void pipa_eth_set_mac(const uint8_t mac[6]) __attribute__((weak_import));
-void pipa_eth_apply_mac(void) __attribute__((weak_import));
+int pipa_eth_apply_mac(void) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

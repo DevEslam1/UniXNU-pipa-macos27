@@ -358,6 +358,68 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     return status;
 }
 
+A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *d, unsigned perf_index, uint32_t *vote_status, uint32_t *vote_error)
+{
+    if (vote_status) *vote_status = 0;
+    if (vote_error) *vote_error = 0;
+    if (!d || perf_index < 1 || perf_index > 7) return A650GmuArgument;
+    if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
+    if (!d->startup.completed) return A650GmuStateMismatch;
+    const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
+    uint32_t out[16]; size_t count = 0;
+    uint32_t err = 0;
+    const AdrenoHfiStatus st = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &err);
+    if (vote_status) *vote_status = (uint32_t)st;
+    if (vote_error) *vote_error = err;
+    if (st != AdrenoHfiSuccess) return st == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
+    return A650GmuSuccess;
+}
+
+void A650GmuDcvsInit(A650GmuDcvs *s, unsigned min_level, unsigned max_level, unsigned initial_level)
+{
+    if (!s) return;
+    *s = (A650GmuDcvs){0};
+    if (min_level < 1u) min_level = 1u;
+    if (min_level > 7u) min_level = 7u;
+    if (max_level < min_level) max_level = min_level;
+    if (max_level > 7u) max_level = 7u;
+    if (initial_level < min_level) initial_level = min_level;
+    if (initial_level > max_level) initial_level = max_level;
+    s->min_level = min_level;
+    s->max_level = max_level;
+    s->cur_level = initial_level;
+}
+
+unsigned A650GmuDcvsStep(A650GmuDcvs *s, uint32_t busy_permille, int boosted, int32_t temp_mc)
+{
+    if (!s) return 1u;
+    if (temp_mc >= 88000) s->thermal_capped = 1u;
+    else if (s->thermal_capped && temp_mc > 0 && temp_mc <= 80000) s->thermal_capped = 0u;
+    if (s->thermal_capped) {
+        unsigned cap = 5u;
+        if (cap < s->min_level) cap = s->min_level;
+        if (cap > s->max_level) cap = s->max_level;
+        s->calm_ticks = 0u;
+        return cap;
+    }
+    if (boosted || busy_permille >= 150u) {
+        s->calm_ticks = 0u;
+        return s->max_level;
+    }
+    unsigned want = s->cur_level;
+    if (want > s->min_level) {
+        if (++s->calm_ticks >= 8u) {
+            want = want > 5u ? 5u : s->min_level;
+            s->calm_ticks = 0u;
+        }
+    } else {
+        s->calm_ticks = 0u;
+    }
+    if (want < s->min_level) want = s->min_level;
+    if (want > s->max_level) want = s->max_level;
+    return want;
+}
+
 AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes, const uint8_t *mx, size_t mx_bytes,
     const uint8_t *cx, size_t cx_bytes, uint32_t mc0, uint32_t sh0, uint32_t acv, uint32_t cn0, AdrenoHfiStartupConfig *out)
 {

@@ -21,11 +21,12 @@ void pipa_airport_scan_done(void) __attribute__((weak_import));
 void pipa_airport_connect_done(int result) __attribute__((weak_import));
 void pipa_airport_link_lost(int reason) __attribute__((weak_import));
 void pipa_airport_link_update(const struct nw_wifi_status *status) __attribute__((weak_import));
+void pipa_airport_tick(void) __attribute__((weak_import));
 // PipaWifiPcie.cpp
 void pipa_wifi_wake(void);
 void pipa_wifi_airport_link_down(void);
 // PipaEthernet.cpp: the interface's BSD name; 0 until the network configuration has named it.
-int pipa_eth_ifname(char name[16]);
+int pipa_eth_ifname(char name[16]) __attribute__((weak_import));
 #ifdef __cplusplus
 }
 #endif

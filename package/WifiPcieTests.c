@@ -3,6 +3,7 @@
 // (stages 1-4), and apps_smmu pass-through on the tablet's real SMMU geometry (matching TouchBoardTests.c).
 // Build & run: cc -std=c11 -Wall -Wextra -Werror package/WifiPcieTests.c -o /tmp/WifiPcieTests && /tmp/WifiPcieTests
 #include "WifiPcieBoard.h"
+#include "WifiScan.h"
 #include "SmmuBypass.h"
 
 #include <stdint.h>
@@ -301,6 +302,24 @@ int main(void) {
     CHECK(wpb_wlan_mac_valid(fb1) && (fb1[0] & 0x03u) == 0x02u);
     CHECK(memcmp(fb0, fb1, 6u) != 0);
 
+    static const uint8_t chip_a[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    static const uint8_t chip_b[8] = { 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
+    uint8_t pm_a1[6], pm_a2[6], pm_b[6], pm_def[6];
+    wpb_wlan_derive_persistent_mac(chip_a, sizeof chip_a, pm_a1);
+    wpb_wlan_derive_persistent_mac(chip_a, sizeof chip_a, pm_a2);
+    wpb_wlan_derive_persistent_mac(chip_b, sizeof chip_b, pm_b);
+    wpb_wlan_derive_persistent_mac(NULL, 0u, pm_def);
+    CHECK(wpb_wlan_mac_valid(pm_a1) && (pm_a1[0] & 0x03u) == 0x02u);
+    CHECK(memcmp(pm_a1, pm_a2, 6u) == 0);
+    CHECK(memcmp(pm_a1, pm_b, 6u) != 0);
+    CHECK(wpb_wlan_mac_valid(pm_def) && memcmp(pm_a1, pm_def, 6u) != 0);
+
+    char mac_bin[32];
+    CHECK(wpb_wlan_format_mac_bin(mac_mcast, mac_bin, sizeof mac_bin) == 0u);
+    CHECK(wpb_wlan_format_mac_bin(mac_good, mac_bin, 29u) == 0u);
+    CHECK(wpb_wlan_format_mac_bin(mac_good, mac_bin, sizeof mac_bin) == 29u);
+    CHECK(strcmp(mac_bin, "Intf0MacAddress=021122334455\n") == 0);
+
     struct wpb_wlan_iface_desc desc;
     CHECK(wpb_wlan_build_iface_desc("en0", mac_mcast, 1, &desc) < 0);
     CHECK(wpb_wlan_build_iface_desc("en", mac_good, 1, &desc) < 0);
@@ -337,6 +356,17 @@ int main(void) {
         CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_LOWER_TARGET) / 4u] == 0x1e73f000u);
         CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_UPPER_TARGET) / 4u] == 0x1u);
         CHECK(g_hw.atu[(0x100u + WPB_ATU_UNR_CTRL2) / 4u] == WPB_ATU_ENABLE);
+    }
+
+    // Apple80211 capability bitmap (23 bytes for 26C5035r; named-scan and scan-done bits set).
+    {
+        uint8_t caps[SHENG_WIFI_CAPS_BYTES];
+        CHECK(sizeof(caps) == 23u);
+        memset(caps, 0xff, sizeof caps);
+        sheng_wifi_caps_fill(caps);
+        CHECK((caps[SHENG_WIFI_CAP_NAMED_SCAN / 8u] & (1u << (SHENG_WIFI_CAP_NAMED_SCAN % 8u))) != 0u);
+        CHECK((caps[SHENG_WIFI_CAP_SCAN_DONE_EVENT / 8u] & (1u << (SHENG_WIFI_CAP_SCAN_DONE_EVENT % 8u))) != 0u);
+        for (size_t i = 12u; i < sizeof caps; ++i) CHECK(caps[i] == 0u);
     }
     puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)");
     return 0;

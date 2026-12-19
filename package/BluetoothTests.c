@@ -176,6 +176,32 @@ int main(void) {
     CHECK(sample_nvm[4 + 12 + 6 + 12] == 0x00u);
     CHECK(sample_nvm[4 + 12] == 0xADu); // tag 2 untouched
 
+    // Verify NVM tag 28 sleep clock helper switches Android external (09 02) to mainline internal LPO (01 01).
+    uint8_t lpo_nvm[4 + 12 + 20] = {
+        0x02u, 32u, 0x00u, 0x00u,
+        28u, 0x00u, 20u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x09u, 0x02u, 0x2Cu, 0x01u, 0x00u, 0x10u, 0x00u, 0x00u,
+        0x14u, 0xF4u, 0x00u, 0x00u, 0x33u, 0xF4u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u
+    };
+    CHECK(bt_patch_qca_nvm_sleep_clk(lpo_nvm, sizeof lpo_nvm) == 1);
+    CHECK(lpo_nvm[16] == 0x01u && lpo_nvm[17] == 0x01u && lpo_nvm[18] == 0x2Cu && lpo_nvm[24] == 0x14u);
+    CHECK(bt_patch_qca_nvm_sleep_clk(lpo_nvm, sizeof lpo_nvm) == 0); // already internal LPO: clean no-op
+    CHECK(bt_patch_qca_nvm_sleep_clk(lpo_nvm, sizeof lpo_nvm - 1u) < 0);
+
+    // Verify NVM tag 161/162 coex disable helper clears Android byte 0 (0x01 -> 0x00) and leaves bytes 1..end intact.
+    uint8_t coex_nvm[4 + 12 + 4 + 12 + 4] = {
+        0x02u, 32u, 0x00u, 0x00u,
+        161u, 0x00u, 4u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x01u, 0xF0u, 0x01u, 0x00u,
+        162u, 0x00u, 4u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x01u, 0x05u, 0x01u, 0x00u
+    };
+    CHECK(bt_patch_qca_nvm_coex(coex_nvm, sizeof coex_nvm) == 2);
+    CHECK(coex_nvm[16] == 0x00u && coex_nvm[17] == 0xF0u && coex_nvm[32] == 0x00u && coex_nvm[33] == 0x05u);
+    CHECK(bt_patch_qca_nvm_coex(coex_nvm, sizeof coex_nvm) == 0);
+    CHECK(bt_patch_qca_nvm_coex(coex_nvm, sizeof coex_nvm - 1u) < 0);
+
     // 7. Verify EDL TLV segment command framing.
     uint8_t seg_cmd[260];
     uint8_t sample_seg[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
@@ -220,11 +246,13 @@ int main(void) {
     CHECK(old_code == 0x11u && uart_nvm[16] == 0x15u && uart_nvm[17] == 14u && uart_nvm[18] == 0x22u && uart_nvm[33] == 0x11u);
     CHECK(bt_patch_qca_nvm_uart(uart_nvm, sizeof uart_nvm - 1u, BT_OPER_BAUD, NULL) < 0);
     CHECK(bt_patch_qca_nvm_uart(uart_nvm, sizeof uart_nvm, 12345u, NULL) < 0);
-    // Command Complete is found behind another event, and only whole and for the right command.
+    // Command Complete is found behind another event or inter-packet IBS bytes, and only whole and for the right command.
     const uint8_t events[12] = { 0x04u, 0xffu, 0x01u, 0x00u, 0x04u, 0x0eu, 0x04u, 0x01u, 0x03u, 0x0cu, 0x00u, 0x55u };
+    const uint8_t ibs_events[10] = { 0xFEu, 0xFDu, 0xFCu, 0x04u, 0x0eu, 0x04u, 0x01u, 0x17u, 0xfcu, 0x00u };
     CHECK(bt_find_cmd_complete(events, 11u, BT_HCI_OP_RESET) == 0);
     CHECK(bt_find_cmd_complete(events, 10u, BT_HCI_OP_RESET) == -1);
     CHECK(bt_find_cmd_complete(events, 11u, 0x1009u) == -1);
+    CHECK(bt_find_cmd_complete(ibs_events, sizeof ibs_events, BT_QCA_OP_DISABLE_LOG) == 0);
     {   // In-band sleep bytes go away between packets only, also when a packet arrives in pieces.
         struct bt_h4_walk w = {0};
         unsigned saw = 0;
@@ -238,6 +266,95 @@ int main(void) {
         CHECK(saw == (BT_IBS_SAW_ACK | BT_IBS_SAW_WAKE) && bt_h4_between(&w));
         uint8_t reset[] = {0x01, 0x03, 0x0C, 0x00};
         CHECK(bt_h4_pass(&w, reset, sizeof reset, NULL) == 4u && bt_h4_between(&w));
+    }
+
+    // 10. Verify QCA6390 BD_ADDR byte-order helpers (0xFC14 takes network/MSB-first, NVM tag 2 takes HCI LSB-first).
+    {
+        const uint8_t be[6] = {0x02u, 0x50u, 0x49u, 0x50u, 0x41u, 0xB7u};
+        const uint8_t le[6] = {0xB7u, 0x41u, 0x50u, 0x49u, 0x50u, 0x02u};
+        const uint8_t zero[6] = {0};
+        uint8_t cmd[16] = {0};
+        CHECK(bt_build_qca_write_bdaddr(cmd, sizeof cmd, be) == 10u);
+        CHECK(cmd[0] == 0x01u && cmd[1] == 0x14u && cmd[2] == 0xFCu && cmd[3] == 0x06u);
+        CHECK(memcmp(cmd + 4, be, 6u) == 0);
+        // Reject reversed/multicast address (MSB 0xB7 has multicast bit 0 set), zero, and short cap.
+        CHECK(bt_build_qca_write_bdaddr(cmd, sizeof cmd, le) == 0u);
+        CHECK(bt_build_qca_write_bdaddr(cmd, sizeof cmd, zero) == 0u);
+        CHECK(bt_build_qca_write_bdaddr(cmd, 9u, be) == 0u);
+
+        uint8_t bd_nvm[4 + 12 + 6 + 12 + 9] = {
+            0x02u, 39u, 0x00u, 0x00u,
+            0x02u, 0x00u, 0x06u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+            0xADu, 0x5Au, 0x00u, 0x00u, 0x00u, 0x00u,
+            27u, 0x00u, 0x09u, 0x00u, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x01u, 0x01u, 0x0Au, 0x28u, 0x00u, 0x00u, 0x00u, 0xFFu, 0xFFu
+        };
+        CHECK(bt_patch_qca_nvm_bdaddr(bd_nvm, sizeof bd_nvm, le) == 1);
+        CHECK(memcmp(bd_nvm + 16, le, 6u) == 0);
+        CHECK(bd_nvm[4 + 12 + 6 + 12] == 0x01u); // tag 27 untouched
+        // Reject multicast in LSB-first (byte 5 is MSB = 0xB7, bit 0 set) and all-zero.
+        CHECK(bt_patch_qca_nvm_bdaddr(bd_nvm, sizeof bd_nvm, be) < 0);
+        CHECK(bt_patch_qca_nvm_bdaddr(bd_nvm, sizeof bd_nvm, zero) < 0);
+        CHECK(bt_patch_qca_nvm_bdaddr(bd_nvm, sizeof bd_nvm - 1u, le) < 0);
+    }
+
+    // 11. Verify read-only TX H4 boundary walker and low-noise HCI connect/pair trace predicates.
+    {
+        struct bt_h4_walk tw = {0};
+        const uint8_t acl_p1[] = {0x02u, 0x0Cu, 0x20u, 0x04u};
+        const uint8_t acl_p2[] = {0x00u, 0xFDu, 0xFEu, 0xFCu, 0x55u};
+        bt_h4_walk_bytes(&tw, acl_p1, sizeof acl_p1);
+        CHECK(!bt_h4_between(&tw));
+        bt_h4_walk_bytes(&tw, acl_p2, sizeof acl_p2);
+        CHECK(bt_h4_between(&tw));
+
+        CHECK(bt_hci_should_trace_cmd(0x0C03u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x0C37u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x0405u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x0803u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x0804u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x080Bu) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x080Du) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x080Fu) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x1408u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x2005u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x200Eu) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x2011u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x2041u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x2042u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x2043u) == 1);
+        CHECK(bt_hci_should_trace_cmd(0x0401u) == 0); // Inquiry not traced
+
+        const uint8_t cc_bd[12] = {0x0Eu, 0x0Au, 0x01u, 0x09u, 0x10u, 0x00u, 0xB7u, 0x41u, 0x50u, 0x49u, 0x50u, 0x02u};
+        const uint8_t cc_ok[6]  = {0x0Eu, 0x04u, 0x01u, 0x03u, 0x0Cu, 0x00u};
+        const uint8_t cc_err[6] = {0x0Eu, 0x04u, 0x01u, 0x43u, 0x20u, 0x0Cu};
+        const uint8_t cs_ok[6]  = {0x0Fu, 0x04u, 0x00u, 0x01u, 0x05u, 0x04u};
+        const uint8_t cs_err[6] = {0x0Fu, 0x04u, 0x0Cu, 0x01u, 0x05u, 0x04u};
+        const uint8_t le_adv[4] = {0x3Eu, 0x02u, 0x0Du, 0x01u};
+        const uint8_t le_con[6] = {0x3Eu, 0x04u, 0x0Au, 0x00u, 0x40u, 0x00u};
+        const uint8_t sp_cmp[9] = {0x36u, 0x07u, 0x05u, 0, 0, 0, 0, 0, 0};
+        const uint8_t role_chg[10] = {0x12u, 0x08u, 0x00u, 0, 0, 0, 0, 0, 0, 0x01u};
+        const uint8_t mode_chg[8]  = {0x14u, 0x06u, 0x00u, 0x0Cu, 0x00u, 0x02u, 0x20u, 0x03u};
+        const uint8_t lsto_chg[6]  = {0x38u, 0x04u, 0x0Cu, 0x00u, 0x80u, 0x25u};
+        CHECK(bt_hci_should_trace_evt(cc_bd, sizeof cc_bd) == 1);
+        CHECK(bt_hci_should_trace_evt(cc_ok, sizeof cc_ok) == 0);
+        CHECK(bt_hci_should_trace_evt(cc_err, sizeof cc_err) == 1);
+        CHECK(bt_hci_should_trace_evt(cs_ok, sizeof cs_ok) == 0);
+        CHECK(bt_hci_should_trace_evt(cs_err, sizeof cs_err) == 1);
+        CHECK(bt_hci_should_trace_evt(le_adv, sizeof le_adv) == 0);
+        CHECK(bt_hci_should_trace_evt(le_con, sizeof le_con) == 1);
+        CHECK(bt_hci_should_trace_evt(sp_cmp, sizeof sp_cmp) == 1);
+        CHECK(bt_hci_should_trace_evt(role_chg, sizeof role_chg) == 1);
+        CHECK(bt_hci_should_trace_evt(mode_chg, sizeof mode_chg) == 1);
+        CHECK(bt_hci_should_trace_evt(lsto_chg, sizeof lsto_chg) == 1);
+        CHECK((BT_GENI_S_IRQ_POLL_MASK & BT_GENI_S_RX_ERRORS) == BT_GENI_S_RX_ERRORS);
+
+        // Number_Of_Completed_Packets (evt=0x13): sum completed packets across handles cleanly.
+        const uint8_t ncp2[11] = {0x13u, 0x09u, 0x02u, 0x02u, 0x00u, 0x03u, 0x00u, 0x09u, 0x00u, 0x05u, 0x00u};
+        const uint8_t ncp_trunc[6] = {0x13u, 0x05u, 0x02u, 0x02u, 0x00u, 0x01u};
+        CHECK(bt_hci_num_completed_pkts(ncp2, sizeof ncp2) == 8u);
+        CHECK(bt_hci_num_completed_pkts(ncp_trunc, sizeof ncp_trunc) == 0u);
+        CHECK(bt_hci_num_completed_pkts(cc_ok, sizeof cc_ok) == 0u);
     }
 
     puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI)");

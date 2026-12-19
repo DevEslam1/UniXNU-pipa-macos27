@@ -16,6 +16,7 @@
 #define TS_FLING_MIN (2 * 256)  // slowest release that keeps scrolling, per tick
 #define TS_FLING_MAX (120 * 256)
 #define TS_STILL_TICKS 3        // a finger that rested this long before lifting does not fling
+#define TS_AXIS_JITTER (4 * 256) // minor cross-axis wobble suppressed during a dominant-axis swipe
 
 enum ts_state { TS_IDLE, TS_PENDING, TS_SCROLL, TS_DRAG, TS_DEAD };
 
@@ -73,12 +74,39 @@ static inline int ts_counts(int dist, int *rest) {
     return total < 0 ? -c : c;
 }
 
+static inline void ts_suppress_wobble(int *dx, int *dy, int *rx, int *ry) {
+    const int adx = ts_abs(*dx), ady = ts_abs(*dy);
+    if (ady >= 2 * adx && adx < TS_AXIS_JITTER) { *dx = 0; *rx = 0; }
+    else if (adx >= 2 * ady && ady < TS_AXIS_JITTER) { *dy = 0; *ry = 0; }
+}
+
 static inline void ts_touch(struct ts_core *s, int down, int x, int y, struct ts_out *o) {
     if (!down) {
         if (s->state == TS_PENDING) { o->move = 1; o->press = 1; s->click_ticks = 2; }   // a tap, at the place it landed
         if (s->state == TS_DRAG) o->release = 1;
-        if (s->state == TS_SCROLL && (s->still >= TS_STILL_TICKS || (ts_abs(s->vx) < TS_FLING_MIN && ts_abs(s->vy) < TS_FLING_MIN)))
-            s->vx = s->vy = 0;
+        if (s->state == TS_SCROLL) {
+            // Flush movement since the last 16 ms tick so fast short flicks are not dropped on lift.
+            int dx = ts_px(s->x - s->sx), dy = ts_py(s->y - s->sy);
+            s->sx = s->x;
+            s->sy = s->y;
+            if (dx || dy) {
+                ts_suppress_wobble(&dx, &dy, &s->rx, &s->ry);
+                if (dx || dy) {
+                    s->still = 0;
+                    s->vx = s->vx ? (s->vx + dx) / 2 : dx;
+                    s->vy = s->vy ? (s->vy + dy) / 2 : dy;
+                    o->pan = ts_boost(ts_counts(dx * s->scale / 100, &s->rx), &s->hrun);
+                    o->wheel = -ts_boost(ts_counts(dy * s->scale / 100, &s->ry), &s->vrun);
+                }
+            }
+            if (s->still >= TS_STILL_TICKS || (ts_abs(s->vx) < TS_FLING_MIN && ts_abs(s->vy) < TS_FLING_MIN)) {
+                s->vx = s->vy = 0;
+            } else if (ts_abs(s->vy) >= 4 * ts_abs(s->vx)) {
+                s->vx = 0;
+            } else if (ts_abs(s->vx) >= 4 * ts_abs(s->vy)) {
+                s->vy = 0;
+            }
+        }
         s->state = TS_IDLE;
         return;
     }
@@ -113,6 +141,7 @@ static inline void ts_tick(struct ts_core *s, struct ts_out *o) {
         dy = ts_py(s->y - s->sy);
         s->sx = s->x;
         s->sy = s->y;
+        ts_suppress_wobble(&dx, &dy, &s->rx, &s->ry);
         s->still = dx || dy ? 0 : s->still + 1;
         s->vx = (s->vx + dx) / 2;
         s->vy = (s->vy + dy) / 2;

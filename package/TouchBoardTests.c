@@ -26,6 +26,7 @@ int main(void) {
     // TLMM: the SPI pins in the north tile, the attention line in the south one (pinctrl-sm8250.c PINGROUP tiles).
     CHECK(TB_TLMM_BASE + tb_tlmm_ctl(8) == 0x0f908000ULL && TB_TLMM_BASE + tb_tlmm_ctl(11) == 0x0f90b000ULL);
     CHECK(TB_TLMM_BASE + tb_tlmm_ctl(TB_GPIO_IRQ) == 0x0f527000ULL && TB_TLMM_BASE + tb_tlmm_io(TB_GPIO_IRQ) == 0x0f527004ULL);
+    CHECK(TB_TLMM_SUMMARY_INTID == 240u && TB_TLMM_CFG_RISE_POLL == 0x16u && TB_TLMM_CFG_RISE_IRQ == 0x77u);
     CHECK(tb_pin_cfg(TB_FUNC_QUP4, TB_DRIVE_6MA) == ((1u << 2) | (2u << 6)));
     // Clock sources: 100 MHz = GPLL0 main / 6 (hid 11), 75 MHz = GPLL0 even / 4 (src 6, hid 7), 19.2 MHz = TCXO,
     // 7.3728 MHz = even * 384 / 15625 (dual-edge M/N mode 2).

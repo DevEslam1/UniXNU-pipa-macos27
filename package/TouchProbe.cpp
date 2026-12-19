@@ -23,6 +23,9 @@
 #include <pexpert/pexpert.h>
 // Stylus hook: PipaMacHidInput.cpp (macOS 27 HID path).
 extern "C" void native_pen_frame(const uint8_t *, size_t, uint32_t, uint32_t) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
@@ -464,18 +467,55 @@ bool configureClock(Session &s, unsigned hz) {
     return true;
 }
 
-// The attention line: GPIO39's TLMM interrupt detector set to rising edge (the DT's 0x2001) with its raw status latched but no
-// interrupt delivered (enable bit 0 clear), so the loop polls one register instead of taking an interrupt. pinctrl-sm8250.c
-// intr_cfg fields: enable 0, polarity 1, detection 3:2 (1 = rising edge), raw status 4, target 7:5; intr_status bit 0.
-constexpr uint32_t kIntrCfg = 0x8, kIntrStatus = 0xc;
-void armAttention(Session &s) {
-    wr32(s.tlmmIrq.va, kIntrCfg, (1u << 4) | (1u << 2) | (1u << 1));
-    wr32(s.tlmmIrq.va, kIntrStatus, 0);
-    s.irqCfg = rd32(s.tlmmIrq.va, kIntrCfg);
+// The attention line: GPIO39 rising-edge detector (TouchBoard.h). When SM8250 TLMM summary IRQ (INTID 240)
+// is available and pipa-touch-irq != 0, touchIrq clears only GPIO39's INTR_STATUS and wakes touchThread immediately.
+// If another GPIO asserts the shared level-high summary line repeatedly, touchIrq masks INTID 240 and falls back to polling.
+struct IrqState {
+    uintptr_t tlmmIrqVa;
+    volatile uint32_t pending;
+    volatile uint32_t fallback;
+    uint32_t unowned;
+};
+IrqState gIrq;
+
+void touchIrq(void *) {
+    if (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u) {
+        wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS, 0);
+        gIrq.unowned = 0;
+        __atomic_store_n(&gIrq.pending, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(static_cast<event_t>(&gIrq));
+    } else if (++gIrq.unowned >= 16u) {
+        if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
+        wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_CFG, TB_TLMM_CFG_RISE_POLL);
+        __atomic_store_n(&gIrq.fallback, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(static_cast<event_t>(&gIrq));
+    }
+}
+
+void armAttention(Session &s, bool useIrq) {
+    wr32(s.tlmmIrq.va, TB_TLMM_INTR_CFG, useIrq ? TB_TLMM_CFG_RISE_IRQ : TB_TLMM_CFG_RISE_POLL);
+    wr32(s.tlmmIrq.va, TB_TLMM_INTR_STATUS, 0);
+    s.irqCfg = rd32(s.tlmmIrq.va, TB_TLMM_INTR_CFG);
 }
 bool attention(Session &s) {
-    if (!(rd32(s.tlmmIrq.va, kIntrStatus) & 1)) return false;
-    wr32(s.tlmmIrq.va, kIntrStatus, 0);
+    if (!(rd32(s.tlmmIrq.va, TB_TLMM_INTR_STATUS) & 1u)) return false;
+    wr32(s.tlmmIrq.va, TB_TLMM_INTR_STATUS, 0);
+    return true;
+}
+bool attachAttentionIrq(Session &s) {
+    unsigned irqArg = 1;
+    PE_parse_boot_argn("pipa-touch-irq", &irqArg, sizeof irqArg);
+    if (!irqArg || &armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) return false;
+    gIrq = {s.tlmmIrq.va, 0, 0, 0};
+    armAttention(s, false);
+    IOReturn rc = kIOReturnNotReady;
+    for (unsigned tries = 0; tries < 20; ++tries) {
+        rc = armcpu_spi_attach(TB_TLMM_SUMMARY_INTID, false, touchIrq, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnNotReady) break;
+        IOSleep(50);
+    }
+    if (rc != kIOReturnSuccess) return false;
+    armAttention(s, true);
     return true;
 }
 }  // namespace
@@ -559,7 +599,8 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 4;
         rows(*s);
         if (stage < 5) break;
-        armAttention(*s);
+        bool useIrq = attachAttentionIrq(*s);
+        if (!useIrq) armAttention(*s, false);
         mark(*s, 11);
         gAutoInfo = s->info;
         gAutoReady = true;
@@ -567,21 +608,59 @@ static void touchThread(void *, wait_result_t) {
         unsigned sinceRead = 0, pass = 0, published = 0;
         unsigned wdt = 0;
         for (;;) {
-            // The rows about every half second, whatever the reports do (the log copies them every 10 s).
-            if (++pass % 250 == 0) rows(*s);
             native_touch_loop_step = 1;
-            // A report when the line rose; without an edge for 500 ms, one anyway, in case the latch missed one. On the tablet
-            // (2026-10-24) every finger report came with an edge, the lift included (676 edges, 671 reports in 5 strokes), and the
-            // reads without one mostly returned 0xff (a bad checksum); 50 ms read the chip 6385 times in 6 minutes for nothing.
-            if (!attention(*s)) {
-                if (++sinceRead < 250) {IOSleep(2); continue;}
-                ++s->idleReads;
+            bool fromIdle = false;
+            if (useIrq) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(500u, kMillisecondScale, &deadline);
+                assert_wait_deadline(static_cast<event_t>(&gIrq), THREAD_UNINT, deadline);
+                bool gotEdge = __atomic_exchange_n(&gIrq.pending, 0u, __ATOMIC_ACQUIRE) != 0 || attention(*s);
+                bool fellBack = __atomic_load_n(&gIrq.fallback, __ATOMIC_ACQUIRE) != 0;
+                if (gotEdge || fellBack) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                    gotEdge = __atomic_exchange_n(&gIrq.pending, 0u, __ATOMIC_ACQUIRE) != 0 || attention(*s);
+                    fellBack = __atomic_load_n(&gIrq.fallback, __ATOMIC_ACQUIRE) != 0;
+                }
+                if (fellBack) {
+                    useIrq = false;
+                    s->irqCfg = rd32(s->tlmmIrq.va, TB_TLMM_INTR_CFG);
+                    rows(*s);
+                    if (!gotEdge) continue;
+                }
+                if (gotEdge) {
+                    ++s->edges;
+                    if (!(++pass & 255u)) rows(*s);
+                } else {
+                    rows(*s);
+                    // Only do a 500 ms fallback read while a finger is down (avoids 0xff bad-checksum reads when idle).
+                    if (!published) continue;
+                    ++s->idleReads;
+                    fromIdle = true;
+                }
             } else {
-                ++s->edges;
+                if (++pass % 250 == 0) rows(*s);
+                if (!attention(*s)) {
+                    if (!published) {sinceRead = 0; IOSleep(2); continue;}
+                    if (++sinceRead < 500) {IOSleep(1); continue;}
+                    ++s->idleReads;
+                    fromIdle = true;
+                } else {
+                    ++s->edges;
+                }
             }
             sinceRead = 0;
             native_touch_loop_step = 2;
-            if (nvt_read_points(&s->chip, data)) {fail(11, NVT_ERR_BUS); IOSleep(8); continue;}
+            if (nvt_read_points(&s->chip, data)) {
+                fail(11, NVT_ERR_BUS);
+                if (fromIdle && published) {
+                    IOSleep(10);
+                    if (nvt_read_points(&s->chip, data)) {publish(0, nullptr, s->info); published = 0; continue;}
+                } else {
+                    IOSleep(8); continue;
+                }
+            }
             ++s->reads;
             for (unsigned q = 0; q < 24; ++q) s->last[q] = data[q];
             native_touch_loop_step = 3;
@@ -592,12 +671,25 @@ static void touchThread(void *, wait_result_t) {
                 if (recovery == 2 && ++wdt >= 10) {
                     wdt = 0;
                     native_touch_loop_step = 4;
-                    if (!nvt_download_firmware(&s->chip, &fw)) {(void)nvt_start_reports(&s->chip, &s->info); armAttention(*s);}
+                    if (published) {publish(0, nullptr, s->info); published = 0;}
+                    if (!nvt_download_firmware(&s->chip, &fw)) {(void)nvt_start_reports(&s->chip, &s->info); armAttention(*s, useIrq);}
                 }
                 continue;
             }
             wdt = 0;
-            if (!nvt_points_checksum_ok(data)) {++s->bad; continue;}
+            if (!nvt_points_checksum_ok(data)) {
+                ++s->bad;
+                // A missed lift edge leaves published > 0; after 500 ms of silence the idle IC returns 0xff.
+                // Retry once after 10 ms to rule out a transient glitch, then release stuck contacts.
+                if (fromIdle && published) {
+                    IOSleep(10);
+                    if (!attention(*s) && (nvt_read_points(&s->chip, data) || !nvt_points_checksum_ok(data))) {
+                        publish(0, nullptr, s->info);
+                        published = 0;
+                    }
+                }
+                continue;
+            }
             // Stylus packet hook (PipaMacHidInput.cpp). The earlier block-scope declaration of PipaPenCharger's
             // pipa_pen_handle_touch_frame had C++ linkage and could never bind to its extern "C" definition; PipaPenCharger
             // is not built in the macOS 27 route, and the static kernel link does not accept an undefined weak symbol.
