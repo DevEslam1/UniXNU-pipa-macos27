@@ -471,6 +471,36 @@ int main(void) {
     CHECK(usbh_otg_hold_on_glitch(1, &tc_host, &otg_streak, 3u) == 1 && otg_streak == 0u);
     CHECK(usbh_otg_hold_on_glitch(1, &tc_dev, &otg_streak, 3u) == 0 && otg_streak == 0u);
 
+    // Verify bootloader icl=0x03 (~300 mA) is raised to 0x1e (1200 mA) when enabling 5V OTG VBUS for USB 3.0 drives:
+    hw->spmi_dcdc[USBH_SMB_DCDC_OTG_ICL_CFG] = 0x03u;
+    hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] = 0x00u;
+    CHECK(usbh_set_otg_vbus(&io, 1) == 0);
+    CHECK((hw->spmi_dcdc[USBH_SMB_DCDC_OTG_ICL_CFG] & USBH_SMB_DCDC_OTG_ICL_MASK) ==
+          USBH_SMB_DCDC_OTG_ICL_DEFAULT);
+
+    // Verify QMP COM init matches Linux v6.6 (USB3|DP mode + SWI_CTRL cleared) and live orientation re-init latches CC2:
+    hw->qmpphy[USBH_QMP_DP_COM_SWI_CTRL / 4u] = 0x03u;
+    CHECK(usbh_reinit_qmp_orientation(&io, USBH_ORIENT_REVERSE) == 0);
+    // Verify xHCI PORTSC RW1C clearing and Warm Reset NEVER set PED (bit 1) while preserving PP (bit 9):
+    uint32_t stuck_p1 = 0x0ec21203u;  // real Pad 6 LOG.BIN value: CCS=1, PED=1, PP=1, SPD=4, CSC=1, PLC=1, CEC=1
+    uint32_t clr_p1 = usbh_xhci_portsc_clear_w1c(stuck_p1, stuck_p1 & USBH_XHCI_PORTSC_W1C_MASK);
+    CHECK((clr_p1 & 0x2u) == 0u);                               // PED MUST be 0 (writing 1 disables port!)
+    CHECK((clr_p1 & (1u << 9)) != 0u);                          // PP preserved
+    CHECK((clr_p1 & USBH_XHCI_PORTSC_W1C_MASK) == 0x00c20000u); // clears CEC|PLC|CSC
+    uint32_t wpr_p1 = usbh_xhci_portsc_warm_reset(stuck_p1);
+    CHECK((wpr_p1 & USBH_XHCI_PORTSC_WPR_BIT) != 0u);
+    CHECK((wpr_p1 & 0x2u) == 0u);
+    CHECK((wpr_p1 & USBH_XHCI_PORTSC_W1C_MASK) == 0u);
+    uint32_t u3_p1 = 0x0e001263u;  // real Pad 6 LOG.BIN value: CCS=1, PED=1, PLS=3 (U3), PP=1, SPD=4
+    uint32_t res_p1 = usbh_xhci_portsc_usb3_u3_resume(u3_p1);
+    CHECK((res_p1 & (1u << 16)) != 0u);  // LWS=1
+    CHECK(((res_p1 >> 5) & 0xfu) == 0u); // PLS=0 (U0)
+    CHECK((res_p1 & 0x2u) == 0u);        // PED MUST be 0
+    CHECK((res_p1 & (1u << 9)) != 0u);   // PP preserved
+    CHECK(hw->qmpphy[USBH_QMP_DP_COM_TYPEC_CTRL / 4u] == (USBH_QMP_TYPEC_PORTSELECT_MUX | USBH_QMP_TYPEC_PORTSELECT_VAL));
+    CHECK(hw->qmpphy[USBH_QMP_DP_COM_PHY_MODE_CTRL / 4u] == (USBH_QMP_MODE_USB3 | USBH_QMP_MODE_DP));
+    CHECK((hw->qmpphy[USBH_QMP_DP_COM_SWI_CTRL / 4u] & 0x03u) == 0u);
+
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");
     return 0;

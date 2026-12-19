@@ -388,6 +388,13 @@ void A650GmuDcvsInit(A650GmuDcvs *s, unsigned min_level, unsigned max_level, uns
     s->min_level = min_level;
     s->max_level = max_level;
     s->cur_level = initial_level;
+    s->calm_threshold = 8u;
+}
+
+void A650GmuDcvsSetCalmThreshold(A650GmuDcvs *s, unsigned calm_threshold)
+{
+    if (!s) return;
+    s->calm_threshold = calm_threshold ? calm_threshold : 8u;
 }
 
 unsigned A650GmuDcvsStep(A650GmuDcvs *s, uint32_t busy_permille, int boosted, int32_t temp_mc)
@@ -406,9 +413,10 @@ unsigned A650GmuDcvsStep(A650GmuDcvs *s, uint32_t busy_permille, int boosted, in
         s->calm_ticks = 0u;
         return s->max_level;
     }
+    const unsigned threshold = s->calm_threshold ? s->calm_threshold : 8u;
     unsigned want = s->cur_level;
     if (want > s->min_level) {
-        if (++s->calm_ticks >= 8u) {
+        if (++s->calm_ticks >= threshold) {
             want = want > 5u ? 5u : s->min_level;
             s->calm_ticks = 0u;
         }

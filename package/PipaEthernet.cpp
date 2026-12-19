@@ -309,7 +309,8 @@ bool PipaEthernetController::start(IOService *provider) {
     fIface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
     fIface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose sandbox profiles allow the original Wi-Fi user client and that open this one (IOUserClient.cpp).
-    fIface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,Wi-Fi,WiFiAgent");
+    fIface->setProperty("NativeSandboxGrantProcess",
+                        "airportd,configd,networksetup,sharingd,wifivelocityd,wifip2pd,Wi-Fi,WiFiAgent,ControlCenter,SystemUIServer");
     fIface->registerService();
     registerService();
     gEthCtrl = this;
@@ -470,8 +471,19 @@ extern "C" int pipa_eth_ifname(char name[16]) {
 }
 
 extern "C" void pipa_eth_set_link(int up, uint64_t speed_bps) {
-    gRadio = true;
-    if (PipaEthernetController *ctrl = gEthCtrl) ctrl->updateWifiLink(up != 0, speed_bps);
+    const bool firstReady = !__atomic_exchange_n(&gRadio, true, __ATOMIC_ACQ_REL);
+    if (PipaEthernetController *ctrl = gEthCtrl) {
+        if (firstReady) {
+            ctrl->updateMacProperty(gEthMac);
+            (void)applyLinkAddress();
+            if (IONetworkInterface *iface = ctrl->iface()) {
+                iface->setProperty("IO80211RadioReady", kOSBooleanTrue);
+                iface->registerService();
+            }
+            ctrl->registerService();
+        }
+        ctrl->updateWifiLink(up != 0, speed_bps);
+    }
 }
 
 // The address the en0 ifnet carries (ARP, DHCP, IPv6 and the unicast frames the access point sends all use it).

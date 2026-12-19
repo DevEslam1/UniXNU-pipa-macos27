@@ -44,6 +44,8 @@ void pipa_display_static_init(void) __asm__("__GLOBAL__sub_I_PipaDisplay.cpp");
 
 // Decoupled backlight coordination with PipaBacklight.cpp (always linked into libNativeLegacyDisplay.late.a; never touches LCD bias rails).
 extern int pipa_backlight_set_power(int on);
+extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                  uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 
 char native_display_row[160];
 volatile uint32_t native_display_stats[16];
@@ -130,6 +132,27 @@ struct DisplayCtx {
 };
 
 DisplayCtx gDisp = {};
+volatile bool gVsyncIrqAttached = false;
+volatile uint32_t gVsyncIrqCount = 0u;
+volatile uint32_t gVsyncIrqStorm = 0u;
+
+// Opt-in hardware MDSS/DPU VSync IRQ handler (GIC SPI 83 / INTID 115, INTF1_VSYNC bit 27).
+void dispVsyncIrq(void *) {
+    if (!gDisp.dpu.va) return;
+    const uint32_t st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
+    if (st & DISP_DPU_INTR_INTF1_VSYNC) {
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gVsyncIrqCount = gVsyncIrqCount + 1u;
+        gVsyncIrqStorm = 0u;
+        thread_wakeup(event_t(&gVsyncIrqCount));
+    } else if (++gVsyncIrqStorm > 100000u) {
+        // Storm guard: mask INTF1 VSync if an unexpected level interrupt repeats without clearing.
+        uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
+        gVsyncIrqAttached = false;
+    }
+}
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &out) {
     if (out.va) return true;
@@ -413,12 +436,33 @@ void displayWorker(void *, wait_result_t) {
     pipa_disp_ops_t ops = makeOps(&gDisp);
     if (gDisp.lock) IOLockLock(gDisp.lock);
     pipa_disp_run_stage(stage, hz, &ops, &gDisp.state);
+    // If UEFI continuous-splash booted at 60/90 Hz and target is 60/90/120 Hz, upgrade via glitch-free DFPS.
+    if (gDisp.state.stage_done >= 4u && gDisp.state.handoff_active &&
+        gDisp.state.active_hz != hz && (hz == 60u || hz == 90u || hz == 120u)) {
+        (void)pipa_disp_apply_dfps_handoff(&ops, &gDisp.state, hz);
+    }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
 
     // On stage 4 with live hardware, sample actual INTF1 frame rate over 200 ms without disturbing scanout.
     if (gDisp.state.stage_done >= 4u && gDisp.state.clocks_safe && gDisp.mdss_mapped) {
         uint32_t meas = measureLiveRefreshHz(&gDisp);
         if (meas > 0u) gDisp.state.measured_hz = meas;
+
+        // Opt-in hardware VSync IRQ (`pipa-display-irq=1`): zero-CPU-wakeup VSync pacing via SPI 83 / INTID 115.
+        uint32_t irq_arg = 0u;
+        PE_parse_boot_argn("pipa-display-irq", &irq_arg, sizeof(irq_arg));
+        if (irq_arg && &armcpu_spi_attach != nullptr && gDisp.dpu.va) {
+            uint32_t readback = 0u;
+            uint64_t router = ~0ULL;
+            if (armcpu_spi_attach(DISP_MDSS_GIC_INTID, false, dispVsyncIrq, nullptr, &readback, &router) == kIOReturnSuccess) {
+                dispWr32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_CLEAR, DISP_DPU_INTR_INTF1_VSYNC);
+                uint32_t en = dispRd32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_EN);
+                dispWr32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_EN, en | DISP_DPU_INTR_INTF1_VSYNC);
+                gVsyncIrqAttached = true;
+                IOLog("PipaDisplay: hardware VSync IRQ attached (INTID %u, readback=%x)\n",
+                      DISP_MDSS_GIC_INTID, readback);
+            }
+        }
     }
 
     publishStats(gDisp.state);
@@ -481,7 +525,9 @@ extern "C" int pipa_display_set_refresh_hz(uint32_t hz) {
     if (!gDisp.started || !gDisp.state.clocks_safe) return -19;
     if (gDisp.lock) IOLockLock(gDisp.lock);
     pipa_disp_ops_t ops = makeOps(&gDisp);
-    int rc = pipa_disp_apply_mode(&ops, &gDisp.state, hz);
+    int rc = (gDisp.state.handoff_active && (hz == 60u || hz == 90u || hz == 120u))
+        ? pipa_disp_apply_dfps_handoff(&ops, &gDisp.state, hz)
+        : pipa_disp_apply_mode(&ops, &gDisp.state, hz);
     publishStats(gDisp.state);
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     if (gDisp.service) gDisp.service->publish(gDisp.state);
@@ -492,15 +538,52 @@ extern "C" uint32_t pipa_display_get_refresh_hz(void) {
     return gDisp.state.active_hz;
 }
 
+extern "C" int pipa_display_wait_vsync(uint32_t timeout_us) {
+    if (!gDisp.started) return -19;
+    if (!gDisp.state.clocks_safe || !gDisp.mdss_mapped) return -13;
+    const uint32_t budget_us = timeout_us ? timeout_us : 20000u;
+    if (gVsyncIrqAttached) {
+        const uint32_t start_irq = gVsyncIrqCount;
+        uint64_t deadline = 0ULL;
+        clock_interval_to_deadline(budget_us, NSEC_PER_USEC, &deadline);
+        while (gVsyncIrqCount == start_irq) {
+            assert_wait_deadline(event_t(&gVsyncIrqCount), THREAD_UNINT, deadline);
+            if (gVsyncIrqCount != start_irq) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                return 0;
+            }
+            if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+                return (gVsyncIrqCount != start_irq) ? 0 : -110;
+            }
+        }
+        return 0;
+    }
+    pipa_disp_ops_t ops = makeOps(&gDisp);
+    return pipa_disp_wait_vsync(&ops, &gDisp.state, budget_us);
+}
+
 extern "C" int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride) {
     if (!gDisp.started) return -19;
     if (!gDisp.state.clocks_safe || !gDisp.mdss_mapped) return -13;
     __asm__ volatile("dsb sy" ::: "memory");
     if (gDisp.lock) IOLockLock(gDisp.lock);
+    const uint32_t prev_w = gDisp.state.scanout_width;
+    const uint32_t prev_h = gDisp.state.scanout_height;
+    const uint32_t prev_s = gDisp.state.scanout_stride;
     pipa_disp_ops_t ops = makeOps(&gDisp);
     int rc = pipa_disp_present_phys(&ops, &gDisp.state, fb_pa, width, height, stride);
-    if (rc == 0) publishStats(gDisp.state);
+    bool should_publish = false;
+    if (rc == 0) {
+        const uint32_t flushes = gDisp.state.scanout_flushes;
+        // Avoid allocating 27 OSNumber IORegistry objects + snprintf on every 120 Hz swap:
+        // publish only on first frame, geometry/stride change, or every 120 frames (~1 Hz).
+        if (flushes == 1u || (flushes % 120u) == 0u ||
+            width != prev_w || height != prev_h || stride != prev_s) {
+            publishStats(gDisp.state);
+            should_publish = true;
+        }
+    }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
-    if (rc == 0 && gDisp.service) gDisp.service->publish(gDisp.state);
+    if (should_publish && gDisp.service) gDisp.service->publish(gDisp.state);
     return rc;
 }

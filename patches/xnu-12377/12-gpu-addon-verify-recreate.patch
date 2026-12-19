@@ -1,0 +1,141 @@
+GPU addon installer: verify every write by reading it back, and unlink + recreate
+a file whose in-place rewrite fails that check instead of reporting it written.
+
+On pipa hardware (macOS 27, LOG.BIN) six GPU addon files rewritten in place over
+Data-volume extents an unclean shutdown left corrupt read back as EIO
+(apfs_vnop_read retval 5) both in the equality check and at the WindowServer
+mmap fault that SIGBUS-looped, while native_gpu_addon_install still logged
+'6 written, 0 failed' because the write side alone had succeeded and nothing
+ever read the files back. native_gpu_addon_write_file now writes in 1 MiB
+chunks, fsyncs, then reopens and byte-compares the file; native_gpu_addon_write
+retries once after unlink1() so Data allocates fresh blocks, and a second
+failure is returned (and tallied) instead of being reported as written.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8624,43 +8624,88 @@
+ 	kfree_data(buffer, chunk);
+ 	return equal;
+ }
+-static int
+-native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
+-{
+-	vnode_t vp = NULLVP;
+-	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+-	if (!error) {
+-		int equal = native_gpu_addon_equal(vp, data, size, mode, ctx);
+-		vnode_close(vp, FREAD, ctx);
+-		vp = NULLVP;
+-		if (equal) {
+-			return -1;
+-		}
+-	}
+-	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
+-	if (error) {
+-		return error;
+-	}
+-	int resid = 0;
+-	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx),
+-	    &resid, vfs_context_proc(ctx));
+-	if (!error && resid) {
+-		error = EIO;
+-	}
+-	if (!error) {
+-		struct vnode_attr va;
+-		VATTR_INIT(&va);
+-		VATTR_SET(&va, va_mode, mode);
+-		/* Kernel vnode_open does not finish O_TRUNC on the non-compound path. */
+-		VATTR_SET(&va, va_data_size, size);
+-		error = vnode_setattr(vp, &va, ctx);
+-	}
+-	if (!error) {
+-		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+-	}
+-	int close_error = vnode_close(vp, FWRITE, ctx);
+-	return error ? error : close_error;
+-}
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++/* One create/write/fsync/verify pass for a GPU addon file. The readback at the end is the point:
++ * on pipa hardware a NativeAdrenoMetal rewritten in place over extents an unclean shutdown left
++ * corrupt on the Data volume (disk7s1) read back as EIO (apfs_vnop_read retval 5), at the
++ * WindowServer mmap fault and in this installer's own equality check, while the installer still
++ * reported the file written because the write side alone had succeeded. A pass counts as written
++ * only when the bytes verify on disk afterwards; anything else is an error the caller tallies. */
++static int
++native_gpu_addon_write_file(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx, int recreate)
++{
++	if (recreate) {
++		int remove_error = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++		if (remove_error && remove_error != ENOENT) {
++			return remove_error;
++		}
++	}
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	const uint32_t chunk = 1024 * 1024;
++	for (uint64_t at = 0; !error && at < size; at += chunk) {
++		int length = (int)(size - at < chunk ? size - at : chunk), resid = 0;
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)(data + at), length, (off_t)at, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode);
++		/* Kernel vnode_open does not finish O_TRUNC on the non-compound path. */
++		VATTR_SET(&va, va_data_size, size);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	if (!error && !close_error) {
++		error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++		if (!error) {
++			int equal = native_gpu_addon_equal(vp, data, size, mode, ctx);
++			vnode_close(vp, FREAD, ctx);
++			if (!equal) {
++				error = EIO;
++			}
++		}
++	}
++	return error ? error : close_error;
++}
++static int
++native_gpu_addon_write(const char *path, const uint8_t *data, uint64_t size, uint32_t mode, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (!error) {
++		int equal = native_gpu_addon_equal(vp, data, size, mode, ctx);
++		vnode_close(vp, FREAD, ctx);
++		vp = NULLVP;
++		if (equal) {
++			return -1;
++		}
++	}
++	error = native_gpu_addon_write_file(path, data, size, mode, ctx, 0);
++	if (error) {
++		/* The in-place rewrite failed or does not read back (its extents are the corrupt
++		 * ones an unclean shutdown left behind): drop the inode so Data allocates fresh
++		 * blocks, then write and verify once more. A second failure is reported, not
++		 * silently counted as written. */
++		int recreated = native_gpu_addon_write_file(path, data, size, mode, ctx, 1);
++		if (!recreated) {
++			return 0;
++		}
++		printf("disk7s1 GPU addon: %s in-place rewrite failed (%d), unlink+recreate failed (%d)\n", path, error, recreated);
++		return recreated;
++	}
++	return 0;
++}
+ /* Creates the missing parent directories of an addon path with the mkdir syscall, /private/var/ngpu itself included (a Data seed
+  * that never had add-gpu-plugin-data.py applied has none). The scratch is one 4 KiB page; the mount arguments end below 0xa00. */
+ static int

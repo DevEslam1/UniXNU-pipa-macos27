@@ -59,6 +59,27 @@ typedef struct {
 void pipa_ramoops_compute_policy(unsigned int ramoops_quiet_arg,
                                  unsigned int pipa_perf_arg,
                                  pipa_ramoops_policy_t *out);
+void pipa_ramoops_compute_policy_ex(unsigned int ramoops_quiet_present,
+                                    unsigned int ramoops_quiet_arg,
+                                    unsigned int pipa_perf_arg,
+                                    pipa_ramoops_policy_t *out);
+void pipa_ramoops_compute_policy_ex(unsigned int ramoops_quiet_present,
+                                    unsigned int ramoops_quiet_arg,
+                                    unsigned int pipa_perf_arg,
+                                    pipa_ramoops_policy_t *out) {
+ if (!out) return;
+ /* An explicit ramoops-quiet=<0|1> wins over the pipa-perf preset, so a telemetry boot can keep
+  * pipa-perf=1 (turbo/120 Hz) and still pass ramoops-quiet=0 to capture LIVE/SUBMIT rows. */
+ unsigned int quiet = ramoops_quiet_present ? (ramoops_quiet_arg == 1U ? 1U : 0U)
+                                            : (pipa_perf_arg == 1U ? 1U : 0U);
+ unsigned int pass_ms = quiet ? PIPA_RAMOOPS_PASS_MS_QUIET : PIPA_RAMOOPS_PASS_MS_DEFAULT;
+ unsigned int save_passes = (PIPA_RAMOOPS_SAVE_HOLD_MS + pass_ms - 1U) / pass_ms;
+ out->quiet = quiet;
+ out->pass_ms = pass_ms;
+ out->save_passes = save_passes ? save_passes : 1U;
+ out->suppress_periodic_telemetry = quiet;
+ out->preserve_crash_dumps = 1U;
+}
 void pipa_ramoops_compute_policy(unsigned int ramoops_quiet_arg,
                                  unsigned int pipa_perf_arg,
                                  pipa_ramoops_policy_t *out) {
@@ -396,7 +417,15 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  proc_t p = process;
  pipa_reset_display_prefs(p, scratch);
  pipa_reset_wifi_net_prefs(p, scratch);
- pipa_install_airport_diag_plist(p, scratch);
+ {
+  int wifi_diag = 0;
+  PE_parse_boot_argn("pipa-wifi-diag", &wifi_diag, sizeof(wifi_diag));
+  if (wifi_diag == 1) {
+   pipa_install_airport_diag_plist(p, scratch);
+  } else {
+   pipa_unlink_if_exists(p, scratch, "/Library/LaunchDaemons/org.unixnu.airportdiag.plist");
+  }
+ }
  int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
  int32_t result = 0;
  PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
@@ -490,6 +519,33 @@ done:
  printf("sheng bring-up watchdogd launch policy: %d (trim=%d, bytes=%zu)\n", error, trim, policy_len);
  return error;
 }
+/* Compatibility stubs for optional hooks added by updated ArmCpu/RamBlock/Ath12kWifi submodules. */
+void *arm64_platform_idle_enter_hook = NULL;
+void *arm64_platform_idle_resume_hook = NULL;
+volatile uint32_t native_legacy_panel_off = 0;
+/* No native_ufs_store_readv stub here: RamBlock treats a present native_ufs_store_readv as a
+ * working pipelined read and falls back to sequential store reads only when the weak import is
+ * absent. A stub returning 0 therefore failed every pipelined read of a changed page (large
+ * reads > one 256 KiB stage) with EIO while writes succeeded. scripts/build-pipa-ufs.py now
+ * generates the real sequential implementation beside native_ufs_store_read. */
+void nw_awdl_bridge_init(void) {}
+void nw_awdl_bridge_shutdown(void) {}
+void nw_awdl_bridge_radio_off(void) {}
+void nw_awdl_bridge_drain_scan_events(void) {}
+void nw_awdl_bridge_step(void) {}
+void nw_awdl_bridge_quiesce_p2p_device(int reason) { (void)reason; }
+void nw_awdl_bridge_preempt_roc(int reason) { (void)reason; }
+int nw_awdl_bridge_pending(void) { return 0; }
+unsigned nw_awdl_bridge_next_wait_ms(unsigned best) { return best; }
+void nw_awdl_rx_hook_unbind(void) {}
+void nw_roc_init(void) {}
+unsigned nw_roc_next_wait_ms(unsigned best) { return best; }
+void nw_roc_preempt(int reason) { (void)reason; }
+void nw_roc_tick(void) {}
+void nw_vdev_set_primary_state(int state) { (void)state; }
+void nw_vdev_table_init(void) {}
+int sheng_sched_has_active_gpu_render(void) { return 0; }
+volatile uint32_t sheng_system_sleeping = 0;
 #ifdef __clang__
 #pragma clang attribute pop
 #endif

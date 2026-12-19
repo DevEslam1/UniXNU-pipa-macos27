@@ -114,7 +114,7 @@ static char last_byte = '\n';                   // the zone's last byte written,
 static u32 user_faults;
 static volatile u32 *ps_hold, *imem;            // the restart's registers, mapped by boot_progress_start
 static u32 restart_after, panic_restart_after = 10, restart_crashes;
-static u32 ramoops_quiet;                       // opt-in (default 0): ramoops-quiet=1 or pipa-perf=1
+static u32 ramoops_quiet;                       // opt-in (default 0): explicit ramoops-quiet= wins, else pipa-perf=1
 static volatile u32 ui_crashes;                 // SpringBoard and backboardd exits by a crash signal
 // Written by the panic screen (patch-xnu-entry-probe.py resolves the symbol), 256 bytes, the first panic's message.
 char boot_progress_panic_text[256];
@@ -1451,9 +1451,12 @@ void boot_progress_start(void) {
   PE_parse_boot_argn("pipa-panic-restart-after", &panic_restart_after, sizeof panic_restart_after);
   PE_parse_boot_argn("pipa-restart-crashes", &restart_crashes, sizeof restart_crashes);
   u32 quiet_arg = 0, perf_arg = 0;
-  PE_parse_boot_argn("ramoops-quiet", &quiet_arg, sizeof quiet_arg);
+  /* An explicit ramoops-quiet= wins over pipa-perf: pass ramoops-quiet=0 (e.g. via --kernel-arg,
+   * board kernel_args has no headroom for it) to keep the perf preset and still record periodic
+   * LIVE/SUBMIT/PipaDisplay telemetry in LOG.BIN. Absent, pipa-perf=1 implies quiet as before. */
+  int quiet_present = PE_parse_boot_argn("ramoops-quiet", &quiet_arg, sizeof quiet_arg) ? 1 : 0;
   PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof perf_arg);
-  ramoops_quiet = (quiet_arg == 1U || perf_arg == 1U) ? 1U : 0U;
+  ramoops_quiet = quiet_present ? (quiet_arg == 1U ? 1U : 0U) : (perf_arg == 1U ? 1U : 0U);
   if (ramoops_quiet) line("ramoops: ", "quiet mode active (2000 ms flush, periodic telemetry suppressed, crash/panic dumps preserved)");
   u32 pon = prepare_warm_fastboot();
   ps_hold = (volatile u32 *)ml_io_map(PS_HOLD, 0x1000);

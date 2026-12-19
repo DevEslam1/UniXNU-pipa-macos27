@@ -6,14 +6,9 @@
 	<string>org.unixnu.wifi.supplicant</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/private/var/ngpu/bin/unixnu-wpa_supplicant</string>
-		<string>-i</string>
-		<string>en0</string>
-		<string>-D</string>
-		<string>sheng</string>
+		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>/private/var/ngpu/etc/wifi/wpa_supplicant.conf</string>
-		<string>-s</string>
+		<string>IFACE=$(/usr/sbin/networksetup -listallhardwareports 2&gt;/dev/null | /usr/bin/awk '/Hardware Port: Wi-Fi/{f=1;next} f&amp;&amp;/Device:/{print $2;exit}'); [ -n "$IFACE" ] || IFACE=en0; exec /private/var/ngpu/bin/unixnu-wpa_supplicant -i "$IFACE" -D sheng -c /private/var/ngpu/etc/wifi/wpa_supplicant.conf -s</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

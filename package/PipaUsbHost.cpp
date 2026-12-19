@@ -702,6 +702,24 @@ static uint32_t pipaUsbResumePortIfU3(volatile uint32_t *portscReg, uint32_t slo
     return after;
 }
 
+// Resume a USB3 SuperSpeed root port stuck in U3 (PLS=3) back to U0 (PLS=0) before ringing an endpoint doorbell.
+// Per xHCI 1.2 §4.15.1.2, SuperSpeed ports transition U3 -> U0 directly via LWS=1, PLS=0 (no 20 ms USB2 PLS=15 signaling).
+static uint32_t pipaUsbResumePort3IfU3(volatile uint32_t *portscReg, uint32_t slot, uint32_t p1) {
+    if ((p1 & 0x3u) != 0x3u || ((p1 >> 5) & 0xfu) != 3u) return p1;
+    *portscReg = usbh_xhci_portsc_usb3_u3_resume(p1);
+    __asm__ volatile("dsb sy" ::: "memory");
+    uint32_t after = p1;
+    for (unsigned i = 0; i < 50u; ++i) {
+        after = *portscReg;
+        if (((after >> 5) & 0xfu) == 0u) break;
+        IODelay(1000);
+    }
+    if (ml_get_interrupts_enabled()) {
+        IOLog("PipaUsbHost: U3 resume before db slot=%u: p1 %08x -> %08x\n", slot, p1, after);
+    }
+    return after;
+}
+
 // pipa DRAM window (README verified params): base 0x80000000, span 0x980000000.
 static bool pipaUsbPhysInDram(uint64_t pa, uint64_t len) {
     const uint64_t kLo = 0x80000000ULL;
@@ -773,6 +791,12 @@ static void pipaUsbFlushDoorbell(uint32_t slot, uint32_t value) {
         return;
     }
     p0 = pipaUsbResumePortIfU3(portsc0Reg, slot, p0);
+    uint32_t maxPorts = (*reinterpret_cast<volatile uint32_t *>(xc + 0x04u) >> 24) & 0xffu;
+    if (maxPorts > 1u) {
+        volatile uint32_t *portsc1Reg = reinterpret_cast<volatile uint32_t *>(xc + capLen + 0x410u);
+        uint32_t p1 = *portsc1Reg;
+        (void)pipaUsbResumePort3IfU3(portsc1Reg, slot, p1);
+    }
     if (!pipaUsbPhysInDram(dcbaa, 0x1000u)) return;
     pipaUsbCachePhys(dcbaa, 0x1000u, false);
     uintptr_t dcbaaVa = phystokv(dcbaa);
@@ -905,8 +929,12 @@ int loadStaticClasses() {
 bool publishXhciHostNub() {
     kern_return_t kr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
     kern_return_t xhciKr = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
-    IOLog("PipaUsbHost: IOUSBHostFamily=0x%x AppleUSBXHCI=0x%x\n",
-          static_cast<unsigned>(kr), static_cast<unsigned>(xhciKr));
+    kern_return_t scsiKr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIArchitectureModelFamily");
+    kern_return_t msdKr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBMassStorageDriver");
+    (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBHostCompositeDevice");
+    IOLog("PipaUsbHost: IOUSBHostFamily=0x%x AppleUSBXHCI=0x%x SCSI=0x%x MassStorage=0x%x\n",
+          static_cast<unsigned>(kr), static_cast<unsigned>(xhciKr),
+          static_cast<unsigned>(scsiKr), static_cast<unsigned>(msdKr));
 
     if (loadStaticClasses() != 0) {
         IOLog("PipaUsbHost: OSMetaClass registration failed\n");
@@ -933,6 +961,12 @@ bool publishXhciHostNub() {
         nub->setProperty("interrupts", irqProp);
         nub->setProperty("built-in", kOSBooleanTrue);
         nub->setProperty("dma-noncoherent", kOSBooleanTrue);
+        nub->setProperty("kUSBMuxEnabled", kOSBooleanFalse);
+        nub->setProperty("kUSBCurrentAvailable", 1200u, 32);
+        nub->setProperty("kUSBCurrentExtra", 900u, 32);
+        nub->setProperty("kUSBCurrentExtraInSleep", 0ULL, 32);
+        nub->setProperty("kUSBMaxPortCurrentInSleep", 0ULL, 32);
+        nub->setProperty("port-count", 2u, 32);
         IOService *platform = IOService::getPlatform();
         if (platform && nub->attach(platform)) {
             if (!nub->start(platform)) {
@@ -1119,6 +1153,35 @@ void usbHostThread(void *, wait_result_t) {
         }
         // Without SEP, ACMTRM leaves HIDRM_PolicyEnabled=0 and LOCKED(1), so IOHIDEventService marks
         // external HID devices (USB mice/keyboards) HIDRMDeviceState="Unknown" and drops their events.
+        // Supply port-type / port-number / bus-current allocation on root ports so AppleUSB30XHCIPort
+        // does not cap USB 3.0 flash drives/hubs at low current due to missing ADT port metadata.
+        static IONotifier *gPort20Notifier = nullptr;
+        static IONotifier *gPort30Notifier = nullptr;
+        auto attachPortProps = [](IONotifier *&slot, const char *clsName, uint32_t portNum,
+                                  uint32_t portType, uint32_t busMa) {
+            if (slot) return;
+            OSDictionary *pm = IOService::serviceMatching(clsName);
+            if (!pm) return;
+            struct PortCfg { uint32_t num, type, ma; };
+            static PortCfg cfgs[2];
+            unsigned idx = (portNum == 1u) ? 0u : 1u;
+            cfgs[idx] = {portNum, portType, busMa};
+            slot = IOService::addMatchingNotification(
+                gIOPublishNotification, pm,
+                [](void *, void *refCon, IOService *svc, IONotifier *) -> bool {
+                    auto *cfg = static_cast<const PortCfg *>(refCon);
+                    if (!svc || !cfg) return true;
+                    if (!svc->getProperty("port-number")) svc->setProperty("port-number", cfg->num, 32);
+                    if (!svc->getProperty("port-type")) svc->setProperty("port-type", cfg->type, 32);
+                    svc->setProperty("kUSBCurrentAvailable", cfg->ma, 32);
+                    return true;
+                },
+                nullptr, &cfgs[idx], 0);
+            OSSafeReleaseNULL(pm);
+        };
+        attachPortProps(gPort20Notifier, "AppleUSB20XHCIPort", 1u, 9u, 500u);   // Type-C USB 2.0 (500 mA)
+        attachPortProps(gPort30Notifier, "AppleUSB30XHCIPort", 2u, 9u, 900u);   // Type-C USB 3.0 (900 mA)
+
         static IONotifier *gHidrmNotifier = nullptr;
         if (!gHidrmNotifier) {
             OSDictionary *hidMatch = IOService::serviceMatching("IOHIDEventService");
@@ -1268,11 +1331,25 @@ void usbHostThread(void *, wait_result_t) {
                 tc.otg_cfg = otgCfg;
                 tc.mode_cfg = modeCfg;
                 gCtx.result.snap.typec = tc;
-                if (gCtx.result.superspeed_ready && tc.attached &&
-                    static_cast<int>(tc.orientation) != gCtx.lastQmpOrient && gCtx.wins[USBH_WIN_QMPPHY].va) {
-                    (void)cbWrite32(&gCtx, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_TYPEC_CTRL,
-                                    usbh_qmp_typec_ctrl_val(tc.orientation));
+                if (gCtx.enableSs && tc.attached &&
+                    static_cast<int>(tc.orientation) != gCtx.lastQmpOrient &&
+                    gCtx.wins[USBH_WIN_QMPPHY].va && gCtx.wins[USBH_WIN_DWC3_GLOBALS].va) {
+                    int qrc = usbh_reinit_qmp_orientation(&io, tc.orientation);
                     gCtx.lastQmpOrient = static_cast<int>(tc.orientation);
+                    if (qrc == 0) gCtx.result.superspeed_ready = 1;
+                    // Clear stale RW1C bits (CEC/PLC/CSC) on PORTSC[1] before VBUS turns on so xHCI 1.2 §4.19.2
+                    // is armed to generate a fresh Port Status Change Event when the SuperSpeed link trains.
+                    if (gCtx.result.stage_done >= 4u && gCtx.wins[USBH_WIN_XHCI].va &&
+                        gCtx.result.xhci_caps.cap_length >= 0x20u && gCtx.result.xhci_caps.max_ports > 1u) {
+                        uint32_t p1Off = gCtx.result.xhci_caps.cap_length + USBH_XHCI_OP_PORTSC_BASE + USBH_XHCI_OP_PORTSC_STRIDE;
+                        uint32_t p1 = 0;
+                        if (cbRead32(&gCtx, USBH_WIN_XHCI, p1Off, &p1) == 0 && (p1 & USBH_XHCI_PORTSC_W1C_MASK)) {
+                            (void)cbWrite32(&gCtx, USBH_WIN_XHCI, p1Off,
+                                            usbh_xhci_portsc_clear_w1c(p1, p1 & USBH_XHCI_PORTSC_W1C_MASK));
+                        }
+                    }
+                    IOLog("PipaUsbHost: QMP USB3 re-init for CC orientation %d -> rc=%d\n",
+                          static_cast<int>(tc.orientation), qrc);
                 }
                 int allowed = vbusOutputAllowed() ? 1 : 0;
                 int needOtg = 0;
@@ -1313,16 +1390,61 @@ void usbHostThread(void *, wait_result_t) {
             }
         }
         uint32_t portsc0 = 0, portsc1 = 0;
+        uint32_t p1Off = 0;
         if (gCtx.result.stage_done >= 4u && gCtx.wins[USBH_WIN_XHCI].va && gCtx.result.xhci_caps.cap_length >= 0x20u) {
             uint32_t op = gCtx.result.xhci_caps.cap_length;
             (void)cbRead32(&gCtx, USBH_WIN_XHCI, op + USBH_XHCI_OP_USBCMD, &gCtx.result.xhci_usbcmd);
             (void)cbRead32(&gCtx, USBH_WIN_XHCI, op + USBH_XHCI_OP_USBSTS, &gCtx.result.xhci_usbsts);
             (void)cbRead32(&gCtx, USBH_WIN_XHCI, op + USBH_XHCI_OP_PORTSC_BASE, &portsc0);
             if (gCtx.result.xhci_caps.max_ports > 1u) {
-                (void)cbRead32(&gCtx, USBH_WIN_XHCI, op + USBH_XHCI_OP_PORTSC_BASE + USBH_XHCI_OP_PORTSC_STRIDE, &portsc1);
+                p1Off = op + USBH_XHCI_OP_PORTSC_BASE + USBH_XHCI_OP_PORTSC_STRIDE;
+                (void)cbRead32(&gCtx, USBH_WIN_XHCI, p1Off, &portsc1);
             }
         }
         uint32_t devs = (gCtx.result.stage_done >= 5u) ? countEnumeratedUsbDevices() : 0u;
+        // xHCI 1.2 §4.19.2: If any RW1C change bit (e.g. CEC/PLC) stays latched at 1 on PORTSC[1],
+        // the controller suppresses ALL subsequent Port Status Change Events for Port 2 (USB 3.0),
+        // leaving AppleUSB30XHCIPort unaware of attached SuperSpeed devices.
+        static unsigned p1StaleUnplugged = 0, p1StuckAttached = 0;
+        static bool p1WarmResetIssued = false;
+        if (p1Off != 0u && gCtx.result.stage_done >= 5u) {
+            bool p1Ccs = (portsc1 & 1u) != 0u;
+            bool p1Ped = (portsc1 & 2u) != 0u;
+            unsigned p1Pls = (portsc1 >> USBH_XHCI_PORTSC_PLS_SHIFT) & USBH_XHCI_PORTSC_PLS_MASK;
+            unsigned p1Spd = (portsc1 >> USBH_XHCI_PORTSC_SPEED_SHIFT) & USBH_XHCI_PORTSC_SPEED_MASK;
+            uint32_t p1W1c = portsc1 & USBH_XHCI_PORTSC_W1C_MASK;
+            if (!p1Ccs) {
+                p1StuckAttached = 0;
+                p1WarmResetIssued = false;
+                if (p1W1c != 0u) {
+                    if (++p1StaleUnplugged >= 2u) {
+                        uint32_t before = portsc1;
+                        (void)cbWrite32(&gCtx, USBH_WIN_XHCI, p1Off, usbh_xhci_portsc_clear_w1c(portsc1, p1W1c));
+                        (void)cbRead32(&gCtx, USBH_WIN_XHCI, p1Off, &portsc1);
+                        (void)before;
+                        p1StaleUnplugged = 0;
+                    }
+                } else {
+                    p1StaleUnplugged = 0;
+                }
+            } else {
+                p1StaleUnplugged = 0;
+                if (p1Ped && p1Pls == 0u && p1Spd >= 4u && devs == 0u && p1W1c != 0u && !p1WarmResetIssued) {
+                    if (++p1StuckAttached >= 3u) {
+                        uint32_t before = portsc1;
+                        (void)cbWrite32(&gCtx, USBH_WIN_XHCI, p1Off, usbh_xhci_portsc_clear_w1c(portsc1, p1W1c));
+                        IODelay(1000u);
+                        (void)cbRead32(&gCtx, USBH_WIN_XHCI, p1Off, &portsc1);
+                        (void)cbWrite32(&gCtx, USBH_WIN_XHCI, p1Off, usbh_xhci_portsc_warm_reset(portsc1));
+                        p1WarmResetIssued = true;
+                        p1StuckAttached = 0;
+                        IOLog("PipaUsbHost: p1 SuperSpeed stuck with W1C (%08x, dev=0) -> cleared W1C + Warm Reset\n", before);
+                    }
+                } else if (devs > 0u) {
+                    p1StuckAttached = 0;
+                }
+            }
+        }
         uint32_t pmState = 0;
         int pwrPlane = 0;
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI

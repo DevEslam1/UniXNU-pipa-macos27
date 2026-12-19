@@ -23,6 +23,8 @@
 #include <pexpert/pexpert.h>
 // Stylus hook: PipaMacHidInput.cpp (macOS 27 HID path).
 extern "C" void native_pen_frame(const uint8_t *, size_t, uint32_t, uint32_t) __attribute__((weak_import));
+// Event-driven GPU DCVS boost hook: GpuProbe.cpp (wakes DCVS thread immediately on touch).
+extern "C" void pipa_gpu_request_boost(uint32_t ms) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                       uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
@@ -332,6 +334,9 @@ void publish(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
     native_touch_published();
+    if (count > 0u && &pipa_gpu_request_boost != nullptr) {
+        pipa_gpu_request_boost(500u);
+    }
 }
 
 bool snapshot(Session &s) {

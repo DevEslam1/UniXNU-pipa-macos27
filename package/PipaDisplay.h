@@ -8,6 +8,7 @@
 //                           3 = configure 7nm Dual-DSI PHYs, VESA DSC v1.1 PPS, and target Hz mode;
 //                           4 = activate Dual-DSI video + INTF1/2 timing & publish `PipaDisplay` IOService.
 //   pipa-display-hz=<hz>    60, 90, 120 (performance preset / default), or 144 Hz.
+//   pipa-display-irq=<0|1>  0 = default (100 us INTF1 poll); 1 = opt-in GIC SPI 83 (INTID 115) VSync IRQ.
 //   pipa-perf=<0|1>         0 = default; 1 = opt-in performance preset (selects 120 Hz if hz omitted).
 #ifndef PIPA_DISPLAY_H
 #define PIPA_DISPLAY_H
@@ -31,6 +32,9 @@ uint32_t pipa_display_get_refresh_hz(void);
 // triggers a CTL0 video-mode flush with no CPU copy-blit. `fb_pa` must be 16-byte aligned and
 // < 4 GiB (either low physical address or 32-bit SMMU-translated IOVA). Returns 0 on success.
 int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride);
+
+// Wait for the next hardware VSync boundary (bounded by timeout_us); returns 0 on VSync or -ETIMEDOUT.
+int pipa_display_wait_vsync(uint32_t timeout_us);
 
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_display_row[160];

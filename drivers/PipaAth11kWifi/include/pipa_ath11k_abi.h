@@ -85,6 +85,7 @@ struct nw_wifi_status {
     int8_t signal_dbm;
     uint8_t mac[6];
     uint32_t channels, tx_rate_100kbps;
+    uint8_t phy_mode, mcs, nss, bw_code;
 };
 
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);

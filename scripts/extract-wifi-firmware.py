@@ -36,8 +36,10 @@ BD_IE_BOARD = 0
 BD_IE_BOARD_NAME = 0
 BD_IE_BOARD_DATA = 1
 
+DEFAULT_LINUX_FW = Path("/lib/firmware/ath11k/QCA6390/hw2.0")
 DEFAULT_PIPA_FW = Path("/run/media/eslam/linux/woa/pipa_firmware")
 DEFAULT_STAGED = Path("/run/media/eslam/linux/woa/staged_drivers/qca6390_wifi_arm64")
+WOA_COEX_CLASH_MARKER = b"WLAN.HST.1.0.1.c8-00400"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -163,16 +165,19 @@ def inspect_stock_tgz(tgz_path: Path, wanted: list[str]) -> dict[str, bytes]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--pipa-firmware", type=Path, default=DEFAULT_PIPA_FW, help="Local pipa_firmware directory")
+    ap.add_argument("--linux-firmware", type=Path, default=DEFAULT_LINUX_FW, help="Preferred linux-firmware QCA6390/hw2.0 directory (avoids BT coex clash)")
+    ap.add_argument("--pipa-firmware", type=Path, default=DEFAULT_PIPA_FW, help="Local pipa_firmware directory (fallback / WCNSS_qcom_cfg.ini / wlan_mac.bin)")
     ap.add_argument("--staged", type=Path, default=DEFAULT_STAGED, help="Local staged QCA6390 driver directory")
     ap.add_argument("--extra-dir", type=Path, action="append", default=[], help="Additional firmware search directory")
+    ap.add_argument("--allow-woa-amss", action="store_true", help="Allow Windows/WOA amss.bin (WLAN.HST.1.0.1.c8-00400) despite known BT coex 0x08/0x3e disconnects")
     ap.add_argument("--stock-tgz", type=Path, default=None, help="Optional stock MIUI fastboot .tgz archive")
     ap.add_argument("--out", type=Path, default=Path(".cache/firmware/wifi"), help="Output cache root (git-ignored)")
     ap.add_argument("--dry-run", action="store_true", help="Report discovered blobs without writing files")
     ap.add_argument("--verify", action="store_true", help="Verify extracted files & board-2.bin TLV structure")
     args = ap.parse_args()
 
-    search_dirs = [args.pipa_firmware, args.staged, *args.extra_dir]
+    # Prefer linux-firmware & explicit --extra-dir over Windows/WOA staged blobs to avoid BT coex disconnects.
+    search_dirs = [args.linux_firmware, *args.extra_dir, args.pipa_firmware, args.staged]
     amss_src = find_first(search_dirs, ["amss.bin", "wlanfw20.mbn"])
     m3_src = find_first(search_dirs, ["m3.bin"])
     board2_src = find_first(search_dirs, ["board-2.bin"])
@@ -216,6 +221,16 @@ def main() -> int:
         return 1
 
     assert amss_bytes is not None and m3_bytes is not None and board2_bytes is not None
+    if WOA_COEX_CLASH_MARKER in amss_bytes:
+        msg = (
+            "amss.bin is Windows/WOA WLAN.HST.1.0.1.c8-00400, which causes QCA6390 Bluetooth "
+            "coex disconnects (0x08/0x3e). Use linux-firmware QCA6390/hw2.0 (WLAN.HST.1.0.1-05266) "
+            "via --linux-firmware, or pass --allow-woa-amss to override."
+        )
+        if not args.allow_woa_amss:
+            print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        print(f"WARNING: {msg}", file=sys.stderr)
     amss_meta = validate_elf(amss_bytes, "amss.bin")
     m3_meta = validate_elf(m3_bytes, "m3.bin")
     board2_entries = verify_board2_bin(board2_bytes)

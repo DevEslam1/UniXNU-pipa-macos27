@@ -503,13 +503,82 @@ static void test_dsi6g_shift_and_handoff(void) {
     CHECK(st.handoff_active == 0u);
 }
 
+static void test_dfps_handoff_120hz_upgrade(void) {
+    mock_disp_t m;
+    memset(&m, 0, sizeof(m));
+    m.gcc_disp_ahb       = DISP_CBCR_CLK_ENABLE;
+    m.gcc_disp_hf_axi    = DISP_CBCR_CLK_ENABLE;
+    m.mdss_gdsc          = DISP_GDSC_PWR_ON;
+    m.dispcc_xo          = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_ahb         = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_mdp         = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_vsync       = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_esc0        = DISP_CBCR_CLK_ENABLE;
+    m.dispcc_esc1        = DISP_CBCR_CLK_ENABLE;
+    m.mdss_hw_ver        = 0x60000000u;
+    m.dpu_hw_ver         = 0x60000000u;
+    m.dsi0_6g_ver        = 0x20040001u;
+    m.dsi1_6g_ver        = 0x20040001u;
+    m.dsi_ctrl[0]        = DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN;
+    m.dsi_ctrl[1]        = DISP_DSI_CTRL_ENABLE | DISP_DSI_CTRL_VID_MODE_EN;
+    m.intf_en[0]         = 1u;
+    m.intf_en[1]         = 1u;
+    m.intf_hsync_ctl[0]  = (448u << 16) | 2u;
+    m.intf_vsync_period[0] = 6244u * 448u;  // UEFI booted at 60 Hz
+    m.dsi_vid_comp[0]    = 1u;
+
+    pipa_disp_ops_t ops = { mock_rd32, mock_wr32, NULL, mock_send_dcs, mock_read_maker, &m };
+    pipa_disp_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    CHECK(pipa_disp_run_stage(4u, 120u, &ops, &st) == 0);
+    CHECK(st.handoff_active == 1u && st.active_hz == 60u && m.phy_writes == 0u && m.dsi_ctrl_writes == 0u);
+
+    // Glitch-free DFPS upgrade 60 Hz -> 120 Hz must NOT touch PHYs or DSI_CTRL!
+    CHECK(pipa_disp_apply_dfps_handoff(&ops, &st, 120u) == 0);
+    CHECK(st.active_hz == 120u && st.active_vfp == 26u && st.perf_preset_120hz == 1u);
+    CHECK(m.phy_writes == 0u && m.dsi_ctrl_writes == 0u);
+    CHECK(m.intf_vsync_period[0] == 3122u * 448u && m.intf_vsync_period[1] == 3122u * 448u);
+    CHECK(m.dsi_total[0] == ((3121u << 16) | 447u) && m.dsi_total[1] == ((3121u << 16) | 447u));
+    CHECK(m.last_b3 == 0x40u && m.last_b2 == 0x91u);
+
+    // 144 Hz requires a different bitclock so DFPS handoff must refuse with -38 (-ENOSYS).
+    CHECK(pipa_disp_apply_dfps_handoff(&ops, &st, 144u) == -38);
+    CHECK(st.active_hz == 120u);
+}
+
+static void test_dpu_vsync_irq_and_10bpc_pps(void) {
+    // Verify SM8250 DPU 6.0 top-level interrupt offsets & INTF1 VSync bit (Linux v6.6 dpu_hwio.h / dpu_6_0_sm8250.h):
+    CHECK(DISP_DPU_INTR_EN == 0x00010u);
+    CHECK(DISP_DPU_INTR_STATUS == 0x00014u);
+    CHECK(DISP_DPU_INTR_CLEAR == 0x00018u);
+    CHECK(DISP_DPU_INTR_INTF1_UNDERRUN == (1u << 26));
+    CHECK(DISP_DPU_INTR_INTF1_VSYNC == (1u << 27));
+    CHECK(DISP_MDSS_GIC_INTID == 115u);
+
+    // Verify 10-bpc / 8-bpp VESA DSC v1.1 PPS keeps 1800x2880 & 450x20 slice geometry while updating bpc & QP bounds:
+    uint8_t pps8[DISP_DSC_PPS_BYTES], pps10[DISP_DSC_PPS_BYTES];
+    pipa_disp_pack_nt36532_pps(pps8);
+    pipa_disp_pack_nt36532_pps_10bpc(pps10);
+    CHECK(pps8[3] == 0x89u);
+    CHECK(pps10[3] == 0xabu);   // 10 bpc, 11-bit linebuf depth
+    CHECK(pps10[5] == pps8[5]); // same 8.0 bpp compressed link rate
+    CHECK(pps10[6] == 0x0bu && pps10[7] == 0x40u);  // 2880
+    CHECK(pps10[8] == 0x07u && pps10[9] == 0x08u);  // 1800
+    CHECK(pps10[12] == 0x01u && pps10[13] == 0xc2u); // slice_width = 450
+    CHECK(pps10[36] == 0x07u && pps10[37] == 0x10u); // flatness_min/max_qp
+    CHECK(pps10[41] == 0x0fu && pps10[42] == 0x0fu); // rc_quant_incr_limit0/1
+}
+
 int main(void) {
     test_constants_and_tlmm();
     test_modes_dfps_and_dsc_pps();
     test_dsi_packets_ecc_and_crc();
     test_serror_gate_and_stages();
     test_zero_copy_scanout_and_120hz_preset();
+    test_dfps_handoff_120hz_upgrade();
     test_dsi6g_shift_and_handoff();
+    test_dpu_vsync_irq_and_10bpc_pps();
     printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 120 Hz preset, zero-copy SSPP/CTL scanout, DSC v1.1 PPS, Dual-DSI 6G, handoff, SError guard)\n");
     return 0;
 }

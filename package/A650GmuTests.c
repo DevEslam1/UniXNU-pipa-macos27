@@ -204,6 +204,12 @@ int main(int argc, char **argv)
         A650GmuDcvsInit(&dcvs, 3, 4, 7);
         CHECK(dcvs.cur_level == 4 && A650GmuDcvsStep(&dcvs, 800, 1, 50000) == 4);
         CHECK(A650GmuDcvsStep(&dcvs, 800, 1, 88000) == 4 && dcvs.thermal_capped == 1);
+        /* 120 Hz perf floor (min_level=5, 16 ms tick -> 25-tick calm hysteresis ~400 ms). */
+        A650GmuDcvsInit(&dcvs, 5, 7, 7);
+        A650GmuDcvsSetCalmThreshold(&dcvs, 25u);
+        for (int i = 0; i < 24; ++i) CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 62000) == 7);
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 0, 0, 62000); CHECK(dcvs.cur_level == 5);
+        for (int i = 0; i < 30; ++i) CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 62000) == 5);
     }
     /* GX without a completed cold start is refused; a GPU_SET that is never acknowledged times out. */
     {

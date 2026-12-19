@@ -38,9 +38,14 @@ int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 void pipa_hakios_metal_static_init(void) __asm__("__GLOBAL__sub_I_PipaHakiosMetalBridge.cpp");
 
-// Weak-imported zero-copy display scanout hook from package/PipaDisplay.cpp:
+// Weak-imported zero-copy display scanout & VSync hooks from package/PipaDisplay.cpp:
 extern int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, uint32_t stride)
     __attribute__((weak_import));
+extern int pipa_display_wait_vsync(uint32_t timeout_us) __attribute__((weak_import));
+// Weak-imported Adreno 650 ring-0 submission & fence hooks from package/GpuProbe.cpp:
+extern int pipa_gpu_submit_ibs(const uint64_t *ib_addrs, const uint32_t *ib_dwords,
+                               uint32_t cmd_count, uint32_t *fence_out) __attribute__((weak_import));
+extern int pipa_gpu_wait_fence(uint32_t fence, uint64_t timeout_us) __attribute__((weak_import));
 
 char native_hakios_metal_row[160];
 volatile uint32_t native_hakios_metal_stats[16];
@@ -113,9 +118,20 @@ struct KernelOpsCtx {
 };
 
 int kernAllocBo(void *, uint64_t size, uint32_t, uint64_t *phys_out, void **backing_out) {
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
-        static_cast<vm_size_t>(size), page_size);
+    IOBufferMemoryDescriptor *md = nullptr;
+    // Prefer < 4 GiB physically contiguous RAM for scanout-sized BOs (<= 32 MiB) so 0x7f zero-copy
+    // DPU scanout avoids -EOVERFLOW without enabling the apps SMMU P1c translation gate.
+    if (size <= (32ULL << 20)) {
+        md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+            static_cast<vm_size_t>(size), 0xfffff000ULL);
+    }
+    if (!md) {
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+            static_cast<vm_size_t>(size), page_size);
+    }
     if (!md) return -12;
     if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
         md->release();
@@ -176,16 +192,31 @@ void kernFlushCache(void *, void *backing, uint64_t phys_addr, uint64_t size) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-int kernSubmitIbs(void *vctx, const uint64_t *, const uint32_t *, uint32_t cmd_count, uint32_t *fence_out) {
+int kernSubmitIbs(void *vctx, const uint64_t *ib_addrs, const uint32_t *ib_dwords,
+                  uint32_t cmd_count, uint32_t *fence_out) {
     auto *ctx = static_cast<KernelOpsCtx *>(vctx);
-    if (!ctx || !ctx->next_fence || cmd_count == 0u) return -22;
+    if (!ctx || !ctx->next_fence || cmd_count == 0u || !fence_out) return -22;
+    if (&pipa_gpu_submit_ibs != nullptr && ib_addrs && ib_dwords) {
+        uint32_t hw_fence = 0u;
+        const int rc = pipa_gpu_submit_ibs(ib_addrs, ib_dwords, cmd_count, &hw_fence);
+        if (rc == 0) {
+            *ctx->next_fence = hw_fence;
+            *fence_out = hw_fence;
+            return 0;
+        }
+        if (rc != -19) return rc;  // -19 (-ENODEV): GPU ring not up yet, fall back to local fence
+    }
     uint32_t f = ++(*ctx->next_fence);
     if (f == 0u) f = ++(*ctx->next_fence);
     *fence_out = f;
     return 0;
 }
 
-int kernWaitFence(void *, uint32_t, uint64_t) {
+int kernWaitFence(void *, uint32_t fence, uint64_t timeout_us) {
+    if (&pipa_gpu_wait_fence != nullptr) {
+        const int rc = pipa_gpu_wait_fence(fence, timeout_us);
+        if (rc != -19) return rc;
+    }
     return 0;
 }
 
@@ -307,11 +338,15 @@ void PipaHakiosMetalUserClient::publishTelemetry() {
     native_hakios_metal_stats[5] = fState->cache_flushes;
     native_hakios_metal_stats[6] = fState->scanout_presents;
     native_hakios_metal_stats[7] = fState->last_fence;
-    snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
-             "hakios-metal: a650 bo=%u iosurf=%u uptr=%u sub=%u flush=%u zc=%u fence=%u disp=%u",
-             fState->live_bos, fState->iosurface_imports, fState->userptr_imports,
-             fState->submissions, fState->cache_flushes, fState->scanout_presents,
-             fState->last_fence, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+    // Rate-limit snprintf off the per-submission hot path (format on first call or every 64 calls).
+    const uint32_t ops_total = fState->submissions + fState->scanout_presents + fState->cache_flushes;
+    if (ops_total <= 1u || (ops_total & 63u) == 0u) {
+        snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
+                 "hakios-metal: a650 bo=%u iosurf=%u uptr=%u sub=%u flush=%u zc=%u fence=%u disp=%u",
+                 fState->live_bos, fState->iosurface_imports, fState->userptr_imports,
+                 fState->submissions, fState->cache_flushes, fState->scanout_presents,
+                 fState->last_fence, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+    }
 }
 
 IOReturn PipaHakiosMetalUserClient::clientClose(void) {

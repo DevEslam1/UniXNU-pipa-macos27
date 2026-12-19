@@ -913,9 +913,12 @@ static inline int usbh_init_qmp_usb3(const struct usbh_io *io, enum usbh_orienta
                  USBH_QMP_SW_DPPHY_RESET | USBH_QMP_SW_DPPHY_RESET_MUX |
                  USBH_QMP_SW_USB3PHY_RESET | USBH_QMP_SW_USB3PHY_RESET_MUX)) return -335;
     if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_TYPEC_CTRL, usbh_qmp_typec_ctrl_val(orient))) return -336;
-    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_PHY_MODE_CTRL, USBH_QMP_MODE_USB3)) return -337;
+    // Match Linux v6.6 phy-qcom-qmp-combo.c qmp_combo_com_init(): USB3|DP mode, release both resets, clear SWI_CTRL.
+    if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_PHY_MODE_CTRL, USBH_QMP_MODE_USB3 | USBH_QMP_MODE_DP)) return -337;
     if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_RESET_OVRD_CTRL,
+                 USBH_QMP_SW_DPPHY_RESET | USBH_QMP_SW_DPPHY_RESET_MUX |
                  USBH_QMP_SW_USB3PHY_RESET | USBH_QMP_SW_USB3PHY_RESET_MUX, 0u)) return -338;
+    if (usbh_rmw(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_SWI_CTRL, 0x03u, 0u)) return -338;
     if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_DP_COM_SW_RESET, 0u)) return -339;
     if (usbh_wr(io, USBH_WIN_QMPPHY, USBH_QMP_PCS_POWER_DOWN_CTRL, USBH_QMP_PCS_PWRDN_BIT)) return -340;
 
@@ -938,6 +941,42 @@ static inline int usbh_init_qmp_usb3(const struct usbh_io *io, enum usbh_orienta
         usbh_delay(io, 200u);
     }
     return -345;  // PHYSTATUS timeout -> caller selects UTMI clock fallback
+}
+
+// xHCI 1.2 §5.4.8 PORTSC RW1C change bits (CSC..CEC, bits 23:17) and safe-write helpers.
+// Mask 0x80ff0012u clears WPR(31), RW1C(23:17), LWS(16), PR(4), and PED(1, RW1CS - writing 1 disables port!).
+#define USBH_XHCI_PORTSC_W1C_MASK       0x00fe0000u
+#define USBH_XHCI_PORTSC_CEC_PLC_MASK   0x00c00000u
+#define USBH_XHCI_PORTSC_CSC_BIT        (1u << 17)
+#define USBH_XHCI_PORTSC_WPR_BIT        (1u << 31)
+#define USBH_XHCI_PORTSC_PRESERVE_MASK  (~0x80ff0012u)
+
+static inline uint32_t usbh_xhci_portsc_clear_w1c(uint32_t portsc, uint32_t w1c_bits) {
+    return (portsc & USBH_XHCI_PORTSC_PRESERVE_MASK) | (w1c_bits & USBH_XHCI_PORTSC_W1C_MASK);
+}
+
+static inline uint32_t usbh_xhci_portsc_warm_reset(uint32_t portsc) {
+    return (portsc & USBH_XHCI_PORTSC_PRESERVE_MASK) | USBH_XHCI_PORTSC_WPR_BIT;
+}
+
+// xHCI 1.2 §4.15.1.2: USB3 SuperSpeed U3 (PLS=3) -> U0 (PLS=0) resume value:
+// Clear WPR(31), RW1C(23:17), LWS(16), PLS(8:5), PR(4), PED(1), then set LWS=1 (bit 16) with PLS=0 (U0).
+static inline uint32_t usbh_xhci_portsc_usb3_u3_resume(uint32_t portsc) {
+    return (portsc & ~0x80ff01f2u) | (1u << 16);
+}
+
+// Live Type-C CC1<->CC2 orientation switch (matches Linux v6.6 qmp_combo_typec_switch_set):
+// SM8250 QMP v4 only latches DP_COM_TYPEC_CTRL during a full QMP COM/PCS reset + re-init.
+// Pulse GUSB3PIPECTL0.PHYSOFTRST and release it BEFORE polling PCS_STATUS1.PHYSTATUS,
+// because holding PHYSOFTRST=1 across usbh_init_qmp_usb3 keeps PHYSTATUS busy (-345).
+static inline int usbh_reinit_qmp_orientation(const struct usbh_io *io, enum usbh_orientation orient) {
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
+                 USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST, USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST)) return -346;
+    usbh_delay(io, 100u);
+    if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
+                 USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST | USBH_DWC3_GUSB3PIPECTL_SUSPHY, 0u)) return -347;
+    usbh_delay(io, 50u);
+    return usbh_init_qmp_usb3(io, orient);
 }
 
 // QSCRATCH UTMI clock fallback (dwc3-qcom.c dwc3_qcom_select_utmi_clk): lets HS/FS/LS USB 2.0 work even without QMP PIPE clock.
@@ -991,7 +1030,7 @@ static inline int usbh_set_otg_vbus(const struct usbh_io *io, int enable) {
     if (enable) {
         uint8_t icl = 0;
         if (!io->spmi_read8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, &icl) &&
-            (icl & USBH_SMB_DCDC_OTG_ICL_MASK) == 0u) {
+            (icl & USBH_SMB_DCDC_OTG_ICL_MASK) < USBH_SMB_DCDC_OTG_ICL_DEFAULT) {
             uint8_t want_icl = (uint8_t)((icl & (uint8_t)~USBH_SMB_DCDC_OTG_ICL_MASK) | USBH_SMB_DCDC_OTG_ICL_DEFAULT);
             if (io->spmi_write8(io->cookie, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, want_icl)) return -453;
         }

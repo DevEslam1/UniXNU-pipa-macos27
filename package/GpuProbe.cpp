@@ -520,7 +520,7 @@ int naSleepFence(void *, bool (*done)(void *), void *done_ctx, uint32_t timeout_
         thread_block(THREAD_CONTINUE_NULL);
         native_gpu_idle_sleeps = native_gpu_idle_sleeps + 1;
     } else {
-        IODelay(20);
+        IODelay(10);
         native_gpu_idle_spins = native_gpu_idle_spins + 1;
     }
     return 0;
@@ -1339,6 +1339,10 @@ void hangRows(unsigned t) {
 extern "C" volatile int32_t native_thermal_stats[16] __attribute__((weak_import));
 extern "C" volatile uint32_t native_touch_seq __attribute__((weak_import));
 
+volatile uint32_t gDcvsWake = 0;
+volatile uint32_t gDcvsBoostReqTicks = 0;
+IOLock *gRingSubmitLock = nullptr;
+
 uint64_t readBusyCounter() {
     uint32_t lo = 0, hi = 0, hi2 = 0;
     gmuRead(nullptr, A650GmuCore, 0x5045 * 4, &hi);
@@ -1356,10 +1360,12 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     const uint32_t permille = lastNs && ns > lastNs && busy >= lastBusy
         ? uint32_t((busy - lastBusy) * 1000000000ull / 19200000ull * 1000 / (ns - lastNs)) : 0;
     lastBusy = busy; lastNs = ns;
+    const uint32_t req = __atomic_exchange_n(&gDcvsBoostReqTicks, 0u, __ATOMIC_ACQ_REL);
+    if (req > boostTicks) boostTicks = req;
     const uint32_t sub = gSubmit ? gSubmit->stats().submissions : 0;
     const uint32_t touch = &native_touch_seq ? native_touch_seq : 0;
-    if (touch != lastTouch) {lastTouch = touch; boostTicks = 10;}        // 500 ms touch boost
-    if (sub != lastSub && boostTicks < 5) boostTicks = 5;                // 250 ms active submission boost
+    if (touch != lastTouch) {lastTouch = touch; if (boostTicks < 32) boostTicks = 32;}   // ~512 ms touch boost @ 16 ms tick
+    if (sub != lastSub && boostTicks < 16) boostTicks = 16;                              // ~256 ms active submission boost @ 16 ms tick
     lastSub = sub;
     const int boosted = boostTicks > 0;
     if (boostTicks) --boostTicks;
@@ -1388,9 +1394,14 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
 // back to scattered pages, scattered BOs in all), and the GPU's busy share of the last beat in per mille + active perf level.
 [[noreturn]] void heartbeat() {
     unsigned dcvsArg = 1;
+    unsigned perfArg = 0;
     PE_parse_boot_argn("pipa-gpu-dcvs", &dcvsArg, sizeof dcvsArg);
-    const unsigned minLevel = gInitialPerf < 3 ? gInitialPerf : 3u;
+    PE_parse_boot_argn("pipa-perf", &perfArg, sizeof perfArg);
+    const unsigned floorTarget = perfArg ? 5u : 3u;   // 525 MHz floor under pipa-perf=1 for locked 120 Hz pacing
+    const unsigned minLevel = gInitialPerf < floorTarget ? gInitialPerf : floorTarget;
     A650GmuDcvsInit(&gDcvs, minLevel, gInitialPerf, gInitialPerf);
+    A650GmuDcvsSetCalmThreshold(&gDcvs, 25u);          // ~400 ms calm hysteresis @ 16 ms tick
+    if (!gRingSubmitLock) gRingSubmitLock = IOLockAlloc();
     if (dcvsArg) {
         gGmuHfiLock = IOLockAlloc();
         gDcvsEnabled = gGmuHfiLock != nullptr;
@@ -1448,8 +1459,16 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
         static bool oobDumped;
         if (!oobDumped && (gIrqSeen & (1u << 24))) {oobDumped = true; regDump("oob");}   // RBBM_INT_0 UCHE_OOB_ACCESS
         if (gDcvsEnabled) {
-            for (unsigned i = 0; i < 40; ++i) {
-                IOSleep(50);
+            for (unsigned i = 0; i < 125; ++i) {
+                const uint32_t wakeSeq = gDcvsWake;
+                if (gDcvsBoostReqTicks == 0u) {
+                    assert_wait_timeout(event_t(&gDcvsWake), THREAD_UNINT, 16, NSEC_PER_MSEC);
+                    if (gDcvsWake == wakeSeq && gDcvsBoostReqTicks == 0u) {
+                        thread_block(THREAD_CONTINUE_NULL);
+                    } else {
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                    }
+                }
                 dcvsTick(dcvsBusy, dcvsNs, dcvsSub, dcvsTouch, boostTicks);
             }
         } else {
@@ -1535,4 +1554,51 @@ extern "C" void native_gpu_probe(void) {
     gMode = mode > 12 ? 12 : mode;
     thread_t thread = nullptr;
     if (kernel_thread_start(gpuThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+// Event-driven DCVS boost hook (weak-imported by TouchProbe.cpp and PipaHakiosMetalBridge.cpp).
+// Wakes the DCVS loop immediately instead of waiting for the next 16 ms timer tick.
+extern "C" void pipa_gpu_request_boost(uint32_t ms) {
+    uint32_t ticks = (ms + 15u) / 16u;
+    if (ticks < 1u) ticks = 1u;
+    if (ticks > 125u) ticks = 125u;
+    uint32_t cur = __atomic_load_n(&gDcvsBoostReqTicks, __ATOMIC_RELAXED);
+    while (ticks > cur &&
+           !__atomic_compare_exchange_n(&gDcvsBoostReqTicks, &cur, ticks, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    }
+    __atomic_add_fetch(&gDcvsWake, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gDcvsWake));
+}
+
+// Direct Adreno 650 ring-0 IB submission for PipaHakiosMetalBridge (weak-imported).
+// Packs CP_INDIRECT_BUFFER (Type-7 opcode 0x3f, 3 payload dwords: lo, hi, dwords) into gRing.
+extern "C" int pipa_gpu_submit_ibs(const uint64_t *ib_addrs, const uint32_t *ib_dwords,
+                                   uint32_t cmd_count, uint32_t *fence_out) {
+    if (!ib_addrs || !ib_dwords || !fence_out || cmd_count == 0u || cmd_count > 128u) return -22;
+    if (!gRing) return -19;
+    uint32_t words[512];
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < cmd_count; ++i) {
+        if (ib_addrs[i] == 0ULL || ib_dwords[i] == 0u || ib_dwords[i] > 0x000fffffu) return -22;
+        if (AdrenoPM4Type7(0x3fu, 3u, &words[n]) != AdrenoPM4Success) return -22;
+        words[n + 1u] = static_cast<uint32_t>(ib_addrs[i] & 0xffffffffULL);
+        words[n + 2u] = static_cast<uint32_t>(ib_addrs[i] >> 32);
+        words[n + 3u] = ib_dwords[i] & 0x000fffffu;
+        n += 4u;
+    }
+    pipa_gpu_request_boost(250u);
+    if (gRingSubmitLock) IOLockLock(gRingSubmitLock);
+    const int rc = gRing->submit(words, n, fence_out);
+    if (gRingSubmitLock) IOLockUnlock(gRingSubmitLock);
+    return rc ? -5 : 0;
+}
+
+// Direct Adreno 650 ring-0 fence wait for PipaHakiosMetalBridge (weak-imported).
+extern "C" int pipa_gpu_wait_fence(uint32_t fence, uint64_t timeout_us) {
+    if (!gRing) return -19;
+    uint32_t seen = 0u;
+    const uint64_t budget = timeout_us ? timeout_us : 2000000ULL;
+    const int rc = gRing->wait(fence, &gClock, budget, &seen);
+    return rc ? -110 : 0;
 }

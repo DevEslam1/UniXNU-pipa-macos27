@@ -29,12 +29,14 @@ if 'volatile uint32_t armcpu_spi_ipi_base = 0;' not in text:
             'volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send\n'
             'volatile uint64_t armcpu_ipi_selftest_sent = 0;',
             'volatile uint64_t armcpu_ipi_sent = 0;       // SGIs the kernel asked ArmCpu::signalCPU to send\n'
-            'volatile uint32_t armcpu_spi_ipi_base = 0;   // Top 8 SPIs of GICD (1008 on SM8550, 952 on SM8250)\n'
+            'volatile uint32_t armcpu_spi_ipi_base = 0;   // Top 16 SPIs of GICD (1004 on SM8550, 944 on SM8250)\n'
             'volatile uint64_t armcpu_ipi_selftest_sent = 0;',
         ),
         (
-            "static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'",
-            "// Software-pended SPIs [armcpu_spi_ipi_base .. +7] stand for 'IPI to logical core 0..7'.",
+            "static const uint32_t kIpiSpiBase = 1004;   // INTIDs 1004..1019 stand for 'IPI to logical core 0..15'\n"
+            "static_assert (kIpiSpiBase + ARMCPU_SMP_SLOTS <= 1020 && (kIpiSpiBase / 32) == ((kIpiSpiBase + ARMCPU_SMP_SLOTS - 1) / 32),\n"
+            '               "SPI IPI range must stay within one GICD word and below special INTID 1020");',
+            "// Software-pended SPIs [armcpu_spi_ipi_base .. +ARMCPU_SMP_SLOTS-1] stand for 'IPI to logical core'.",
         ),
         (
             'static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)\n'
@@ -45,6 +47,28 @@ if 'volatile uint32_t armcpu_spi_ipi_base = 0;' not in text:
             '  const uint32_t base = armcpu_spi_ipi_base;\n'
             '  if (base == 0) { return; }\n'
             '  const uint32_t id = base + core;',
+        ),
+        (
+            'static void configureBootSpiIpis (uintptr_t dist)\n'
+            '{\n'
+            '  const ml_topology_info_t *topology = ml_get_topology_info ();\n'
+            '  uint32_t mask = 0;\n'
+            '  for (unsigned i = 0; i < topology->num_cpus; ++i) {\n'
+            '    const int core = ml_get_cpu_number (topology->cpus[i].phys_id);\n'
+            '    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { mask |= 1U << ((kIpiSpiBase + static_cast<unsigned> (core)) % 32); }\n'
+            '  }\n'
+            '  const unsigned word = (kIpiSpiBase / 32) * 4;',
+            'static void configureBootSpiIpis (uintptr_t dist)\n'
+            '{\n'
+            '  const uint32_t base = armcpu_spi_ipi_base;\n'
+            '  if (base == 0) { return; }\n'
+            '  const ml_topology_info_t *topology = ml_get_topology_info ();\n'
+            '  uint32_t mask = 0;\n'
+            '  for (unsigned i = 0; i < topology->num_cpus; ++i) {\n'
+            '    const int core = ml_get_cpu_number (topology->cpus[i].phys_id);\n'
+            '    if (core >= 0 && core < ARMCPU_SMP_SLOTS) { mask |= 1U << ((base + static_cast<unsigned> (core)) % 32); }\n'
+            '  }\n'
+            '  const unsigned word = (base / 32) * 4;',
         ),
         (
             'static void spiIpiSend (uintptr_t dist, uint32_t core)\n'
@@ -61,12 +85,12 @@ if 'volatile uint32_t armcpu_spi_ipi_base = 0;' not in text:
             '  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {',
             '  unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;\n'
             '  unsigned capped = interrupts > 1020 ? 1020 : interrupts;\n'
-            '  armcpu_spi_ipi_base = capped >= 1016 ? 1008U : (capped >= 40 ? capped - 8U : 0U);\n'
+            '  armcpu_spi_ipi_base = capped >= 1020 ? 1004U : (capped >= 48 ? capped - 16U : 0U);\n'
             '  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {',
         ),
         (
-            '    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {',
-            '    } else if (gSpiIpi && armcpu_spi_ipi_base != 0 && (id & 0xffffff) >= armcpu_spi_ipi_base && (id & 0xffffff) < armcpu_spi_ipi_base + 8) {',
+            '    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {',
+            '    } else if (gSpiIpi && armcpu_spi_ipi_base != 0 && (id & 0xffffff) >= armcpu_spi_ipi_base && (id & 0xffffff) < armcpu_spi_ipi_base + ARMCPU_SMP_SLOTS) {',
         ),
     ]
     for old, new in replacements:

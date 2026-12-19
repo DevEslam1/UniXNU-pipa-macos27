@@ -99,6 +99,12 @@ extern "C" {
 
 #define DISP_DPU_HW_VERSION             0x00000u  // SDE 6.0 = 0x60000000 (MdssProbe.cpp L20)
 #define DISP_DPU_SDE_6_0_MAJOR          0x06u
+// DPU 6.0 top-level MDP_SSPP_TOP0 interrupt registers (Linux v6.6 dpu_hwio.h L14-16 & dpu_6_0_sm8250.h L317-318)
+#define DISP_DPU_INTR_EN                0x00010u
+#define DISP_DPU_INTR_STATUS            0x00014u
+#define DISP_DPU_INTR_CLEAR             0x00018u
+#define DISP_DPU_INTR_INTF1_UNDERRUN    (1u << 26)
+#define DISP_DPU_INTR_INTF1_VSYNC       (1u << 27)
 
 // DPU subblocks (dpu_6_0_sm8250.h; SSPP/CTL offsets verified on Pad 6 in MdssProbe.cpp L21-24 & FlipProbe.cpp L35-37,83-88)
 #define DISP_DPU_CTL0_OFF               0x01000u  // L42
@@ -575,6 +581,27 @@ static inline void pipa_disp_pack_nt36532_pps(uint8_t pps[DISP_DSC_PPS_BYTES]) {
     }
 }
 
+// Opt-in VESA DSC v1.1 10-bpc / 8-bpp PPS packer for 10-bit Display P3 experiments on NT36532.
+// Keeps identical 1800x2880 geometry, 450x20 slice, and 8.0 bpp link rate; adjusts bpc/linebuf/QP tables per VESA DSC 1.1.
+static inline void pipa_disp_pack_nt36532_pps_10bpc(uint8_t pps[DISP_DSC_PPS_BYTES]) {
+    pipa_disp_pack_nt36532_pps(pps);
+    pps[3]  = 0xabu;  // bits_per_component = 10 (0xa), linebuf_depth = 11 (0xb)
+    pps[36] = 0x07u;  // flatness_min_qp = 7 (10bpc)
+    pps[37] = 0x10u;  // flatness_max_qp = 16 (10bpc)
+    pps[41] = 0x0fu;  // rc_quant_incr_limit0 = 15 (10bpc)
+    pps[42] = 0x0fu;  // rc_quant_incr_limit1 = 15 (10bpc)
+    // Standard VESA DSC v1.1 15-entry rc_range_parameters for 10bpc / 8bpp (bytes 58..87):
+    static const uint16_t rc_range_10bpc[15] = {
+        0x01c2u, 0x11c0u, 0x19c0u, 0x1a3eu, 0x2a7cu,
+        0x2a7au, 0x2a78u, 0x2ab8u, 0x2af8u, 0x2b36u,
+        0x3b76u, 0x3bb4u, 0x3bf4u, 0x4bf4u, 0x7c74u
+    };
+    for (size_t i = 0; i < 15u; ++i) {
+        pps[58u + i * 2u]      = (uint8_t)(rc_range_10bpc[i] >> 8);
+        pps[58u + i * 2u + 1u] = (uint8_t)(rc_range_10bpc[i] & 0xffu);
+    }
+}
+
 // ============================================================================
 // 8. MIPI DSI Packet Builder (6-bit ECC + CRC-16-CCITT, MIPI DSI Spec Section 9)
 // ============================================================================
@@ -826,7 +853,7 @@ static inline int pipa_disp_wait_vsync(const pipa_disp_ops_t *ops, const pipa_di
                                        uint32_t timeout_us) {
     if (!ops || !ops->rd32 || !st || !st->clocks_safe) return -13;
     uint32_t start_fc = ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
-    uint32_t step_us = 200u;
+    uint32_t step_us = 100u;
     uint32_t iters = (timeout_us > 0u) ? ((timeout_us + step_us - 1u) / step_us) : 1u;
     for (uint32_t i = 0; i < iters; ++i) {
         if (ops->rd32(ops->ctx, DISP_BLK_DPU, DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT) != start_fc)
@@ -913,6 +940,54 @@ static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_sta
     st->active_hz         = m->refresh_hz;
     st->active_vfp        = m->vfp;
     st->dsc_enabled       = 1u;
+    st->perf_preset_120hz = (m->refresh_hz == DISP_PERF_PRESET_HZ) ? 1u : 0u;
+    return 0;
+}
+
+// Glitch-free DFPS refresh-rate switch during live UEFI continuous-splash handoff.
+// Only transitions between 60 / 90 / 120 Hz are allowed because they share the identical 120 Hz
+// line clock (374.64 kHz) and 839.1936 MHz DSI bitclock, varying only VFP porch length (no PHY/PLL
+// re-lock or video-engine reset). Returns -38 (-ENOSYS) if target_hz or active_hz requires a clock
+// change (e.g. 144 Hz).
+static inline int pipa_disp_apply_dfps_handoff(const pipa_disp_ops_t *ops, pipa_disp_state_t *st,
+                                               uint32_t target_hz) {
+    if (!ops || !ops->wr32 || !st) return -22;
+    if (!st->clocks_safe) return -13;
+    if (!st->handoff_active) return pipa_disp_apply_mode(ops, st, target_hz);
+    if (target_hz != 60u && target_hz != 90u && target_hz != 120u) return -38;
+    if (st->active_hz != 60u && st->active_hz != 90u && st->active_hz != 120u) return -38;
+    if (st->active_hz == target_hz) return 0;
+
+    const pipa_disp_mode_t *m = pipa_disp_select_mode(target_hz);
+    pipa_intf_timing_regs_t regs;
+    pipa_disp_compute_link_regs(m, &regs);
+
+    // Update only VFP-dependent period/total registers on both links; leave PHYs/PLLs/DSC untouched.
+    const uint32_t intf_bases[2] = { DISP_DPU_INTF1_OFF, DISP_DPU_INTF2_OFF };
+    for (int i = 0; i < 2; ++i) {
+        ops->wr32(ops->ctx, DISP_BLK_DPU, intf_bases[i] + DISP_INTF_VSYNC_PERIOD_F0,
+                  regs.vsync_period_f0);
+    }
+    const int dsi_blks[2] = { DISP_BLK_DSI0, DISP_BLK_DSI1 };
+    for (int i = 0; i < 2; ++i) {
+        ops->wr32(ops->ctx, dsi_blks[i], DISP_DSI_TOTAL, regs.dsi_total);
+    }
+    if (ops->send_dcs) {
+        const uint8_t cmds[4][2] = {
+            { 0xffu, 0x10u },
+            { 0xfbu, 0x01u },
+            { 0xb3u, m->dcs_b3 },
+            { 0xb2u, m->dcs_b2 },
+        };
+        for (int c = 0; c < 4; ++c) {
+            int rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_LONG_WRITE, cmds[c], 2u);
+            if (rc != 0) return rc;
+        }
+    }
+
+    st->active_hz         = m->refresh_hz;
+    st->active_vfp        = m->vfp;
+    st->live_vsync_period = regs.vsync_period_f0;
     st->perf_preset_120hz = (m->refresh_hz == DISP_PERF_PRESET_HZ) ? 1u : 0u;
     return 0;
 }

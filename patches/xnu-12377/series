@@ -13,3 +13,4 @@
 09-swpac-skip-vmtc-revalidate.patch
 10-arm64e-iokit-kactive-ptmf.patch
 11-iodmacommand-dma-noncoherent.patch
+12-gpu-addon-verify-recreate.patch

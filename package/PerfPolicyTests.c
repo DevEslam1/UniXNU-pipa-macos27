@@ -52,6 +52,24 @@ static void test_ramoops_policy(void) {
  assert(pol.pass_ms == 2000U);
  assert(pol.preserve_crash_dumps == 1U);
 
+ // Explicit ramoops-quiet=0 overrides pipa-perf=1: telemetry boot keeps the perf preset.
+ pipa_ramoops_compute_policy_ex(1U, 0U, 1U, &pol);
+ assert(pol.quiet == 0U);
+ assert(pol.pass_ms == 100U);
+ assert(pol.suppress_periodic_telemetry == 0U);
+ assert(pol.preserve_crash_dumps == 1U);
+
+ // Explicit ramoops-quiet=1 with pipa-perf=0: quiet.
+ pipa_ramoops_compute_policy_ex(1U, 1U, 0U, &pol);
+ assert(pol.quiet == 1U);
+ assert(pol.pass_ms == 2000U);
+
+ // Absent ramoops-quiet falls back to pipa-perf, as pipa_ramoops_compute_policy does.
+ pipa_ramoops_compute_policy_ex(0U, 0U, 1U, &pol);
+ assert(pol.quiet == 1U);
+ pipa_ramoops_compute_policy_ex(0U, 1U, 0U, &pol);
+ assert(pol.quiet == 0U);
+
  // Out-of-range values must NOT accidentally disable debug logging.
  pipa_ramoops_compute_policy(2U, 99U, &pol);
  assert(pol.quiet == 0U);

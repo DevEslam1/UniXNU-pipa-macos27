@@ -134,7 +134,8 @@ uint32_t gDriverAvailState; // 0 = idle, 1 = post unavailable, 2 = post availabl
 uint64_t gDriverAvailDueMs;
 uint64_t gNextStatusMs;
 bool gUserJoin;         // the wireless daemon joined, left or switched the radio itself: the unattended join steps aside
-uint32_t gLogged[512 / 32];
+enum { kLoggedMax = 640 };
+uint32_t gLogged[kLoggedMax / 32];
 // The first requests that change the radio, with the seconds since boot: the RAM log overwrites early lines, the auto join prints
 // these again while it has no link (pipa_airport_history). 'P' power off, 'p' power on, 'L' leave, 'l' leave not carried out, 'J' join.
 struct { char what; uint16_t at; } gHistory[24];
@@ -240,9 +241,11 @@ void visible_status(nw_wifi_status &st) {
 void on_scan_done() {
   __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
   gScanCursor = 0;
+#ifdef PIPA_AIRPORT_VERBOSE_DIAG
   static unsigned scanDoneCount;
   const unsigned n = ++scanDoneCount;
   if (n <= 16 || (n % 10u) == 0u) log(6, "PipaAirport: on_scan_done #%u (bss=%d)", n, nw_wifi_bss_count());
+#endif
   post_event(kEvScanDone, nullptr, 0);
 }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
@@ -409,6 +412,8 @@ int apple80211(bool set, apple80211req &rq) {
         nw_wifi_status current;
         nw_wifi_status_get(&current);
         if (!was || gKeepJoin || current.state < NW_STA_AUTH) gLinkSuppressed = false;
+        // Allow auto-join / reconnect after an explicit off->on power cycle if no daemon join is active.
+        if (!was && !gJoinPending && current.state < NW_STA_AUTH) gUserJoin = false;
       }
       nw_wifi_power(gPower); pipa_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0;
     }
@@ -466,10 +471,19 @@ int apple80211(bool set, apple80211req &rq) {
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
       int error = copy_association(rq, a); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
-      // The station accepts open networks, WPA passphrases and a 32-byte PMK.
+      // The station accepts open networks, WPA passphrases (8..63 chars), 64-hex PSKs, and 32-byte PMKs.
       // Do not silently interpret an unknown cipher as a password or an open network.
+      bool validHexPsk = false;
+      if (a.key_cipher == 10 && a.key_length == 64) {
+        validHexPsk = true;
+        for (unsigned i = 0; i < 64 && validHexPsk; ++i) {
+          const uint8_t c = a.key[i];
+          validHexPsk = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        }
+      }
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63) ||
+                            validHexPsk)) return EINVAL;
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
@@ -514,8 +528,10 @@ int apple80211(bool set, apple80211req &rq) {
   switch (type) {
   case kPower: {
     w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0;
+#ifdef PIPA_AIRPORT_VERBOSE_DIAG
     static unsigned pwrLogged;
     if (pwrLogged++ < 8) log(6, "PipaAirport: get kPower w=%u,%u,%u gPower=%d state=%u", w[0], w[1], w[2], gPower ? 1 : 0, st.state);
+#endif
     return copy_out(rq, w, 24);
   }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
@@ -541,11 +557,13 @@ int apple80211(bool set, apple80211req &rq) {
   case kCountryCode: {
     char cc[3];
     country(cc);
+#ifdef PIPA_AIRPORT_VERBOSE_DIAG
     static unsigned ccLogged;
     if (ccLogged++ < 16) {
       log(6, "PipaAirport: countryCode cc=%c%c (bss=%d, req_len=%u, req_data=%d)",
           cc[0], cc[1], nw_wifi_bss_count(), rq.req_len, rq.req_data ? 1 : 0);
     }
+#endif
     if (rq.req_kernel && !rq.req_data) {
       // PipaWifiUserClient leaves req_len=0 when room <= 4 and copies min(4, room) bytes from req_val.
       rq.req_val = static_cast<int32_t>(
@@ -559,9 +577,16 @@ int apple80211(bool set, apple80211req &rq) {
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+    // 2.4 GHz ch 1-13 (includes ETSI/EG ch 12-13) + 5 GHz UNII-1 (36-48), UNII-2A (52-64), UNII-2C (100-144), UNII-3 (149-165).
+    static const uint16_t known[] = {
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825
+    };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n;
+#ifdef PIPA_AIRPORT_VERBOSE_DIAG
     static unsigned chanLogged;
     if (chanLogged++ < 16 && n > 0) {
       log(6, "PipaAirport: supportedChannels type=%d ver=%u count=%u first=(v=%u,ch=%u,fl=0x%x) last=(v=%u,ch=%u,fl=0x%x) req_len=%u",
@@ -570,6 +595,7 @@ int apple80211(bool set, apple80211req &rq) {
           out.chans.list[n - 1].version, out.chans.list[n - 1].channel, out.chans.list[n - 1].flags,
           rq.req_len);
     }
+#endif
     return copy_out(rq, &out.chans, sizeof out.chans); }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
@@ -613,8 +639,8 @@ int handle(bool kernel, unsigned long cmd, apple80211req &rq) {
   const int e = apple80211(set, rq);
   // every request with its answer, for the first few hundred; then all sets, a type's first one, and joins
   static unsigned shown;
-  const bool first = type >= 0 && type < 512 && !(gLogged[type / 32] & (1u << (type % 32)));
-  if (type >= 0 && type < 512) gLogged[type / 32] |= 1u << (type % 32);
+  const bool first = type >= 0 && type < kLoggedMax && !(gLogged[type / 32] & (1u << (type % 32)));
+  if (type >= 0 && type < kLoggedMax) gLogged[type / 32] |= 1u << (type % 32);
   if (shown < 200 || set || first || type == kAssociate || type == kAssociateResult || type == kDisassociate) {
     ++shown;
     log(6, "PipaAirport: %s %s type %d len %u val %d -> %d (len %u val %d)", kernel ? "uc" : "ioctl", set ? "set" : "get", type, len,
