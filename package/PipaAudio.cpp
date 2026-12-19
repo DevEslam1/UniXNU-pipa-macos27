@@ -639,8 +639,10 @@ extern "C" void pipa_audio_probe(void) {
     // The audio DSP (adsp=1 survey, adsp=2 start) does not depend on the amplifier stages below.
     pipa_adsp_probe();
     const int dsp = pipa_adsp_running_requested();
+    uint32_t audioStage = 0u;
+    (void)PE_parse_boot_argn("audio", &audioStage, sizeof audioStage);
     if (dsp) pipa_apr_start();
-    if (dsp >= 3) (void)pipa_sound_start();
+    if (dsp >= 3 || (dsp >= 2 && audioStage >= 4u)) (void)pipa_sound_start();
 
     uint32_t stage = 0u;
     PE_parse_boot_argn("pipa-audio", &stage, sizeof stage);

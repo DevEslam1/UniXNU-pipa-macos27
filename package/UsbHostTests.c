@@ -501,6 +501,19 @@ int main(void) {
     CHECK(hw->qmpphy[USBH_QMP_DP_COM_PHY_MODE_CTRL / 4u] == (USBH_QMP_MODE_USB3 | USBH_QMP_MODE_DP));
     CHECK((hw->qmpphy[USBH_QMP_DP_COM_SWI_CTRL / 4u] & 0x03u) == 0u);
 
+    // Verify xHCI Transfer Ring TRB classifier for Bulk OUT/IN, Data Stage, IDT, and Link TRBs:
+    uint32_t trb_len = 0u;
+    int trb_in = -1;
+    CHECK(usbh_xhci_trb_cache_op(2u, 31u, (1u << 10) | 1u, &trb_len, &trb_in) == 1 && trb_len == 31u && trb_in == 0);   // Bulk OUT CBW
+    CHECK(usbh_xhci_trb_cache_op(3u, 13u, (1u << 10) | 1u, &trb_len, &trb_in) == 1 && trb_len == 13u && trb_in == 1);   // Bulk IN CSW
+    CHECK(usbh_xhci_trb_cache_op(1u, 18u, (3u << 10) | (1u << 16) | 1u, &trb_len, &trb_in) == 1 && trb_len == 18u && trb_in == 1); // EP0 Data IN
+    CHECK(usbh_xhci_trb_cache_op(1u, 8u,  (3u << 10) | 1u, &trb_len, &trb_in) == 1 && trb_len == 8u && trb_in == 0);    // EP0 Data OUT
+    CHECK(usbh_xhci_trb_cache_op(2u, 8u,  (1u << 10) | (1u << 6) | 1u, &trb_len, &trb_in) == 0);                        // IDT=1 inline data
+    CHECK(usbh_xhci_trb_cache_op(2u, 0u,  (6u << 10) | 1u, &trb_len, &trb_in) == 2);                                    // Link TRB
+    CHECK(usbh_xhci_trb_cache_op(1u, 8u,  (2u << 10) | 1u, &trb_len, &trb_in) == 0);                                    // Setup TRB skip
+    CHECK(usbh_ps5169_mode_reg(USBH_ORIENT_NORMAL) == 0xc0u);
+    CHECK(usbh_ps5169_mode_reg(USBH_ORIENT_REVERSE) == 0xd0u);
+
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");
     return 0;

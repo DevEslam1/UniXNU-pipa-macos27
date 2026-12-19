@@ -34,6 +34,9 @@ int pipa_wcd9380_set_micbias(uint32_t mask);
 // Select active Darwin CoreAudio 'Codec' microphone sources ('imic'/'smic'/'fmic'/'lmic') and update MICBIAS rails.
 int pipa_wcd9380_select_mic_sources(const uint32_t *fourccs, size_t count);
 
+// Enable/disable internal analog mic capture path (MICBIAS1/3 for primary AMICs + capture telemetry).
+int pipa_wcd9380_capture_set(int active);
+
 #ifdef __cplusplus
 }
 

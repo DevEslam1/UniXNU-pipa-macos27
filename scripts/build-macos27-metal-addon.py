@@ -367,13 +367,23 @@ def main():
             assert "RequirementSet (2):" in rc_info, f"rcodesign missing RequirementSet (2) slot digest on {label}"
         print(f"PASS: rcodesign validated 4096-byte pages + slot digests on NativeAdrenoMetal & Turnip")
 
-    # 9. Pack NGPUADD2 (preserving bootshim/apfs_boot_util + GPUBundles/NativeAdrenoMetal.bundle + publish marker)
+    # 8b. Cross-build & 4K-sign PipaAudio.driver (macOS CoreAudio HAL plug-in) on Linux
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from importlib.machinery import SourceFileLoader
+    audio_mod = SourceFileLoader("add_audio_hal_linux", str(REPO_ROOT / "scripts/add-audio-hal-linux.py")).load_module()
+    audio_bundle, audio_cdhash = audio_mod.build_audio_driver_bundle(args.cross_bin, out, args.rcodesign)
+
+    # 9. Pack NGPUADD2 (preserving bootshim/apfs_boot_util + GPUBundles/NativeAdrenoMetal.bundle + PipaAudio.driver)
     addon_entries = extract_ngpuadd2(args.bootshim_addon)
     for path in sorted(p for p in bundle.rglob("*") if p.is_file()):
         mode = 0o755 if path.name in ("NativeAdrenoMetal", "libvulkan_freedreno.dylib") else 0o644
         rel = "GPUBundles/NativeAdrenoMetal.bundle/" + path.relative_to(bundle).as_posix()
         addon_entries.append((rel, mode, path.read_bytes()))
     addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
+    for path in sorted(p for p in audio_bundle.rglob("*") if p.is_file()):
+        mode = 0o755 if path.name == "PipaAudio" else 0o644
+        rel = "Library/Audio/Plug-Ins/HAL/PipaAudio.driver/" + path.relative_to(audio_bundle).as_posix()
+        addon_entries.append((rel, mode, path.read_bytes()))
 
     addon_blob = pack_ngpuadd2(addon_entries)
     args.addon_out.write_bytes(addon_blob)
@@ -384,7 +394,7 @@ def main():
     # 10. Build TrustCache #4
     build_trustcache(
         args.base_trustcache,
-        [args.bootshim_cdhash, bundle_cdhash, turnip_cdhash],
+        [args.bootshim_cdhash, bundle_cdhash, turnip_cdhash, audio_cdhash],
         args.trustcache_out,
     )
 
@@ -392,6 +402,7 @@ def main():
         "bundle_cdhash": bundle_cdhash,
         "turnip_cdhash": turnip_cdhash,
         "bootshim_cdhash": args.bootshim_cdhash,
+        "audio_cdhash": audio_cdhash,
         "native_adreno_metal_bytes": exe.stat().st_size,
         "turnip_bytes": turnip_lib.stat().st_size,
         "addon_bytes": len(addon_blob),

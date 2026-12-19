@@ -27,12 +27,17 @@ extern volatile uint32_t native_wifi_stage_req;
 extern volatile uint32_t native_wifi_stage_done;
 extern volatile int native_wifi_error;
 extern volatile uint32_t native_wifi_msi_count;
+extern volatile uint32_t native_wifi_irq_delivered;
 extern volatile uint32_t native_wifi_netstack_ready;
 extern volatile uint32_t native_wifi_wlan_published;
 
 // Entry point invoked from board late boot (e.g. LegacyDisplayProbe.cpp or platform init) when `pipa-wifi=<1..5>`
 // or `pipa-netstack=1` is set.
 void native_wifi_probe(void);
+
+// Cleanly shut down the Wi-Fi worker and release BAR, MSI, and DMA resources
+// following the UniXNU porting teardown order (stop submissions -> stop worker -> release resources).
+void pipa_wifi_stop(void);
 
 // Publish IOService:/IOResources/IONetworkStack stand-in (if not already present) so configd's InterfaceNamer
 // marks Plugin:InterfaceNamer="*QUIET*" immediately instead of stalling 5 minutes on "*TIMEOUT*".

@@ -235,6 +235,11 @@ struct UsbHostContext {
     Region wins[USBH_WIN_COUNT];
     Region smmu;
     Region tlmmVbusDis;
+    Region tlmmI2c17;
+    Region tlmmPs5169En;
+    Region i2c17;
+    bool i2c17Inited = false;
+    bool i2c17Ready = false;
     SpmiContext spmi;
     OSSharedPtr<IOBufferMemoryDescriptor> smmuTable;
     unsigned stageReq = 0;
@@ -462,6 +467,120 @@ void initVbusDisableGpio() {
           USBH_GPIO_VBUS_DISABLE, ctl0, ctl1, io0, io1);
 }
 
+// Initialize SM8250 QUPv3 Wrapper 2 SE3 (I2C17 @ 0x0088c000) and configure Parade PS5169 USB-C 3.2 Redriver
+// (addr 0x28, enable GPIO 69 SOUTH) for USB3-only mode in the active CC orientation (matching UniXNU/QcomDwc3.cpp).
+static int i2c17WaitDone(uintptr_t se) {
+    for (unsigned i = 0; i < 5000u; ++i) {
+        uint32_t st = *reinterpret_cast<volatile uint32_t *>(se + 0x610u);
+        if (st & ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 10) | (1u << 12) | (1u << 13))) {
+            *reinterpret_cast<volatile uint32_t *>(se + 0x618u) = st;
+            return -2;
+        }
+        if (st & 1u) {
+            *reinterpret_cast<volatile uint32_t *>(se + 0x618u) = st;
+            return 0;
+        }
+        IODelay(2);
+    }
+    *reinterpret_cast<volatile uint32_t *>(se + 0x604u) = (1u << 1);  // M_GENI_CMD_ABORT
+    return -1;
+}
+
+static int i2c17WriteReg(uintptr_t se, uint8_t addr, uint8_t reg, uint8_t val) {
+    *reinterpret_cast<volatile uint32_t *>(se + 0x618u) = 0xffffffffu;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x26cu) = 2u;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x600u) = (1u << 27) | (static_cast<uint32_t>(addr) << 9);
+    *reinterpret_cast<volatile uint32_t *>(se + 0x700u) = static_cast<uint32_t>(reg) | (static_cast<uint32_t>(val) << 8);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return i2c17WaitDone(se);
+}
+
+static int i2c17ReadReg(uintptr_t se, uint8_t addr, uint8_t reg, uint8_t *out) {
+    *reinterpret_cast<volatile uint32_t *>(se + 0x618u) = 0xffffffffu;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x26cu) = 1u;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x600u) = (1u << 27) | (static_cast<uint32_t>(addr) << 9) | (1u << 2);
+    *reinterpret_cast<volatile uint32_t *>(se + 0x700u) = static_cast<uint32_t>(reg);
+    __asm__ volatile("dsb sy" ::: "memory");
+    int rc = i2c17WaitDone(se);
+    if (rc) return rc;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x618u) = 0xffffffffu;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x270u) = 1u;
+    *reinterpret_cast<volatile uint32_t *>(se + 0x600u) = (2u << 27) | (static_cast<uint32_t>(addr) << 9);
+    __asm__ volatile("dsb sy" ::: "memory");
+    rc = i2c17WaitDone(se);
+    if (rc) return rc;
+    *out = static_cast<uint8_t>(*reinterpret_cast<volatile uint32_t *>(se + 0x780u) & 0xffu);
+    return 0;
+}
+
+static bool ensureI2c17Ready() {
+    if (gCtx.i2c17Inited) return gCtx.i2c17Ready;
+    gCtx.i2c17Inited = true;
+    uintptr_t gcc = gCtx.wins[USBH_WIN_GCC].va;
+    if (!gcc) return false;
+    if (!mapRegion(USBH_I2C17_BASE, USBH_I2C17_SIZE, gCtx.i2c17) ||
+        !mapRegion(USBH_TLMM_BASE + USBH_TLMM_SOUTH_TILE + USBH_GPIO_I2C17_SDA * USBH_TLMM_GPIO_STRIDE, 0x2000ULL, gCtx.tlmmI2c17) ||
+        !mapRegion(USBH_TLMM_BASE + USBH_TLMM_SOUTH_TILE + USBH_GPIO_PS5169_EN * USBH_TLMM_GPIO_STRIDE, 0x1000ULL, gCtx.tlmmPs5169En)) {
+        IOLog("PipaUsbHost: PS5169/I2C17 mapRegion failed\n");
+        return false;
+    }
+    volatile uint32_t *voteReg = reinterpret_cast<volatile uint32_t *>(gcc + USBH_GCC_WRAP2_VOTE);
+    *voteReg = *voteReg | USBH_VOTE_WRAP2_I2C17_ALL;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 200u; ++i) {
+        uint32_t mAhb = *reinterpret_cast<volatile uint32_t *>(gcc + USBH_HALT_WRAP2_M_AHB);
+        uint32_t s3 = *reinterpret_cast<volatile uint32_t *>(gcc + USBH_HALT_WRAP2_S3);
+        uint32_t core = *reinterpret_cast<volatile uint32_t *>(gcc + USBH_HALT_WRAP2_CORE);
+        if (!((mAhb | s3 | core) & (1u << 31))) break;
+        IODelay(5);
+    }
+    // Configure TLMM SOUTH GPIO 52 (SDA) & GPIO 53 (SCL): func 1 (qup17), 2 mA, bias-disable.
+    *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmI2c17.va + 0x0000u) = (1u << 2);
+    *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmI2c17.va + 0x1000u) = (1u << 2);
+    // Assert PS5169 enable GPIO 69 HIGH (SOUTH tile).
+    *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmPs5169En.va + USBH_TLMM_IN_OUT_OFF) = USBH_TLMM_OUT_BIT;
+    *reinterpret_cast<volatile uint32_t *>(gCtx.tlmmPs5169En.va + USBH_TLMM_CFG_OFF) = USBH_TLMM_OE_BIT;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(5);
+
+    uintptr_t se = gCtx.i2c17.va;
+    uint32_t proto = (*reinterpret_cast<volatile uint32_t *>(se + 0x068u) >> 8) & 0xffu;
+    if (proto != 3u) {
+        IOLog("PipaUsbHost: i2c17 GENI proto=%u (expected 3)\n", proto);
+        return false;
+    }
+    *reinterpret_cast<volatile uint32_t *>(se + 0x254u) = 0u;          // BYTE_GRAN
+    *reinterpret_cast<volatile uint32_t *>(se + 0x258u) = 0u;          // DMA_MODE_EN (FIFO)
+    *reinterpret_cast<volatile uint32_t *>(se + 0x07cu) = 0u;          // CLK_SEL
+    *reinterpret_cast<volatile uint32_t *>(se + 0x260u) = 0x0007f8feu; // TX_PACKING_CFG0
+    *reinterpret_cast<volatile uint32_t *>(se + 0x264u) = 0x000ffefeu; // TX_PACKING_CFG1
+    *reinterpret_cast<volatile uint32_t *>(se + 0x284u) = 0x0007f8feu; // RX_PACKING_CFG0
+    *reinterpret_cast<volatile uint32_t *>(se + 0x288u) = 0x000ffefeu; // RX_PACKING_CFG1
+    *reinterpret_cast<volatile uint32_t *>(se + 0x048u) = (2u << 4) | 1u;  // 400 kHz @ 19.2 MHz TCXO
+    *reinterpret_cast<volatile uint32_t *>(se + 0x278u) = (5u << 20) | (11u << 10) | 22u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gCtx.i2c17Ready = true;
+    return true;
+}
+
+static void pipaUsbConfigurePs5169(enum usbh_orientation orient) {
+    if (!ensureI2c17Ready()) return;
+    uintptr_t se = gCtx.i2c17.va;
+    uint8_t idLo = 0, idHi = 0, rb40 = 0, rbA0 = 0;
+    uint8_t modeVal = usbh_ps5169_mode_reg(orient);
+    int rc = i2c17ReadReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_CHIP_ID_LO, &idLo);
+    if (rc == 0) rc = i2c17ReadReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_CHIP_ID_HI, &idHi);
+    if (rc == 0) rc = i2c17WriteReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_MODE, modeVal);
+    if (rc == 0) rc = i2c17WriteReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_AUX, 0x02u);
+    if (rc == 0) rc = i2c17WriteReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_HPD, 0x00u);
+    if (rc == 0) {
+        (void)i2c17ReadReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_MODE, &rb40);
+        (void)i2c17ReadReg(se, USBH_PS5169_I2C_ADDR, USBH_PS5169_REG_AUX, &rbA0);
+    }
+    IOLog("PipaUsbHost: PS5169 id=%02x%02x orient=%d -> 0x40=%02x 0xa0=%02x (rc=%d)\n",
+          idHi, idLo, static_cast<int>(orient), rb40, rbA0, rc);
+}
+
 // Check pipa.dts vbus-disable-gpio (TLMM SOUTH GPIO 74): returns true if VBUS output is not inhibited.
 bool vbusOutputAllowed() {
     if (!gCtx.tlmmVbusDis.va &&
@@ -517,6 +636,10 @@ void updateStatusRow(uint32_t portsc0, uint32_t portsc1, uint32_t usbDevCount) {
 
 // Provider nub exposing the SM8250 DWC3 xHCI register window (0x0a600000, 0x8000) and GIC SPI 133 (INTID 165).
 // Supplies direct GIC SPI interrupt hooks via ArmCpu so AppleUSBXHCI can register its primary IOFilterInterruptEventSource.
+#ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+static void pipaUsbInvalidatePendingInBufs();
+#endif
+
 class PipaUsbHostNub : public IOService {
     OSDeclareDefaultStructors(PipaUsbHostNub)
 private:
@@ -532,6 +655,9 @@ private:
         PipaUsbHostNub *self = static_cast<PipaUsbHostNub *>(ctx);
         if (!self) return;
         __atomic_add_fetch(&self->fIrqCount, 1u, __ATOMIC_RELAXED);
+#ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
+        pipaUsbInvalidatePendingInBufs();
+#endif
         IOInterruptAction fn = self->fIrqHandler;
         if (fn) {
             fn(self->fIrqTarget, self->fIrqRefCon, self, 0);
@@ -735,18 +861,97 @@ static void pipaUsbCachePhys(uint64_t phys, size_t len, bool cleanOnly) {
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr) :: "memory");
     size_t line = 4u << ((ctr >> 16) & 15u);
     if (!line) line = 64u;
-    uint64_t base = phys & ~0xfffULL;
-    uint64_t end = phys + len;
-    uintptr_t va = phystokv(base);
-    if (!va) return;
-    for (uint64_t a = va; a < va + (end - base); a += line) {
-        if (cleanOnly) {
-            __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
-        } else {
-            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    uint64_t cur = phys & ~(static_cast<uint64_t>(line) - 1ULL);
+    uint64_t end = (phys + len + line - 1ULL) & ~(static_cast<uint64_t>(line) - 1ULL);
+    while (cur < end) {
+        uint64_t page = cur & ~0xfffULL;
+        uint64_t pageEnd = page + 0x1000ULL;
+        uint64_t chunkEnd = (end < pageEnd) ? end : pageEnd;
+        uintptr_t pageVa = phystokv(page);
+        if (pageVa) {
+            for (uint64_t off = cur - page; off < chunkEnd - page; off += line) {
+                uint64_t a = pageVa + off;
+                if (cleanOnly) {
+                    __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+                } else {
+                    __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+                }
+            }
         }
+        cur = chunkEnd;
     }
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct PipaUsbInBuf {
+    uint64_t phys;
+    uint32_t len;
+};
+static constexpr unsigned kPipaUsbInBufSlots = 16u;
+static PipaUsbInBuf gPipaUsbInBufs[kPipaUsbInBufSlots] = {};
+static volatile uint32_t gPipaUsbInBufHead = 0;
+
+static void pipaUsbRecordInBuf(uint64_t phys, uint32_t len) {
+    if (!phys || !len) return;
+    uint32_t idx = __atomic_fetch_add(&gPipaUsbInBufHead, 1u, __ATOMIC_RELAXED) & (kPipaUsbInBufSlots - 1u);
+    __atomic_store_n(&gPipaUsbInBufs[idx].len, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPipaUsbInBufs[idx].phys, phys, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPipaUsbInBufs[idx].len, len, __ATOMIC_RELEASE);
+}
+
+static void pipaUsbInvalidatePendingInBufs() {
+    for (unsigned i = 0; i < kPipaUsbInBufSlots; ++i) {
+        uint32_t len = __atomic_load_n(&gPipaUsbInBufs[i].len, __ATOMIC_ACQUIRE);
+        if (!len) continue;
+        uint64_t phys = __atomic_load_n(&gPipaUsbInBufs[i].phys, __ATOMIC_RELAXED);
+        if (phys && pipaUsbPhysInDram(phys, len)) {
+            pipaUsbCachePhys(phys, len, false);  // dc civac: defeats A77 speculative prefetch without discarding dirty writes
+        }
+        __atomic_store_n(&gPipaUsbInBufs[i].len, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static void pipaUsbFlushEpRingTrbs(uint32_t slot, uint32_t dci, uint64_t ringPhys) {
+    uint64_t segs[2] = { ringPhys & ~0xfffULL, 0ULL };
+    unsigned segCount = 1u;
+    unsigned trbFlushed = 0u;
+    uint32_t totalBytes = 0u;
+    for (unsigned s = 0; s < segCount; ++s) {
+        uint64_t seg = segs[s];
+        if (!seg || !pipaUsbPhysInDram(seg, 0x1000u)) continue;
+        pipaUsbCachePhys(seg, 0x1000u, true);
+        uintptr_t sva = phystokv(seg);
+        if (!sva) continue;
+        for (unsigned idx = 0; idx < 256u; ++idx) {
+            const volatile uint32_t *tw = reinterpret_cast<const volatile uint32_t *>(sva + idx * 16u);
+            uint32_t trbLen = 0u;
+            int isIn = 0;
+            int op = usbh_xhci_trb_cache_op(dci, tw[2], tw[3], &trbLen, &isIn);
+            if (op == 0) continue;
+            uint64_t ptr = static_cast<uint64_t>(tw[0]) | (static_cast<uint64_t>(tw[1]) << 32);
+            if (op == 2) {
+                uint64_t nextSeg = ptr & ~0xfffULL;
+                if (segCount < 2u && nextSeg && nextSeg != segs[0] && pipaUsbPhysInDram(nextSeg, 0x1000u)) {
+                    segs[segCount++] = nextSeg;
+                }
+                continue;
+            }
+            if (ptr && pipaUsbPhysInDram(ptr, trbLen)) {
+                pipaUsbCachePhys(ptr, trbLen, !isIn);
+                if (isIn) {
+                    pipaUsbRecordInBuf(ptr, trbLen);
+                }
+                ++trbFlushed;
+                totalBytes += trbLen;
+            }
+        }
+    }
+    static uint32_t sBulkDbLogs = 0;
+    if (dci >= 2u && trbFlushed > 0u && sBulkDbLogs < 8u && ml_get_interrupts_enabled()) {
+        ++sBulkDbLogs;
+        IOLog("PipaUsbHost: ep db slot=%u dci=%u (%s) trbs=%u bytes=%u\n",
+              slot, dci, (dci & 1u) ? "IN" : "OUT", trbFlushed, totalBytes);
+    }
 }
 
 // Read a 64-bit xHCI operational register via our own mapped xHCI window.
@@ -819,6 +1024,7 @@ static void pipaUsbFlushDoorbell(uint32_t slot, uint32_t value) {
     uint64_t ring = dq & 0xfffffffffffffff0ULL;
     if (ring && pipaUsbPhysInDram(ring & ~0xfffULL, 0x1000u)) {
         pipaUsbCachePhys(ring & ~0xfffULL, 0x9000u, true);
+        pipaUsbFlushEpRingTrbs(slot, dci, ring);
     }
     pipaUsbCachePhys(devCtx & ~0xfffULL, 0x1000u, true);
     pipaUsbCachePhys(dcbaa, 0x1000u, true);
@@ -888,6 +1094,18 @@ public:
                            (offset / 4u) <= 255u);
         if (isDoorbell) {
             pipaUsbFlushDoorbell(offset / 4u, value);
+        } else if ((((base + offset) & 0xfffu) == 0x430u) && (value & 0x000101e0u) == 0x00010060u) {
+            uint32_t cur = *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset);
+            if ((cur & 0x3c03u) == 0x1003u) {
+                // Keep active 5 Gbps SuperSpeed root port in U0: AppleUSBXHCIPort writes PORTSC[1]
+                // via regWrite32(portsc1_va, 0, val), so match page offset 0x430 (capLen 0x20 + 0x410).
+                value &= ~0x000101e0u;
+                static uint32_t sU3BlockLogs = 0;
+                if (sU3BlockLogs < 4u && ml_get_interrupts_enabled()) {
+                    ++sU3BlockLogs;
+                    IOLog("PipaUsbHost: blocked U3 suspend on SS port (off=%x cur=%08x -> wr=%08x)\n", offset, cur, value);
+                }
+            }
         }
         dsbBarrier();
         *reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base) + offset) = value;
@@ -930,11 +1148,14 @@ bool publishXhciHostNub() {
     kern_return_t kr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
     kern_return_t xhciKr = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
     kern_return_t scsiKr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIArchitectureModelFamily");
+    kern_return_t sbcKr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOSCSIBlockCommandsDevice");
     kern_return_t msdKr = OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBMassStorageDriver");
     (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBHostCompositeDevice");
-    IOLog("PipaUsbHost: IOUSBHostFamily=0x%x AppleUSBXHCI=0x%x SCSI=0x%x MassStorage=0x%x\n",
+    (void)OSKextLoadKextWithIdentifier("com.apple.filesystems.msdosfs");
+    (void)OSKextLoadKextWithIdentifier("com.apple.filesystems.exfat");
+    IOLog("PipaUsbHost: IOUSBHostFamily=0x%x AppleUSBXHCI=0x%x SCSI=0x%x SBC=0x%x MassStorage=0x%x\n",
           static_cast<unsigned>(kr), static_cast<unsigned>(xhciKr),
-          static_cast<unsigned>(scsiKr), static_cast<unsigned>(msdKr));
+          static_cast<unsigned>(scsiKr), static_cast<unsigned>(sbcKr), static_cast<unsigned>(msdKr));
 
     if (loadStaticClasses() != 0) {
         IOLog("PipaUsbHost: OSMetaClass registration failed\n");
@@ -967,6 +1188,8 @@ bool publishXhciHostNub() {
         nub->setProperty("kUSBCurrentExtraInSleep", 0ULL, 32);
         nub->setProperty("kUSBMaxPortCurrentInSleep", 0ULL, 32);
         nub->setProperty("port-count", 2u, 32);
+        nub->setProperty("u1-init-disable", kOSBooleanTrue);
+        nub->setProperty("u2-init-disable", kOSBooleanTrue);
         IOService *platform = IOService::getPlatform();
         if (platform && nub->attach(platform)) {
             if (!nub->start(platform)) {
@@ -1122,7 +1345,7 @@ void usbHostThread(void *, wait_result_t) {
         return;
     }
     if (gCtx.result.superspeed_ready) {
-        gCtx.lastQmpOrient = static_cast<int>(gCtx.result.snap.typec.orientation);
+        gCtx.lastQmpOrient = gCtx.result.snap.typec.attached ? static_cast<int>(gCtx.result.snap.typec.orientation) : -1;
     }
     uint8_t initOtgIcl = 0;
     if (gCtx.spmi.ready) (void)cbSpmiRead8(&gCtx, USBH_SPMI_PPID_SMB_DCDC, USBH_SMB_DCDC_OTG_ICL_CFG, &initOtgIcl);
@@ -1331,9 +1554,13 @@ void usbHostThread(void *, wait_result_t) {
                 tc.otg_cfg = otgCfg;
                 tc.mode_cfg = modeCfg;
                 gCtx.result.snap.typec = tc;
-                if (gCtx.enableSs && tc.attached &&
+                if (!tc.attached && otgActive != 1) {
+                    gCtx.lastQmpOrient = -1;
+                }
+                if (gCtx.enableSs && tc.attached && tc.role == USBH_ROLE_HOST &&
                     static_cast<int>(tc.orientation) != gCtx.lastQmpOrient &&
                     gCtx.wins[USBH_WIN_QMPPHY].va && gCtx.wins[USBH_WIN_DWC3_GLOBALS].va) {
+                    pipaUsbConfigurePs5169(tc.orientation);
                     int qrc = usbh_reinit_qmp_orientation(&io, tc.orientation);
                     gCtx.lastQmpOrient = static_cast<int>(tc.orientation);
                     if (qrc == 0) gCtx.result.superspeed_ready = 1;

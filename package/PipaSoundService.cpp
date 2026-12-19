@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// From UniXNU-sheng package/ShengAudioService.cpp (632d260) for pipa. Removed: the request that rewrites CoreAudio's host clock constant
-// (pipa already shows user space a 24 MHz timebase).
-// The audio service the audio server plug-in opens (tools/pipa-audio-hal, interface in ShengAudioAbi.h). The service maps the
-// control page and the two sample rings that PipaSound.cpp owns and passes start and stop requests to its thread; the samples
-// themselves never pass through here. PipaSound.cpp registers this file's classes (static initializer taken out of __mod_init_func
-// by the build) and starts the service once the speaker path is ready.
+// Aligned with UniXNU-sheng package/ShengAudioService.cpp for pipa (SM8250).
+// Removed: setHostClock (pipa already exposes a 24 MHz timebase to userspace via timebase-hz=24000000 + timebase-user=1).
+// The audio service opened by hal/PipaAudioPlugIn.c (interface in ShengAudioAbi.h). Maps the control page and
+// output/input sample rings owned by PipaSound.cpp and serializes per-client start/stop refcounts via ShengAudioClient.h.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include "ShengAudioAbi.h"
+#include "ShengAudioClient.h"
 
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type);   // retained; null when absent
 extern "C" int sheng_audio_request(uint32_t selector);                     // 0 accepted
@@ -21,12 +21,30 @@ extern "C" {volatile int32_t native_audio_service[8];}
 
 class ShengAudio : public IOService {
     OSDeclareDefaultStructors(ShengAudio)
+    IOLock *requestLock = nullptr;
+    ShengAudioUsers users = {};
 public:
+    void free() override {
+        if (requestLock) IOLockFree(requestLock);
+        IOService::free();
+    }
+    IOReturn request(ShengAudioClient &client, uint32_t selector) {
+        IOLockLock(requestLock);
+        const int result = sheng_audio_client_request(&users, &client, selector, sheng_audio_request);
+        IOLockUnlock(requestLock);
+        return result ? kIOReturnNotReady : kIOReturnSuccess;
+    }
+    void close(ShengAudioClient &client) {
+        IOLockLock(requestLock);
+        sheng_audio_client_close(&users, &client, sheng_audio_request);
+        IOLockUnlock(requestLock);
+    }
     bool startAudio() {
-        // iOS's audio server is sandboxed against unknown user clients; the kernel lets these processes open this service.
+        requestLock = IOLockAlloc();
+        if (!requestLock) return false;
+        // macOS: CoreAudio runs HAL plug-ins from /Library/Audio/Plug-Ins/HAL in its driver service helper
+        // (com.apple.audio.Core-Audio-Driver-Service.helper, matched by its first 16 characters).
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // macOS: the audio server runs drivers of /Library/Audio/Plug-Ins/HAL in its driver service helper
-        // (com.apple.audio.Core-Audio-Driver-Service.helper, compared by its first 16 characters).
         setProperty("NativeSandboxGrantProcess", "coreaudiod,com.apple.audio.Core-Audio-Driver-Service.helper");
 #else
         setProperty("NativeSandboxGrantProcess", "audiomxd,mediaserverd");
@@ -41,6 +59,8 @@ OSDefineMetaClassAndStructors(ShengAudio, IOService)
 class ShengAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengAudioUserClient)
     task_t owner = nullptr;
+    ShengAudio *service = nullptr;
+    ShengAudioClient client = {};
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
         if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
@@ -48,14 +68,14 @@ public:
         return true;
     }
     bool start(IOService *provider) override {
-        if (!OSDynamicCast(ShengAudio, provider) || !IOUserClient::start(provider)) return false;
+        ShengAudio *audio = OSDynamicCast(ShengAudio, provider);
+        if (!audio || !IOUserClient::start(provider)) return false;
+        service = audio;
         native_audio_service[1] = native_audio_service[1] + 1;
         return true;
     }
     IOReturn clientClose() override {
-        // The plug-in's process went away or closed: nothing plays from its rings any more.
-        sheng_audio_request(ShengAudioStopOutput);
-        sheng_audio_request(ShengAudioStopInput);
+        if (service) service->close(client);
         native_audio_service[2] = native_audio_service[2] + 1;
         terminate();
         return kIOReturnSuccess;
@@ -70,15 +90,16 @@ public:
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override {
-        if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
+        if (!service || selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
-        if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}
-        return kIOReturnSuccess;
+        IOReturn r = service->request(client, selector);
+        if (r != kIOReturnSuccess) native_audio_service[4] = native_audio_service[4] + 1;
+        return r;
     }
 };
 OSDefineMetaClassAndStructors(ShengAudioUserClient, IOUserClient)
 
-// Called by PipaSound.cpp once the speaker path is ready and this file's classes are registered.
+// Called by PipaSound.cpp once the audio DSP path is ready and this file's classes are registered.
 extern "C" void sheng_audio_service_start(void) {
     ShengAudio *audio = OSTypeAlloc(ShengAudio);
     if (!audio || !audio->init() || !audio->attach(IOService::getPlatform())) {

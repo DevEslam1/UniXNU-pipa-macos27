@@ -365,7 +365,8 @@ kernel_args = [
   "pipa-display=4",
   "pipa-backlight=1",
   "pipa-bt=4",
-  "pipa-audio=1",
+  "adsp=4",
+  "pipa-wcd9380=4",
   "pipa-usb=5",
   "pipa-usbc=4",
   "pipa-kbd=4",
@@ -411,6 +412,7 @@ root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 macos_identity = true
 
 [os_overrides."macos-27.3-26C5035r".payload.runtime]
+tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 gpu_addon = true
@@ -421,6 +423,7 @@ skip_setup = false
 # + 1 GiB log reserve + 60 GiB Data = ~74.5 GiB <= 80 GiB with safe clearance.
 data_gib = 60
 boot_shims = true
+audio_tool = "scripts/build-pipa-audio-hal.py"
 audio_target = "arm64e-apple-macos27.0"
 wifi_target = "macos27"
 bluetooth_target = "macos27"

@@ -321,28 +321,31 @@ extern "C" int pipa_wcd9380_notify_usb_audio(enum wcd_usbc_audio_mode mode) {
 }
 
 extern "C" void pipa_wcd9380_probe(void) {
-    static int started = 0;
-    if (started) return;
-    started = 1;
+    if (gWcd.hwReady || pipa_wcd9380_stage_done >= 2u) return;
 
     uint32_t stage = 0u;
     PE_parse_boot_argn("pipa-wcd9380", &stage, sizeof stage);
     pipa_wcd9380_stage_req = stage;
     if (stage == 0u) return;
 
-    gWcd.lock = IOLockAlloc();
     if (!gWcd.lock) {
-        pipa_wcd9380_error = -1;
-        updateRow("lock-fail");
-        return;
+        gWcd.lock = IOLockAlloc();
+        if (!gWcd.lock) {
+            pipa_wcd9380_error = -1;
+            updateRow("lock-fail");
+            return;
+        }
     }
 
-    int rc = mapHardware();
-    if (rc) {
-        pipa_wcd9380_error = rc;
-        updateRow("map-fail");
-        IOLog("PipaWcd9380: MMIO map failed (%d)\n", rc);
-        return;
+    int rc = 0;
+    if (!gWcd.swr1.va) {
+        rc = mapHardware();
+        if (rc) {
+            pipa_wcd9380_error = rc;
+            updateRow("map-fail");
+            IOLog("PipaWcd9380: MMIO map failed (%d)\n", rc);
+            return;
+        }
     }
 
     // Stage 1: read-only snapshot of GPIO 32, LPI pins 0..5, and SWR1/SWR2 HW versions & params.
@@ -429,4 +432,15 @@ extern "C" void pipa_wcd9380_probe(void) {
         pipa_wcd9380_error = -40;
         updateRow("iokit-fail");
     }
+}
+
+extern "C" int pipa_wcd9380_capture_set(int active) {
+    pipa_wcd9380_capture_active = active ? 1u : 0u;
+    if (!gWcd.hwReady) return active ? -19 : 0;
+    // Enable MICBIAS1 + MICBIAS3 (bits 0 and 2 -> internal primary/front AMICs) during capture.
+    const uint32_t mask = active ? ((1u << 0) | (1u << 2)) : 0u;
+    int rc = pipa_wcd9380_set_micbias(mask);
+    if (gService) gService->publishTelemetry();
+    IOLog("PipaWcd9380: [mic] capture=%d micbias=0x%x rc=%d\n", active ? 1 : 0, mask, rc);
+    return rc;
 }

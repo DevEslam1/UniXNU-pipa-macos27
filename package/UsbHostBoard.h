@@ -965,6 +965,56 @@ static inline uint32_t usbh_xhci_portsc_usb3_u3_resume(uint32_t portsc) {
     return (portsc & ~0x80ff01f2u) | (1u << 16);
 }
 
+// Classify an xHCI Transfer Ring TRB for non-coherent DMA cache maintenance on SM8250 DWC3.
+// Returns:
+//   0 = skip (no external DRAM buffer: Setup/Status/No-Op/EventData/IDT=1/len=0)
+//   1 = data TRB (Normal=1, Data Stage=3, Isoch=5) -> *out_len in [1..65536], *out_is_in (1=Device->CPU, 0=CPU->Device)
+//   2 = Link TRB (type=6) -> caller may follow next ring segment pointer
+// Parade PS5169 USB-C 3.2 Redriver on SM8250 QUPv3 Wrapper 2 SE3 (i2c17 @ 0x0088c000, addr 0x28, GPIO 69).
+// Matches sm8250.dtsi (qup_i2c17_default: GPIO 52/53 SOUTH func 1), gcc-sm8250.c (wrap2_s3 bit 7, halt 0x1e39c),
+// and UniXNU/QcomDwc3.cpp retimerApplyModeLocked (USB3-only mode: 0x40 = 0xc0 normal / 0xd0 reverse, 0xa0 = 0x02, 0xa1 = 0x00).
+#define USBH_I2C17_BASE                 0x0088c000ULL
+#define USBH_I2C17_SIZE                 0x00004000ULL
+#define USBH_GCC_WRAP2_VOTE             0x52010u
+#define USBH_VOTE_WRAP2_I2C17_ALL       ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 7))
+#define USBH_HALT_WRAP2_M_AHB           0x1e004u
+#define USBH_HALT_WRAP2_S_AHB           0x1e008u
+#define USBH_HALT_WRAP2_S3              0x1e39cu
+#define USBH_HALT_WRAP2_CORE            0x23270u
+#define USBH_GPIO_I2C17_SDA             52u
+#define USBH_GPIO_I2C17_SCL             53u
+#define USBH_GPIO_PS5169_EN             69u
+#define USBH_PS5169_I2C_ADDR            0x28u
+#define USBH_PS5169_REG_MODE            0x40u
+#define USBH_PS5169_REG_AUX             0xa0u
+#define USBH_PS5169_REG_HPD             0xa1u
+#define USBH_PS5169_REG_CHIP_ID_LO      0xacu
+#define USBH_PS5169_REG_CHIP_ID_HI      0xadu
+
+static inline uint8_t usbh_ps5169_mode_reg(enum usbh_orientation orient) {
+    return (orient == USBH_ORIENT_REVERSE) ? 0xd0u : 0xc0u;
+}
+
+static inline int usbh_xhci_trb_cache_op(uint32_t dci, uint32_t trb_w2, uint32_t trb_w3,
+                                         uint32_t *out_len, int *out_is_in) {
+    uint32_t trb_type = (trb_w3 >> 10) & 0x3fu;
+    if (trb_type == 6u) {
+        if (out_len) *out_len = 0u;
+        if (out_is_in) *out_is_in = 0;
+        return 2;
+    }
+    if (trb_type != 1u && trb_type != 3u && trb_type != 5u) return 0;
+    if ((trb_w3 & (1u << 6)) != 0u) return 0;  // IDT=1: immediate data inline in TRB
+    uint32_t len = trb_w2 & 0x1ffffu;
+    if (len == 0u) return 0;
+    if (len > 0x10000u) len = 0x10000u;        // xHCI 1.2 §6.4.1.1 max 64 KiB per TRB
+    int is_in = (trb_type == 3u) ? (((trb_w3 >> 16) & 1u) != 0u)
+                                 : ((dci >= 2u) && ((dci & 1u) != 0u));
+    if (out_len) *out_len = len;
+    if (out_is_in) *out_is_in = is_in;
+    return 1;
+}
+
 // Live Type-C CC1<->CC2 orientation switch (matches Linux v6.6 qmp_combo_typec_switch_set):
 // SM8250 QMP v4 only latches DP_COM_TYPEC_CTRL during a full QMP COM/PCS reset + re-init.
 // Pulse GUSB3PIPECTL0.PHYSOFTRST and release it BEFORE polling PCS_STATUS1.PHYSTATUS,

@@ -1,0 +1,19 @@
+# Proprietary firmware and calibration provenance for Xiaomi Pad 6 (pipa, SM8250-AC)
+# Follows UniXNU porting guide (https://unixnu.com/porting/network) Step 3.
+# Proprietary blobs are NEVER committed to git; extract them into `.cache/firmware/`
+# using `scripts/extract-wifi-firmware.py` before building.
+
+# QCA6390 hw2.0 Wi-Fi (17cb:1101, ath11k_pci)
+# Source: linux-firmware (WLAN.HST.1.0.1-05266) — do NOT use Windows/WOA WLAN.HST.1.0.1.c8-00400 (coex clash)
+ath11k/QCA6390/hw2.0/amss.bin
+ath11k/QCA6390/hw2.0/m3.bin
+
+# Board calibration data (packed into QCA-ATH11K-BOARD API2 TLV from stock bdwlan.elf / bdwlan.e*)
+ath11k/QCA6390/hw2.0/board-2.bin
+ath11k/QCA6390/hw2.0/board.bin
+
+# Device persistent MAC address (from /mnt/vendor/persist/wlan/wlan_mac.bin on pipa)
+ath11k/QCA6390/hw2.0/wlan_mac.bin
+
+# Optional QCA6390 regulatory / INI configuration (from pipa vendor/etc/wifi/qca6390/)
+ath11k/QCA6390/hw2.0/WCNSS_qcom_cfg.ini
