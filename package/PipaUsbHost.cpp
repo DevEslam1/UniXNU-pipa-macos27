@@ -1880,8 +1880,13 @@ extern "C" void pipa_usb_host_probe(void) {
     static int started = 0;
     if (started) return;
 
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-usb", &stage, sizeof(stage)) || stage == 0u) return;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    unsigned stage = 5u;
+#else
+    unsigned stage = 0u;
+#endif
+    PE_parse_boot_argn("pipa-usb", &stage, sizeof(stage));
+    if (stage == 0u) return;
     if (stage > 5u) stage = 5u;
     started = 1;
 

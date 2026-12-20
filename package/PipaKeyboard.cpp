@@ -620,8 +620,13 @@ void kbdThread(void *, wait_result_t) {
 } // namespace
 
 extern "C" void pipa_keyboard_probe(void) {
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-kbd", &stage, sizeof stage) || stage < KBD_STAGE_SNAPSHOT || native_kbd_stage_req)
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    unsigned stage = KBD_STAGE_ACTIVE;
+#else
+    unsigned stage = 0u;
+#endif
+    PE_parse_boot_argn("pipa-kbd", &stage, sizeof stage);
+    if (stage < KBD_STAGE_SNAPSHOT || native_kbd_stage_req)
         return;
     if (stage > KBD_STAGE_ACTIVE) stage = KBD_STAGE_ACTIVE;
     native_kbd_stage_req = stage;

@@ -551,8 +551,13 @@ extern "C" void pipa_usbc_probe(void) {
     static int started = 0;
     if (started) return;
 
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-usbc", &stage, sizeof(stage)) || stage == 0u) return;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    unsigned stage = 4u;
+#else
+    unsigned stage = 0u;
+#endif
+    PE_parse_boot_argn("pipa-usbc", &stage, sizeof(stage));
+    if (stage == 0u) return;
     if (stage > 4u) stage = 4u;
     started = 1;
 

@@ -407,7 +407,28 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
     memcpy(buf, args->structureInput, sz);
 
     IOLockLock(fLock);
-    int rc = (!fClosing && fState) ? hmb_client_dispatch(fState, &fOps, selector, buf, sz) : -19;
+    int rc = -19;
+    if (!fClosing && fState) {
+        if (selector == HMB_SEL_SHADER_CACHE_V3) {
+            if (sz >= sizeof(hmb_shader_cache_v3_hdr_t)) {
+                rc = hmb_shader_cache_v3_validate(reinterpret_cast<const hmb_shader_cache_v3_hdr_t *>(buf));
+                native_hakios_metal_stats[rc == 0 ? 1u : 2u]++;
+            } else {
+                rc = -22;
+            }
+        } else if (selector == HMB_SEL_GMEM_PLAN) {
+            if (sz >= 12u + sizeof(hmb_a650_gmem_plan_t)) {
+                const uint32_t *in = reinterpret_cast<const uint32_t *>(buf);
+                rc = hmb_a650_plan_gmem_tiles(in[0], in[1], in[2],
+                    reinterpret_cast<hmb_a650_gmem_plan_t *>(buf + 12u));
+                if (rc == 0) native_hakios_metal_stats[3u]++;
+            } else {
+                rc = -22;
+            }
+        } else {
+            rc = hmb_client_dispatch(fState, &fOps, selector, buf, sz);
+        }
+    }
     if (!fClosing && fState) publishTelemetry();
     IOLockUnlock(fLock);
 

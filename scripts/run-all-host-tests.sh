@@ -22,9 +22,12 @@ C11_TESTS=(
   GpuPowerBoardTests
   HakiosMetalBridgeTests
   KeyboardTests
+  MediaShimsTests
   NativeBatteryTests
   PenChargerTests
   PerfPolicyTests
+  RngTests
+  RtcPowerTests
   SensorsSleepTests
   SepShimTests
   SwPacPatcherTests
@@ -32,6 +35,7 @@ C11_TESTS=(
   ThermalTests
   TouchBoardTests
   TouchScrollTests
+  UfsWriteBoosterTests
   UsbCTests
   UsbHostTests
   VenusTests

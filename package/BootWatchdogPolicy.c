@@ -510,7 +510,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  jobs_arg[sizeof(jobs_arg) - 1] = 0;
  /* com.apple.wifip2pd crash-loops with EX_CONFIG (78) without AWDL, keeping its Mach port queued
   * so airportd blocks forever in synchronous XPC copyActiveServiceUniqueIdentifiers. */
- unsigned wifi_arg = 0;
+ unsigned wifi_arg = 5u;
  PE_parse_boot_argn("pipa-wifi", &wifi_arg, sizeof(wifi_arg));
  if (wifi_arg && !strnstr(jobs_arg, "com.apple.wifip2pd", sizeof(jobs_arg))) {
   size_t cur = strlen(jobs_arg);
@@ -520,6 +520,27 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    memcpy(jobs_arg + cur, p2p, add + 1U);
   }
  }
+
+ unsigned lite_arg = 0u;
+ PE_parse_boot_argn("lite", &lite_arg, sizeof(lite_arg));
+ if (lite_arg >= 2u) {
+  static const char *const kLiteDaemons[] = {
+   "com.apple.biomesyncd", "com.apple.duetexpertd", "com.apple.knowledge-agent",
+   "com.apple.parsec-fbf", "com.apple.proactived", "com.apple.remindd",
+   "com.apple.tipsd", "com.apple.weatherd"
+  };
+  for (size_t li = 0; li < sizeof(kLiteDaemons) / sizeof(kLiteDaemons[0]); ++li) {
+   if (!strnstr(jobs_arg, kLiteDaemons[li], sizeof(jobs_arg))) {
+    size_t cur = strlen(jobs_arg);
+    size_t add = strlen(kLiteDaemons[li]) + (cur ? 1U : 0U);
+    if (cur + add + 1U <= sizeof(jobs_arg)) {
+     if (cur) jobs_arg[cur++] = ',';
+     memcpy(jobs_arg + cur, kLiteDaemons[li], strlen(kLiteDaemons[li]) + 1U);
+    }
+   }
+  }
+ }
+
  int trim = (trim_arg == 1 || perf_arg == 1) ? 1 : 0;
 
  int setup = 0, reset = 0;
@@ -609,7 +630,7 @@ done:
 /* Compatibility stubs for optional hooks added by updated ArmCpu/RamBlock/Ath12kWifi submodules. */
 void *arm64_platform_idle_enter_hook = NULL;
 void *arm64_platform_idle_resume_hook = NULL;
-volatile uint32_t native_legacy_panel_off = 0;
+__attribute__((weak)) volatile uint32_t native_legacy_panel_off = 0;
 volatile uint32_t native_external_display_active = 0;
 /* No native_ufs_store_readv stub here: RamBlock treats a present native_ufs_store_readv as a
  * working pipelined read and falls back to sequential store reads only when the weak import is

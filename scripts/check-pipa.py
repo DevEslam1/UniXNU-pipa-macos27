@@ -219,6 +219,8 @@ def check_native_battery(device_root, errors, notes):
         ('PipaSwPac', 'SwPacBoard.h', 'SwPacTests.c', 'pipa_swpac_probe();'),
         ('PipaCamera', 'CameraBoard.h', 'CameraTests.c', 'pipa_camera_probe();'),
         ('PipaHakiosMetalBridge', 'HakiosMetalBridgeBoard.h', 'HakiosMetalBridgeTests.c', 'pipa_hakios_metal_probe();'),
+        ('PipaRtcPower', 'RtcPowerBoard.h', 'RtcPowerTests.c', 'pipa_rtcpower_probe();'),
+        ('PipaRng', 'RngBoard.h', 'RngTests.c', 'pipa_rng_probe();'),
     ]
     for drv, brd, tst, hook in integrated:
         for fname in (f'{drv}.cpp', f'{drv}.h', brd, tst):

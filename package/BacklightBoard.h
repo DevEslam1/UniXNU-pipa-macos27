@@ -260,6 +260,19 @@ static inline uint8_t ktz_dimming_reg(unsigned ramp_ms) {
     return (uint8_t)((off_time << 4) | off_time);
 }
 
+
+// Safe minimum visible brightness floor (16 / 2047 ~= 0.8%) so dragging the macOS brightness
+// slider to the bottom never accidentally blacks out the panel (explicit display-off still passes allow_off=1).
+#define KTZ_MIN_VISIBLE_BRIGHTNESS 16u
+
+static inline uint32_t ktz_clamp_visible_brightness(uint32_t value, int allow_off) {
+    uint32_t clamped = ktz_clamp_brightness(value);
+    if (!allow_off && clamped < KTZ_MIN_VISIBLE_BRIGHTNESS) {
+        return KTZ_MIN_VISIBLE_BRIGHTNESS;
+    }
+    return clamped;
+}
+
 static inline uint32_t ktz_dim_brightness(uint32_t active) {
     if (active == 0u) return 0u;
     uint32_t dim = active / 4u;

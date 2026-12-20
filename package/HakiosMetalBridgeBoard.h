@@ -84,6 +84,8 @@ enum hmb_selector {
     HMB_SEL_GEM_MADVISE         = 0x48u,  // DRM_MSM_GEM_MADVISE
     HMB_SEL_SUBMITQUEUE_NEW     = 0x4au,  // DRM_MSM_SUBMITQUEUE_NEW
     HMB_SEL_SUBMITQUEUE_CLOSE   = 0x4bu,  // DRM_MSM_SUBMITQUEUE_CLOSE
+    HMB_SEL_SHADER_CACHE_V3     = 0x79u,  // Format-v3 disk shader cache header validator
+    HMB_SEL_GMEM_PLAN           = 0x7au,  // Arcturus Adreno 650 GMEM tile planner
     HMB_SEL_USERPTR_COMPAT      = 0x7bu,  // BoardGPU.cpp kHakiosUserMemory compat alias -> userptr import
     HMB_SEL_USERPTR_IMPORT      = 0x7du,  // PipaHakiosMetal userptr import (pins caller pages as GPU BO)
     HMB_SEL_IOSURFACE_IMPORT    = 0x7eu,  // IOSurface import by ID (supports HMB_SURFACE_DESCRIBE)

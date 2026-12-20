@@ -1380,7 +1380,11 @@ extern "C" void pipa_bt_probe(void) {
     if (started) return;
     started = 1;
 
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    uint32_t stage = 4u;
+#else
     uint32_t stage = 0u;
+#endif
     PE_parse_boot_argn("pipa-bt", &stage, sizeof stage);
     pipa_bt_stage_req = stage;
     if (stage == 0u) return;

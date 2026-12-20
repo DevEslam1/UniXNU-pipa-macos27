@@ -412,7 +412,11 @@ int loadDisplayClass() {
 }
 
 void displayWorker(void *, wait_result_t) {
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    uint32_t stage = 4u;
+#else
     uint32_t stage = 0u;
+#endif
     uint32_t hz_arg = DISP_PERF_PRESET_HZ;
     uint32_t perf = 0u;
     PE_parse_boot_argn("pipa-display", &stage, sizeof(stage));
@@ -512,8 +516,13 @@ IOReturn PipaDisplayService::setProperties(OSObject *properties) {
 
 extern "C" void pipa_display_probe(void) {
     if (gDisp.started) return;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    uint32_t stage = 4u;
+#else
     uint32_t stage = 0u;
-    if (!PE_parse_boot_argn("pipa-display", &stage, sizeof(stage)) || stage == 0u) return;
+#endif
+    PE_parse_boot_argn("pipa-display", &stage, sizeof(stage));
+    if (stage == 0u) return;
     gDisp.started = true;
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(displayWorker, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {

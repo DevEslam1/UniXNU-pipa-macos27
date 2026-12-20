@@ -592,6 +592,8 @@ extern void pipa_bt_probe(void);
 extern void pipa_audio_probe(void);
 extern void pipa_wcd9380_probe(void);
 extern void pipa_sensors_probe(void);
+extern void pipa_rtcpower_probe(void);
+extern void pipa_rng_probe(void);
 extern void pipa_sleep_probe(void);
 extern void native_gpu_probe(void);
 // The zero-copy plan's P0 map (MdssProbe.cpp): the apps SMMU's display streams, PE_Video, the published frame buffer
@@ -647,6 +649,8 @@ void native_legacy_display_late_probe(void) {
     pipa_venus_probe();
     pipa_display_probe();
     pipa_dp_probe();
+    pipa_rng_probe();
+    pipa_rtcpower_probe();
     pipa_swpac_patcher_init();
     pipa_swpac_probe();
     pipa_source_storage_probe();

@@ -369,7 +369,7 @@ IOReturn PipaBacklight::setProperties(OSObject *properties) {
 extern "C" int pipa_backlight_set_brightness(uint32_t brightness) {
     if (!gBl.lock || !gBl.hwReady) return -31;
     IOLockLock(gBl.lock);
-    uint32_t clamped = ktz_clamp_brightness(brightness);
+    uint32_t clamped = ktz_clamp_visible_brightness(brightness, 0);
     int rc;
     if (clamped == 0u) {
         gBl.blanked = true;

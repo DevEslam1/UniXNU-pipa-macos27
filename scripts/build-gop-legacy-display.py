@@ -91,7 +91,7 @@ if not _have_full_inputs:
     src_hashes={}
     for name in ('PipaWifiPcie','PipaAirport','PipaBacklight','PipaBluetooth','PipaAudio','PipaAdsp','PipaApr','PipaSound','PipaWcd9380',
                  'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
-                 'PipaHakiosMetalBridge'):
+                 'PipaHakiosMetalBridge','PipaRtcPower','PipaRng'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
@@ -1423,6 +1423,20 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         'F _Bool ml_static_mfree_prepare(uintptr_t a, uintptr_t b) { (void)a; (void)b; return 0; }\n'
         '#endif\n'
         'W int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return 0; }\n'
+        'F void sheng_gpu_note_display_wait(void) {}\n'
+        'F int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -19; }\n'
+        'F void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
+        'F uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
+        'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
+        'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
+        'F void native_adreno_scanout_released(void) {}\n'
+        'F _Bool native_dpu_ubwc_ready(void) { return 0; }\n'
+        'F void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) { (void)slot; (void)pa; }\n'
+        'F _Bool native_dpu_retain_ubwc_companion(uint64_t pa, void **out, uint32_t *a, uint32_t *b, uint64_t *c) { (void)pa; (void)out; (void)a; (void)b; (void)c; return 0; }\n'
+        'F _Bool native_dpu_ubwc_companion_matches(uint64_t pa, const void *desc, _Bool active) { (void)pa; (void)desc; (void)active; return 0; }\n'
+        'F void sheng_display_standby_notify(_Bool off) { (void)off; }\n'
+        'F void sheng_display_standby_wait_awake(void) {}\n'
+        'F int native_legacy_relbufinfo_notify_dispatch(void *d, uint32_t s, uint64_t t1, uint64_t t2) { (void)d; (void)s; (void)t1; (void)t2; return 0; }\n'
     )
     _ath11k_a=ROOT/'build/pipa-ath11k-wifi/libPipaAth11kWifi.a'
     _use_pipa_ath11k=bool(_ath11k_a.is_file() and _ath11k_a.stat().st_size>65536)
@@ -1920,6 +1934,13 @@ run([str(camera_source) if str(arg)==str(source) else str(camera_obj) if str(arg
 hakios_metal_source=ROOT/'kits/pipa/PipaHakiosMetalBridge.cpp';hakios_metal_obj=touch_dir/'PipaHakiosMetalBridge.o'
 run([str(hakios_metal_source) if str(arg)==str(source) else str(hakios_metal_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+# Opt-in PM8150 SPMI RTC + PSCI 1.0 power driver (pipa-rtcpower=1) and SM8250 PRNG-EE (pipa-rng=1).
+rtcpower_source=ROOT/'kits/pipa/PipaRtcPower.cpp';rtcpower_obj=touch_dir/'PipaRtcPower.o'
+run([str(rtcpower_source) if str(arg)==str(source) else str(rtcpower_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+rng_source=ROOT/'kits/pipa/PipaRng.cpp';rng_obj=touch_dir/'PipaRng.o'
+run([str(rng_source) if str(arg)==str(source) else str(rng_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
+    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
 # The battery (kits/pipa/NativeBattery.cpp, an IOPMPowerSource over the PM8150B gauge and SMB5 charger, pipa-battery=<0|1|2>): its
 # class registration is staged late like the other owned services, with the instructions compared before and after.
 battery_source=ROOT/'kits/pipa/NativeBattery.cpp';battery_obj=OUT/'NativeBattery.o';battery_late=OUT/'NativeBattery.late.o'
@@ -2077,6 +2098,8 @@ sources=[ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',ROOT/'drivers/Gop
          swpac_source,ROOT/'kits/pipa/PipaSwPac.h',ROOT/'kits/pipa/SwPacBoard.h',
          camera_source,ROOT/'kits/pipa/PipaCamera.h',ROOT/'kits/pipa/CameraBoard.h',
          hakios_metal_source,ROOT/'kits/pipa/PipaHakiosMetalBridge.h',ROOT/'kits/pipa/HakiosMetalBridgeBoard.h',
+         rtcpower_source,ROOT/'kits/pipa/PipaRtcPower.h',ROOT/'kits/pipa/RtcPowerBoard.h',
+         rng_source,ROOT/'kits/pipa/PipaRng.h',ROOT/'kits/pipa/RngBoard.h',
          gpu_source,ROOT/'kits/pipa/GpuPowerBoard.h',ROOT/'kits/pipa/A650Gmu.h',gmu_firmware,sqe_firmware,zap_firmware,
          mdss_source,flip_source]
 print(run(['python3',ROOT/'scripts/build-arm-driver.py','NativeGOPPresenter'],text=True),end='')

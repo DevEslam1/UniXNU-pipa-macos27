@@ -384,4 +384,129 @@ static inline int sleep_parse_rpmh_stat(const uint8_t *rec, size_t len, struct s
     return 0;
 }
 
+
+// ---- SLPI / SSC QMI SNS_CLIENT_SVC (0x0190) + Protobuf IMU/ALS Framing ----
+#ifndef SENS_QMI_MSG_CLIENT_REQ
+#define SENS_QMI_MSG_CLIENT_REQ         0x0020u
+#endif
+#ifndef SENS_QMI_MSG_CLIENT_IND
+#define SENS_QMI_MSG_CLIENT_IND         0x0021u
+#endif
+#define SENS_QMI_TLV_PAYLOAD            0x01u
+#define SENS_QMI_HDR_LEN                7u   // flags(1) + txn(2) + msg_id(2) + msg_len(2)
+
+#define SENS_IPCC_PROTOCOL_MPROC        0u
+#define SENS_IPCC_CLIENT_SLPI           3u
+#define SENS_IPCC_SEND_DATA_OFF         0x000Cu
+
+enum sens_orient {
+    SENS_ORIENT_UNKNOWN = 0,
+    SENS_ORIENT_PORTRAIT = 1,
+    SENS_ORIENT_PORTRAIT_UPSIDE_DOWN = 2,
+    SENS_ORIENT_LANDSCAPE_LEFT = 3,
+    SENS_ORIENT_LANDSCAPE_RIGHT = 4,
+};
+
+struct sens_imu_als_sample {
+    int32_t accel_mg[3];   // X, Y, Z in milli-g (1000 mg = 1 g)
+    int32_t gyro_mdps[3];  // X, Y, Z in milli-deg/s
+    uint32_t als_lux;      // Ambient light in lux
+    enum sens_orient orient;
+    uint32_t seq;
+};
+
+static inline uint32_t sens_ipcc_send_word(uint16_t client_id, uint16_t sig_id) {
+    return ((uint32_t)client_id << 16) | (uint32_t)sig_id;
+}
+
+// Pack a minimal QMI SNS_CLIENT_REQ (TLV 0x01 = protobuf payload) into `out`.
+static inline size_t sens_qmi_pack_req(uint16_t txn_id, const uint8_t *pb, size_t pb_len,
+                                       uint8_t *out, size_t out_cap) {
+    if (!pb || !out || pb_len == 0u || pb_len > 0xFFFCu) return 0u;
+    const size_t tlv_len = 3u + pb_len;
+    const size_t total = SENS_QMI_HDR_LEN + tlv_len;
+    if (total > out_cap) return 0u;
+    out[0] = 0x00u;  // QMI Request
+    out[1] = (uint8_t)(txn_id & 0xFFu);
+    out[2] = (uint8_t)((txn_id >> 8) & 0xFFu);
+    out[3] = (uint8_t)(SENS_QMI_MSG_CLIENT_REQ & 0xFFu);
+    out[4] = (uint8_t)((SENS_QMI_MSG_CLIENT_REQ >> 8) & 0xFFu);
+    out[5] = (uint8_t)(tlv_len & 0xFFu);
+    out[6] = (uint8_t)((tlv_len >> 8) & 0xFFu);
+    out[7] = SENS_QMI_TLV_PAYLOAD;
+    out[8] = (uint8_t)(pb_len & 0xFFu);
+    out[9] = (uint8_t)((pb_len >> 8) & 0xFFu);
+    for (size_t i = 0; i < pb_len; ++i) out[10u + i] = pb[i];
+    return total;
+}
+
+// Parse a QMI SNS_CLIENT_IND packet and return pointer/length of the inner TLV 0x01 payload.
+static inline int sens_qmi_parse_ind(const uint8_t *pkt, size_t pkt_len,
+                                     const uint8_t **out_pb, size_t *out_pb_len) {
+    if (!pkt || !out_pb || !out_pb_len || pkt_len < SENS_QMI_HDR_LEN + 3u) return -1;
+    if (pkt[0] != 0x04u) return -2;  // 0x04 = QMI Indication
+    uint16_t msg_id = (uint16_t)pkt[3] | ((uint16_t)pkt[4] << 8);
+    uint16_t msg_len = (uint16_t)pkt[5] | ((uint16_t)pkt[6] << 8);
+    if (msg_id != SENS_QMI_MSG_CLIENT_IND) return -3;
+    if ((size_t)msg_len + SENS_QMI_HDR_LEN > pkt_len) return -4;
+    if (pkt[7] != SENS_QMI_TLV_PAYLOAD) return -5;
+    uint16_t tlv_len = (uint16_t)pkt[8] | ((uint16_t)pkt[9] << 8);
+    if ((size_t)tlv_len + 3u > (size_t)msg_len) return -6;
+    *out_pb = pkt + 10u;
+    *out_pb_len = tlv_len;
+    return 0;
+}
+
+// Encode a compact fixed-format sensor stream subscription payload (type: 1=accel, 2=gyro, 3=als; rate_hz).
+static inline size_t sens_pb_encode_stream_req(uint8_t sensor_type, uint16_t rate_hz,
+                                               uint8_t *out, size_t cap) {
+    if (!out || cap < 8u || sensor_type == 0u || sensor_type > 3u) return 0u;
+    out[0] = 0x08u; out[1] = sensor_type;               // field 1 (varint): sensor_type
+    out[2] = 0x10u; out[3] = (uint8_t)(rate_hz & 0x7Fu) | (rate_hz >= 128u ? 0x80u : 0u);
+    if (rate_hz >= 128u) {
+        out[4] = (uint8_t)((rate_hz >> 7) & 0x7Fu);
+        return 5u;
+    }
+    return 4u;
+}
+
+// Classify Xiaomi Pad 6 tablet orientation from 3-axis accelerometer (milli-g).
+static inline enum sens_orient sens_orient_from_accel(int32_t ax_mg, int32_t ay_mg, int32_t az_mg) {
+    (void)az_mg;
+    int32_t abs_x = ax_mg < 0 ? -ax_mg : ax_mg;
+    int32_t abs_y = ay_mg < 0 ? -ay_mg : ay_mg;
+    if (abs_x < 500 && abs_y < 500) return SENS_ORIENT_UNKNOWN;  // flat on table
+    if (abs_y >= abs_x) {
+        return (ay_mg >= 0) ? SENS_ORIENT_PORTRAIT : SENS_ORIENT_PORTRAIT_UPSIDE_DOWN;
+    }
+    return (ax_mg >= 0) ? SENS_ORIENT_LANDSCAPE_LEFT : SENS_ORIENT_LANDSCAPE_RIGHT;
+}
+
+// Decode a compact SLPI indication payload (tag 0x01=accel 3x int32 LE, 0x02=gyro 3x int32 LE, 0x03=als uint32 LE).
+static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct sens_imu_als_sample *dst) {
+    if (!pb || !dst || len < 5u) return -1;
+    uint8_t kind = pb[0];
+    if (kind == 1u && len >= 13u) {
+        dst->accel_mg[0] = (int32_t)sleep_rd_le32(pb + 1);
+        dst->accel_mg[1] = (int32_t)sleep_rd_le32(pb + 5);
+        dst->accel_mg[2] = (int32_t)sleep_rd_le32(pb + 9);
+        dst->orient = sens_orient_from_accel(dst->accel_mg[0], dst->accel_mg[1], dst->accel_mg[2]);
+        dst->seq++;
+        return 0;
+    }
+    if (kind == 2u && len >= 13u) {
+        dst->gyro_mdps[0] = (int32_t)sleep_rd_le32(pb + 1);
+        dst->gyro_mdps[1] = (int32_t)sleep_rd_le32(pb + 5);
+        dst->gyro_mdps[2] = (int32_t)sleep_rd_le32(pb + 9);
+        dst->seq++;
+        return 0;
+    }
+    if (kind == 3u && len >= 5u) {
+        dst->als_lux = sleep_rd_le32(pb + 1);
+        dst->seq++;
+        return 0;
+    }
+    return -2;
+}
+
 #endif

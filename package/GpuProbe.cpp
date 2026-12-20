@@ -110,6 +110,8 @@ volatile uint32_t native_gpu_step;
 struct gpb_result native_gpu_result;
 struct gpb_gmu_clock_on native_gpu_clocks;
 struct gpb_gmu_state native_gpu_gmu_state;
+struct gpb_hang_blame_ring native_gpu_hang_blame;
+struct gpb_spare_buf_pool native_gpu_spare_pool;
 }
 
 namespace {
@@ -1321,10 +1323,12 @@ void hangRows(unsigned t) {
     static bool seen;
     const uint64_t ib1 = gpuRead(0x928) | uint64_t(gpuRead(0x929)) << 32, ib2 = gpuRead(0x92b) | uint64_t(gpuRead(0x92c)) << 32;
     const uint32_t rem1 = gpuRead(0x92a), rem2 = gpuRead(0x92d);
+    const uint32_t st210 = gpuRead(0x210), rptr = gpuRead(0x806), wptr = gpuRead(0x807);
     if (!seen) {seen = true; firstT = t; firstIb1 = ib1; firstIb2 = ib2; firstRem1 = rem1; firstRem2 = rem2;}
+    gpb_hang_blame_record(&native_gpu_hang_blame, 0u, 0u, ib1, rptr, wptr, st210);
     snprintf(native_gpu_rows[kRowHang], sizeof native_gpu_rows[0],
-        "HANG st%08x %x/%x/%x r%x/%x | ib1 %llx+%x ib2 %llx+%x | hw%x cpi%x prot%x", gpuRead(0x210), gpuRead(0x211),
-        gpuRead(0x212), gpuRead(0x213), gpuRead(0x806), gpuRead(0x807), (unsigned long long)ib1, rem1, (unsigned long long)ib2, rem2,
+        "HANG st%08x %x/%x/%x r%x/%x | ib1 %llx+%x ib2 %llx+%x | hw%x cpi%x prot%x", st210, gpuRead(0x211),
+        gpuRead(0x212), gpuRead(0x213), rptr, wptr, (unsigned long long)ib1, rem1, (unsigned long long)ib2, rem2,
         gpuRead(0x821), gpuRead(0x823), gpuRead(0x824));
     gw(0x908, 0);
     const uint32_t pc = gpuRead(0x909), op = gpuRead(0x909);
@@ -1706,4 +1710,13 @@ extern "C" int pipa_gpu_wait_fence(uint32_t fence, uint64_t timeout_us) {
     const uint64_t budget = timeout_us ? timeout_us : 2000000ULL;
     const int rc = gRing->wait(fence, &gClock, budget, &seen);
     return rc ? -110 : 0;
+}
+
+extern "C" int pipa_gpu_spare_acquire(void) {
+    if (native_gpu_spare_pool.capacity == 0u) gpb_spare_pool_init(&native_gpu_spare_pool, GPB_SPARE_POOL_MAX);
+    return gpb_spare_pool_acquire(&native_gpu_spare_pool);
+}
+
+extern "C" void pipa_gpu_spare_release(int slot) {
+    gpb_spare_pool_release(&native_gpu_spare_pool, slot);
 }

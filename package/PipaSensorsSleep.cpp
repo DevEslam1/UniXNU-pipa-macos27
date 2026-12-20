@@ -438,3 +438,19 @@ extern "C" void pipa_sleep_probe(void) {
         updateSleepRow("iokit-fail");
     }
 }
+
+static struct sens_imu_als_sample gLiveImuAls = {};
+
+extern "C" int pipa_sensors_feed_qmi_ind(const uint8_t *pkt, size_t len) {
+    const uint8_t *pb = nullptr;
+    size_t pbLen = 0;
+    int rc = sens_qmi_parse_ind(pkt, len, &pb, &pbLen);
+    if (rc != 0) return rc;
+    rc = sens_decode_slpi_sample(pb, pbLen, &gLiveImuAls);
+    if (rc == 0 && gSensSvc) {
+        gSensSvc->setProperty("AmbientLightLux", static_cast<unsigned long long>(gLiveImuAls.als_lux), 32);
+        gSensSvc->setProperty("Orientation", static_cast<unsigned long long>(gLiveImuAls.orient), 32);
+        gSensSvc->setProperty("ImuSeq", static_cast<unsigned long long>(gLiveImuAls.seq), 32);
+    }
+    return rc;
+}

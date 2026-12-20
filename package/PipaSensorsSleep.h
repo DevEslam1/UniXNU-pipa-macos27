@@ -35,6 +35,7 @@ extern volatile int pipa_sleep_error;
 //   pipa-sleep=<0..3>
 //   pipa-sleep-perf=<0|1> (opt-in low-latency idle governor; also enabled by pipa-perf=1 unless overridden)
 void pipa_sensors_probe(void);
+int pipa_sensors_feed_qmi_ind(const uint8_t *pkt, size_t len);
 void pipa_sleep_probe(void);
 
 // Safe PSCI 1.0 CPU idle helper (respects pipa-sleep stage & pipa-sleep-perf governor profile).

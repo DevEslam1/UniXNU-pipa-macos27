@@ -149,6 +149,36 @@ int main(void) {
     psci_gov_select_sm8250_idle(7u, 50000u, 1, 1, PSCI_IDLE_PROFILE_PERF, 1, NULL, &dec);
     CHECK(dec.power_state == SM8250_PSCI_CPU_PC && !dec.is_cluster);
 
+
+    // SLPI QMI SNS_CLIENT_SVC + IMU/ALS + Orientation tests
+    uint8_t pbReq[16] = {0};
+    size_t pbReqLen = sens_pb_encode_stream_req(1u, 50u, pbReq, sizeof(pbReq));
+    CHECK(pbReqLen == 4u && pbReq[1] == 1u && pbReq[3] == 50u);
+    uint8_t qmiBuf[32] = {0};
+    size_t qmiLen = sens_qmi_pack_req(7u, pbReq, pbReqLen, qmiBuf, sizeof(qmiBuf));
+    CHECK(qmiLen == SENS_QMI_HDR_LEN + 3u + pbReqLen);
+    CHECK(sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, 0u) == (3u << 16));
+
+    // Craft a QMI indication containing accel (0, 1000, 0 mg -> Portrait) and ALS (320 lux)
+    uint8_t ind[32] = {
+        0x04, 0x01, 0x00, 0x21, 0x00, 16, 0x00,
+        0x01, 13, 0x00,
+        1, 0,0,0,0, 0xE8,0x03,0x00,0x00, 0,0,0,0
+    };
+    const uint8_t *outPb = NULL;
+    size_t outPbLen = 0;
+    CHECK(sens_qmi_parse_ind(ind, 23u, &outPb, &outPbLen) == 0 && outPbLen == 13u);
+    struct sens_imu_als_sample smp = {0};
+    CHECK(sens_decode_slpi_sample(outPb, outPbLen, &smp) == 0);
+    CHECK(smp.accel_mg[1] == 1000 && smp.orient == SENS_ORIENT_PORTRAIT && smp.seq == 1u);
+
+    uint8_t alsPb[5] = { 3, 0x40, 0x01, 0x00, 0x00 };  // 320 lux
+    CHECK(sens_decode_slpi_sample(alsPb, sizeof(alsPb), &smp) == 0);
+    CHECK(smp.als_lux == 320u && smp.seq == 2u);
+    CHECK(sens_orient_from_accel(980, 100, 0) == SENS_ORIENT_LANDSCAPE_LEFT);
+    CHECK(sens_orient_from_accel(-980, 100, 0) == SENS_ORIENT_LANDSCAPE_RIGHT);
+    CHECK(sens_orient_from_accel(100, 100, 980) == SENS_ORIENT_UNKNOWN);
+
     puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats, perf idle governor)");
     return 0;
 }

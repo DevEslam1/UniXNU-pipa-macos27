@@ -2104,8 +2104,13 @@ extern "C" void native_wifi_probe(void) {
     if (PE_parse_boot_argn("pipa-netstack", &netstack, sizeof netstack) && netstack == 1u) {
         pipa_wifi_publish_netstack();
     }
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-wifi", &stage, sizeof stage) || stage < WPB_STAGE_SNAPSHOT || native_wifi_stage_req)
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+    unsigned stage = WPB_STAGE_ATH11K_HANDOFF;
+#else
+    unsigned stage = 0u;
+#endif
+    PE_parse_boot_argn("pipa-wifi", &stage, sizeof stage);
+    if (stage < WPB_STAGE_SNAPSHOT || native_wifi_stage_req)
         return;
     if (stage > WPB_STAGE_ATH11K_HANDOFF) stage = WPB_STAGE_ATH11K_HANDOFF;
     native_wifi_stage_req = stage;
