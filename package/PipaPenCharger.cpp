@@ -290,6 +290,12 @@ void formatRows(const char *status) {
              gPen.telem.pen_mac[0], gPen.telem.pen_mac[1], gPen.telem.pen_mac[2],
              gPen.telem.pen_mac[3], gPen.telem.pen_mac[4], gPen.telem.pen_mac[5],
              native_stylus_reports);
+    static char lastStatus[32];
+    const char *cur = status ? status : "";
+    if (strcmp(lastStatus, cur) != 0) {
+        strlcpy(lastStatus, cur, sizeof lastStatus);
+        IOLog("PipaPenCharger: %s | %s | %s\n", native_pen_rows[0], native_pen_rows[1], native_pen_rows[2]);
+    }
 }
 
 void penThread(void *, wait_result_t) {

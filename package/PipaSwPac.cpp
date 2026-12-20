@@ -22,6 +22,7 @@
 //   - All FP/complex arithmetic is pure integer; live NEON registers are accessed via pure load/store
 //     (`str qN`/`ldr qN`/`fmov`) only when `CPACR_EL1.FPEN == 0b11`, never touching `FPSR`/`FPCR`.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -318,7 +319,7 @@ bool PipaSwPac::start(IOService *provider) {
     if (provider && !IOService::start(provider)) return false;
     setName("PipaSwPac");
     publishTelemetry();
-    registerService();
+    if (provider) registerService();
     return true;
 }
 
@@ -563,9 +564,14 @@ extern "C" void pipa_swpac_probe(void) {
 
     if (!gService) {
         gService = OSTypeAlloc(PipaSwPac);
-        if (gService && (!gService->init() || !gService->start(nullptr))) {
-            gService->release();
-            gService = nullptr;
+        if (gService) {
+            IOService *plat = IOService::getPlatform();
+            bool ok = gService->init() &&
+                      (plat ? (gService->attach(plat) && gService->start(plat)) : gService->start(nullptr));
+            if (!ok) {
+                gService->release();
+                gService = nullptr;
+            }
         }
     } else {
         gService->publishTelemetry();

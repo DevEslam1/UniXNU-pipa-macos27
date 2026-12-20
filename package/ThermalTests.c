@@ -311,6 +311,27 @@ int main(void) {
         CHECK(tgov.tier == THM_TIER_HOT && tgov.target_khz[2] < 3187200u);
     }
 
-    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, 5-tier balanced + turbo perf ramp governor)");
+    // 9. Sustained over-temperature guard (kIOPMOverTemp: SoC >= 108 C or Battery >= 52 C for >= 3 s):
+    {
+        struct thm_overtemp_state ot = {0, 0, 0};
+        // Transient SoC spike (2.5 s) does NOT trip:
+        for (int i = 0; i < 10; ++i) CHECK(thm_overtemp_step(&ot, 109000, 35000, 250u) == 0);
+        CHECK(ot.active == 0 && ot.trips == 0);
+        // Dropping below threshold resets hold timer:
+        CHECK(thm_overtemp_step(&ot, 95000, 35000, 250u) == 0 && ot.hold_ms == 0u);
+        // Sustained 3.0 s SoC >= 108 C trips ONCE on rising edge:
+        for (int i = 0; i < 11; ++i) CHECK(thm_overtemp_step(&ot, 108000, 35000, 250u) == 0);
+        CHECK(thm_overtemp_step(&ot, 108000, 35000, 250u) == 1 && ot.active == 1 && ot.trips == 1);
+        // Subsequent hot ticks do not re-trigger while active:
+        CHECK(thm_overtemp_step(&ot, 110000, 35000, 250u) == 0 && ot.trips == 1);
+        // Hysteresis: 105 C stays active; <= 103 C clears & re-arms:
+        CHECK(thm_overtemp_step(&ot, 105000, 35000, 250u) == 0 && ot.active == 1);
+        CHECK(thm_overtemp_step(&ot, 103000, 35000, 250u) == 0 && ot.active == 0);
+        // Sustained Battery >= 52 C for 3 s also trips:
+        for (int i = 0; i < 11; ++i) CHECK(thm_overtemp_step(&ot, 60000, 52000, 250u) == 0);
+        CHECK(thm_overtemp_step(&ot, 60000, 52000, 250u) == 1 && ot.active == 1 && ot.trips == 2);
+    }
+
+    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, 5-tier balanced + turbo perf ramp + kIOPMOverTemp)");
     return 0;
 }

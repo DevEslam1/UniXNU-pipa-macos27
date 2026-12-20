@@ -409,6 +409,7 @@ void formatRows(const char *status) {
     snprintf(native_kbd_rows[3], sizeof native_kbd_rows[3],
              "kbd pkts=%u key_rep=%u tp_rep=%u hid=%d",
              native_kbd_packets, native_kbd_key_reports, native_kbd_tp_reports, gKbd.hid ? 1 : 0);
+    IOLog("PipaKeyboard: %s | %s | %s\n", native_kbd_rows[0], native_kbd_rows[1], native_kbd_rows[2]);
 }
 
 void kbdThread(void *, wait_result_t) {

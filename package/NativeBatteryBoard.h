@@ -103,6 +103,13 @@ static inline int battery_charging(unsigned stage) {
 }
 
 // Convert centi-Celsius to deci-Kelvin for macOS IOPMPowerSource (25.00 C -> 2981 dK).
+// Accept two consecutive FG IMA SRAM temperature reads when they agree within 1 LSB (0.25 C),
+// preventing false tear rejections from normal single-count ADC jitter while still rejecting real tears.
+static inline int battery_temp_raw_stable(uint16_t a, uint16_t b) {
+    uint16_t diff = a >= b ? (uint16_t)(a - b) : (uint16_t)(b - a);
+    return diff <= 1u ? 1 : 0;
+}
+
 static inline int battery_temp_deci_kelvin(int centi_c) {
     return (centi_c / 10) + 2731;
 }

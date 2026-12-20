@@ -7,7 +7,7 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 | `ipados-17.7.11-21H461` (default) | `--os 17` | `arm64`, `xnu-10063.141.1` | `configs/pipa_defconfig` | 951 / 1000 B | Upstream baseline hardware-proven on `pipa`; new drivers host-verified only |
 | `ipados-26.5.2-23F84` (`iPad17,3`) | `--os 26` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados26_defconfig` | 772 / 1000 B | Host/static-verified only (untested on hardware) |
 | `ipados-27.0.1-24A446` (`iPad17,3`) | `--os 27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados27_defconfig` | 892 / 1000 B | Host/static-verified only (untested on hardware) |
-| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 947 / 1000 B | Host/static-verified only (untested on hardware) |
+| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 970 / 1000 B | Hardware-booted; GPU recovery, USB, Wi-Fi & Audio v12 active (see [`AGENTS.md`](AGENTS.md)) |
 
 > **Honest Build-Tested vs Hardware-Untested Status**
 > - **Proven on hardware (upstream `xVanTuring/UniXNU-pipa`, iPadOS 17.7.11):** Mu-Silicium `uefi-pipa` menu, 8-core SMP (4× Cortex-A55 E-cluster + 4× Cortex-A77 P-cluster), UFS 3.1 root, Adreno 650 GPU + Metal/Turnip, Novatek NT36532 touch, PM8150 side buttons, ramoops log capture.
@@ -57,6 +57,7 @@ Qualcomm SM8250 (Kryo 585: 4× Cortex-A55 + 4× Cortex-A77) implements **ARMv8.2
 | `scripts/prepare-arm64e-rootfs.py` | One-command Tier 1 rootfs / IPSW / `dyld_shared_cache` staging pipeline (`scripts/test-prepare-arm64e-rootfs.py`, 3 tests) |
 | `scripts/setup-multiboot.py` | Safe `--dry-run`-default GPT multi-OS dual-boot planner (`docs/MULTIBOOT.md`, `scripts/test-multiboot.py`, 7 tests) |
 | `docs/WIFI_BT_HANDOFF.md` | Current macOS 27.3 Wi-Fi, Bluetooth, GPU & Touch hardware status, temporary diagnostics, and next steps |
+| `docs/NATIVE-METAL-A650-ROADMAP.md` | NativeMetal migration roadmap for Xiaomi Pad 6 (`pipa`, Adreno 650) |
 | `.github/workflows/ci.yml` | GitHub Actions CI (`host-verify` + conditional `uefi-build`) |
 | `.github/workflows/macos-build.yml` | GitHub Actions Apple Silicon (`macos-26`) workflow building `iPadOS 17.7.11`, `iPadOS 27.0.1`, and `macOS 27.3` with Tier 1 SW-PAC and `boot.img` packing via private release `uefi-pipa-v1` |
 | `scripts/make-pipa-adt.py` | Standalone Apple Device Tree generator (`--ipad-identity`, `--ipad27-identity`, `--macos-identity`) |

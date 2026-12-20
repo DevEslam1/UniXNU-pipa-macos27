@@ -220,10 +220,32 @@ rpl.unpack((out / "LOG.BIN").read_bytes(), out)
 - **Bluetooth (Classic + BLE encrypted) alongside Wi-Fi (`pipa-wifi=5`)** (`usbfix63`+ with mixed firmware).
 - **Wi-Fi Radio (`ath11k` + `unixnu-wpa_supplicant`)** — captures 47–88 real BSS networks (`cc=EG`, `20+` channels).
 - **120 Hz Display + Turbo Thermal** (`usbfix76`: `1800x2880@120(119)Hz`, EPSS turbo active).
-- **`disk7s1` `EIO` -> `WindowServer` `SIGBUS` fix** — built & flashed to `boot_b` (`boot.img` `195,753,984` B, SHA256 `4aaafbd8702080841bf7207f0589bc0de9e37ddfdc8cf5f5a09f1a6d8f4f6b7f`); **awaiting user boot test.**
+- **Audio Kernel Side + 4× AW88261 Speakers** — `PipaApr` → `PipaSound: service 1 (ABI v2, full-duplex)`, `PipaAudio.driver` injected into `gpuaddon` (23 files) + `trustcache` (`451,540` B).
+
+### Latest Build (`2026-12-20`, Flashed to `boot_b`)
+- **Adreno 650 fault recovery + memory policy** (`drivers/Adreno650`, snapshot in [`patches/adreno650-pipa-local.patch`](patches/adreno650-pipa-local.patch)):
+  - Full timeout-restart port (`NativeAdrenoRestart`, `native_adreno_set_restart`, `NativeAdrenoRing::busHalt/restart/idle/submitUnfenced`, `CpInit::run` 5-arg, `NativeAdrenoVm`/`Submit`/`Publish` + `tests/test_{cpinit,submit}.cpp`).
+  - `patches/adreno650-explicit-contiguous-v129.patch` applied on `NativeAdrenoUserClient.cpp`.
+  - Updated `package/GpuProbe.cpp`, `package/PipaHakiosMetalBridge.cpp`, `package/HakiosMetalBridgeBoard.h`, `package/HakiosMetalBridgeTests.c`.
+  - Added reference patches for userspace `gpuaddon` rebuilds (macOS/CI): `patches/mesa/turnip-darwin-bo-retire-safe.patch`, `patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch`, and [`docs/NATIVE-METAL-A650-ROADMAP.md`](docs/NATIVE-METAL-A650-ROADMAP.md).
+- **USB / xHCI**:
+  - `scripts/patch-xhci-single-ir.py` now runs `0/0` binary patches + `1/1` `__PRELINK_INFO` USB HID personality (using native `IR[0..2]` in `package/PipaUsbHost.cpp`).
+  - `package/UsbHostBoard.h` updated with `vbus_in` / debounce hold fix (`cc=0xc8`).
+- **Audio / Wi-Fi / Thermal / Battery**:
+  - `package/PipaWcd9380.cpp` + `package/PipaSound.cpp`: v12 mic bring-up updates (plus `applyMicbiasMaskLocked` forward decl).
+  - `package/PipaAirport.cpp` (AB-BA deadlock fix), `package/PipaEthernet.cpp`, `package/BootWatchdogPolicy.c` (`wdutil`/`cwscan`/`wifilog` diagnostics).
+  - `package/A650Gmu.{c,h}`, `package/PipaThermal.cpp`, `package/ThermalBoard.h`, `package/NativeBattery.{cpp,Board.h}` synced from latest docs/improvements.
+  - `board.toml`: `ca-triple-buffer=1`, `ca-free-wakeup=1` (`macos-27.3` `kernel_args` `970/1000` B, `install` `983/1000` B; `offline-hid-home=1`, `pipa-wcd9380=4`, `pipa-thermal=1` removed from `board.toml`).
+- **Built & flashed artifacts (`boot_b` on `7be39ba8`):**
+  - `libAdreno650.a`: `1,223,080` B — SHA256 `dc539d81b021653e3f4ca243fc115f6c409250b1207dc8bde6e39b1dcd3cd62a`
+  - `kernel.macho` (raw): `143,163,392` B — SHA256 `9d7f89269418395971576808e3faabf6900ed349bd24efd3a3490016bd833f9b`
+  - `kernel.macho` (final, packed): `143,163,392` B — SHA256 `2739226c8aa115276da9c43efc311467ea82772fc9381976f9ee6e081beb484e`
+  - `payload.img`: `192,937,984` B — SHA256 `09e030521b1b6ceca240dde2bdc0e7b4ad6ea544cb1e244acaa34cf6779bdc05` (preserves 23-file `gpuaddon` `16,389,848` B + `trustcache` `451,540` B)
+  - `boot.img`: `195,753,984` B (`≤ 192 MB`) — SHA256 `455530781d50aa30edad68688138762160765dab1bac7a9ec91811fa6f3a0f6e`
 
 ### Open Items to Check After Boot Test
-1. Confirm `macOS` boots cleanly past `WindowServer` with **0** `apfs_vnop_read retval 5` errors.
-2. Check if `pipa-wifi-fixes` (`NativeSandboxGrantProcess` + `IO80211RadioReady`) resolved `State:/Network/Interface/en0/AirPort: No such key` so Settings → Wi-Fi displays nearby networks.
-3. Verify 120 FPS GPU/Display telemetry (`ramoops-quiet=0` if periodic rows are needed).
-4. Once verified, review/clean temporary diagnostics and commit/push cleanly (without touching `make-macos-data-seed-linux.py` or `make-pipa-adt.py`).
+1. Verify `Adreno650` timeout-restart recovery & `ca-triple-buffer=1` / `ca-free-wakeup=1` stability on hardware.
+2. Verify USB Mass Storage (`SanDisk 3.2Gen1`) enumeration/mount with native `IR[0..2]`.
+3. Check Wi-Fi diagnostics (`===WDUTIL===`, `===CWSCAN===`, `===WIFILOG===`) and `PipaAirport` AB-BA fix.
+4. Check `PipaAudio.driver` + `WCD9380` v12 mic telemetry.
+5. Rebuild `gpuaddon` on macOS/CI with `patches/mesa/turnip-darwin-bo-retire-safe.patch` and `patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch` (or migrate toward [`docs/NATIVE-METAL-A650-ROADMAP.md`](docs/NATIVE-METAL-A650-ROADMAP.md)) to fix transparent/blank AppKit/Terminal windows.

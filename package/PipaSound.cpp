@@ -100,7 +100,7 @@ uint64_t gOutLastDone;
 bool gInRunning;
 uint64_t gInSeq, gInDone, gInWritten;
 uint32_t gInInFlight;
-int32_t  gInPeak;
+int32_t  gInPeak, gInWinPeak, gInWinMin, gInWinMax;
 uint64_t gInLastDone;
 
 uint64_t nowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
@@ -468,10 +468,18 @@ void inFinished(const Answer &a) {
         const int16_t s = src[i];
         const int32_t av = s < 0 ? -s : s;
         if (av > gInPeak) gInPeak = av;
+        if (av > gInWinPeak) gInWinPeak = av;
+        if (s < gInWinMin) gInWinMin = s;
+        if (s > gInWinMax) gInWinMax = s;
         gInRing[(gInWritten + i) % kRing] = s;
     }
     gInWritten += frames;
     gInDone++;
+    if (gInDone <= 1200u && (gInDone % 200u) == 0u) {
+        IOLog("PipaSound: [mic] live periods=%llu winPeak=%d range=[%d..%d] maxPeak=%d\n",
+              gInDone, gInWinPeak, gInWinMin, gInWinMax, gInPeak);
+        gInWinPeak = 0; gInWinMin = 32767; gInWinMax = -32768;
+    }
     __atomic_store_n(&gCtl->in_written, gInWritten, __ATOMIC_RELEASE);
     gCtl->in_frames = gInDone * kPeriod;
     fillIn();
@@ -512,7 +520,7 @@ bool startInput() {
     memset(gInRing, 0, kRing * kInChannels * 2u);
     gInSeq = 0;
     gInDone = 0;
-    gInPeak = 0;
+    gInPeak = 0; gInWinPeak = 0; gInWinMin = 32767; gInWinMax = -32768;
     gInWritten = framesNow();
     __atomic_store_n(&gCtl->in_written, gInWritten, __ATOMIC_RELEASE);
     gInInFlight = 0;
@@ -560,10 +568,7 @@ void soundThread(void *, wait_result_t) {
         if (!ready) IOSleep(500);
     }
     IOLog("PipaSound: DSP %s\n", ready ? "ready" : "not ready");
-    if (!ready || !setupShared()) {
-        IOLog("PipaSound: aborted (ready=%d)\n", ready ? 1 : 0);
-        return;
-    }
+    if (!ready || !setupShared()) return;
     // Vote LPASS macro/codec power & core clocks via APR AFE, then bring up WCD9380 over SoundWire.
     enableLpassCodecClocks();
     pipa_wcd9380_probe();

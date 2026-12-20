@@ -194,22 +194,37 @@ int main(int argc, char **argv)
         /* Boost from idle floor jumps straight to max_level (7). */
         dcvs.cur_level = 3;
         dcvs.cur_level = A650GmuDcvsStep(&dcvs, 0, 1, 64000); CHECK(dcvs.cur_level == 7);
-        /* Thermal guard: 84.9 C does NOT cap; >= 88 C caps to perf 5 (not 1); holds at 82 C; releases at <= 80 C. */
-        CHECK(A650GmuDcvsStep(&dcvs, 500, 1, 84900) == 7 && dcvs.thermal_capped == 0);
+        /* Progressive 3-tier thermal guard (88/92/96 C, 2 C hysteresis -> perf 5/3/1), applied after boost: */
+        CHECK(A650GmuDcvsStep(&dcvs, 500, 1, 87900) == 7 && dcvs.thermal_capped == 0);
         CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 88000) == 5 && dcvs.thermal_capped == 1);
         dcvs.cur_level = 5;
-        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 82000) == 5 && dcvs.thermal_capped == 1);
-        CHECK(A650GmuDcvsStep(&dcvs, 500, 0, 80000) == 7 && dcvs.thermal_capped == 0);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 87000) == 5 && dcvs.thermal_capped == 1);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 92000) == 3 && dcvs.thermal_capped == 2);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 96000) == 1 && dcvs.thermal_capped == 3);
+        /* Hysteresis step-down: 94 C -> tier 2 (3); 90 C -> tier 1 (5); 86 C -> tier 0 (7). */
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 94000) == 3 && dcvs.thermal_capped == 2);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 90000) == 5 && dcvs.thermal_capped == 1);
+        CHECK(A650GmuDcvsStep(&dcvs, 500, 0, 86000) == 7 && dcvs.thermal_capped == 0);
+        /* Thermal disable toggle (gpu-dcvs-thermal=0): */
+        A650GmuDcvsSetThermalEnabled(&dcvs, 0);
+        CHECK(A650GmuDcvsStep(&dcvs, 900, 1, 96000) == 7 && dcvs.thermal_capped == 0);
+        A650GmuDcvsSetThermalEnabled(&dcvs, 1);
         /* Respects max_level cap (e.g. pipa-gpu-perf=4). */
         A650GmuDcvsInit(&dcvs, 3, 4, 7);
         CHECK(dcvs.cur_level == 4 && A650GmuDcvsStep(&dcvs, 800, 1, 50000) == 4);
         CHECK(A650GmuDcvsStep(&dcvs, 800, 1, 88000) == 4 && dcvs.thermal_capped == 1);
-        /* 120 Hz perf floor (min_level=5, 16 ms tick -> 25-tick calm hysteresis ~400 ms). */
+        CHECK(A650GmuDcvsStep(&dcvs, 800, 1, 92000) == 3 && dcvs.thermal_capped == 2);
+        /* 120 Hz perf floor (min_level=5, 16 ms tick -> 25-tick calm hysteresis ~400 ms) + 3-window span: */
         A650GmuDcvsInit(&dcvs, 5, 7, 7);
         A650GmuDcvsSetCalmThreshold(&dcvs, 25u);
+        A650GmuDcvsSetSpan(&dcvs, 3u);
         for (int i = 0; i < 24; ++i) CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 62000) == 7);
         dcvs.cur_level = A650GmuDcvsStep(&dcvs, 0, 0, 62000); CHECK(dcvs.cur_level == 5);
-        for (int i = 0; i < 30; ++i) CHECK(A650GmuDcvsStep(&dcvs, 0, 0, 62000) == 5);
+        /* Single 200-permille spike averaged with two 0-permille windows = 66 (<150) does not thrash to 7: */
+        CHECK(A650GmuDcvsStep(&dcvs, 200, 0, 62000) == 5);
+        /* Sustained load across 3 windows (200, 200, 200 -> avg 200 >= 150) ramps cleanly to 7: */
+        CHECK(A650GmuDcvsStep(&dcvs, 200, 0, 62000) == 5);
+        dcvs.cur_level = A650GmuDcvsStep(&dcvs, 200, 0, 62000); CHECK(dcvs.cur_level == 7);
     }
     /* GX without a completed cold start is refused; a GPU_SET that is never acknowledged times out. */
     {

@@ -306,8 +306,15 @@ typedef struct hmb_bo_entry {
     uint8_t  in_use;
 } hmb_bo_entry_t;
 
+typedef struct hmb_va_range {
+    uint64_t start;
+    uint64_t span;   // includes trailing 1-page guard
+} hmb_va_range_t;
+
 typedef struct hmb_client {
     hmb_bo_entry_t bos[HMB_MAX_BOS];
+    hmb_va_range_t free_va[HMB_MAX_BOS];
+    uint32_t free_va_count;
     uint32_t queue_ids[HMB_MAX_QUEUES];
     uint32_t next_handle;
     uint32_t next_queue;
@@ -356,13 +363,42 @@ static inline hmb_bo_entry_t *hmb_alloc_slot(hmb_client_t *c) {
     return NULL;
 }
 
+static inline void hmb_free_iova(hmb_client_t *c, uint64_t iova, uint64_t size) {
+    if (!c || iova < HMB_A650_VA_START || size == 0ULL) return;
+    uint64_t aligned = (size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
+    uint64_t span = aligned + HMB_PAGE_SIZE;
+    if (iova + span == c->next_va) {
+        c->next_va = iova;
+        return;
+    }
+    if (c->free_va_count < HMB_MAX_BOS) {
+        c->free_va[c->free_va_count].start = iova;
+        c->free_va[c->free_va_count].span = span;
+        c->free_va_count++;
+    }
+}
+
 static inline int hmb_alloc_iova(hmb_client_t *c, uint64_t size, uint64_t *iova_out) {
     uint64_t aligned = (size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
     if (aligned == 0ULL || aligned > HMB_MAX_BO_BYTES) return -22;
+    uint64_t span = aligned + HMB_PAGE_SIZE;  // 1-page guard between allocations
+    for (uint32_t i = 0u; i < c->free_va_count; ++i) {
+        if (c->free_va[i].span >= span) {
+            *iova_out = c->free_va[i].start;
+            if (c->free_va[i].span == span) {
+                c->free_va[i] = c->free_va[c->free_va_count - 1u];
+                c->free_va_count--;
+            } else {
+                c->free_va[i].start += span;
+                c->free_va[i].span -= span;
+            }
+            return 0;
+        }
+    }
     uint64_t va_end = HMB_A650_VA_START + HMB_A650_VA_SIZE;
     if (c->next_va + aligned > va_end || c->next_va + aligned < c->next_va) return -12;
     *iova_out = c->next_va;
-    c->next_va += aligned + HMB_PAGE_SIZE;  // 1-page guard between allocations
+    c->next_va += span;
     return 0;
 }
 
@@ -481,6 +517,13 @@ static inline int hmb_handle_userptr_import(hmb_client_t *c, const hmb_ops_t *op
     if (req->size > HMB_MAX_BO_BYTES) return -22;
     if (req->address + req->size < req->address) return -22;  // wraparound guard
     if ((req->flags & ~HMB_BO_GPU_READONLY) != 0u) return -22;
+    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+        if (c->bos[i].in_use && (c->bos[i].flags & HMB_BO_FLAG_USERPTR)) {
+            uint64_t a0 = c->bos[i].user_addr, a1 = a0 + c->bos[i].size;
+            uint64_t b0 = req->address, b1 = b0 + req->size;
+            if (a0 < b1 && b0 < a1) return -16;  // EBUSY: overlapping userptr range
+        }
+    }
 
     hmb_bo_entry_t *slot = hmb_alloc_slot(c);
     if (!slot) return -12;
@@ -491,7 +534,10 @@ static inline int hmb_handle_userptr_import(hmb_client_t *c, const hmb_ops_t *op
     uint64_t phys = 0ULL;
     void *backing = NULL;
     rc = ops->pin_userptr(ops->ctx, req->address, req->size, req->flags, &phys, &backing);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        hmb_free_iova(c, iova, req->size);
+        return rc;
+    }
 
     __builtin_memset(slot, 0, sizeof(*slot));
     slot->in_use    = 1u;
@@ -606,7 +652,10 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
         int rc = hmb_alloc_iova(c, sz, &iova);
         if (rc != 0) return rc;
         rc = ops->alloc_bo(ops->ctx, sz, r->flags, &phys, &backing);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            hmb_free_iova(c, iova, sz);
+            return rc;
+        }
         __builtin_memset(slot, 0, sizeof(*slot));
         slot->in_use      = 1u;
         slot->handle      = c->next_handle++;
@@ -746,6 +795,7 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
             return 0;
         }
         if (ops->release_bo) ops->release_bo(ops->ctx, bo->backing, bo->flags);
+        hmb_free_iova(c, bo->iova, bo->size);
         __builtin_memset(bo, 0, sizeof(*bo));
         if (c->live_bos > 0u) c->live_bos--;
         return 0;

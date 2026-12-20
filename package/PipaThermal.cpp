@@ -16,6 +16,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread.h>
@@ -36,9 +38,15 @@ int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void pipa_thermal_static_init(void) __asm__("__GLOBAL__sub_I_PipaThermal.cpp");
 
+extern volatile int32_t native_battery_temp_mc __attribute__((weak_import));
+
 char native_thermal_row[160];
 volatile int32_t native_thermal_stats[16];
 volatile int native_thermal_error;
+}
+
+namespace {
+struct thm_overtemp_state gOvertemp;
 }
 
 class PipaThermalService : public IOService {
@@ -78,6 +86,7 @@ void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
     setU32("SilverActualMHz", static_cast<int64_t>(gov.actual_khz[0] / 1000u));
     setU32("GoldActualMHz", static_cast<int64_t>(gov.actual_khz[1] / 1000u));
     setU32("PrimeActualMHz", static_cast<int64_t>(gov.actual_khz[2] / 1000u));
+    setU32("OverTempActive", static_cast<int64_t>(gOvertemp.active));
 }
 
 namespace {
@@ -258,12 +267,22 @@ void thermalThread(void *, wait_result_t) {
                   static_cast<unsigned>(lastLoggedTier), static_cast<unsigned>(gGov.tier), native_thermal_row);
             lastLoggedTier = gGov.tier;
         }
-        if (gService) gService->publishTelemetry(snap, gGov, gMode);
-
         // Poll at 250 ms when Warm or above (or approaching 75 C in Turbo), 1000 ms when cool Nominal.
         bool fastPoll = (gGov.tier >= THM_TIER_WARM) ||
                         (gProfile == THM_PROFILE_TURBO && snap.max_soc_mc >= 70000);
-        IOSleep(fastPoll ? THM_DTS_POLL_PASSIVE_MS : 1000u);
+        uint32_t pollMs = fastPoll ? THM_DTS_POLL_PASSIVE_MS : 1000u;
+
+        int32_t battMc = (&native_battery_temp_mc) ? native_battery_temp_mc : 0;
+        if (thm_overtemp_step(&gOvertemp, snap.max_soc_mc, battMc, pollMs)) {
+            IOLog("PipaThermal: SUSTAINED OVERTEMP (soc=%d.%dC batt=%d.%dC) -> signaling kIOPMOverTemp\n",
+                  snap.max_soc_mc / 1000, (snap.max_soc_mc >= 0 ? snap.max_soc_mc : -snap.max_soc_mc) % 1000 / 100,
+                  battMc / 1000, (battMc >= 0 ? battMc : -battMc) % 1000 / 100);
+            IOPMrootDomain *domain = IOService::getPMRootDomain();
+            if (domain) domain->receivePowerNotification(kIOPMOverTemp);
+        }
+
+        if (gService) gService->publishTelemetry(snap, gGov, gMode);
+        IOSleep(pollMs);
     }
 }
 

@@ -471,6 +471,18 @@ int main(void) {
     CHECK(usbh_otg_hold_on_glitch(1, &tc_host, &otg_streak, 3u) == 1 && otg_streak == 0u);
     CHECK(usbh_otg_hold_on_glitch(1, &tc_dev, &otg_streak, 3u) == 0 && otg_streak == 0u);
 
+    // Real Pad 6 LOG.BIN transient cc=0xc8 (DEBOUNCE_DONE=1, role=NONE, vbus_in=0) blip must also debounce:
+    struct usbh_typec_state glitch_db = usbh_decode_typec(0xc8u, 0x20u, 0u, USBH_SMB_DCDC_OTG_EN, 0u);
+    CHECK(glitch_db.role == USBH_ROLE_NONE && (glitch_db.misc_sts & USBH_TYPEC_MISC_DEBOUNCE_DONE) != 0u);
+    otg_streak = 0u;
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch_db, &otg_streak, 6u) == 1 && otg_streak == 1u);
+    CHECK(usbh_otg_hold_on_glitch(1, &tc_host, &otg_streak, 6u) == 1 && otg_streak == 0u);
+    for (unsigned i = 1u; i <= 6u; ++i) {
+        CHECK(usbh_otg_hold_on_glitch(1, &glitch_db, &otg_streak, 6u) == 1 && otg_streak == i);
+    }
+    CHECK(usbh_otg_hold_on_glitch(1, &glitch_db, &otg_streak, 6u) == 0);
+    CHECK(usbh_otg_hold_on_glitch(1, &tc_dev, &otg_streak, 6u) == 0 && otg_streak == 0u);
+
     // Verify bootloader icl=0x03 (~300 mA) is raised to 0x1e (1200 mA) when enabling 5V OTG VBUS for USB 3.0 drives:
     hw->spmi_dcdc[USBH_SMB_DCDC_OTG_ICL_CFG] = 0x03u;
     hw->spmi_dcdc[USBH_SMB_DCDC_CMD_OTG] = 0x00u;
@@ -511,6 +523,16 @@ int main(void) {
     CHECK(usbh_xhci_trb_cache_op(2u, 8u,  (1u << 10) | (1u << 6) | 1u, &trb_len, &trb_in) == 0);                        // IDT=1 inline data
     CHECK(usbh_xhci_trb_cache_op(2u, 0u,  (6u << 10) | 1u, &trb_len, &trb_in) == 2);                                    // Link TRB
     CHECK(usbh_xhci_trb_cache_op(1u, 8u,  (2u << 10) | 1u, &trb_len, &trb_in) == 0);                                    // Setup TRB skip
+
+    // Regression test for real-hardware charging SPMI race (cc=ab src=04 snk=00 usbin=10):
+    // When VBUS_IN is present and SNK_SRC_MODE==0, transient src=04 MUST decode as DEVICE (not HOST).
+    {
+        struct usbh_typec_state race = usbh_decode_typec(0xabu, 0x04u, 0x00u, 0x00u, 0x10u);
+        CHECK(race.attached == 1 && race.vbus_in == 1 && race.role == USBH_ROLE_DEVICE);
+        // Without VBUS_IN, src=04 still decodes cleanly as HOST (real OTG peripheral):
+        struct usbh_typec_state real_otg = usbh_decode_typec(0xabu, 0x04u, 0x00u, 0x00u, 0x00u);
+        CHECK(real_otg.attached == 1 && real_otg.vbus_in == 0 && real_otg.role == USBH_ROLE_HOST);
+    }
 
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");

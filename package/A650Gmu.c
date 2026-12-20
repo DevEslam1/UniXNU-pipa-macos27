@@ -389,6 +389,8 @@ void A650GmuDcvsInit(A650GmuDcvs *s, unsigned min_level, unsigned max_level, uns
     s->max_level = max_level;
     s->cur_level = initial_level;
     s->calm_threshold = 8u;
+    s->thermal_enabled = 1u;
+    s->span = 1u;
 }
 
 void A650GmuDcvsSetCalmThreshold(A650GmuDcvs *s, unsigned calm_threshold)
@@ -397,34 +399,82 @@ void A650GmuDcvsSetCalmThreshold(A650GmuDcvs *s, unsigned calm_threshold)
     s->calm_threshold = calm_threshold ? calm_threshold : 8u;
 }
 
+void A650GmuDcvsSetSpan(A650GmuDcvs *s, unsigned span)
+{
+    if (!s) return;
+    if (span < 1u) span = 1u;
+    if (span > A650GmuDcvsMaxSpan) span = A650GmuDcvsMaxSpan;
+    s->span = span;
+    s->hist_idx = 0u;
+    s->hist_count = 0u;
+}
+
+void A650GmuDcvsSetThermalEnabled(A650GmuDcvs *s, int enabled)
+{
+    if (!s) return;
+    s->thermal_enabled = enabled ? 1u : 0u;
+    if (!s->thermal_enabled) s->thermal_capped = 0u;
+}
+
+static unsigned dcvsThermalTier(unsigned prev, int32_t temp_mc)
+{
+    if (temp_mc <= 0) return prev;
+    /* Progressive 88 / 92 / 96 C ceiling with 2 C release hysteresis (LLM-Docs gpu-dcvs-thermal). */
+    unsigned tier = prev;
+    if (temp_mc >= 96000) tier = 3u;
+    else if (temp_mc >= 92000 && tier < 2u) tier = 2u;
+    else if (temp_mc >= 88000 && tier < 1u) tier = 1u;
+
+    if (tier == 3u && temp_mc <= 94000) tier = 2u;
+    if (tier == 2u && temp_mc <= 90000) tier = 1u;
+    if (tier == 1u && temp_mc <= 86000) tier = 0u;
+    return tier;
+}
+
 unsigned A650GmuDcvsStep(A650GmuDcvs *s, uint32_t busy_permille, int boosted, int32_t temp_mc)
 {
     if (!s) return 1u;
-    if (temp_mc >= 88000) s->thermal_capped = 1u;
-    else if (s->thermal_capped && temp_mc > 0 && temp_mc <= 80000) s->thermal_capped = 0u;
-    if (s->thermal_capped) {
-        unsigned cap = 5u;
-        if (cap < s->min_level) cap = s->min_level;
-        if (cap > s->max_level) cap = s->max_level;
-        s->calm_ticks = 0u;
-        return cap;
-    }
-    if (boosted || busy_permille >= 150u) {
-        s->calm_ticks = 0u;
-        return s->max_level;
-    }
-    const unsigned threshold = s->calm_threshold ? s->calm_threshold : 8u;
+    /* Multi-window load moving average (span 1..8). */
+    const unsigned span = (s->span >= 1u && s->span <= A650GmuDcvsMaxSpan) ? s->span : 1u;
+    s->busy_hist[s->hist_idx] = busy_permille;
+    s->hist_idx = (s->hist_idx + 1u) % span;
+    if (s->hist_count < span) ++s->hist_count;
+    uint64_t sum = 0u;
+    for (unsigned i = 0u; i < s->hist_count; ++i) sum += s->busy_hist[i];
+    const uint32_t avg_busy = (uint32_t)(sum / s->hist_count);
+
     unsigned want = s->cur_level;
-    if (want > s->min_level) {
-        if (++s->calm_ticks >= threshold) {
-            want = want > 5u ? 5u : s->min_level;
+    if (boosted || avg_busy >= 150u) {
+        s->calm_ticks = 0u;
+        want = s->max_level;
+    } else {
+        const unsigned threshold = s->calm_threshold ? s->calm_threshold : 8u;
+        if (want > s->min_level) {
+            if (++s->calm_ticks >= threshold) {
+                want = want > 5u ? 5u : s->min_level;
+                s->calm_ticks = 0u;
+            }
+        } else {
             s->calm_ticks = 0u;
         }
-    } else {
-        s->calm_ticks = 0u;
     }
     if (want < s->min_level) want = s->min_level;
     if (want > s->max_level) want = s->max_level;
+
+    /* Progressive GPU thermal ceiling applied strictly AFTER floor/touch/wake boost. */
+    if (s->thermal_enabled) {
+        s->thermal_capped = dcvsThermalTier(s->thermal_capped, temp_mc);
+        if (s->thermal_capped) {
+            static const unsigned kTierCap[4] = {7u, 5u, 3u, 1u};
+            unsigned cap = kTierCap[s->thermal_capped <= 3u ? s->thermal_capped : 3u];
+            if (cap > s->max_level) cap = s->max_level;
+            if (cap < 1u) cap = 1u;
+            if (want > cap) want = cap;
+            s->calm_ticks = 0u;
+        }
+    } else {
+        s->thermal_capped = 0u;
+    }
     return want;
 }
 

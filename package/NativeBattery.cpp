@@ -67,6 +67,7 @@ volatile unsigned native_battery_changes;
 volatile int native_battery_error;
 volatile unsigned native_battery_published;
 volatile unsigned native_battery_match;
+volatile int32_t native_battery_temp_mc;
 
 static volatile uint32_t *gCore, *gCnfg;
 static uint32_t gApids;
@@ -188,23 +189,38 @@ static int sample_temp(battery_sample *s) {
     uint16_t first = 0, second = 0;
     int srma = -1;
     if (gMode == 1) {
-        srma = fg_sram_read16(BAT_FG_TEMP_SRAM_WORD, &first, &s->temp_step);
-        if (!srma) {
-            unsigned step = 0;
-            if (fg_sram_read16(BAT_FG_TEMP_SRAM_WORD, &second, &step) || first != second) srma = -3;
-        }
-        if (!srma) {
-            int centi = battery_temp_millic(first) / 10;
-            if (centi < -2000 || centi > 8000) {
-                // A plausible pack is -20..80 C; anything else means we decoded the wrong word, not a cold battery.
-                log_temp_raw(first, centi);
-                srma = -7;
-            } else {
-                s->temp_centi_c = centi;
-                s->temp_valid = true;
-                s->temp_sram = true;
-                return 0;
+        for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+            first = 0;
+            second = 0;
+            srma = fg_sram_read16(BAT_FG_TEMP_SRAM_WORD, &first, &s->temp_step);
+            if (!srma) {
+                unsigned step = 0;
+                if (fg_sram_read16(BAT_FG_TEMP_SRAM_WORD, &second, &step) || !battery_temp_raw_stable(first, second)) {
+                    srma = -3;
+                }
             }
+            if (!srma) {
+                int centi = battery_temp_millic(second) / 10;
+                if (centi < -2000 || centi > 8000) {
+                    // A plausible pack is -20..80 C; anything else means we decoded the wrong word, not a cold battery.
+                    log_temp_raw(second, centi);
+                    srma = -7;
+                } else {
+                    s->temp_centi_c = centi;
+                    s->temp_valid = true;
+                    s->temp_sram = true;
+                    return 0;
+                }
+            }
+            // Release IMA interface if a transient HW/ERR status (e.g. hw=0x88) latched, then retry.
+            uint8_t hw = 0, err = 0, cfg = 0;
+            if ((!read8(gFgMemIf, BAT_FG_IMA_HW_STS, &hw) && hw != 0u) ||
+                (!read8(gFgMemIf, BAT_FG_IMA_ERR_STS, &err) && err != 0u)) {
+                if (!read8(gFgMemIf, BAT_FG_MEM_INTF_CFG, &cfg)) {
+                    (void)write8(gFgMemIfCh, BAT_FG_MEM_INTF_CFG, (uint8_t)(cfg & ~(BAT_FG_MEM_GNT | BAT_FG_MEM_IACS_SLCT)));
+                }
+            }
+            if (attempt + 1u < 3u) IOSleep(5);
         }
     }
     if (read16(gFgInfo, BAT_FG_BATT_TEMP_LSB, &first)) return srma < -1 ? srma : -4;
@@ -392,6 +408,7 @@ static void publish_row(const battery_sample &s) {
     char temperature[12] = "";
     char source[20] = "";
     if (s.temp_valid) {
+        native_battery_temp_mc = static_cast<int32_t>(s.temp_centi_c) * 10;
         temp_text(s.temp_centi_c, temperature, sizeof temperature);
         snprintf(source, sizeof source, "%s", s.temp_sram ? "sram" : "reg");
     } else {

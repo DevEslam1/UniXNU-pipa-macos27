@@ -198,7 +198,7 @@ void initSwrMaster(uintptr_t swrBase) {
     wr32(swrBase, SWRM_ENUMERATOR_CFG_ADDR, 1u);                  // auto-enumerate
     wr32(swrBase, SWRM_MCP_CFG_ADDR, (rd32(swrBase, SWRM_MCP_CFG_ADDR) & ~(0x1Fu << 17)) | (0x1Fu << 17));
     wr32(swrBase, SWRM_LINK_MANAGER_EE, 1u);                      // APPS EE
-    wr32(swrBase, SWRM_CMD_FIFO_CFG_ADDR, 7u | (1u << 31));       // 7 retries
+    wr32(swrBase, SWRM_CMD_FIFO_CFG_ADDR, 7u | (1u << 31));       // 7 retries + CONTINUE_EXEC_ON_CMD_IGNORE
     wr32(swrBase, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_ENABLE);
     wr32(swrBase, SWRM_COMP_CFG_ADDR, SWRM_COMP_CFG_IRQ_LEVEL);
     wr32(swrBase, SWRM_INTERRUPT_CLEAR, 0xFFFFFFFFu);
@@ -208,7 +208,7 @@ void initSwrMaster(uintptr_t swrBase) {
 
 int applyMicbiasMaskLocked(uint32_t mask);
 
-// Configure WCD9380 internal AMIC3 -> ADC2 -> SWR2 DP1 ch2 -> TX macro decimator 0 -> TX_CODEC_DMA_TX_3.
+// Configure WCD9380 internal AMIC1/AMIC3 -> ADC1/ADC2 -> SWR2 DP1 ch1+ch2 -> TX macro decimator 0 -> TX_CODEC_DMA_TX_3.
 int configureMicCapturePathLocked(bool enable) {
     if (!gWcd.hwReady || !gWcd.txDevNum || !gWcd.swr2.va || !gWcd.txMacro.va) return -31;
     if (!enable) {
@@ -239,19 +239,22 @@ int configureMicCapturePathLocked(bool enable) {
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x308Fu, 0x01u, 0x00u);
     if (rc) return rc;
 
-    // 2. MICBIAS1 + MICBIAS3 at 2750 mV, ADC2 from AMIC3 (INP3), ADC clocks, gain 18/20.
+    // 2. MICBIAS1 + MICBIAS3 at 2750 mV, ADC1 (AMIC1) + ADC2 (AMIC3), ADC clocks, gain 18/20.
     rc = applyMicbiasMaskLocked((1u << 0) | (1u << 2));
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0xF0u, 0xF0u);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x10u, 0x10u);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3417u, 0x01u, 0x01u);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3127u, 0x80u, 0x80u);
-    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x18u, 0x18u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x1Cu, 0x1Cu); // TX_DIV2 + ADC1 + ADC2 clocks
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3457u, 0x03u, 0x02u);
-    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x20u, 0x20u);
-    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3410u, 0xF0u, 0x30u);
-    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0x20u, 0x20u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Eu, 0x20u, 0x20u); // ADC1 (AMIC1)
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x20u, 0x20u); // ADC2 (AMIC3)
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3410u, 0xFFu, 0x33u); // ADC1 + ADC2 normal mode
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0x30u, 0x30u); // ADC1 + ADC2 dig clk
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Eu, 0x20u, 0x00u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Eu, 0x1Fu, 18u);   // ADC1 gain 18/20
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x20u, 0x00u);
-    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x1Fu, 18u);
+    if (!rc) rc = swrmUpdate8Locked(m, dev, 0x300Fu, 0x1Fu, 18u);   // ADC2 gain 18/20
     if (rc) return rc;
 
     // 3. WCD9380 slave data port 1 ch 2 (both banks) + SWR2 master data port 2 (both banks).
@@ -261,31 +264,49 @@ int configureMicCapturePathLocked(bool enable) {
         if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x124u + bank), 0u);
         if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x125u + bank), 0u);
         if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x126u + bank), 0xFFu);
-        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x128u + bank), 2u);
+        if (!rc) rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x128u + bank), 0u); // Lane 0 (LPI GPIO 1)
     }
     if (!rc) rc = swrmWrite8Locked(m, dev, 0x102u, 0u);
     if (!rc) rc = swrmWrite8Locked(m, dev, 0x103u, 0u);
-    if (!rc) rc = swrmWrite8Locked(m, dev, 0x105u, 0x02u);
+    if (!rc) rc = swrmWrite8Locked(m, dev, 0x105u, 0x03u); // prepare DP1 ch1 (ADC1) + ch2 (ADC2)
     for (uint16_t bank = 0u; bank <= 0x10u && !rc; bank += 0x10u) {
-        rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x120u + bank), 0x02u);
+        rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x120u + bank), 0x03u);
     }
     if (rc) return rc;
 
     for (uint32_t bank = 0u; bank < 2u; ++bank) {
-        wr32(m, 0x1224u + 0x40u * bank, 0x01u | (0x02u << 24));
-        wr32(m, 0x1228u + 0x40u * bank, 0x02u);
+        // SWRM v1.5.1 (drivers/soundwire/qcom.c): 0x1224 bits[24..31]=EN_CHAN (ch_mask 0x03 = ADC1+ADC2), 0x1228=lane_control (0=Lane 0).
+        wr32(m, 0x1224u + 0x40u * bank, 0x01u | (0x03u << 24));
+        wr32(m, 0x1228u + 0x40u * bank, 0x00u);
         wr32(m, 0x1234u + 0x40u * bank, 0xF0u);
+        wr32(m, 0x1238u + 0x40u * bank, 0x00u);
     }
     wr32(m, 0x122Cu, 0u);
 
-    // 4. TX macro decimator 0: SWR_MIC1 -> 48 kHz -> TX_CODEC_DMA_TX_3, unmute after analog settling.
-    wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xFu) | 2u);
+    // Trigger SoundWire v1.5.1 broadcast bank switch (SDW_SCP_FRAMECTRL_B0=0x60 / B1=0x70) so master & slave latch DP1/DP2.
+    const uint32_t bankBefore = rd32(m, SWRM_MCP_STATUS) & 1u;
+    const uint32_t nextBank = bankBefore ^ 1u;
+    // WCD9380 wcd9380_bus_config() (wcd938x-sdw.c): set SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(nextBank) = 0x01 before bank switch.
+    rc = swrmWrite8Locked(m, dev, static_cast<uint16_t>(0x00E0u + 0x10u * nextBank), 0x01u);
+    if (rc) return rc;
+    const uint8_t frameCtrl = static_cast<uint8_t>((1u << 3) | 7u); // 50 rows x 16 cols
+    wr32(m, SWRM_MCP_FRAME_CTRL_BANK(nextBank), frameCtrl);
+    const uint16_t scpFrameReg = nextBank ? 0x0070u : 0x0060u;
+    wr32(m, SWRM_CMD_FIFO_WR_CMD, swrm_pack_cmd(frameCtrl, 0x0Fu, SWRM_BROADCAST_CMD_ID, scpFrameReg));
+    IOSleep(10);
+    const uint32_t mcpAfter = rd32(m, SWRM_MCP_STATUS);
+
+    // 4. TX macro decimator 0: SWR_MIC0 (ADC1 / AMIC1) -> 48 kHz -> TX_CODEC_DMA_TX_3, unmute after analog settling.
+    wr32(tx, 0x100u, (rd32(tx, 0x100u) & ~0xFu) | 1u);
     wr32(tx, 0x104u, (rd32(tx, 0x104u) & ~3u) | 1u);
     wr32(tx, 0x404u, (rd32(tx, 0x404u) & ~((3u << 5) | (3u << 1))) | (2u << 5));
     wr32(tx, 0x400u, (rd32(tx, 0x400u) & ~0x3Fu) | 4u | 0x10u);
+    wr32(tx, 0x40Cu, 0x1Au); // CDC_TX0_TX_VOL_CTL: +26 dB digital gain (alsa-ucm-conf TX_DEC0=110)
     wr32(tx, 0x400u, rd32(tx, 0x400u) | 0x20u);
-    IOSleep(100);
+    IOSleep(300);
     wr32(tx, 0x400u, rd32(tx, 0x400u) & ~0x10u);
+    IOLog("PipaWcd9380: [mic] bank=%u->%u mcp=%08x tx100=%08x tx400=%08x tx40c=%08x\n",
+          bankBefore, mcpAfter & 1u, mcpAfter, rd32(tx, 0x100u), rd32(tx, 0x400u), rd32(tx, 0x40Cu));
     return 0;
 }
 

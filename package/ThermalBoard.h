@@ -493,4 +493,45 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
     thm_governor_step_profile(gov, snap, luts, domain_state_regs, gov->profile);
 }
 
+// Sustained over-temperature guard for IOPMrootDomain kIOPMOverTemp signaling (LLM-Docs GPU_BOOT_ARGS_REFERENCE §5):
+// Trips after >= 3000 ms of SoC >= 108 C or Battery >= 52 C; re-arms only after cooling below 103 C SoC and 49 C Battery.
+#define THM_OVERTEMP_SOC_MC          108000
+#define THM_OVERTEMP_SOC_CLEAR_MC    103000
+#define THM_OVERTEMP_BATT_MC         52000
+#define THM_OVERTEMP_BATT_CLEAR_MC   49000
+#define THM_OVERTEMP_HOLD_MS         3000u
+
+struct thm_overtemp_state {
+    uint32_t hold_ms;
+    int active;
+    uint32_t trips;
+};
+
+// Returns 1 on the rising edge when kIOPMOverTemp should be signaled to IOPMrootDomain, 0 otherwise.
+static inline int thm_overtemp_step(struct thm_overtemp_state *st, int soc_mc, int batt_mc, uint32_t dt_ms) {
+    if (!st) return 0;
+    const int soc_hot  = (soc_mc  >= THM_OVERTEMP_SOC_MC);
+    const int batt_hot = (batt_mc >= THM_OVERTEMP_BATT_MC);
+    const int soc_cool = (soc_mc  <= 0 || soc_mc  <= THM_OVERTEMP_SOC_CLEAR_MC);
+    const int batt_cool = (batt_mc <= 0 || batt_mc <= THM_OVERTEMP_BATT_CLEAR_MC);
+
+    if (soc_hot || batt_hot) {
+        if (st->hold_ms < THM_OVERTEMP_HOLD_MS) {
+            uint32_t add = dt_ms ? dt_ms : 250u;
+            st->hold_ms = (st->hold_ms + add >= THM_OVERTEMP_HOLD_MS) ? THM_OVERTEMP_HOLD_MS : (st->hold_ms + add);
+        }
+        if (st->hold_ms >= THM_OVERTEMP_HOLD_MS && !st->active) {
+            st->active = 1;
+            ++st->trips;
+            return 1;
+        }
+    } else {
+        st->hold_ms = 0u;
+        if (st->active && soc_cool && batt_cool) {
+            st->active = 0;
+        }
+    }
+    return 0;
+}
+
 #endif  // PIPA_THERMAL_BOARD_H

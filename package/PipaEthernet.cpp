@@ -116,10 +116,11 @@ public:
             memcpy(&length, input + requestAt + 24, 4);
             const bool set = code == PIPA_SIOCSA80211;
             // The request's own length field is not filled. A set's payload has the length sent in front of it; a get that brings
-            // an output buffer has that buffer's size (4 bytes: the value alone).
+            // an output buffer has that buffer's size (4 bytes with sent == 0: the value alone; sent > 0 handles <= 4 B buffer GETs).
             room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
                 if (set) length = sent;
+                else if (sent) length = sent < room ? sent : room;
                 else if (room == 3 || room > 4) length = room < dataMax ? room : dataMax;
                 memcpy(input + requestAt + 24, &length, 4);
             }
@@ -202,12 +203,6 @@ public:
     // The interface's subfamily is Wi-Fi (the wireless framework lists the Ethernet-family interfaces whose SIOCGIFTYPE answer
     // says so); the family takes it between init and the attach. Named once the network stack attached it: the framework
     // looks the service up by that property.
-    // Publish Wi-Fi subfamily and Product Name immediately after init(), before registerService(),
-    // so configd never first classifies en0 as ordinary Ethernet before attachToDataLinkLayer runs.
-    void markWifiIdentity() {
-        setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
-        setProperty("Product Name", "Wi-Fi");
-    }
     IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override {
         setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
         const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
@@ -273,10 +268,7 @@ bool PipaEthernetController::createWorkLoop() {
 
 IONetworkInterface *PipaEthernetController::createInterface() {
     PipaWifiInterface *made = OSTypeAlloc(PipaWifiInterface);
-    if (made) {
-        if (!made->init(this)) OSSafeReleaseNULL(made);
-        else made->markWifiIdentity();
-    }
+    if (made && !made->init(this)) OSSafeReleaseNULL(made);
     return made;
 }
 
@@ -297,29 +289,30 @@ bool PipaEthernetController::start(IOService *provider) {
         memcpy(gEthMac, wifiMac, sizeof gEthMac);
     }
     setProperty("IOBuiltin", kOSBooleanTrue);
-    setProperty("IOPrimaryInterface", kOSBooleanTrue);
     updateMacProperty(gEthMac);
     // SystemConfiguration takes the interface for Wi-Fi by this property (IOObjectConformsTo reads it), as on a Mac.
     setProperty("IOClassNameOverride", "IO80211Controller");
-    // An IEEE 802.11 medium: the family answers the interface's SIOCGIFMEDIA from this dictionary.
+    // An IEEE 802.11 medium: the family answers the interface's SIOCGIFMEDIA from this dictionary and IOSelectedMedium.
     if (OSDictionary *media = OSDictionary::withCapacity(1)) {
         IONetworkMedium *any = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
-        if (any && IONetworkMedium::addMedium(media, any) && publishMediumDictionary(media))
+        if (any && IONetworkMedium::addMedium(media, any) && publishMediumDictionary(media)) {
             fMedium = IONetworkMedium::getMediumWithType(getMediumDictionary(), any->getType());
+        }
         OSSafeReleaseNULL(any);
         media->release();
     }
-    if (!fMedium) IOLog("PipaEthernet: no IEEE 802.11 medium\n");
+    if (!fMedium || !setSelectedMedium(fMedium)) {
+        IOLog("PipaEthernet: failed to select IEEE 802.11 medium\n");
+        return false;
+    }
     if (!attachInterface(&fIface, false) || !fIface) {
         IOLog("PipaEthernet: attachInterface failed\n");
         return false;
     }
-    fIface->setProperty("IOBuiltin", kOSBooleanTrue);
-    fIface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
     fIface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose sandbox profiles allow the original Wi-Fi user client and that open this one (IOUserClient.cpp).
     fIface->setProperty("NativeSandboxGrantProcess",
-                        "airportd,configd,networksetup,sharingd,wifivelocityd,wifip2pd,Wi-Fi,WiFiAgent,ControlCenter,SystemUIServer,SCHelper,SystemSettings");
+                        "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
     fIface->registerService();
     registerService();
     gEthCtrl = this;
@@ -485,11 +478,6 @@ extern "C" void pipa_eth_set_link(int up, uint64_t speed_bps) {
         if (firstReady) {
             ctrl->updateMacProperty(gEthMac);
             (void)applyLinkAddress();
-            if (IONetworkInterface *iface = ctrl->iface()) {
-                iface->setProperty("IO80211RadioReady", kOSBooleanTrue);
-                iface->registerService();
-            }
-            ctrl->registerService();
         }
         ctrl->updateWifiLink(up != 0, speed_bps);
     }

@@ -77,6 +77,10 @@ def build_synthetic_fileset(
         0x72BC0015,  # movk w21, #0xe000, lsl #16 -> b epilogue
         0xD65F03C0,
     ]
+    msd_power_insns = [
+        0x37000328,  # tbnz w8, #0, epilogue -> b epilogue
+        0xD65F03C0,
+    ]
     decoy_insns = [
         decoy_insn,
         0x530A26C8,
@@ -100,6 +104,7 @@ def build_synthetic_fileset(
         ("__ZN30AppleUSBXHCIIsochronousRequest7prepareEv", isoch_insns),
         ("__ZN16AppleUSBXHCIPort7suspendEv", suspend_insns),
         ("__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj", lpm_insns),
+        ("__ZN22IOUSBMassStorageDriver13HandlePowerOnEv", msd_power_insns),
         ("__ZN12AppleUSBXHCI5decoyEv", decoy_insns),
     ]
 
@@ -125,7 +130,7 @@ def build_synthetic_fileset(
         strtab.extend(name.encode("latin1") + b"\x00")
         symtab_bytes.extend(struct.pack("<IBBHQ", strx, 0x0F, 1, 0, va))
     stroff = symoff + len(symtab_bytes)
-    prelink_fo = 0xA00
+    prelink_fo = 0xC00
     prelink_sz = 0x4000
     prelink_xml = plistlib.dumps(
         {
@@ -279,7 +284,7 @@ def test_patch_and_decoy_preservation() -> None:
     buf, func_info, decoy_fo, decoy_insn = build_synthetic_fileset()
     entries, already_patched = mod.apply_patches(buf)
     assert not already_patched
-    assert len(entries) == 14, f"expected 14 entries, got {len(entries)}"
+    assert len(entries) == 15, f"expected 15 entries, got {len(entries)}"
 
     expected_prepare = [
         0xD503201F,  # pre-existing nop untouched
@@ -310,15 +315,18 @@ def test_patch_and_decoy_preservation() -> None:
     lpm_fo = func_info["__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj"][0]
     assert list(struct.unpack_from("<3I", buf, lpm_fo)) == [0x52800015, 0x1400003E, 0xD65F03C0]
 
-    # Decoy instructions outside the 6 target functions must remain untouched.
+    msd_fo = func_info["__ZN22IOUSBMassStorageDriver13HandlePowerOnEv"][0]
+    assert list(struct.unpack_from("<2I", buf, msd_fo)) == [0x14000019, 0xD65F03C0]
+
+    # Decoy instructions outside the 7 target functions must remain untouched.
     got_decoy = list(struct.unpack_from("<4I", buf, decoy_fo))
     assert got_decoy == [decoy_insn, 0x530A26C8, 0x52A0100B, 0xD65F03C0]
 
     # --check and --allow-already-patched succeed on already-patched binary (even with pre-existing nop).
     entries2, already2 = mod.apply_patches(buf, check_only=True)
-    assert already2 and len(entries2) == 14
+    assert already2 and len(entries2) == 15
     entries3, already3 = mod.apply_patches(buf, allow_already_patched=True)
-    assert already3 and len(entries3) == 14
+    assert already3 and len(entries3) == 15
 
     # Re-patching without --allow-already-patched fails.
     try:
@@ -367,7 +375,7 @@ def test_mismatch_fails_cli() -> None:
 def main() -> int:
     test_patch_and_decoy_preservation()
     test_mismatch_fails_cli()
-    print("PASS: test-patch-xhci-single-ir (14/14 patches, decoy preserved, idempotency & mismatch checks)")
+    print("PASS: test-patch-xhci-single-ir (15/15 patches, decoy preserved, idempotency & mismatch checks)")
     return 0
 
 

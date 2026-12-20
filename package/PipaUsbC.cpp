@@ -485,7 +485,7 @@ void usbcThread(void *, wait_result_t) {
     uint8_t lastMisc = 0xFFu;
     int latchedAttached = gUsbC.port.attached ? 1 : 0;
     unsigned detachStreak = 0u;
-    static constexpr unsigned kDetachGlitchPolls = 3u;
+    static constexpr unsigned kDetachGlitchPolls = 6u; // 3.0 s absorbs ~2 s PM8150B CC transient glitches
     for (;;) {
         IOLockLock(gUsbC.lock);
         readTypecPort(gUsbC.port);

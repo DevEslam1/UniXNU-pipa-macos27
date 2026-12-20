@@ -329,10 +329,64 @@ static void test_iosurface_userptr_submit_and_scanout(void) {
     CHECK(c.live_bos == 0u && c.open == 0u);
 }
 
+static int mock_alloc_fail(void *ctx, uint64_t sz, uint32_t fl, uint64_t *pa, void **tok) {
+    (void)ctx; (void)sz; (void)fl; (void)pa; (void)tok;
+    return -12;
+}
+
+static void test_iova_reclaim_and_userptr_overlap(void) {
+    hmb_client_t c;
+    hmb_client_init(&c);
+    mock_bridge_t m;
+    memset(&m, 0, sizeof(m));
+    m.next_phys = 0x90000000ULL;
+    hmb_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = &m;
+    ops.alloc_bo = m_alloc_bo;
+    ops.pin_userptr = m_pin_userptr;
+    ops.release_bo = m_release_bo;
+
+    // Allocate BO1 and BO2, close BO1, allocate BO3 of same size -> must reuse BO1's IOVA:
+    hmb_gem_new_req_t n1 = { 65536ULL, 0u, 0u }, n2 = { 65536ULL, 0u, 0u }, n3 = { 65536ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &n1, sizeof(n1)) == 0);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &n2, sizeof(n2)) == 0);
+    hmb_gem_info_req_t i1;
+    memset(&i1, 0, sizeof(i1));
+    i1.handle = n1.handle; i1.info = HMB_INFO_GET_IOVA;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_INFO, &i1, sizeof(i1)) == 0);
+    uint64_t va_before_close = c.next_va;
+    hmb_gem_close_req_t cl1 = { n1.handle, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &cl1, sizeof(cl1)) == 0);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &n3, sizeof(n3)) == 0);
+    hmb_gem_info_req_t i3;
+    memset(&i3, 0, sizeof(i3));
+    i3.handle = n3.handle; i3.info = HMB_INFO_GET_IOVA;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_INFO, &i3, sizeof(i3)) == 0);
+    CHECK(i3.value == i1.value && c.next_va == va_before_close);
+
+    // Failed alloc_bo must roll back next_va instead of leaking IOVA space:
+    uint64_t va_pre_fail = c.next_va;
+    ops.alloc_bo = mock_alloc_fail;
+    hmb_gem_new_req_t nf = { 65536ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &nf, sizeof(nf)) == -12);
+    CHECK(c.next_va == va_pre_fail);
+    ops.alloc_bo = m_alloc_bo;
+
+    // Overlapping userptr ranges must be rejected with -16 (EBUSY):
+    hmb_userptr_req_t u1 = { 0x10000000ULL, 16384ULL, 0u, 0u };
+    hmb_userptr_req_t u2 = { 0x10002000ULL, 8192ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &u1, sizeof(u1)) == 0);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_USERPTR_IMPORT, &u2, sizeof(u2)) == -16);
+
+    hmb_client_close(&c, &ops);
+}
+
 int main(void) {
     test_backend_gating();
     test_params_and_gem_lifecycle();
     test_iosurface_userptr_submit_and_scanout();
-    puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x7e IOSurface, 0x7d/0x7b userptr, 0x7f zero-copy scanout)");
+    test_iova_reclaim_and_userptr_overlap();
+    puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x7e IOSurface, 0x7d/0x7b userptr, 0x7f zero-copy scanout, IOVA reclaim)");
     return 0;
 }

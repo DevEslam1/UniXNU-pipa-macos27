@@ -657,8 +657,10 @@ static inline struct usbh_typec_state usbh_decode_typec(uint8_t misc_sts, uint8_
     if (!st.attached) {
         st.role = USBH_ROLE_NONE;
     } else if ((misc_sts & USBH_TYPEC_MISC_SNK_SRC_MODE) ||
-               (src_sts & (USBH_TYPEC_SRC_RD_OPEN | USBH_TYPEC_SRC_RD_RA_VCONN))) {
+               (!st.vbus_in && (src_sts & (USBH_TYPEC_SRC_RD_OPEN | USBH_TYPEC_SRC_RD_RA_VCONN)))) {
         // PM8150B is acting as Source (DFP) -> Sink (UFP peripheral) is attached -> USB Host mode.
+        // Guard against transient SPMI race while charging (`cc=ab src=04 usbin=10`): if external VBUS_IN is
+        // already present and SNK_SRC_MODE==0, PM8150B is Sink/charging and must NOT flip 5V OTG VBUS ON.
         st.role = USBH_ROLE_HOST;
     } else if (snk_sts != 0u || st.vbus_in) {
         // PM8150B is acting as Sink (UFP) -> USB Host / charger attached -> USB Device mode.
@@ -699,8 +701,8 @@ static inline int usbh_otg_vbus_hw_on(uint8_t otg_cmd, uint8_t otg_cfg) {
             (otg_cfg & USBH_SMB_DCDC_OTG_EN_SRC_CFG) == 0u) ? 1 : 0;
 }
 
-// Debounce transient CC detach glitches (e.g. cc=04 with CC_ATTACHED=0, DEBOUNCE_DONE=0) so 5V OTG VBUS is not
-// dropped mid-enumeration on a brief Type-C debounce blip.
+// Debounce transient CC detach glitches (both cc=04 and brief cc=c8/ca DEBOUNCE_DONE blips with role=NONE)
+// so 5V OTG VBUS is not dropped mid-session on a 500 ms Type-C CC glitch; only real DEVICE/VBUS_IN drops immediately.
 static inline int usbh_otg_hold_on_glitch(int otg_was_on, const struct usbh_typec_state *tc,
                                           unsigned *detach_streak, unsigned limit) {
     if (!tc) return 0;
@@ -708,8 +710,7 @@ static inline int usbh_otg_hold_on_glitch(int otg_was_on, const struct usbh_type
         if (detach_streak) *detach_streak = 0u;
         return 1;
     }
-    if (!otg_was_on || tc->role == USBH_ROLE_DEVICE || tc->vbus_in ||
-        (tc->misc_sts & USBH_TYPEC_MISC_DEBOUNCE_DONE)) {
+    if (!otg_was_on || tc->role == USBH_ROLE_DEVICE || tc->vbus_in) {
         if (detach_streak) *detach_streak = 0u;
         return 0;
     }

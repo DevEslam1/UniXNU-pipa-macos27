@@ -201,6 +201,7 @@ void publishStats(const pipa_dp_state_t &st) {
              st.edid.hactive, st.edid.vactive,
              st.edid.refresh_mhz / 1000u, st.edid.refresh_mhz % 1000u,
              st.link_trained);
+    IOLog("PipaDisplayPort: %s\n", native_dp_row);
 }
 
 void dpWorker(void *, wait_result_t) {

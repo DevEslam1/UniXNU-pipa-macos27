@@ -115,6 +115,7 @@ void updateRow(const char *note) {
              pipa_camera_front_chip_id, gCam.frontAddrFound,
              pipa_camera_csiphy1_ver, pipa_camera_csid0_ver, pipa_camera_vfe0_ver,
              gCam.smmuValidCount, note ? note : "");
+    IOLog("PipaCamera: %s\n", pipa_camera_row);
 }
 
 bool enableCbcr(uintptr_t base, uint32_t off) {

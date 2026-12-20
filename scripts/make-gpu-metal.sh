@@ -7,9 +7,10 @@
 # patches/mesa of UniXNU for build-turnip-darwin.py; ninja -C build/mesa-tu-ios works on the configured directory either way).
 set -eu
 tag=$1
-keep=${KEEP:-/Users/xvan/agents-home/UniXNU/out/pipa/profile-binaries}
+unixnu_out=${UNIXNU_OUT:-/Users/xvan/agents-home/UniXNU/out/pipa}
+keep=${KEEP:-$unixnu_out/profile-binaries}
 mkdir -p "$keep"
-cd /Users/xvan/agents-home/UniXNU/out/pipa/tree
+cd "$unixnu_out/tree"
 env NMB_FAT_LTO="${LTO:-1}" python3 scripts/build-adreno-metal-plugin.py > "$keep/plugin-$tag.log" 2>&1 ||
   { tail -30 "$keep/plugin-$tag.log"; exit 1; }
 tail -1 "$keep/plugin-$tag.log"

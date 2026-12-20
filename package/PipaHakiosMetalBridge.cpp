@@ -77,6 +77,7 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override;
+    void free(void) override;
 private:
     task_t fTask;
     IOLock *fLock;
@@ -84,6 +85,7 @@ private:
     hmb_ops_t fOps;
     uint32_t fNextFence;
     uint64_t fFaults;
+    bool fClosing;
     void publishTelemetry();
 };
 
@@ -296,6 +298,7 @@ bool PipaHakiosMetalUserClient::initWithTask(task_t owningTask, void *securityTo
     fState = static_cast<hmb_client_t *>(IOMalloc(sizeof(hmb_client_t)));
     fNextFence = 0u;
     fFaults = 0ULL;
+    fClosing = false;
     if (!fLock || !fState) {
         if (fLock) { IOLockFree(fLock); fLock = nullptr; }
         if (fState) { IOFree(fState, sizeof(hmb_client_t)); fState = nullptr; }
@@ -351,6 +354,7 @@ void PipaHakiosMetalUserClient::publishTelemetry() {
 
 IOReturn PipaHakiosMetalUserClient::clientClose(void) {
     if (fLock) IOLockLock(fLock);
+    fClosing = true;
     if (fState) {
         hmb_client_close(fState, &fOps);
         IOFree(fState, sizeof(hmb_client_t));
@@ -360,27 +364,33 @@ IOReturn PipaHakiosMetalUserClient::clientClose(void) {
         IOFree(fOps.ctx, sizeof(KernelOpsCtx));
         fOps.ctx = nullptr;
     }
-    if (fLock) {
-        IOLockUnlock(fLock);
-        IOLockFree(fLock);
-        fLock = nullptr;
-    }
+    if (fLock) IOLockUnlock(fLock);
     terminate();
     return kIOReturnSuccess;
 }
 
+void PipaHakiosMetalUserClient::free(void) {
+    if (fLock) {
+        IOLockFree(fLock);
+        fLock = nullptr;
+    }
+    IOUserClient::free();
+}
+
 IOReturn PipaHakiosMetalUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                         IOMemoryDescriptor **memory) {
-    if (!fLock || !fState || !options || !memory) return kIOReturnBadArgument;
+    if (!fLock || !options || !memory) return kIOReturnBadArgument;
     IOReturn ret = kIOReturnNotFound;
     IOLockLock(fLock);
-    hmb_bo_entry_t *bo = hmb_find_bo(fState, type);
-    if (bo && bo->backing) {
-        auto *md = static_cast<IOMemoryDescriptor *>(bo->backing);
-        md->retain();
-        *memory = md;
-        *options = (bo->flags & HMB_BO_FLAG_CACHED) ? 0 : kIOMapWriteCombineCache;
-        ret = kIOReturnSuccess;
+    if (!fClosing && fState) {
+        hmb_bo_entry_t *bo = hmb_find_bo(fState, type);
+        if (bo && bo->backing) {
+            auto *md = static_cast<IOMemoryDescriptor *>(bo->backing);
+            md->retain();
+            *memory = md;
+            *options = (bo->flags & HMB_BO_FLAG_CACHED) ? 0 : kIOMapWriteCombineCache;
+            ret = kIOReturnSuccess;
+        }
     }
     IOLockUnlock(fLock);
     return ret;
@@ -389,7 +399,7 @@ IOReturn PipaHakiosMetalUserClient::clientMemoryForType(UInt32 type, IOOptionBit
 IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
                                                    IOExternalMethodArguments *args,
                                                    IOExternalMethodDispatch *, OSObject *, void *) {
-    if (!args || !args->structureInput || !fLock || !fState) return kIOReturnBadArgument;
+    if (!args || !args->structureInput || !fLock) return kIOReturnBadArgument;
     uint8_t buf[96];
     size_t sz = args->structureInputSize;
     if (sz == 0 || sz > sizeof(buf)) return kIOReturnBadArgument;
@@ -397,8 +407,8 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
     memcpy(buf, args->structureInput, sz);
 
     IOLockLock(fLock);
-    int rc = hmb_client_dispatch(fState, &fOps, selector, buf, sz);
-    publishTelemetry();
+    int rc = (!fClosing && fState) ? hmb_client_dispatch(fState, &fOps, selector, buf, sz) : -19;
+    if (!fClosing && fState) publishTelemetry();
     IOLockUnlock(fLock);
 
     if (rc == 0 && args->structureOutput) {

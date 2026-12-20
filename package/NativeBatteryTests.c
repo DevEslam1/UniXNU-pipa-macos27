@@ -56,6 +56,11 @@ int main(void) {
     // The gauge's copies are little-endian register pairs.
     const uint8_t sample[2] = {0x74, 0xFF};
     CHECK(battery_u16(sample) == 0xFF74);
+    CHECK(battery_temp_raw_stable(0x0066u, 0x0066u) == 1);
+    CHECK(battery_temp_raw_stable(0x0066u, 0x0067u) == 1);
+    CHECK(battery_temp_raw_stable(0x0067u, 0x0066u) == 1);
+    CHECK(battery_temp_raw_stable(0x0066u, 0x0068u) == 0);
+    CHECK(battery_temp_raw_stable(0x0000u, 0xffffu) == 0);
     puts("PASS: pipa battery (SOC, voltage, current, temperature, charge stage)");
         // Verify macOS deci-Kelvin conversion and SMB5 watchdog pet gating (pipa-mainline/linux + NativeBatteryReview.md)
     CHECK(battery_temp_deci_kelvin(2500) == 2981);
