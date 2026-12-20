@@ -53,6 +53,7 @@ done
 
 echo "=== Python board & post-process tests ==="
 python3 scripts/check-pipa.py --board-only
+[ -f scripts/test-patch-xhci-single-ir.py ] && python3 scripts/test-patch-xhci-single-ir.py
 [ -f scripts/test-rewrite-arm64e-pac.py ] && python3 scripts/test-rewrite-arm64e-pac.py
 
 echo "=== ALL HOST TESTS PASSED ($pass C11 suites + board/script checks) ==="

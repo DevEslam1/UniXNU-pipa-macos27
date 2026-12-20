@@ -405,7 +405,7 @@ static void pipa_install_swap_tune_plist(proc_t p, uint64_t scratch) {
 out:
  if (fd >= 0) {
   struct close_args cl = {.fd = fd};
-  (void)close(p, &cl, &result);
+  (void)sys_close(p, &cl, &result);
  }
  if (error) printf("pipa-swap-tune: install failed %d\n", error);
 }
@@ -480,8 +480,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  pipa_reset_display_prefs(p, scratch);
  pipa_reset_wifi_net_prefs(p, scratch);
  {
-  // Default ON for 1-boot airportd diagnostics without exceeding the 1000-byte board.toml kernel_args budget (disable via pipa-wifi-diag=0).
-  int wifi_diag = 1;
+  // Only install airportd diagnostics when explicitly requested via pipa-wifi-diag=1 (zero overhead on normal boots).
+  int wifi_diag = 0;
   PE_parse_boot_argn("pipa-wifi-diag", &wifi_diag, sizeof(wifi_diag));
   if (wifi_diag == 1) {
    pipa_install_airport_diag_plist(p, scratch);
@@ -610,6 +610,7 @@ done:
 void *arm64_platform_idle_enter_hook = NULL;
 void *arm64_platform_idle_resume_hook = NULL;
 volatile uint32_t native_legacy_panel_off = 0;
+volatile uint32_t native_external_display_active = 0;
 /* No native_ufs_store_readv stub here: RamBlock treats a present native_ufs_store_readv as a
  * working pipelined read and falls back to sequential store reads only when the weak import is
  * absent. A stub returning 0 therefore failed every pipelined read of a changed page (large
@@ -631,7 +632,6 @@ void nw_roc_preempt(int reason) { (void)reason; }
 void nw_roc_tick(void) {}
 void nw_vdev_set_primary_state(int state) { (void)state; }
 void nw_vdev_table_init(void) {}
-int sheng_sched_has_active_gpu_render(void) { return 0; }
 volatile uint32_t sheng_system_sleeping = 0;
 #ifdef __clang__
 #pragma clang attribute pop

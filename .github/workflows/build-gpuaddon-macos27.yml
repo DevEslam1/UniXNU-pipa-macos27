@@ -15,10 +15,6 @@ on:
         description: "Apply patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch"
         type: boolean
         default: true
-      fat_lto:
-        description: "Enable NMB_FAT_LTO=1 for NativeAdrenoMetal Rust bridge (slower build, faster draws)"
-        type: boolean
-        default: true
       tag:
         description: "Artifact tag suffix"
         required: false
@@ -35,10 +31,11 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_PAGE_SIZE: "4096"
 
 jobs:
   build-gpuaddon:
-    name: Build Turnip + AdrenoMetal gpuaddon (macOS arm64)
+    name: Build Turnip + AdrenoMetal gpuaddon (macOS 27 arm64e)
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -47,83 +44,166 @@ jobs:
         with:
           path: pipa
 
-      - name: Install build dependencies (meson, ninja, cmake, rust, llvm)
-        run: |
-          brew install meson ninja cmake pkg-config bison flex mako python@3.13
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
-          rustup target add aarch64-apple-darwin || true
-          python3 -m pip install --user --break-system-packages mako pyyaml || true
-
-      - name: Clone upstream UniXNU (shallow)
-        run: |
-          git clone --depth 1 --branch "${{ inputs.unixnu_ref }}" https://github.com/UniXNU/UniXNU.git unixnu-upstream
-          cd unixnu-upstream && git log -1 --oneline
-
-      - name: Prepare UniXNU tree and apply pipa Mesa/AdrenoMetal patches
+      - name: Install build dependencies (meson, ninja, cmake, bison, flex, glslang, llvm, rust 1.98.0)
         run: |
           set -euo pipefail
-          mkdir -p out/pipa/gpu-metal out/pipa/profile-binaries
+          brew install meson ninja cmake pkg-config bison flex glslang llvm python@3.13
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.0
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup override set 1.98.0 || true
+          /opt/homebrew/opt/llvm/bin/llvm-as --version | head -n 1
+          glslangValidator --version | head -n 1
+          /opt/homebrew/opt/bison/bin/bison --version | head -n 1
+
+      - name: Clone upstream UniXNU and required submodules
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.unixnu_ref }}" https://github.com/UniXNU/UniXNU.git unixnu-upstream
+          cd unixnu-upstream
+          git log -1 --oneline
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+
+      - name: Fetch pinned Mesa and metal2vulkan sources & create venv
+        run: |
+          set -euo pipefail
           TREE="$PWD/unixnu-upstream"
           PIPA="$PWD/pipa"
 
-          # Locate Mesa source tree (either checked out inside UniXNU or fetched by its helper)
-          if [ -f "$TREE/scripts/build-turnip-darwin.py" ]; then
-            echo "Found UniXNU build-turnip-darwin.py"
-          fi
+          python3 - "$TREE" <<'PY'
+          import json, pathlib, subprocess, sys
+
+          root = pathlib.Path(sys.argv[1])
+          comp_pins = json.loads((root / "scripts/data/adreno-compiler-inputs.json").read_text())
+          m2v_pin = json.loads((root / "scripts/data/gpu-metal-vulkan-inputs.json").read_text())["translator"]
+
+          def checkout_repo(dest: pathlib.Path, spec: dict, sparse_dirs=None):
+              if (dest / ".git").exists():
+                  head = subprocess.check_output(["git", "-C", str(dest), "rev-parse", "HEAD"], text=True).strip()
+                  if head == spec["commit"]:
+                      print(f"Already at {spec['commit']} in {dest}")
+                      return
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              repos = [spec["repository"]]
+              if spec.get("mirror"):
+                  repos.append(spec["mirror"])
+              last_err = None
+              for url in repos:
+                  try:
+                      if dest.exists():
+                          subprocess.run(["rm", "-rf", str(dest)], check=True)
+                      subprocess.run(["git", "init", "-q", str(dest)], check=True)
+                      subprocess.run(["git", "-C", str(dest), "remote", "add", "origin", url], check=True)
+                      if sparse_dirs:
+                          subprocess.run(["git", "-C", str(dest), "sparse-checkout", "init", "--cone"], check=True)
+                          subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", *sparse_dirs], check=True)
+                      subprocess.run(
+                          ["git", "-C", str(dest), "fetch", "--depth", "1", "--filter=blob:none", "origin", spec["commit"]],
+                          check=True,
+                      )
+                      subprocess.run(["git", "-C", str(dest), "checkout", "--detach", spec["commit"]], check=True)
+                      print(f"Checked out {spec['commit']} from {url} -> {dest}")
+                      return
+                  except subprocess.CalledProcessError as exc:
+                      last_err = exc
+                      print(f"Fetch from {url} failed: {exc}; trying fallback if any")
+              raise SystemExit(f"Failed to fetch {spec['commit']}: {last_err}")
+
+          m2v_dir = root / ".cache/gpu-reference/metal2vulkan"
+          checkout_repo(m2v_dir, m2v_pin)
+
+          mesa_dir = root / ".cache/mesa-work"
+          checkout_repo(mesa_dir, comp_pins["mesa"], comp_pins["mesa"].get("sparse_directories"))
+          for patch in comp_pins["patches"]:
+              print(f"Applying {patch}")
+              subprocess.run(["git", "-C", str(mesa_dir), "apply", str(root / patch)], check=True)
+          PY
+
+          python3 -m venv "$TREE/.cache/mesa-venv"
+          "$TREE/.cache/mesa-venv/bin/python" -m pip install --upgrade pip
+          "$TREE/.cache/mesa-venv/bin/python" -m pip install -r "$TREE/scripts/requirements-adreno-compiler.txt"
+
+      - name: Apply pipa Mesa/AdrenoMetal patches (if compatible)
+        run: |
+          set -euo pipefail
+          TREE="$PWD/unixnu-upstream"
+          PIPA="$PWD/pipa"
+          MESA="$TREE/.cache/mesa-work"
+          METAL="$TREE/drivers/AdrenoMetal"
 
           if [ "${{ inputs.apply_turnip_retire_patch }}" = "true" ] && [ -f "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" ]; then
-            MESA_DIR="$(find "$TREE" -maxdepth 3 -name tu_knl_darwin.cc -printf '%h\n' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$MESA_DIR" ]; then
-              MESA_ROOT="$(cd "$MESA_DIR/../../../.." && pwd)"
-              echo "Applying turnip-darwin-bo-retire-safe.patch in $MESA_ROOT"
-              git -C "$MESA_ROOT" apply --check "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" \
-                && git -C "$MESA_ROOT" apply "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" \
-                || echo "::warning::turnip-darwin-bo-retire-safe.patch did not apply cleanly (may already be upstream or need rebase)"
+            if git -C "$MESA" apply --check "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" 2>/dev/null; then
+              git -C "$MESA" apply "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch"
+              cp "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" "$TREE/patches/mesa/turnip-darwin-bo-retire-safe.patch"
+              python3 - "$TREE/scripts/data/adreno-compiler-inputs.json" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          data = json.loads(p.read_text())
+          entry = "patches/mesa/turnip-darwin-bo-retire-safe.patch"
+          if entry not in data["patches"]:
+              data["patches"].append(entry)
+              p.write_text(json.dumps(data, indent=2) + "\n")
+          PY
+              echo "Applied and registered turnip-darwin-bo-retire-safe.patch"
             else
-              echo "::notice::Mesa source tree not pre-checked out; build-turnip-darwin.py will fetch it first"
+              echo "::warning::turnip-darwin-bo-retire-safe.patch did not apply cleanly against current pinned Mesa patch stack; continuing with upstream patches"
             fi
           fi
 
           if [ "${{ inputs.apply_metal_xr10_patch }}" = "true" ] && [ -f "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" ]; then
-            METAL_DIR="$(find "$TREE" -maxdepth 3 -name NativeBridgeMetalFrontend.mm -printf '%h\n' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$METAL_DIR" ]; then
-              METAL_ROOT="$(cd "$METAL_DIR/.." && pwd)"
-              echo "Applying 0018-gts7xlwifi-xr10-and-alignment.patch in $METAL_ROOT"
-              git -C "$METAL_ROOT" apply --check "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" \
-                && git -C "$METAL_ROOT" apply "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" \
-                || echo "::warning::0018-gts7xlwifi-xr10-and-alignment.patch had conflicts on this AdrenoMetal version; continuing with upstream"
+            if git -C "$METAL" apply --check "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" 2>/dev/null; then
+              git -C "$METAL" apply "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch"
+              echo "Applied 0018-gts7xlwifi-xr10-and-alignment.patch"
+            else
+              echo "::warning::0018-gts7xlwifi-xr10-and-alignment.patch had conflicts on current AdrenoMetal; applying safe XR10 guard only"
+              python3 - "$METAL/NativeBridgeMetalFrontend.mm" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          src = p.read_text()
+          old = 'if(!strcmp(name,"supportsExtendedXR10Formats") && (!strstr(getprogname(),"Poster") || !strcmp(getprogname(),"PosterBoard")))value=0;'
+          new = 'if(!strcmp(name,"supportsExtendedXR10Formats"))value=0;'
+          if old in src:
+              p.write_text(src.replace(old, new, 1))
+              print("Applied XR10 guard in NativeBridgeMetalFrontend.mm")
+          else:
+              print("XR10 guard already absent or changed; leaving file untouched")
+          PY
             fi
           fi
 
-      - name: Build Turnip (libvulkan_freedreno.dylib) & NativeAdrenoMetal.bundle
+      - name: Build Turnip (macos27) & NativeAdrenoMetal.bundle & gpu-addon
         env:
           UNIXNU_OUT: ${{ github.workspace }}/out/pipa
-          LTO: ${{ inputs.fat_lto && '1' || '0' }}
         run: |
           set -euo pipefail
           TREE="$PWD/unixnu-upstream"
-          ln -sfn "$TREE" "$UNIXNU_OUT/tree"
-          touch "$UNIXNU_OUT/gpu-metal/gpu-addon-clients.bin"
-
+          mkdir -p "$UNIXNU_OUT/gpu-metal" "$UNIXNU_OUT/profile-binaries"
           cd "$TREE"
-          if [ -f scripts/build-turnip-darwin.py ]; then
-            python3 scripts/build-turnip-darwin.py 2>&1 | tee "$UNIXNU_OUT/profile-binaries/turnip-build.log"
-          fi
 
-          bash "$GITHUB_WORKSPACE/pipa/scripts/make-gpu-metal.sh" "${{ inputs.tag }}"
+          python3 scripts/build-turnip-darwin.py --target macos27 2>&1 | tee "$UNIXNU_OUT/profile-binaries/turnip-build.log"
+          python3 scripts/build-adreno-metal-plugin.py --target macos27 --no-replay --pagesize 4096 2>&1 | tee "$UNIXNU_OUT/profile-binaries/plugin-build.log"
+
+          ADRENO_PLUGIN_DIR="$TREE/build/adreno-metal-plugin-macos27" \
+            python3 scripts/make-gpu-addon.py --prefix GPUBundles --publish --no-daemon "$UNIXNU_OUT/gpu-metal/gpu-addon-macos27.bin" \
+            2>&1 | tee "$UNIXNU_OUT/profile-binaries/gpu-addon.log"
 
       - name: Collect checksums and stage artifacts
         run: |
           set -euo pipefail
+          TREE="$PWD/unixnu-upstream"
           STAGE="$PWD/gpuaddon-artifacts"
           mkdir -p "$STAGE"
           cp -R out/pipa/gpu-metal/* "$STAGE/" 2>/dev/null || true
-          cp -R "out/pipa/profile-binaries/bin${{ inputs.tag }}" "$STAGE/" 2>/dev/null || true
+          cp -R "$TREE/build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle" "$STAGE/" 2>/dev/null || true
+          cp "$TREE/build/adreno-metal-plugin-macos27/trust.json" "$STAGE/" 2>/dev/null || true
+          cp "$TREE/build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib" "$STAGE/" 2>/dev/null || true
           cp out/pipa/profile-binaries/*.log "$STAGE/" 2>/dev/null || true
-          (cd "$STAGE" && find . -maxdepth 3 -type f -exec shasum -a 256 {} + | sort > SHA256SUMS.txt)
+          (cd "$STAGE" && find . -maxdepth 4 -type f -exec shasum -a 256 {} + | sort > SHA256SUMS.txt)
           cat "$STAGE/SHA256SUMS.txt"
 
       - name: Upload gpuaddon artifact
