@@ -35,6 +35,7 @@
 #include <pexpert/pexpert.h>
 #include "GpuPowerBoard.h"
 #include "CameraBoard.h"
+#include "ExtraDriversPolicy.h"
 #include "PipaCamera.h"
 extern "C" uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 #include "SmmuBypass.h"
@@ -847,8 +848,10 @@ extern "C" int pipa_camera_dequeue_frame(uint32_t sensor_id, struct cam_frame_de
 }
 
 extern "C" void pipa_camera_probe(void) {
-    uint32_t req = 0u;
-    PE_parse_boot_argn("pipa-camera", &req, sizeof req);
+    uint32_t rawReq = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-camera", &rawReq, sizeof rawReq) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof extraArg);
+    uint32_t req = pipa_extra_resolve_stage(PIPA_EXTRA_CAMERA, hasExplicit, rawReq, extraArg);
     pipa_camera_stage_req = req;
     if (req == 0u) return;
 

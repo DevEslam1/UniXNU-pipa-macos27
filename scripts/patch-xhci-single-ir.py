@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Force AppleUSBXHCI Transfer TRBs to use Interrupter Target 0 (IR[0]).
+"""Patch SM8250 DWC3/xHCI and USB mass-storage workloop issues in kernel.macho.
 
-SM8250 DWC3 only wires IR[0] (INTID 165) to the GIC; IR[1..2] have no wired IRQ.
-macOS 27.3 AppleUSBXHCI hardcodes Interrupter Target 1 (0x400000) in:
-  - AppleUSBXHCIRequest::prepare()
-  - AppleUSBXHCIRequest::addTD()
-  - AppleUSBXHCISparseRequest::prepare()
-and Interrupter Target 2 (0x800000) in:
-  - AppleUSBXHCIIsochronousRequest::prepare()
+Active patches:
+  1. AppleUSBXHCIPort::suspend() / AppleUSB30XHCIPort::updateLPMPolicyGated():
+     3 root-port U3/LPM sites (SM8250 DWC3/QMP cannot exit U3 reliably).
+  2. IOUSBMassStorageDriverNub::start():
+     1 instruction site replacing `this->getWorkLoop()` (which walks up to the
+     shared AppleUSBXHCI workloop and deadlocks on `pmDriverCallout(0x2)`) with
+     `IOWorkLoop::workLoop()` so mass storage gets its own dedicated workloop.
+  3. __PRELINK_INFO.__info:
+     1 in-kernel USB HID event driver personality (`Pipa USB HID Event Driver`).
 
-Patching those 11 instruction sites inside com.apple.driver.usb.AppleUSBXHCI
-ensures every Transfer TRB is written with IR = 0 from the moment it is created,
-eliminating the prefetch race where DWC3 reads a TRB with IR != 0 before a
-doorbell hook can rewrite it.
+Native 3-interrupter (IR[0..2]) support lives in PipaUsbHostNub (GICD_ISPENDR);
+do NOT re-add the 11 IR=0 patches and do NOT patch HandlePowerOn.
 """
 from __future__ import annotations
 
@@ -30,6 +30,14 @@ LC_SEGMENT_64 = 0x19
 LC_FILESET_ENTRY = 0x80000035
 
 XHCI_BUNDLE_ID = "com.apple.driver.usb.AppleUSBXHCI"
+MSD_BUNDLE_ID = "com.apple.iokit.IOUSBMassStorageDriver"
+KERNEL_BUNDLE_ID = "com.apple.kernel"
+MSD_START_SYM = "__ZN25IOUSBMassStorageDriverNub5startEP9IOService"
+WORKLOOP_SYM = "__ZN10IOWorkLoop8workLoopEv"
+# IOUSBMassStorageDriverNub::start(): `blraa x8, x16` (this->getWorkLoop()) immediately
+# followed by `str x0, [x20, #0x2d8]` (cache in fWorkLoop).
+MSD_WORKLOOP_CALL_INSN = 0xD73F0910
+MSD_WORKLOOP_STORE_INSN = 0xF9016E80
 
 # High-priority, non-deferred in-kernel USB HID event driver personality injected
 # into __PRELINK_INFO.__info so USB mice/keyboards use in-kernel IOHIDEventDriver
@@ -58,17 +66,56 @@ PRELINK_HID_PERSONALITIES: list[tuple[str, str, dict[str, object]]] = [
 ]
 
 # (symbol, old_insn, new_insn, expected_count, description)
-# Native 3-interrupter (IR[0..2]) support is now implemented in PipaUsbHostNub
+# Native 3-interrupter (IR[0..2]) support is implemented in PipaUsbHostNub
 # using GICD_ISPENDR software-pending kicks (matching limingerf/UniXNU-tb710fu).
 # Do NOT patch AppleUSBXHCI Transfer TRB Interrupter Target to 0, and do NOT
-# binary-patch AppleUSBXHCIPort::suspend / updateLPMPolicyGated / HandlePowerOn.
-PATCH_RULES: list[tuple[str, int, int, int, str]] = []
+# patch IOUSBMassStorageDriver::HandlePowerOn.
+# Keep ONLY the 3 root-port U3/LPM sites (SM8250 DWC3/QMP cannot exit U3 reliably).
+PATCH_RULES: list[tuple[str, int, int, int, str]] = [
+    # AppleUSBXHCIPort::suspend() (shared by USB2 and USB3 root ports; there is no AppleUSB30XHCIPort::suspend):
+    #   if (!(PORTSC & PED)) goto tail;  else { PLS in {U0,U1,U2} -> PORTSC |= LWS|PLS=3; poll PLS==U3 up to 1 s }
+    #   tail: portsc_cache[+0x41c] = PORTSC; return kIOReturnSuccess;
+    # Making the PED test an unconditional branch to the tail skips the PORTSC write AND the wait loop and still
+    # returns 0 after refreshing the cached PORTSC, i.e. the port simply stays in U0.
+    (
+        "__ZN16AppleUSBXHCIPort7suspendEv",
+        0x36080940,  # tbz w0, #1, tail (+0x128)
+        0x1400004A,  # b tail (+0x128)
+        1,
+        "tbz w0,#1,tail -> b tail (never write PORTSC LWS|PLS=U3)",
+    ),
+    # AppleUSB30XHCIPort::updateLPMPolicyGated(): programs PORTPMSC U1/U2 timeouts (Linux: snps,dis-u1/u2-entry-quirk).
+    # Prologue sets w21 = 0xe00002c2 (error base); return w21 = 0 via the shared epilogue at +0x120 instead.
+    (
+        "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj",
+        0x52805855,  # mov w21, #0x2c2
+        0x52800015,  # mov w21, #0
+        1,
+        "mov w21,#0x2c2 -> mov w21,#0 (success return)",
+    ),
+    (
+        "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj",
+        0x72BC0015,  # movk w21, #0xe000, lsl #16
+        0x1400003E,  # b epilogue (+0x120)
+        1,
+        "movk w21,#0xe000,lsl#16 -> b epilogue (skip PORTPMSC U1/U2 write)",
+    ),
+]
 
 TOTAL_EXPECTED = sum(rule[3] for rule in PATCH_RULES)
 
 
 def parse_outer_fileset(data: bytes | bytearray) -> tuple[list[tuple[int, int, int]], int]:
     """Return (outer_segments[(vmaddr, fileoff, filesize)], xhci_header_fileoff)."""
+    segs, entries = parse_outer_fileset_entries(data)
+    xhci_fileoff = entries.get(XHCI_BUNDLE_ID)
+    if xhci_fileoff is None:
+        raise ValueError(f"fileset entry {XHCI_BUNDLE_ID!r} not found")
+    return segs, xhci_fileoff
+
+
+def parse_outer_fileset_entries(data: bytes | bytearray) -> tuple[list[tuple[int, int, int]], dict[str, int]]:
+    """Return (outer_segments[(vmaddr, fileoff, filesize)], {bundle_id: fileoff})."""
     if len(data) < 32:
         raise ValueError("file too small to be a 64-bit Mach-O")
     magic, _cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
@@ -82,7 +129,7 @@ def parse_outer_fileset(data: bytes | bytearray) -> tuple[list[tuple[int, int, i
         raise ValueError("outer load commands extend past end of file")
 
     segs: list[tuple[int, int, int]] = []
-    xhci_fileoff: int | None = None
+    entries: dict[str, int] = {}
     off = 32
     for _ in range(ncmds):
         if off + 8 > len(data):
@@ -107,15 +154,12 @@ def parse_outer_fileset(data: bytes | bytearray) -> tuple[list[tuple[int, int, i
             raw_name = data[off + entry_id_off : off + cmdsize]
             nul = raw_name.find(b"\0")
             entry_id = (raw_name[:nul] if nul != -1 else raw_name).decode("latin1")
-            if entry_id == XHCI_BUNDLE_ID:
-                xhci_fileoff = fileoff
+            entries[entry_id] = fileoff
         off += cmdsize
 
     if not segs:
         raise ValueError("no LC_SEGMENT_64 segments with file data found in outer Mach-O")
-    if xhci_fileoff is None:
-        raise ValueError(f"fileset entry {XHCI_BUNDLE_ID!r} not found")
-    return segs, xhci_fileoff
+    return segs, entries
 
 
 def va_to_fileoff(segs: list[tuple[int, int, int]], va: int) -> int:
@@ -125,33 +169,33 @@ def va_to_fileoff(segs: list[tuple[int, int, int]], va: int) -> int:
     raise ValueError(f"virtual address 0x{va:x} not mapped in outer segments")
 
 
-def parse_xhci_text_and_symbols(
-    data: bytes | bytearray, xhci_fo: int
+def parse_kext_text_and_symbols(
+    data: bytes | bytearray, kext_fo: int, bundle_id: str
 ) -> tuple[int, int, dict[str, tuple[int, int]]]:
     """Return (text_va, text_end_va, {sym_name: (start_va, end_va)})."""
-    if xhci_fo + 32 > len(data):
-        raise ValueError(f"AppleUSBXHCI header at 0x{xhci_fo:x} extends past EOF")
+    if kext_fo + 32 > len(data):
+        raise ValueError(f"{bundle_id} header at 0x{kext_fo:x} extends past EOF")
     magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from(
-        "<IIIIIIII", data, xhci_fo
+        "<IIIIIIII", data, kext_fo
     )
     if magic != MH_MAGIC_64:
         raise ValueError(
-            f"unexpected inner Mach-O magic 0x{magic:08x} at 0x{xhci_fo:x}"
+            f"unexpected inner Mach-O magic 0x{magic:08x} at 0x{kext_fo:x} ({bundle_id})"
         )
-    if xhci_fo + 32 + sizeofcmds > len(data):
-        raise ValueError("inner load commands extend past EOF")
+    if kext_fo + 32 + sizeofcmds > len(data):
+        raise ValueError(f"{bundle_id} inner load commands extend past EOF")
 
     text_va = 0
     text_sz = 0
     symtab: tuple[int, int, int, int] | None = None
-    off = xhci_fo + 32
+    off = kext_fo + 32
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, off)
         if cmdsize < 8 or off + cmdsize > len(data):
-            raise ValueError(f"invalid inner load command size {cmdsize} at 0x{off:x}")
+            raise ValueError(f"invalid inner load command size {cmdsize} at 0x{off:x} ({bundle_id})")
         if cmd == LC_SEGMENT_64:
             if cmdsize < 72:
-                raise ValueError("truncated inner LC_SEGMENT_64")
+                raise ValueError(f"truncated inner LC_SEGMENT_64 ({bundle_id})")
             segname, _vmaddr, _vmsize, _fileoff, _filesize, _maxp, _initp, nsects, _fl = (
                 struct.unpack_from("<16sQQQQIIII", data, off + 8)
             )
@@ -159,7 +203,7 @@ def parse_xhci_text_and_symbols(
                 soff = off + 72
                 for _ in range(nsects):
                     if soff + 80 > off + cmdsize:
-                        raise ValueError("truncated inner section header")
+                        raise ValueError(f"truncated inner section header ({bundle_id})")
                     sectname, _sname, sva, ssz = struct.unpack_from("<16s16sQQ", data, soff)
                     if sectname.rstrip(b"\0") == b"__text":
                         text_va = sva
@@ -167,19 +211,19 @@ def parse_xhci_text_and_symbols(
                     soff += 80
         elif cmd == LC_SYMTAB:
             if cmdsize < 24:
-                raise ValueError("truncated inner LC_SYMTAB")
+                raise ValueError(f"truncated inner LC_SYMTAB ({bundle_id})")
             symtab = struct.unpack_from("<IIII", data, off + 8)
         off += cmdsize
 
     if text_sz == 0:
-        raise ValueError("__TEXT_EXEC.__text not found in AppleUSBXHCI")
+        raise ValueError(f"__TEXT_EXEC.__text not found in {bundle_id}")
     if symtab is None:
-        raise ValueError("LC_SYMTAB not found in AppleUSBXHCI")
+        raise ValueError(f"LC_SYMTAB not found in {bundle_id}")
 
     text_end_va = text_va + text_sz
     symoff, nsyms, stroff, strsize = symtab
     if symoff + nsyms * 16 > len(data) or stroff + strsize > len(data):
-        raise ValueError("AppleUSBXHCI symbol/string table extends past EOF")
+        raise ValueError(f"{bundle_id} symbol/string table extends past EOF")
 
     syms: list[tuple[int, str]] = []
     for i in range(nsyms):
@@ -215,6 +259,83 @@ def parse_xhci_text_and_symbols(
         ranges.pop(name, None)
 
     return text_va, text_end_va, ranges
+
+
+def parse_xhci_text_and_symbols(
+    data: bytes | bytearray, xhci_fo: int
+) -> tuple[int, int, dict[str, tuple[int, int]]]:
+    return parse_kext_text_and_symbols(data, xhci_fo, XHCI_BUNDLE_ID)
+
+
+def encode_bl(src_va: int, dst_va: int) -> int:
+    """Encode an ARM64 `bl` instruction from src_va to dst_va."""
+    diff = dst_va - src_va
+    if diff % 4 != 0 or not (-(1 << 27) <= diff < (1 << 27)):
+        raise ValueError(f"bl target 0x{dst_va:x} out of range from 0x{src_va:x} (diff=0x{diff:x})")
+    return 0x94000000 | ((diff >> 2) & 0x03FFFFFF)
+
+
+def apply_msd_workloop_patch(
+    data: bytearray, *, check_only: bool = False, allow_already_patched: bool = False
+) -> tuple[list[tuple[str, int, int, int, int, str]], bool, bool]:
+    """Give IOUSBMassStorageDriverNub its own IOWorkLoop instead of AppleUSBXHCI's.
+
+    Returns (entries, present, already_patched), where each entry is
+    (symbol, va, func_offset, old_insn, new_insn, desc).
+    """
+    segs, entries = parse_outer_fileset_entries(data)
+    msd_fo = entries.get(MSD_BUNDLE_ID)
+    if msd_fo is None:
+        return [], False, False
+    kern_fo = entries.get(KERNEL_BUNDLE_ID)
+    if kern_fo is None:
+        raise ValueError(f"fileset entry {KERNEL_BUNDLE_ID!r} not found (needed for {WORKLOOP_SYM})")
+
+    _m_va, _m_end, msd_ranges = parse_kext_text_and_symbols(data, msd_fo, MSD_BUNDLE_ID)
+    _k_va, _k_end, kern_ranges = parse_kext_text_and_symbols(data, kern_fo, KERNEL_BUNDLE_ID)
+    if MSD_START_SYM not in msd_ranges:
+        raise ValueError(f"required symbol {MSD_START_SYM!r} not found in {MSD_BUNDLE_ID}")
+    if WORKLOOP_SYM not in kern_ranges:
+        raise ValueError(f"required symbol {WORKLOOP_SYM!r} not found in {KERNEL_BUNDLE_ID}")
+
+    start_va, end_va = msd_ranges[MSD_START_SYM]
+    workloop_va = kern_ranges[WORKLOOP_SYM][0]
+    desc = "blraa x8,x16 -> bl IOWorkLoop::workLoop() (dedicated mass-storage workloop)"
+
+    orig_hits: list[tuple[int, int]] = []
+    patched_hits: list[tuple[int, int]] = []
+    for va in range(start_va, end_va - 4, 4):
+        fo = va_to_fileoff(segs, va)
+        if fo + 8 > len(data):
+            raise ValueError(f"instruction pair at VA 0x{va:x} (fo 0x{fo:x}) past EOF")
+        insn0, insn1 = struct.unpack_from("<II", data, fo)
+        if insn1 != MSD_WORKLOOP_STORE_INSN:
+            continue
+        bl_insn = encode_bl(va, workloop_va)
+        if insn0 == MSD_WORKLOOP_CALL_INSN:
+            orig_hits.append((va, bl_insn))
+        elif insn0 == bl_insn:
+            patched_hits.append((va, bl_insn))
+
+    if len(orig_hits) == 1 and len(patched_hits) == 0:
+        va, bl_insn = orig_hits[0]
+        if not check_only:
+            struct.pack_into("<I", data, va_to_fileoff(segs, va), bl_insn)
+        return [(MSD_START_SYM, va, va - start_va, MSD_WORKLOOP_CALL_INSN, bl_insn, desc)], True, False
+
+    if len(orig_hits) == 0 and len(patched_hits) == 1:
+        va, bl_insn = patched_hits[0]
+        if check_only or allow_already_patched:
+            return [(MSD_START_SYM, va, va - start_va, MSD_WORKLOOP_CALL_INSN, bl_insn, desc)], True, True
+        raise ValueError(
+            f"{MSD_START_SYM} dedicated IOWorkLoop site is already patched "
+            "(pass --allow-already-patched or --check)"
+        )
+
+    raise ValueError(
+        f"{MSD_START_SYM} dedicated IOWorkLoop site mismatch: "
+        f"found {len(orig_hits)} original and {len(patched_hits)} patched"
+    )
 
 
 def apply_patches(
@@ -424,15 +545,24 @@ def main(argv: list[str] | None = None) -> int:
             check_only=args.check,
             allow_already_patched=args.allow_already_patched or args.check,
         )
+        msd_entries, msd_present, msd_already_patched = apply_msd_workloop_patch(
+            buf,
+            check_only=args.check,
+            allow_already_patched=args.allow_already_patched or args.check,
+        )
         hid_entries, hid_present, hid_already_patched = apply_prelink_hid_patches(
             buf,
             check_only=args.check,
             allow_already_patched=args.allow_already_patched or args.check,
         )
         if not args.check and not args.allow_already_patched:
-            if trb_already_patched and (not hid_present or hid_already_patched):
+            if (
+                trb_already_patched
+                and (not msd_present or msd_already_patched)
+                and (not hid_present or hid_already_patched)
+            ):
                 raise ValueError(
-                    "all TRB sites and __PRELINK_INFO USB HID personalities are already patched "
+                    "all patch sites and __PRELINK_INFO USB HID personalities are already patched "
                     "(pass --allow-already-patched or --check)"
                 )
     except ValueError as exc:
@@ -444,13 +574,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{action}: 0x{va:x} ({sym}+0x{foff:x}) 0x{old_insn:08x} -> 0x{new_insn:08x}  [{desc}]")
     print(f"summary: {len(entries)}/{TOTAL_EXPECTED} sites ({action})")
 
+    if msd_present:
+        msd_action = "already-patched" if msd_already_patched else ("would-patch" if args.check else "patched")
+        for sym, va, foff, old_insn, new_insn, desc in msd_entries:
+            print(f"{msd_action}: 0x{va:x} ({sym}+0x{foff:x}) 0x{old_insn:08x} -> 0x{new_insn:08x}  [{desc}]")
+        print(f"summary: {len(msd_entries)}/1 MSD workloop sites ({msd_action})")
+
     if hid_present:
         hid_action = "already-patched" if hid_already_patched else ("would-patch" if args.check else "patched")
         for bid, pname in hid_entries:
             print(f"{hid_action}: __PRELINK_INFO {bid} -> {pname!r}")
         print(f"summary: {len(hid_entries)}/{len(PRELINK_HID_PERSONALITIES)} USB HID personalities ({hid_action})")
 
-    wrote = (not trb_already_patched) or (hid_present and not hid_already_patched)
+    wrote = (
+        (not trb_already_patched)
+        or (msd_present and not msd_already_patched)
+        or (hid_present and not hid_already_patched)
+    )
     if out_path is not None and wrote:
         if out_path == args.input:
             tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")

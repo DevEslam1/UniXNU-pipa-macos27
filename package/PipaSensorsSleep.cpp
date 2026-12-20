@@ -27,6 +27,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include "SensorsSleepBoard.h"
+#include "ExtraDriversPolicy.h"
 #include "PipaSensorsSleep.h"
 
 extern "C" {
@@ -247,8 +248,10 @@ extern "C" void pipa_sensors_probe(void) {
     if (started) return;
     started = 1;
 
-    uint32_t stage = 0u;
-    PE_parse_boot_argn("pipa-sensors", &stage, sizeof stage);
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-sensors", &rawStage, sizeof rawStage) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof extraArg);
+    uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_SENSORS, hasExplicit, rawStage, extraArg);
     pipa_sensors_stage_req = stage;
     if (stage == 0u) return;
 
@@ -363,8 +366,10 @@ extern "C" void pipa_sleep_probe(void) {
     if (started) return;
     started = 1;
 
-    uint32_t stage = 0u;
-    PE_parse_boot_argn("pipa-sleep", &stage, sizeof stage);
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-sleep", &rawStage, sizeof rawStage) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof extraArg);
+    uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_SLEEP, hasExplicit, rawStage, extraArg);
     pipa_sleep_stage_req = stage;
     if (stage == 0u) return;
 

@@ -1,0 +1,135 @@
+name: Build macOS 27.3 GPU Addon (Turnip + AdrenoMetal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "Upstream UniXNU branch or commit to pull Mesa/AdrenoMetal build scripts from"
+        required: false
+        default: "main"
+      apply_turnip_retire_patch:
+        description: "Apply patches/mesa/turnip-darwin-bo-retire-safe.patch"
+        type: boolean
+        default: true
+      apply_metal_xr10_patch:
+        description: "Apply patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch"
+        type: boolean
+        default: true
+      fat_lto:
+        description: "Enable NMB_FAT_LTO=1 for NativeAdrenoMetal Rust bridge (slower build, faster draws)"
+        type: boolean
+        default: true
+      tag:
+        description: "Artifact tag suffix"
+        required: false
+        default: "pipa-macos27"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-gpuaddon-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build-gpuaddon:
+    name: Build Turnip + AdrenoMetal gpuaddon (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+        with:
+          path: pipa
+
+      - name: Install build dependencies (meson, ninja, cmake, rust, llvm)
+        run: |
+          brew install meson ninja cmake pkg-config bison flex mako python@3.13
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup target add aarch64-apple-darwin || true
+          python3 -m pip install --user --break-system-packages mako pyyaml || true
+
+      - name: Clone upstream UniXNU (shallow)
+        run: |
+          git clone --depth 1 --branch "${{ inputs.unixnu_ref }}" https://github.com/UniXNU/UniXNU.git unixnu-upstream
+          cd unixnu-upstream && git log -1 --oneline
+
+      - name: Prepare UniXNU tree and apply pipa Mesa/AdrenoMetal patches
+        run: |
+          set -euo pipefail
+          mkdir -p out/pipa/gpu-metal out/pipa/profile-binaries
+          TREE="$PWD/unixnu-upstream"
+          PIPA="$PWD/pipa"
+
+          # Locate Mesa source tree (either checked out inside UniXNU or fetched by its helper)
+          if [ -f "$TREE/scripts/build-turnip-darwin.py" ]; then
+            echo "Found UniXNU build-turnip-darwin.py"
+          fi
+
+          if [ "${{ inputs.apply_turnip_retire_patch }}" = "true" ] && [ -f "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" ]; then
+            MESA_DIR="$(find "$TREE" -maxdepth 3 -name tu_knl_darwin.cc -printf '%h\n' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$MESA_DIR" ]; then
+              MESA_ROOT="$(cd "$MESA_DIR/../../../.." && pwd)"
+              echo "Applying turnip-darwin-bo-retire-safe.patch in $MESA_ROOT"
+              git -C "$MESA_ROOT" apply --check "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" \
+                && git -C "$MESA_ROOT" apply "$PIPA/patches/mesa/turnip-darwin-bo-retire-safe.patch" \
+                || echo "::warning::turnip-darwin-bo-retire-safe.patch did not apply cleanly (may already be upstream or need rebase)"
+            else
+              echo "::notice::Mesa source tree not pre-checked out; build-turnip-darwin.py will fetch it first"
+            fi
+          fi
+
+          if [ "${{ inputs.apply_metal_xr10_patch }}" = "true" ] && [ -f "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" ]; then
+            METAL_DIR="$(find "$TREE" -maxdepth 3 -name NativeBridgeMetalFrontend.mm -printf '%h\n' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$METAL_DIR" ]; then
+              METAL_ROOT="$(cd "$METAL_DIR/.." && pwd)"
+              echo "Applying 0018-gts7xlwifi-xr10-and-alignment.patch in $METAL_ROOT"
+              git -C "$METAL_ROOT" apply --check "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" \
+                && git -C "$METAL_ROOT" apply "$PIPA/patches/metal/0018-gts7xlwifi-xr10-and-alignment.patch" \
+                || echo "::warning::0018-gts7xlwifi-xr10-and-alignment.patch had conflicts on this AdrenoMetal version; continuing with upstream"
+            fi
+          fi
+
+      - name: Build Turnip (libvulkan_freedreno.dylib) & NativeAdrenoMetal.bundle
+        env:
+          UNIXNU_OUT: ${{ github.workspace }}/out/pipa
+          LTO: ${{ inputs.fat_lto && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          TREE="$PWD/unixnu-upstream"
+          ln -sfn "$TREE" "$UNIXNU_OUT/tree"
+          touch "$UNIXNU_OUT/gpu-metal/gpu-addon-clients.bin"
+
+          cd "$TREE"
+          if [ -f scripts/build-turnip-darwin.py ]; then
+            python3 scripts/build-turnip-darwin.py 2>&1 | tee "$UNIXNU_OUT/profile-binaries/turnip-build.log"
+          fi
+
+          bash "$GITHUB_WORKSPACE/pipa/scripts/make-gpu-metal.sh" "${{ inputs.tag }}"
+
+      - name: Collect checksums and stage artifacts
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/gpuaddon-artifacts"
+          mkdir -p "$STAGE"
+          cp -R out/pipa/gpu-metal/* "$STAGE/" 2>/dev/null || true
+          cp -R "out/pipa/profile-binaries/bin${{ inputs.tag }}" "$STAGE/" 2>/dev/null || true
+          cp out/pipa/profile-binaries/*.log "$STAGE/" 2>/dev/null || true
+          (cd "$STAGE" && find . -maxdepth 3 -type f -exec shasum -a 256 {} + | sort > SHA256SUMS.txt)
+          cat "$STAGE/SHA256SUMS.txt"
+
+      - name: Upload gpuaddon artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-gpuaddon-${{ inputs.tag }}-${{ github.run_number }}
+          path: gpuaddon-artifacts/
+          retention-days: 30

@@ -59,6 +59,7 @@ enum {
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90,
+  kVirtualIfRole = 96, kVirtualIfParent = 97,
   kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254, kNss = 353, kAbortScan = 382,
   kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
@@ -526,6 +527,8 @@ int apple80211(bool set, apple80211req &rq) {
   }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
+  case kVirtualIfRole: return answer_value(rq, 0);   // primary physical STA interface (not a virtual AWDL/P2P interface)
+  case kVirtualIfParent: return ENOENT;              // en0 has no parent virtual interface
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed || joined_keyed(st) ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0);
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h

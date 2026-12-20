@@ -332,6 +332,17 @@ int main(void) {
         CHECK(thm_overtemp_step(&ot, 60000, 52000, 250u) == 1 && ot.active == 1 && ot.trips == 2);
     }
 
-    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, 5-tier balanced + turbo perf ramp + kIOPMOverTemp)");
+    // 10. E-First Thermal Shedding (`cpufreq-e-shed=1`): Silver sheds first at 75..88 C so Gold/Prime stay higher:
+    {
+        unsigned s_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 0u, 1);
+        unsigned g_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 1u, 1);
+        unsigned p_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 2u, 1);
+        unsigned p_plain = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 2u, 0);
+        CHECK(s_eshed < g_eshed && s_eshed < p_eshed);   // Silver sheds harder than Gold & Prime
+        CHECK(p_eshed > p_plain);                        // Prime retains higher clock ceiling with E-shed
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_CRITICAL, 96000, 2u, 1) == 30u);
+    }
+
+    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, balanced + turbo E-first shed + kIOPMOverTemp)");
     return 0;
 }

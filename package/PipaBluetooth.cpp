@@ -128,11 +128,14 @@ void updateRow(const char *note) {
              pipa_bt_tx_bytes, pipa_bt_rx_bytes, note ? note : "");
 }
 
-int waitClkReady(uintptr_t base, uint32_t offset) {
+int waitClkReady(uintptr_t base, uint32_t offset, bool allowHwcg) {
+    uint32_t last = 0;
     for (uint32_t i = 0; i < kPollLimit; ++i) {
-        if ((rd32(base, offset) & BT_CBCR_CLK_OFF) == 0) return 0;
+        last = rd32(base, offset);
+        if ((last & BT_CBCR_CLK_OFF) == 0u || (allowHwcg && (last & 2u) != 0u)) return 0;
         IODelay(2);
     }
+    IOLog("PipaBluetooth: clk timeout off=0x%x val=%08x\n", offset, last);
     return -10;
 }
 
@@ -1410,11 +1413,12 @@ extern "C" void pipa_bt_probe(void) {
 
     // Stage 2: vote wrap0 + SE6 clocks, mux GPIO 16..19 to qup6, verify GENI_SE_UART, run internal loopback.
     wr32(gBt.gccVote.va, BT_GCC_VOTE_ENABLE & 0xFFFu, vote | BT_VOTE_ALL);
-    if ((rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_M_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_S_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBt.gccCore0.va, BT_HALT_CORE & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBt.gccCore0.va, BT_HALT_CORE_2X & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_S6 & 0xFFFu)) != 0) {
+    (void)rd32(gBt.gccVote.va, BT_GCC_VOTE_ENABLE & 0xFFFu);
+    if ((rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_M_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_S_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gBt.gccCore0.va, BT_HALT_CORE & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gBt.gccCore0.va, BT_HALT_CORE_2X & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gBt.gccWrap0.va, BT_HALT_S6 & 0xFFFu, false)) != 0) {
         pipa_bt_error = rc;
         updateRow("clk-fail");
         IOLog("PipaBluetooth: QUP0/SE6 clock wait failed (%d)\n", rc);

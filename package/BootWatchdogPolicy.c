@@ -353,6 +353,63 @@ static int pipa_klog_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, pipa_klog, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, pipa_klog_sysctl, "A", "temporary userspace klog");
 
+static void pipa_install_swap_tune_plist(proc_t p, uint64_t scratch) {
+ static const char dir[] = "/Library/LaunchDaemons";
+ static const char path[] = "/Library/LaunchDaemons/org.unixnu.swaptune.plist";
+ static const char plist[] =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  "<plist version=\"1.0\"><dict><key>Label</key><string>org.unixnu.swaptune</string>"
+  "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>"
+  "/bin/mkdir -p /private/var/vm &amp;&amp; /bin/chmod 0755 /private/var/vm;"
+  "/usr/sbin/sysctl -w vm.compressor_mode=4 &gt;/dev/null 2&gt;&amp;1 || true;"
+  "su=$(/usr/sbin/sysctl -n vm.swapusage 2&gt;/dev/null);"
+  "cm=$(/usr/sbin/sysctl -n vm.compressor_mode 2&gt;/dev/null);"
+  "/usr/sbin/sysctl -w kern.pipa_klog=\"SWAP mode=$cm $su\" &gt;/dev/null 2&gt;&amp;1 || true"
+  "</string></array><key>RunAtLoad</key><true/></dict></plist>\n";
+ int32_t result = 0;
+ int fd = -1;
+ int error = copyout(dir, scratch, sizeof(dir));
+ if (error) goto out;
+ {
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  error = mkdir(p, &md, &result);
+  if (error && error != EEXIST) goto out;
+ }
+ if ((error = copyout(path, scratch, sizeof(path)))) goto out;
+ {
+  struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+  if ((error = open(p, &op, &result))) goto out;
+  fd = result;
+ }
+ {
+  const size_t total = sizeof(plist) - 1U;
+  for (size_t off = 0; off < total;) {
+   size_t chunk = total - off;
+   if (chunk > 512U) chunk = 512U;
+   if ((error = copyout(plist + off, scratch + 0x200, chunk))) goto out;
+   struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = chunk};
+   user_ssize_t written = 0;
+   if ((error = write(p, &wr, &written))) goto out;
+   if (written != (user_ssize_t)chunk) { error = EIO; goto out; }
+   off += chunk;
+  }
+ }
+ {
+  struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+  if ((error = fchown(p, &owner, &result))) goto out;
+  struct fchmod_args mode = {.fd = fd, .mode = 0644};
+  if ((error = fchmod(p, &mode, &result))) goto out;
+  struct fsync_args sync = {.fd = fd};
+  error = fsync(p, &sync, &result);
+ }
+out:
+ if (fd >= 0) {
+  struct close_args cl = {.fd = fd};
+  (void)close(p, &cl, &result);
+ }
+ if (error) printf("pipa-swap-tune: install failed %d\n", error);
+}
+
 static void pipa_install_airport_diag_plist(proc_t p, uint64_t scratch) {
  static const char dir[] = "/Library/LaunchDaemons";
  static const char path[] = "/Library/LaunchDaemons/org.unixnu.airportdiag.plist";
@@ -360,11 +417,16 @@ static void pipa_install_airport_diag_plist(proc_t p, uint64_t scratch) {
   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
   "<plist version=\"1.0\"><dict><key>Label</key><string>org.unixnu.airportdiag</string>"
   "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>"
-  "/bin/sleep 45;/usr/sbin/sysctl -w kern.pipa_klog=\"+=45s\";"
-  "(echo \"===SC===\";printf \"list .*AirPort.*\\nlist .*en0.*\\nshow State:/Network/Interface/en0/AirPort\\nshow Setup:/Network/Interface/en0/AirPort\\n\"|/usr/sbin/scutil 2&gt;&amp;1;"
-  "echo \"===PREFS===\";/usr/bin/plutil -p /Library/Preferences/SystemConfiguration/preferences.plist 2&gt;&amp;1|/usr/bin/grep -E \"CurrentSet|UserDefinedName|DeviceName|Hardware|Type|INACTIVE|AirPort|PowerEnabled|Interface\"|/usr/bin/head -n 45;"
-  "echo \"===CWSCAN===\";(/usr/bin/osascript -l JavaScript -e 'ObjC.import(\"CoreWLAN\");var i=$.CWWiFiClient.sharedWiFiClient.interface;console.log(\"if=\"+ObjC.unwrap(i.interfaceName)+\" pwr=\"+i.powerOn+\" srv=\"+i.serviceActive);var e=Ref();var n=i.scanForNetworksWithNameError($(),e);console.log(\"nets=\"+(n?n.count:\"nil\")+\" err=\"+(e[0]?ObjC.unwrap(e[0].localizedDescription):\"none\"));' 2&gt;&amp;1) &amp; pid=$!;(sleep 35;kill $pid 2&gt;/dev/null) &amp; wait $pid;"
-  "echo \"===UNIFIED===\";(/usr/bin/log show --last 45s --info --style compact --predicate 'process == \"airportd\"' 2&gt;&amp;1|/usr/bin/grep -iE \"scan|power|service|fail|err|en0|airport|active\"|/usr/bin/tail -n 40) &amp; pid=$!;(sleep 10;kill $pid 2&gt;/dev/null) &amp; wait $pid"
+  "/bin/sleep 20;"
+  "bo=$(/bin/launchctl bootout system/com.apple.wifip2pd 2&gt;&amp;1);bo_rc=$?;/usr/sbin/sysctl -w kern.pipa_klog=\"wifip2pd_bootout=$bo_rc:$bo\";"
+  "di=$(/bin/launchctl disable system/com.apple.wifip2pd 2&gt;&amp;1);di_rc=$?;/usr/sbin/sysctl -w kern.pipa_klog=\"wifip2pd_disable=$di_rc:$di\";"
+  "ka=$(/bin/launchctl kickstart -k system/com.apple.airportd 2&gt;&amp;1);ka_rc=$?;/usr/sbin/sysctl -w kern.pipa_klog=\"airportd_kick=$ka_rc:$ka\";"
+  "/bin/sleep 15;/usr/sbin/sysctl -w kern.pipa_klog=\"+=35s\";"
+  "(echo \"===LAUNCHD_DB===\";/bin/ls -laO /private/var/db/com.apple.xpc.launchd/ 2&gt;&amp;1;/bin/cat /private/var/db/com.apple.xpc.launchd/disabled.plist 2&gt;&amp;1;"
+  "echo \"===PRINT_DISABLED===\";/bin/launchctl print-disabled system 2&gt;&amp;1|/usr/bin/head -n 40;"
+  "echo \"===SC===\";printf \"list .*AirPort.*\\nlist .*en0.*\\nshow State:/Network/Interface/en0/AirPort\\nshow Setup:/Network/Interface/en0/AirPort\\n\"|/usr/sbin/scutil 2&gt;&amp;1;"
+  "echo \"===WIFIP2PD===\";/bin/ls -laO /usr/libexec/wifip2pd /System/Library/LaunchDaemons/com.apple.wifip2pd.plist 2&gt;&amp;1;/bin/launchctl print system/com.apple.wifip2pd 2&gt;&amp;1|/usr/bin/head -n 45;"
+  "echo \"===SAMPLE_AIRPORTD===\";/usr/bin/sample airportd 1 2&gt;&amp;1|/usr/bin/head -n 80;"
   ") 2&gt;&amp;1|while IFS= read -r l;do /usr/sbin/sysctl -w kern.pipa_klog=\"$l\"&gt;/dev/null;done;"
   "/usr/sbin/sysctl -w kern.pipa_klog=\"=end\""
   "</string></array><key>RunAtLoad</key><true/></dict></plist>\n";
@@ -427,6 +489,18 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    pipa_unlink_if_exists(p, scratch, "/Library/LaunchDaemons/org.unixnu.airportdiag.plist");
   }
  }
+ {
+  // Boot-time SWAP + VM compressor health check & UFS I/O tuning (default ON under pipa-perf=1, disable via pipa-swap-tune=0).
+  int swap_tune = -1, perf_tmp = 0;
+  PE_parse_boot_argn("pipa-perf", &perf_tmp, sizeof(perf_tmp));
+  int has_swap = PE_parse_boot_argn("pipa-swap-tune", &swap_tune, sizeof(swap_tune)) != 0;
+  int want_swap = has_swap ? (swap_tune != 0) : (perf_tmp != 0);
+  if (want_swap) {
+   pipa_install_swap_tune_plist(p, scratch);
+  } else {
+   pipa_unlink_if_exists(p, scratch, "/Library/LaunchDaemons/org.unixnu.swaptune.plist");
+  }
+ }
  int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
  int32_t result = 0;
  PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
@@ -434,6 +508,18 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof(perf_arg));
  if (!PE_parse_boot_argn("sheng-disable-jobs", jobs_arg, sizeof(jobs_arg))) jobs_arg[0] = 0;
  jobs_arg[sizeof(jobs_arg) - 1] = 0;
+ /* com.apple.wifip2pd crash-loops with EX_CONFIG (78) without AWDL, keeping its Mach port queued
+  * so airportd blocks forever in synchronous XPC copyActiveServiceUniqueIdentifiers. */
+ unsigned wifi_arg = 0;
+ PE_parse_boot_argn("pipa-wifi", &wifi_arg, sizeof(wifi_arg));
+ if (wifi_arg && !strnstr(jobs_arg, "com.apple.wifip2pd", sizeof(jobs_arg))) {
+  size_t cur = strlen(jobs_arg);
+  const char *p2p = cur ? ",com.apple.wifip2pd" : "com.apple.wifip2pd";
+  size_t add = strlen(p2p);
+  if (cur + add + 1U <= sizeof(jobs_arg)) {
+   memcpy(jobs_arg + cur, p2p, add + 1U);
+  }
+ }
  int trim = (trim_arg == 1 || perf_arg == 1) ? 1 : 0;
 
  int setup = 0, reset = 0;

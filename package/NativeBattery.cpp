@@ -17,8 +17,10 @@
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
@@ -294,9 +296,16 @@ class NativeBattery : public IOPMPowerSource {
     const OSSymbol *fRawCurrentCap = nullptr;
     const OSSymbol *fRawMaxCap = nullptr;
     const OSSymbol *fNominalCap = nullptr;
+    const OSSymbol *fAvgTimeToEmpty = nullptr;
+    const OSSymbol *fAvgTimeToFull = nullptr;
+    const OSSymbol *fInstantTimeToEmpty = nullptr;
+    const OSSymbol *fCycleCount = nullptr;
+    const OSSymbol *fAdapterDetails = nullptr;
     bool fPublished = false;
     bool fHasExternal = false;
     bool fExternal = false;
+    bool fHasEma = false;
+    int fEmaCurrentMa = 0;
     void setNumber(const OSSymbol *key, long long value);
 public:
     bool start(IOService *provider) override;
@@ -326,15 +335,36 @@ void NativeBattery::update(const battery_sample &s) {
     setAmperage(s.current_ma);
     setAtWarnLevel(s.percent <= 20);
     setAtCriticalLevel(s.percent <= 5);
-    unsigned minutes = BAT_TIME_UNKNOWN;
-    int magnitude = s.current_ma < 0 ? -s.current_ma : s.current_ma;
-    if (s.present && magnitude > 20) {
-        unsigned long long milliamps = (unsigned long long)magnitude;
-        unsigned long long capacity = (s.charging ? (100 - s.percent) : s.percent) * (unsigned long long)BAT_DESIGN_MAH / 100;
-        unsigned long long estimate = capacity * 60 / milliamps;
-        if (estimate < 0x7FFF) minutes = (unsigned)estimate;
+    if (!fHasExternal || fExternal != s.external) fHasEma = false;
+    fEmaCurrentMa = battery_ema_update_ma(fEmaCurrentMa, s.current_ma, fHasEma ? 1 : 0);
+    fHasEma = true;
+    unsigned avgMinutes = s.present ? battery_estimate_minutes(s.percent, s.charging ? 1 : 0, fEmaCurrentMa) : BAT_TIME_UNKNOWN;
+    unsigned instMinutes = s.present ? battery_estimate_minutes(s.percent, s.charging ? 1 : 0, s.current_ma) : BAT_TIME_UNKNOWN;
+    setTimeRemaining((int)avgMinutes);
+    setNumber(fAvgTimeToEmpty, s.charging ? (long long)BAT_TIME_UNKNOWN : (long long)avgMinutes);
+    setNumber(fAvgTimeToFull, s.charging ? (long long)avgMinutes : (long long)BAT_TIME_UNKNOWN);
+    setNumber(fInstantTimeToEmpty, s.charging ? (long long)BAT_TIME_UNKNOWN : (long long)instMinutes);
+    setNumber(fCycleCount, 0);
+    if (s.external) {
+        OSDictionary *adapter = OSDictionary::withCapacity(5);
+        if (adapter) {
+            unsigned watts = battery_adapter_watts(1, s.voltage_mv, fEmaCurrentMa);
+            int magMa = fEmaCurrentMa < 0 ? -fEmaCurrentMa : fEmaCurrentMa;
+            OSNumber *nWatts = OSNumber::withNumber((unsigned long long)watts, 32);
+            OSNumber *nCur = OSNumber::withNumber((unsigned long long)magMa, 32);
+            OSNumber *nVolt = OSNumber::withNumber((unsigned long long)(s.voltage_mv > 0 ? s.voltage_mv : 5000), 32);
+            OSString *desc = OSString::withCString("USB-C Power Adapter");
+            if (nWatts) { adapter->setObject("Watts", nWatts); nWatts->release(); }
+            if (nCur) { adapter->setObject("Current", nCur); nCur->release(); }
+            if (nVolt) { adapter->setObject("Voltage", nVolt); nVolt->release(); }
+            if (desc) { adapter->setObject("Description", desc); desc->release(); }
+            adapter->setObject("IsWireless", kOSBooleanFalse);
+            setPSProperty(fAdapterDetails, adapter);
+            adapter->release();
+        }
+    } else {
+        removeProperty(fAdapterDetails);
     }
-    setTimeRemaining((int)minutes);
     setPSProperty(fFullyCharged, s.full ? kOSBooleanTrue : kOSBooleanFalse);
     setNumber(fDesignCapacity, BAT_DESIGN_MAH);
     setNumber(fInstantAmperage, s.current_ma);
@@ -379,8 +409,14 @@ bool NativeBattery::start(IOService *provider) {
     fRawCurrentCap = OSSymbol::withCString("AppleRawCurrentCapacity");
     fRawMaxCap = OSSymbol::withCString("AppleRawMaxCapacity");
     fNominalCap = OSSymbol::withCString("NominalChargeCapacity");
+    fAvgTimeToEmpty = OSSymbol::withCString("AvgTimeToEmpty");
+    fAvgTimeToFull = OSSymbol::withCString("AvgTimeToFull");
+    fInstantTimeToEmpty = OSSymbol::withCString("InstantTimeToEmpty");
+    fCycleCount = OSSymbol::withCString("CycleCount");
+    fAdapterDetails = OSSymbol::withCString("AdapterDetails");
     return fFullyCharged && fDesignCapacity && fTemperature && fTransportKey && fTransport && fTypeKey && fType &&
-           fInstantAmperage && fRawCurrentCap && fRawMaxCap && fNominalCap;
+           fInstantAmperage && fRawCurrentCap && fRawMaxCap && fNominalCap &&
+           fAvgTimeToEmpty && fAvgTimeToFull && fInstantTimeToEmpty && fCycleCount && fAdapterDetails;
 }
 
 void NativeBattery::stop(IOService *provider) {
@@ -395,6 +431,11 @@ void NativeBattery::stop(IOService *provider) {
     OSSafeReleaseNULL(fRawCurrentCap);
     OSSafeReleaseNULL(fRawMaxCap);
     OSSafeReleaseNULL(fNominalCap);
+    OSSafeReleaseNULL(fAvgTimeToEmpty);
+    OSSafeReleaseNULL(fAvgTimeToFull);
+    OSSafeReleaseNULL(fInstantTimeToEmpty);
+    OSSafeReleaseNULL(fCycleCount);
+    OSSafeReleaseNULL(fAdapterDetails);
     IOPMPowerSource::stop(provider);
 }
 

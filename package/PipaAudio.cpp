@@ -153,11 +153,14 @@ void updateRow(const char *note) {
              pipa_audio_volume_pct, pipa_audio_muted, gAud.lpassMask, note ? note : "");
 }
 
-int waitClkReady(uintptr_t base, uint32_t offset) {
+int waitClkReady(uintptr_t base, uint32_t offset, bool allowHwcg) {
+    uint32_t last = 0;
     for (uint32_t i = 0; i < kPollLimit; ++i) {
-        if ((rd32(base, offset) & AUD_CBCR_CLK_OFF) == 0) return 0;
+        last = rd32(base, offset);
+        if ((last & AUD_CBCR_CLK_OFF) == 0u || (allowHwcg && (last & 2u) != 0u)) return 0;
         IODelay(2);
     }
+    IOLog("PipaAudio: clk timeout off=0x%x val=%08x\n", offset, last);
     return -10;
 }
 
@@ -814,12 +817,13 @@ static void amplifierStages(uint32_t stage) {
 
     // Stage 2: vote QUP0 + SE1 + SE3 clocks, mux I2C1/I2C3 and Tertiary TDM pins, verify GENI_SE_I2C.
     wr32(gAud.gccVote.va, AUD_GCC_VOTE_ENABLE & 0xFFFu, vote | AUD_VOTE_ALL);
-    if ((rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_M_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gAud.gccCore0.va, AUD_HALT_CORE & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gAud.gccCore0.va, AUD_HALT_CORE_2X & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S1 & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S3 & 0xFFFu)) != 0) {
+    (void)rd32(gAud.gccVote.va, AUD_GCC_VOTE_ENABLE & 0xFFFu);
+    if ((rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_M_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gAud.gccCore0.va, AUD_HALT_CORE & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gAud.gccCore0.va, AUD_HALT_CORE_2X & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S1 & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gAud.gccWrap0.va, AUD_HALT_S3 & 0xFFFu, false)) != 0) {
         pipa_audio_error = rc;
         updateRow("clk-fail");
         IOLog("PipaAudio: QUP0/SE1/SE3 clock wait failed (%d)\n", rc);

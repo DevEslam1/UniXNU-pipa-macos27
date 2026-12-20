@@ -90,11 +90,14 @@ void updateRow(const char *note) {
              gBl.blSinks, gBl.biasCfg1, gBl.flagReg, note ? note : "");
 }
 
-int waitClkReady(uintptr_t base, uint32_t offset) {
+int waitClkReady(uintptr_t base, uint32_t offset, bool allowHwcg) {
+    uint32_t last = 0;
     for (uint32_t i = 0; i < kPollLimit; ++i) {
-        if ((rd32(base, offset) & BL_CBCR_CLK_OFF) == 0) return 0;
+        last = rd32(base, offset);
+        if ((last & BL_CBCR_CLK_OFF) == 0u || (allowHwcg && (last & 2u) != 0u)) return 0;
         IODelay(2);
     }
+    IOLog("PipaBacklight: clk timeout off=0x%x val=%08x\n", offset, last);
     return -10;
 }
 
@@ -120,11 +123,11 @@ int geniI2cInitBus(uintptr_t se) {
     }
     wr32(se, BL_GENI_DMA_MODE_EN, 0); // FIFO mode
     wr32(se, BL_GENI_BYTE_GRAN, 0);   // 8-bit packing granularity
-    // Pack 4 bytes/word little-endian for FIFO mode (standard 8-bit packing vector).
-    wr32(se, BL_GENI_TX_PACKING_CFG0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, BL_GENI_TX_PACKING_CFG1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
-    wr32(se, BL_GENI_RX_PACKING_CFG0, 0x00000080u | (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14));
-    wr32(se, BL_GENI_RX_PACKING_CFG1, (7u << 0) | (1u << 4) | (7u << 10) | (1u << 14) | (1u << 20));
+    // Pack 4 bytes/word little-endian for FIFO mode (verified SM8250 8-bit I2C packing vector, matching AudioBoard.h).
+    wr32(se, BL_GENI_TX_PACKING_CFG0, 0x0007f8feu);
+    wr32(se, BL_GENI_TX_PACKING_CFG1, 0x000ffefeu);
+    wr32(se, BL_GENI_RX_PACKING_CFG0, 0x0007f8feu);
+    wr32(se, BL_GENI_RX_PACKING_CFG1, 0x000ffefeu);
     wr32(se, BL_GENI_SER_M_CLK_CFG, bl_geni_ser_m_clk_cfg(BL_I2C_400K_CLK_DIV));
     wr32(se, BL_I2C_SCL_COUNTERS,
          bl_geni_i2c_scl_counters(BL_I2C_400K_T_HIGH, BL_I2C_400K_T_LOW, BL_I2C_400K_T_CYCLE));
@@ -180,6 +183,10 @@ int ktzReadRegLocked(uint8_t reg, uint8_t *outVal) {
     rc = geniI2cWaitDone(se, nullptr);
     if (rc) return rc;
 
+    for (uint32_t i = 0; i < 1000u && !(rd32(se, BL_GENI_RX_FIFO_STATUS) & 0x7Fu); ++i) {
+        IODelay(2);
+    }
+    if (!(rd32(se, BL_GENI_RX_FIFO_STATUS) & 0x7Fu)) return -22;
     uint32_t word = rd32(se, BL_GENI_RX_FIFO0);
     *outVal = static_cast<uint8_t>(word & 0xFFu);
     return 0;
@@ -396,11 +403,12 @@ extern "C" void pipa_backlight_probe(void) {
 
     // Stage 2: vote GCC wrap1 + SE3 clocks, mux GPIO 60/61 to qup11, verify GENI_SE_I2C, init 400 kHz.
     wr32(gBl.gccVote.va, BL_GCC_VOTE_ENABLE & 0xFFFu, vote | BL_VOTE_ALL);
-    if ((rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_M_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_S_AHB & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBl.gccCore1.va, BL_HALT_CORE & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBl.gccCore1.va, BL_HALT_CORE_2X & 0xFFFu)) != 0 ||
-        (rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_S3 & 0xFFFu)) != 0) {
+    (void)rd32(gBl.gccVote.va, BL_GCC_VOTE_ENABLE & 0xFFFu);
+    if ((rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_M_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_S_AHB & 0xFFFu, true)) != 0 ||
+        (rc = waitClkReady(gBl.gccCore1.va, BL_HALT_CORE & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gBl.gccCore1.va, BL_HALT_CORE_2X & 0xFFFu, false)) != 0 ||
+        (rc = waitClkReady(gBl.gccWrap1.va, BL_HALT_S3 & 0xFFFu, false)) != 0) {
         pipa_backlight_error = rc;
         updateRow("clk-fail");
         IOLog("PipaBacklight: QUP1/SE3 clock wait failed (%d)\n", rc);

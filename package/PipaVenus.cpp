@@ -38,6 +38,7 @@ extern "C" {
 #include "PipaVenus.h"
 #include "SmmuBypass.h"
 #include "VenusBoard.h"
+#include "ExtraDriversPolicy.h"
 
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 extern uint64_t vm_first_phys __attribute__((weak_import));
@@ -692,11 +693,13 @@ extern "C" void pipa_venus_set_firmware(const uint8_t *data, size_t size) {
 }
 
 extern "C" void pipa_venus_probe(void) {
-    uint32_t stage = 0u;
-    if (!PE_parse_boot_argn("pipa-venus", &stage, sizeof(stage)) || stage == 0u) {
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-venus", &rawStage, sizeof(rawStage)) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof(extraArg));
+    uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_VENUS, hasExplicit, rawStage, extraArg);
+    if (stage == 0u) {
         return;
     }
-    if (stage > 4u) stage = 4u;
     native_venus_stage_req = stage;
     native_venus_stage_done = 0u;
     native_venus_error = 0;

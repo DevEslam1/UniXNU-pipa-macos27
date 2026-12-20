@@ -21,6 +21,7 @@
 #include <IOKit/IOCatalogue.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -234,6 +235,7 @@ struct SpmiContext {
 struct UsbHostContext {
     Region wins[USBH_WIN_COUNT];
     Region smmu;
+    Region gicDist;
     Region tlmmVbusDis;
     SpmiContext spmi;
     OSSharedPtr<IOBufferMemoryDescriptor> smmuTable;
@@ -521,36 +523,212 @@ void updateStatusRow(uint32_t portsc0, uint32_t portsc1, uint32_t usbDevCount) {
 static void pipaUsbInvalidatePendingInBufs();
 #endif
 
+static constexpr unsigned kPipaXhciIrCount = 3u;
+static constexpr uint32_t kPipaImanPendingEnabled = 3u;
+static constexpr unsigned kPipaGicBank = USBH_IRQ_DWC3_INTID / 32u;
+static constexpr uint32_t kPipaGicBit = 1u << (USBH_IRQ_DWC3_INTID % 32u);
+static constexpr unsigned kPipaGicIspendr = 0x200u / 4u + kPipaGicBank;
+static constexpr unsigned kPipaGicIcpendr = 0x280u / 4u + kPipaGicBank;
+static constexpr unsigned kPipaGicIsactiver = 0x300u / 4u + kPipaGicBank;
+
+static IOSimpleLock *gPipaIrqLock = nullptr;
+static volatile uint32_t gPipaTotalIrqCount = 0;
+static volatile uint32_t gPipaSecondaryKicks = 0;
+
 class PipaUsbHostNub : public IOService {
     OSDeclareDefaultStructors(PipaUsbHostNub)
 private:
-    OSObject *fIrqTarget = nullptr;
-    IOInterruptAction fIrqHandler = nullptr;
-    void *fIrqRefCon = nullptr;
-    bool fIrqAttached = false;
+    struct Source {
+        IOInterruptAction handler;
+        OSObject *target;
+        void *refCon;
+        uint32_t delivered;
+        bool running;
+    };
+
+    static PipaUsbHostNub *gActive;
+    static bool gSpiAttached;
+    static bool gSpiMasked;
+
+    Source fSources[kPipaXhciIrCount] = {};
+    uint32_t fEnabledMask = 0;
+    const volatile uint32_t *fRuntime = nullptr;
+    const volatile uint32_t *fOpRegs = nullptr;
+    volatile uint32_t *fGicDist = nullptr;
+    bool fSoftPending = false;
     bool fEnableIrqLogged = false;
     bool fPmJoined = false;
-    volatile uint32_t fIrqCount = 0;
 
-    static void dwc3SpiTrampoline(void *ctx) {
-        PipaUsbHostNub *self = static_cast<PipaUsbHostNub *>(ctx);
-        if (!self) return;
-        __atomic_add_fetch(&self->fIrqCount, 1u, __ATOMIC_RELAXED);
+    static void ensureLock() {
+        if (!gPipaIrqLock) {
+            gPipaIrqLock = IOSimpleLockAlloc();
+        }
+    }
+
+    static void updateSpiMaskLocked() {
+        const bool iman0Blocked = gActive && gActive->fRuntime &&
+                                  !(gActive->fEnabledMask & 1u) &&
+                                  (gActive->fRuntime[8u] & kPipaImanPendingEnabled) == kPipaImanPendingEnabled;
+        const bool masked = !gActive || !gActive->fEnabledMask || iman0Blocked;
+        if (gSpiAttached && masked != gSpiMasked && &armcpu_spi_mask != nullptr &&
+            armcpu_spi_mask(USBH_IRQ_DWC3_INTID, masked) == kIOReturnSuccess) {
+            gSpiMasked = masked;
+        }
+    }
+
+    bool pendSecondaryLocked() {
+        if (!fGicDist || !fRuntime || gSpiMasked) return false;
+        for (unsigned i = 1u; i < kPipaXhciIrCount; ++i) {
+            if ((fEnabledMask & (1u << i)) && !fSources[i].running &&
+                (fRuntime[8u * (i + 1u)] & kPipaImanPendingEnabled) == kPipaImanPendingEnabled) {
+                if (!((fGicDist[kPipaGicIspendr] | fGicDist[kPipaGicIsactiver]) & kPipaGicBit)) {
+                    fSoftPending = true;
+                    fGicDist[kPipaGicIspendr] = kPipaGicBit;
+                    dsbBarrier();
+                    __atomic_fetch_add(&gPipaSecondaryKicks, 1u, __ATOMIC_RELAXED);
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    static void dwc3SpiTrampoline(void *) {
+        __atomic_fetch_add(&gPipaTotalIrqCount, 1u, __ATOMIC_RELAXED);
+        if (!gPipaIrqLock) return;
+
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        PipaUsbHostNub *nub = gActive;
+        if (nub && nub->fGicDist && nub->fSoftPending) {
+            nub->fGicDist[kPipaGicIcpendr] = kPipaGicBit;
+            dsbBarrier();
+            nub->fSoftPending = false;
+        }
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
         pipaUsbInvalidatePendingInBufs();
 #endif
-        IOInterruptAction fn = self->fIrqHandler;
-        if (fn) {
-            fn(self->fIrqTarget, self->fIrqRefCon, self, 0);
+
+        bool dispatched = false;
+        for (unsigned i = 0u; i < kPipaXhciIrCount; ++i) {
+            state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+            nub = gActive;
+            if (nub && nub->fRuntime && (nub->fEnabledMask & (1u << i)) &&
+                (nub->fRuntime[8u * (i + 1u)] & kPipaImanPendingEnabled) == kPipaImanPendingEnabled) {
+                Source &entry = nub->fSources[i];
+                IOInterruptAction handler = entry.handler;
+                OSObject *target = entry.target;
+                void *refCon = entry.refCon;
+                if (handler) {
+                    entry.running = true;
+                    ++entry.delivered;
+                    dispatched = true;
+                    IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+                    handler(target, refCon, nub, static_cast<int>(i));
+                    state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+                    entry.running = false;
+                }
+            }
+            IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+        }
+
+        state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        if (!dispatched) updateSpiMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+    }
+
+    void drainSource(unsigned index) {
+        if (!gPipaIrqLock || index >= kPipaXhciIrCount) return;
+        for (;;) {
+            IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+            bool running = fSources[index].running;
+            IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+            if (!running) return;
+            IOSleep(1);
         }
     }
+
+    IOReturn setSourceEnabled(int source, bool enabled) {
+        if (static_cast<unsigned>(source) >= kPipaXhciIrCount) return kIOReturnNoInterrupt;
+        ensureLock();
+        if (!gPipaIrqLock) return kIOReturnNoMemory;
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        if (enabled && fSources[source].handler) {
+            fEnabledMask |= (1u << source);
+        } else {
+            fEnabledMask &= ~(1u << source);
+        }
+        updateSpiMaskLocked();
+        if (enabled && this == gActive) {
+            (void)pendSecondaryLocked();
+        }
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+        if (enabled && source == 0 && !fEnableIrqLogged) {
+            fEnableIrqLogged = true;
+            IOLog("PipaUsbHost: enableInterrupt(0) multi-IR active (mask=0x%x)\n", fEnabledMask);
+        }
+        return kIOReturnSuccess;
+    }
+
 public:
+    static void route(PipaUsbHostNub *nub,
+                      const volatile uint32_t *rtRegs = nullptr,
+                      const volatile uint32_t *op = nullptr,
+                      volatile uint32_t *gic = nullptr) {
+        ensureLock();
+        if (!gPipaIrqLock) return;
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        PipaUsbHostNub *old = gActive;
+        if (old && !nub && old->fGicDist && old->fSoftPending) {
+            old->fGicDist[kPipaGicIcpendr] = kPipaGicBit;
+            dsbBarrier();
+            old->fSoftPending = false;
+        }
+        if (nub) {
+            nub->fRuntime = rtRegs;
+            nub->fOpRegs = op;
+            nub->fGicDist = gic;
+            nub->fSoftPending = false;
+        }
+        gActive = nub;
+        updateSpiMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+        if (old && !nub) {
+            for (unsigned i = 0u; i < kPipaXhciIrCount; ++i) old->drainSource(i);
+            IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+            old->fEnabledMask = 0;
+            for (unsigned i = 0u; i < kPipaXhciIrCount; ++i) old->fSources[i] = {};
+            old->fRuntime = nullptr;
+            old->fOpRegs = nullptr;
+            old->fGicDist = nullptr;
+            IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, st2);
+        }
+    }
+
+    static bool pollSecondary() {
+        if (!gPipaIrqLock) return false;
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        PipaUsbHostNub *nub = gActive;
+        bool connected = false;
+        if (nub && nub->fOpRegs) {
+            connected = ((nub->fOpRegs[0x400u / 4u] | nub->fOpRegs[0x410u / 4u]) & 1u) != 0u;
+            if (connected) {
+                (void)nub->pendSecondaryLocked();
+            }
+        }
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+        return connected;
+    }
+
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) override;
     unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) override;
-    uint32_t irqCount() const { return __atomic_load_n(&fIrqCount, __ATOMIC_RELAXED); }
+    uint32_t irqCount() const { return __atomic_load_n(&gPipaTotalIrqCount, __ATOMIC_RELAXED); }
+    uint32_t secondaryKicks() const { return __atomic_load_n(&gPipaSecondaryKicks, __ATOMIC_RELAXED); }
     IOReturn getInterruptType(int source, int *interruptType) override;
     IOReturn registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon = nullptr) override;
     IOReturn unregisterInterrupt(int source) override;
@@ -559,6 +737,9 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PipaUsbHostNub, IOService)
+PipaUsbHostNub *PipaUsbHostNub::gActive = nullptr;
+bool PipaUsbHostNub::gSpiAttached = false;
+bool PipaUsbHostNub::gSpiMasked = false;
 
 bool PipaUsbHostNub::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
@@ -595,7 +776,12 @@ unsigned long PipaUsbHostNub::initialPowerStateForDomainState(IOPMPowerFlags dom
 }
 
 void PipaUsbHostNub::stop(IOService *provider) {
-    (void)unregisterInterrupt(0);
+    for (unsigned i = 0u; i < kPipaXhciIrCount; ++i) {
+        (void)unregisterInterrupt(static_cast<int>(i));
+    }
+    if (gActive == this) {
+        route(nullptr);
+    }
     if (fPmJoined) {
         PMstop();
         fPmJoined = false;
@@ -604,65 +790,73 @@ void PipaUsbHostNub::stop(IOService *provider) {
 }
 
 IOReturn PipaUsbHostNub::getInterruptType(int source, int *interruptType) {
-    if (source != 0) return kIOReturnNoInterrupt;
+    if (static_cast<unsigned>(source) >= kPipaXhciIrCount) return kIOReturnNoInterrupt;
     if (!interruptType) return kIOReturnBadArgument;
     *interruptType = kIOInterruptTypeLevel;
     return kIOReturnSuccess;
 }
 
 IOReturn PipaUsbHostNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon) {
-    if (source != 0) return kIOReturnNoInterrupt;
+    if (static_cast<unsigned>(source) >= kPipaXhciIrCount) return kIOReturnNoInterrupt;
     if (!handler) return kIOReturnBadArgument;
-    if (&armcpu_spi_attach == nullptr) return kIOReturnNotReady;
-    fIrqTarget = target;
-    fIrqRefCon = refCon;
-    __asm__ volatile("dmb ish" ::: "memory");
-    fIrqHandler = handler;
-    if (!fIrqAttached) {
+    if (&armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) return kIOReturnNotReady;
+    ensureLock();
+    if (!gPipaIrqLock) return kIOReturnNoMemory;
+    if (!gSpiAttached) {
         uint32_t readback = 0;
         uint64_t router = 0;
-        IOReturn rc = armcpu_spi_attach(USBH_IRQ_DWC3_INTID, false, dwc3SpiTrampoline, this, &readback, &router);
+        IOReturn rc = armcpu_spi_attach(USBH_IRQ_DWC3_INTID, false, dwc3SpiTrampoline, nullptr, &readback, &router);
         if (rc != kIOReturnSuccess && rc != kIOReturnExclusiveAccess) {
-            fIrqHandler = nullptr;
-            fIrqTarget = nullptr;
-            fIrqRefCon = nullptr;
             return rc;
         }
-        fIrqAttached = true;
-        IOLog("PipaUsbHost: attached INTID %u readback=0x%x router=0x%llx\n",
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+        gSpiAttached = true;
+        updateSpiMaskLocked();
+        IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+        IOLog("PipaUsbHost: attached INTID %u (3-IR mode) readback=0x%x router=0x%llx\n",
               USBH_IRQ_DWC3_INTID, readback, static_cast<unsigned long long>(router));
     }
-    if (&armcpu_spi_mask != nullptr) {
-        (void)armcpu_spi_mask(USBH_IRQ_DWC3_INTID, true);
-    }
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+    Source &entry = fSources[source];
+    entry.target = target;
+    entry.refCon = refCon;
+    entry.handler = handler;
+    IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+    IOLog("PipaUsbHost: registered xHCI interrupter source %d\n", source);
     return kIOReturnSuccess;
 }
 
 IOReturn PipaUsbHostNub::unregisterInterrupt(int source) {
-    if (source != 0) return kIOReturnNoInterrupt;
-    if (fIrqAttached && &armcpu_spi_mask != nullptr) {
-        (void)armcpu_spi_mask(USBH_IRQ_DWC3_INTID, true);
-    }
-    fIrqHandler = nullptr;
-    __asm__ volatile("dmb ish" ::: "memory");
-    fIrqTarget = nullptr;
-    fIrqRefCon = nullptr;
+    if (static_cast<unsigned>(source) >= kPipaXhciIrCount) return kIOReturnNoInterrupt;
+    if (!gPipaIrqLock) return kIOReturnSuccess;
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+    fEnabledMask &= ~(1u << source);
+    fSources[source].handler = nullptr;
+    updateSpiMaskLocked();
+    IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, state);
+    drainSource(static_cast<unsigned>(source));
+    IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(gPipaIrqLock);
+    fSources[source].target = nullptr;
+    fSources[source].refCon = nullptr;
+    IOSimpleLockUnlockEnableInterrupt(gPipaIrqLock, st2);
     return kIOReturnSuccess;
 }
 
 IOReturn PipaUsbHostNub::enableInterrupt(int source) {
-    if (source != 0 || !fIrqAttached) return kIOReturnNoInterrupt;
-    IOReturn rc = (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, false) : kIOReturnNotReady;
-    if (!fEnableIrqLogged || rc != kIOReturnSuccess) {
-        fEnableIrqLogged = true;
-        IOLog("PipaUsbHost: enableInterrupt(0) -> 0x%x\n", static_cast<unsigned>(rc));
-    }
-    return rc;
+    return setSourceEnabled(source, true);
 }
 
 IOReturn PipaUsbHostNub::disableInterrupt(int source) {
-    if (source != 0 || !fIrqAttached) return kIOReturnNoInterrupt;
-    return (&armcpu_spi_mask != nullptr) ? armcpu_spi_mask(USBH_IRQ_DWC3_INTID, true) : kIOReturnNotReady;
+    return setSourceEnabled(source, false);
+}
+
+[[maybe_unused]] static bool gSecondaryWorkerStarted = false;
+
+[[maybe_unused]] static void secondaryIrqWorker(void *, wait_result_t) {
+    for (;;) {
+        const bool connected = PipaUsbHostNub::pollSecondary();
+        IOSleep(connected ? 1u : 50u);
+    }
 }
 
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
@@ -1119,6 +1313,21 @@ bool publishXhciHostNub() {
             } else {
                 nub->registerService(kIOServiceSynchronous);
                 ok = true;
+                if (gCtx.wins[USBH_WIN_XHCI].va) {
+                    volatile uint32_t *xhciBase = reinterpret_cast<volatile uint32_t *>(gCtx.wins[USBH_WIN_XHCI].va);
+                    const uint32_t capLen = xhciBase[0] & 0xffu;
+                    const uint32_t rtOff = xhciBase[0x18u / 4u] & ~0x1fu;
+                    const volatile uint32_t *opRegs = (capLen >= 0x20u && capLen < USBH_XHCI_WINDOW_SIZE - 0x420u)
+                                                          ? (xhciBase + capLen / 4u)
+                                                          : nullptr;
+                    const volatile uint32_t *rtRegs = (rtOff >= 0x20u && rtOff <= USBH_XHCI_WINDOW_SIZE - 0x20u * (kPipaXhciIrCount + 1u))
+                                                          ? (xhciBase + rtOff / 4u)
+                                                          : nullptr;
+                    volatile uint32_t *gicDist = reinterpret_cast<volatile uint32_t *>(gCtx.gicDist.va);
+                    PipaUsbHostNub::route(nub, rtRegs, opRegs, gicDist);
+                    IOLog("PipaUsbHost: routed 3-IR nub (cap=0x%x rt=0x%x gicd=%s)\n",
+                          capLen, rtOff, gicDist ? "mapped" : "unmapped");
+                }
 #ifdef PIPA_USB_HAVE_APPLE_XHCI_ABI
                 PipaUsbXhci *xhci = OSTypeAlloc(PipaUsbXhci);
                 if (xhci && xhci->init() && xhci->attach(nub)) {
@@ -1133,6 +1342,14 @@ bool publishXhciHostNub() {
                               static_cast<unsigned long>(xhci->getPowerState()),
                               xhci->inPlane(gIOServicePlane) ? 1 : 0,
                               xhci->inPlane(gIOPowerPlane) ? 1 : 0);
+                        if (!gSecondaryWorkerStarted) {
+                            thread_t irqThr = nullptr;
+                            if (kernel_thread_start(secondaryIrqWorker, nullptr, &irqThr) == KERN_SUCCESS) {
+                                thread_deallocate(irqThr);
+                                gSecondaryWorkerStarted = true;
+                                IOLog("PipaUsbHost: secondaryIrqWorker started (3-IR GICD kick)\n");
+                            }
+                        }
                     }
                 }
                 OSSafeReleaseNULL(xhci);
@@ -1204,6 +1421,9 @@ void usbHostThread(void *, wait_result_t) {
             updateStatusRow(0, 0, 0);
             IOLog("PipaUsbHost: failed to map DWC3/xHCI windows\n");
             return;
+        }
+        if (!mapRegion(0x17a00000ULL, 0x10000ULL, gCtx.gicDist)) {
+            IOLog("PipaUsbHost: warning: failed to map GICD (3-IR software kick disabled)\n");
         }
     }
 
@@ -1429,7 +1649,11 @@ void usbHostThread(void *, wait_result_t) {
                             OSNumber *n = OSDynamicCast(OSNumber, svc->getProperty(k));
                             return n ? n->unsigned32BitValue() : 0xffu;
                         };
-                        bool hasChild = (svc->getChildEntry(gIOServicePlane) != nullptr);
+                        IORegistryEntry *child = svc->getChildEntry(gIOServicePlane);
+                        bool hasChild = (child != nullptr);
+                        const char *childCls = child && child->getMetaClass()
+                            ? child->getMetaClass()->getClassName()
+                            : "-";
                         int started = -1;
                         if (!hasChild) {
                             OSObject *obj = OSMetaClass::allocClassWithName("IOUSBHostHIDDevice");
@@ -1445,10 +1669,10 @@ void usbHostThread(void *, wait_result_t) {
                             }
                             OSSafeReleaseNULL(obj);
                         }
-                        IOLog("PipaUsbHost: hid if=%u c=%u s=%u p=%u ch=%d st=%d\n",
+                        IOLog("PipaUsbHost: hid if=%u c=%u s=%u p=%u ch=%d(%s) st=%d\n",
                               uprop("bInterfaceNumber"), uprop("bInterfaceClass"),
                               uprop("bInterfaceSubClass"), uprop("bInterfaceProtocol"),
-                              hasChild ? 1 : 0, started);
+                              hasChild ? 1 : 0, childCls, started);
                     }
                     svc->release();
                 }

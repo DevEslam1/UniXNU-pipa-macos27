@@ -22,6 +22,7 @@
 #include "PipaDisplayPort.h"
 extern "C" {
 #include "DisplayPortBoard.h"
+#include "ExtraDriversPolicy.h"
 }
 
 extern "C" {
@@ -205,11 +206,12 @@ void publishStats(const pipa_dp_state_t &st) {
 }
 
 void dpWorker(void *, wait_result_t) {
-    uint32_t stage = 0u;
-    PE_parse_boot_argn("pipa-dp", &stage, sizeof(stage));
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-dp", &rawStage, sizeof(rawStage)) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof(extraArg));
     PE_parse_boot_argn("pipa-dp-orient", &gDp.orient_override, sizeof(gDp.orient_override));
+    uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, hasExplicit, rawStage, extraArg);
     if (stage == 0u) return;
-    if (stage > 4u) stage = 4u;
 
     if (!mapRegion(DP_GCC_BASE, DP_GCC_SIZE, gDp.gcc) ||
         !mapRegion(DP_DISPCC_BASE, DP_DISPCC_SIZE, gDp.dispcc) ||
@@ -248,8 +250,11 @@ void dpWorker(void *, wait_result_t) {
 
 extern "C" void pipa_dp_probe(void) {
     if (gDp.started) return;
-    uint32_t stage = 0u;
-    if (!PE_parse_boot_argn("pipa-dp", &stage, sizeof(stage)) || stage == 0u) return;
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-dp", &rawStage, sizeof(rawStage)) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof(extraArg));
+    uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, hasExplicit, rawStage, extraArg);
+    if (stage == 0u) return;
     gDp.started = true;
     pipa_dp_static_init();
     thread_t th = THREAD_NULL;

@@ -307,6 +307,7 @@ struct thm_snapshot {
 struct thm_governor_state {
     enum thm_tier tier;
     enum thm_profile profile;
+    int e_first_shed;
     unsigned target_row[THM_EPSS_DOMAINS];
     uint32_t target_khz[THM_EPSS_DOMAINS];
     uint32_t actual_khz[THM_EPSS_DOMAINS];
@@ -421,6 +422,39 @@ static inline unsigned thm_turbo_domain_pct_cap(enum thm_tier tier, int control_
     return kStartPct[domain] - drop;
 }
 
+// E-First Thermal Shedding for Turbo profile (`cpufreq-e-shed=1`, LLM-Docs GPU_BOOT_ARGS_REFERENCE §5):
+// Sheds Silver (d0, E-cores) first during 75..88 C (78% -> 50% efficiency knee) to free LMh/thermal
+// headroom so Gold (d1, 2.42 GHz) stays 100% -> 76% and Prime (d2, 3.19 GHz) stays 100% -> 72%.
+// Above 88..94.9 C converges smoothly to safe pre-clamp floors (45/50/45%); >= 95 C hard clamps to 30%.
+#define THM_ESHED_MID_MC  88000
+static inline unsigned thm_turbo_domain_pct_cap_eshed(enum thm_tier tier, int control_temp_mc,
+                                                      unsigned domain, int e_first_shed) {
+    if (!e_first_shed) return thm_turbo_domain_pct_cap(tier, control_temp_mc, domain);
+    if (domain >= THM_EPSS_DOMAINS) domain = THM_EPSS_DOMAINS - 1u;
+    if (tier >= THM_TIER_CRITICAL) return 30u;
+    if (tier == THM_TIER_NOMINAL) return 100u;
+
+    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  78u, 100u, 100u };
+    static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  50u,  76u,  72u };
+    static const unsigned kPhase2End[THM_EPSS_DOMAINS]   = {  45u,  50u,  45u };
+
+    if (control_temp_mc <= THM_ESHED_MID_MC) {
+        const int span1 = THM_ESHED_MID_MC - THM_TURBO_RAMP_START_MC;  // 13000 mC
+        int t_rel = control_temp_mc - THM_TURBO_RAMP_START_MC;
+        if (t_rel < 0) t_rel = 0;
+        if (t_rel > span1) t_rel = span1;
+        unsigned drop = ((kPhase1Start[domain] - kPhase1End[domain]) * (unsigned)t_rel) / (unsigned)span1;
+        return kPhase1Start[domain] - drop;
+    } else {
+        const int span2 = THM_TURBO_RAMP_END_MC - THM_ESHED_MID_MC;    // 4000 mC
+        int t_rel = control_temp_mc - THM_ESHED_MID_MC;
+        if (t_rel < 0) t_rel = 0;
+        if (t_rel > span2) t_rel = span2;
+        unsigned drop = ((kPhase1End[domain] - kPhase2End[domain]) * (unsigned)t_rel) / (unsigned)span2;
+        return kPhase1End[domain] - drop;
+    }
+}
+
 // Resolve boot arguments into (mode, profile). Strictly opt-in: default is mode=1, BALANCED.
 // Explicit `pipa-thermal-perf=<0|1>` overrides `pipa-perf=1`; explicit `pipa-thermal=<0..2>`
 // overrides mode promotion.
@@ -473,7 +507,7 @@ static inline void thm_governor_step_profile(struct thm_governor_state *gov,
             continue;
         }
         unsigned pct = (profile == THM_PROFILE_TURBO)
-                           ? thm_turbo_domain_pct_cap(gov->tier, ctrl, d)
+                           ? thm_turbo_domain_pct_cap_eshed(gov->tier, ctrl, d, gov->e_first_shed)
                            : thm_domain_pct_cap(gov->tier, d);
         uint32_t cap_khz = (uint32_t)(((uint64_t)luts[d].max_khz * (uint64_t)pct) / 100ULL);
         unsigned row = thm_epss_row_for_cap(&luts[d], cap_khz);

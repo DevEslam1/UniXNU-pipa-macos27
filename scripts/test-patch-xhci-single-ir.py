@@ -18,96 +18,11 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
-def _pad(buf: bytearray, align: int = 16) -> None:
-    rem = len(buf) % align
-    if rem:
-        buf.extend(b"\x00" * (align - rem))
-
-
-def build_synthetic_fileset(
-    *,
-    drop_one_prepare_movz: bool = False,
-    add_extra_prepare_movk: bool = False,
-    include_preexisting_nops: bool = True,
-) -> tuple[bytearray, dict[str, tuple[int, list[int]]], int, int]:
-    """Build a minimal MH_FILESET Mach-O containing a fake AppleUSBXHCI kext.
-
-    Returns (data, func_info, decoy_fo, decoy_insn).
-    func_info maps symbol -> (file_offset_start, instruction_words).
-    """
-    base_va = 0xFFFFFFF00B400000
-    decoy_insn = 0x52A00808  # movz w8, #0x40, lsl #16 (outside target functions)
-
-    # Function instruction payloads (all 4-byte aligned).
-    prepare_insns = [
-        0xD503201F if include_preexisting_nops else 0xAA0003E0,  # pre-existing nop / mov
-        0x72A00808,  # movk w8, #0x40, lsl #16 -> nop
-        0x320A0108,  # orr w8, w8, #0x400000 -> nop
-        0x52A00809,  # movz w9, #0x40, lsl #16 -> movz w9, #0
-        0x52A00808,  # movz w8, #0x40, lsl #16 -> movz w8, #0 (#1)
-        0x52A0080A,  # movz w10, #0x40, lsl #16 -> movz w10, #0
-        0xD65F03C0,  # ret
-    ]
-    if not drop_one_prepare_movz:
-        prepare_insns.insert(5, 0x52A00808)  # movz w8, #0x40, lsl #16 -> movz w8, #0 (#2)
-    if add_extra_prepare_movk:
-        prepare_insns.insert(2, 0x72A00808)
-
-    addtd_insns = [
-        0x530A26C8,  # lsl w8, w22, #22 -> movz w8, #0
-        0xD65F03C0,
-    ]
-    sparse_insns = [
-        0x52A0080B,  # movz w11, #0x40, lsl #16 -> movz w11, #0
-        0xD65F03C0,
-    ]
-    isoch_insns = [
-        0x52A0100B,  # movz w11, #0x80, lsl #16 -> movz w11, #0
-        0x32090129,  # orr w9, w9, #0x800000 -> nop
-        0x52A01009,  # movz w9, #0x80, lsl #16 -> movz w9, #0
-        0xD65F03C0,
-    ]
-    suspend_insns = [
-        0xD503201F,
-        0x36080940,  # tbz w0, #1, tail -> b tail
-        0xD65F03C0,
-    ]
-    lpm_insns = [
-        0x52805855,  # mov w21, #0x2c2 -> mov w21, #0
-        0x72BC0015,  # movk w21, #0xe000, lsl #16 -> b epilogue
-        0xD65F03C0,
-    ]
-    msd_power_insns = [
-        0x37000328,  # tbnz w8, #0, epilogue -> b epilogue
-        0xD65F03C0,
-    ]
-    decoy_insns = [
-        decoy_insn,
-        0x530A26C8,
-        0x52A0100B,
-        0xD65F03C0,
-    ]
-
-    # Layout:
-    # 0x0000: outer header + LC_SEGMENT_64 + LC_FILESET_ENTRY
-    # 0x0200: inner AppleUSBXHCI header + LC_SEGMENT_64(__TEXT_EXEC + __text) + LC_SYMTAB
-    # 0x0400: __text bytes
-    # 0x0800: symtab + strtab
-    inner_fo = 0x200
-    text_fo = 0x400
+def _make_inner_kext(
+    base_va: int, inner_fo: int, text_fo: int, symoff: int, funcs: list[tuple[str, list[int]]]
+) -> tuple[bytes, bytes, bytes, bytes, dict[str, tuple[int, list[int]]]]:
+    """Build inner Mach-O header + load cmds, __text, symtab, strtab, and func_info."""
     text_va = base_va + text_fo
-
-    funcs = [
-        ("__ZN19AppleUSBXHCIRequest7prepareEv", prepare_insns),
-        ("__ZN19AppleUSBXHCIRequest5addTDEP14AppleUSBXHCITDjjj", addtd_insns),
-        ("__ZN25AppleUSBXHCISparseRequest7prepareEv", sparse_insns),
-        ("__ZN30AppleUSBXHCIIsochronousRequest7prepareEv", isoch_insns),
-        ("__ZN16AppleUSBXHCIPort7suspendEv", suspend_insns),
-        ("__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj", lpm_insns),
-        ("__ZN22IOUSBMassStorageDriver13HandlePowerOnEv", msd_power_insns),
-        ("__ZN12AppleUSBXHCI5decoyEv", decoy_insns),
-    ]
-
     text_bytes = bytearray()
     sym_entries: list[tuple[str, int]] = []
     func_info: dict[str, tuple[int, list[int]]] = {}
@@ -119,10 +34,7 @@ def build_synthetic_fileset(
         for word in insns:
             text_bytes.extend(struct.pack("<I", word))
 
-    decoy_fo = func_info["__ZN12AppleUSBXHCI5decoyEv"][0]
     text_sz = len(text_bytes)
-
-    symoff = 0x800
     strtab = bytearray(b"\x00")
     symtab_bytes = bytearray()
     for name, va in sym_entries:
@@ -130,7 +42,156 @@ def build_synthetic_fileset(
         strtab.extend(name.encode("latin1") + b"\x00")
         symtab_bytes.extend(struct.pack("<IBBHQ", strx, 0x0F, 1, 0, va))
     stroff = symoff + len(symtab_bytes)
-    prelink_fo = 0xC00
+
+    inner_sect = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__text",
+        b"__TEXT_EXEC",
+        text_va,
+        text_sz,
+        text_fo,
+        2,
+        0,
+        0,
+        0x80000400,
+        0,
+        0,
+        0,
+    )
+    inner_seg = (
+        struct.pack(
+            "<II16sQQQQIIII",
+            mod.LC_SEGMENT_64,
+            72 + len(inner_sect),
+            b"__TEXT_EXEC",
+            text_va,
+            text_sz,
+            text_fo,
+            text_sz,
+            7,
+            5,
+            1,
+            0,
+        )
+        + inner_sect
+    )
+    inner_sym = struct.pack(
+        "<IIIIII", mod.LC_SYMTAB, 24, symoff, len(sym_entries), stroff, len(strtab)
+    )
+    inner_cmds = inner_seg + inner_sym
+    assert inner_fo + 32 + len(inner_cmds) <= text_fo
+    inner_hdr = (
+        struct.pack(
+            "<IIIIIIII",
+            mod.MH_MAGIC_64,
+            0x0100000C,
+            0x80000002,
+            0xB,
+            2,
+            len(inner_cmds),
+            0,
+            0,
+        )
+        + inner_cmds
+    )
+    return inner_hdr, bytes(text_bytes), bytes(symtab_bytes), bytes(strtab), func_info
+
+
+def _make_fileset_entry(bundle_id: str, base_va: int, inner_fo: int) -> bytes:
+    bundle_bytes = bundle_id.encode("latin1") + b"\x00"
+    entry_cmd_size = 32 + len(bundle_bytes)
+    if entry_cmd_size % 8:
+        entry_cmd_size += 8 - (entry_cmd_size % 8)
+    padded_bundle = bundle_bytes.ljust(entry_cmd_size - 32, b"\x00")
+    return (
+        struct.pack("<IIQQII", mod.LC_FILESET_ENTRY, entry_cmd_size, base_va + inner_fo, inner_fo, 32, 0)
+        + padded_bundle
+    )
+
+
+def build_synthetic_fileset(
+    *,
+    drop_suspend_site: bool = False,
+    add_extra_lpm_movk: bool = False,
+    drop_msd_store: bool = False,
+    add_extra_msd_pair: bool = False,
+) -> tuple[bytearray, dict[str, tuple[int, list[int]]], int, int]:
+    """Build a minimal MH_FILESET Mach-O with AppleUSBXHCI, IOUSBMassStorageDriver, and kernel."""
+    base_va = 0xFFFFFFF00B400000
+    decoy_insn = 0x52A00808  # movz w8, #0x40, lsl #16 (must remain untouched)
+
+    suspend_insns = [0xD503201F, 0xD65F03C0]
+    if not drop_suspend_site:
+        suspend_insns.insert(1, 0x36080940)  # tbz w0, #1, tail -> b tail
+    lpm_insns = [
+        0x52805855,  # mov w21, #0x2c2 -> mov w21, #0
+        0x72BC0015,  # movk w21, #0xe000, lsl #16 -> b epilogue
+        0xD65F03C0,
+    ]
+    if add_extra_lpm_movk:
+        lpm_insns.insert(2, 0x72BC0015)
+
+    # Decoy functions containing the removed IR=0 and HandlePowerOn instructions.
+    ir_decoy_insns = [
+        decoy_insn,
+        0x530A26C8,
+        0x52A0100B,
+        0xD65F03C0,
+    ]
+    msd_power_insns = [
+        0x37000328,  # HandlePowerOn must remain untouched
+        0xD65F03C0,
+    ]
+
+    msd_start_insns = [
+        0xD73F0910,  # decoy blraa x8, x16 (not followed by str x0, [x20, #0x2d8])
+        0xAA0003F3,
+        0xD73F0910,  # target blraa x8, x16 -> bl IOWorkLoop::workLoop()
+        0xF9016E80 if not drop_msd_store else 0xD503201F,  # str x0, [x20, #0x2d8]
+        0xD65F03C0,
+    ]
+    if add_extra_msd_pair:
+        msd_start_insns.extend([0xD73F0910, 0xF9016E80])
+
+    kern_funcs = [
+        (mod.WORKLOOP_SYM, [0xD503237F, 0xD65F03C0]),
+    ]
+    xhci_funcs = [
+        ("__ZN16AppleUSBXHCIPort7suspendEv", suspend_insns),
+        (
+            "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj",
+            lpm_insns,
+        ),
+        ("__ZN12AppleUSBXHCI5decoyEv", ir_decoy_insns),
+    ]
+    msd_funcs = [
+        (mod.MSD_START_SYM, msd_start_insns),
+        ("__ZN22IOUSBMassStorageDriver13HandlePowerOnEv", msd_power_insns),
+    ]
+
+    # Layout:
+    # 0x0000: outer header + segments + fileset entries
+    # 0x0400..0x0C00: AppleUSBXHCI (hdr 0x400, text 0x600, sym 0x900)
+    # 0x0C00..0x1400: IOUSBMassStorageDriver (hdr 0xC00, text 0xE00, sym 0x1100)
+    # 0x1400..0x1C00: com.apple.kernel (hdr 0x1400, text 0x1600, sym 0x1900)
+    # 0x1C00..0x5C00: __PRELINK_INFO.__info
+    xhci_hdr, xhci_text, xhci_sym, xhci_str, xhci_info = _make_inner_kext(
+        base_va, 0x400, 0x600, 0x900, xhci_funcs
+    )
+    msd_hdr, msd_text, msd_sym, msd_str, msd_info = _make_inner_kext(
+        base_va, 0xC00, 0xE00, 0x1100, msd_funcs
+    )
+    kern_hdr, kern_text, kern_sym, kern_str, kern_info = _make_inner_kext(
+        base_va, 0x1400, 0x1600, 0x1900, kern_funcs
+    )
+
+    func_info: dict[str, tuple[int, list[int]]] = {}
+    func_info.update(xhci_info)
+    func_info.update(msd_info)
+    func_info.update(kern_info)
+    decoy_fo = func_info["__ZN12AppleUSBXHCI5decoyEv"][0]
+
+    prelink_fo = 0x1C00
     prelink_sz = 0x4000
     prelink_xml = plistlib.dumps(
         {
@@ -162,11 +223,8 @@ def build_synthetic_fileset(
         fmt=plistlib.FMT_XML,
     )
     assert len(prelink_xml) + 1 <= prelink_sz
-    total_size = prelink_fo + prelink_sz
+    buf = bytearray(prelink_fo + prelink_sz)
 
-    buf = bytearray(total_size)
-
-    # Outer Mach-O header + LC_SEGMENT_64(__TEXT_EXEC) + LC_SEGMENT_64(__PRELINK_INFO.__info) + LC_FILESET_ENTRY.
     outer_seg_cmd = struct.pack(
         "<II16sQQQQIIII",
         mod.LC_SEGMENT_64,
@@ -213,127 +271,79 @@ def build_synthetic_fileset(
         )
         + prelink_sect
     )
-    bundle_bytes = mod.XHCI_BUNDLE_ID.encode("latin1") + b"\x00"
-    entry_cmd_size = 32 + len(bundle_bytes)
-    if entry_cmd_size % 8:
-        entry_cmd_size += 8 - (entry_cmd_size % 8)
-    padded_bundle = bundle_bytes.ljust(entry_cmd_size - 32, b"\x00")
-    fileset_cmd = (
-        struct.pack("<IIQQII", mod.LC_FILESET_ENTRY, entry_cmd_size, base_va + inner_fo, inner_fo, 32, 0)
-        + padded_bundle
+    outer_cmds = (
+        outer_seg_cmd
+        + prelink_seg_cmd
+        + _make_fileset_entry(mod.XHCI_BUNDLE_ID, base_va, 0x400)
+        + _make_fileset_entry(mod.MSD_BUNDLE_ID, base_va, 0xC00)
+        + _make_fileset_entry(mod.KERNEL_BUNDLE_ID, base_va, 0x1400)
     )
-    outer_cmds = outer_seg_cmd + prelink_seg_cmd + fileset_cmd
-    assert 32 + len(outer_cmds) <= inner_fo
+    assert 32 + len(outer_cmds) <= 0x400
     struct.pack_into(
-        "<IIIIIIII", buf, 0, mod.MH_MAGIC_64, 0x0100000C, 0x80000002, mod.MH_FILESET, 3, len(outer_cmds), 0, 0
+        "<IIIIIIII", buf, 0, mod.MH_MAGIC_64, 0x0100000C, 0x80000002, mod.MH_FILESET, 5, len(outer_cmds), 0, 0
     )
     buf[32 : 32 + len(outer_cmds)] = outer_cmds
     buf[prelink_fo : prelink_fo + len(prelink_xml)] = prelink_xml
 
-    # Inner AppleUSBXHCI Mach-O header + LC_SEGMENT_64(__TEXT_EXEC.__text) + LC_SYMTAB.
-    inner_sect = struct.pack(
-        "<16s16sQQIIIIIIII",
-        b"__text",
-        b"__TEXT_EXEC",
-        text_va,
-        text_sz,
-        text_fo,
-        2,
-        0,
-        0,
-        0x80000400,
-        0,
-        0,
-        0,
-    )
-    inner_seg = (
-        struct.pack(
-            "<II16sQQQQIIII",
-            mod.LC_SEGMENT_64,
-            72 + len(inner_sect),
-            b"__TEXT_EXEC",
-            text_va,
-            text_sz,
-            text_fo,
-            text_sz,
-            7,
-            5,
-            1,
-            0,
-        )
-        + inner_sect
-    )
-    inner_sym = struct.pack(
-        "<IIIIII", mod.LC_SYMTAB, 24, symoff, len(sym_entries), stroff, len(strtab)
-    )
-    inner_cmds = inner_seg + inner_sym
-    assert inner_fo + 32 + len(inner_cmds) <= text_fo
-    struct.pack_into(
-        "<IIIIIIII", buf, inner_fo, mod.MH_MAGIC_64, 0x0100000C, 0x80000002, 0xB, 2, len(inner_cmds), 0, 0
-    )
-    buf[inner_fo + 32 : inner_fo + 32 + len(inner_cmds)] = inner_cmds
-
-    buf[text_fo : text_fo + len(text_bytes)] = text_bytes
-    buf[symoff : symoff + len(symtab_bytes)] = symtab_bytes
-    buf[stroff : stroff + len(strtab)] = strtab
+    for hdr_fo, text_fo, symoff, hdr, text, sym, st in (
+        (0x400, 0x600, 0x900, xhci_hdr, xhci_text, xhci_sym, xhci_str),
+        (0xC00, 0xE00, 0x1100, msd_hdr, msd_text, msd_sym, msd_str),
+        (0x1400, 0x1600, 0x1900, kern_hdr, kern_text, kern_sym, kern_str),
+    ):
+        buf[hdr_fo : hdr_fo + len(hdr)] = hdr
+        buf[text_fo : text_fo + len(text)] = text
+        buf[symoff : symoff + len(sym)] = sym
+        buf[symoff + len(sym) : symoff + len(sym) + len(st)] = st
 
     return buf, func_info, decoy_fo, decoy_insn
 
 
 def test_patch_and_decoy_preservation() -> None:
     buf, func_info, decoy_fo, decoy_insn = build_synthetic_fileset()
+
+    # 3/3 AppleUSBXHCI U3/LPM sites.
     entries, already_patched = mod.apply_patches(buf)
     assert not already_patched
-    assert len(entries) == 15, f"expected 15 entries, got {len(entries)}"
-
-    expected_prepare = [
-        0xD503201F,  # pre-existing nop untouched
-        0xD503201F,  # movk -> nop
-        0xD503201F,  # orr -> nop
-        0x52800009,  # movz w9 -> 0
-        0x52800008,  # movz w8 -> 0 (#1)
-        0x52800008,  # movz w8 -> 0 (#2)
-        0x5280000A,  # movz w10 -> 0
-        0xD65F03C0,  # ret untouched
-    ]
-    prep_fo = func_info["__ZN19AppleUSBXHCIRequest7prepareEv"][0]
-    got_prepare = list(struct.unpack_from(f"<{len(expected_prepare)}I", buf, prep_fo))
-    assert got_prepare == expected_prepare, f"prepare mismatch: {got_prepare} != {expected_prepare}"
-
-    addtd_fo = func_info["__ZN19AppleUSBXHCIRequest5addTDEP14AppleUSBXHCITDjjj"][0]
-    assert struct.unpack_from("<I", buf, addtd_fo)[0] == 0x52800008
-
-    sparse_fo = func_info["__ZN25AppleUSBXHCISparseRequest7prepareEv"][0]
-    assert struct.unpack_from("<I", buf, sparse_fo)[0] == 0x5280000B
-
-    isoch_fo = func_info["__ZN30AppleUSBXHCIIsochronousRequest7prepareEv"][0]
-    got_isoch = list(struct.unpack_from("<4I", buf, isoch_fo))
-    assert got_isoch == [0x5280000B, 0xD503201F, 0x52800009, 0xD65F03C0]
+    assert len(entries) == 3, f"expected 3 entries, got {len(entries)}"
 
     sus_fo = func_info["__ZN16AppleUSBXHCIPort7suspendEv"][0]
     assert list(struct.unpack_from("<3I", buf, sus_fo)) == [0xD503201F, 0x1400004A, 0xD65F03C0]
-    lpm_fo = func_info["__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj"][0]
+    lpm_fo = func_info[
+        "__ZN18AppleUSB30XHCIPort20updateLPMPolicyGatedE13tUSBLinkStateN16AppleUSBHostPort14tPortLPMPolicyEj"
+    ][0]
     assert list(struct.unpack_from("<3I", buf, lpm_fo)) == [0x52800015, 0x1400003E, 0xD65F03C0]
 
-    msd_fo = func_info["__ZN22IOUSBMassStorageDriver13HandlePowerOnEv"][0]
-    assert list(struct.unpack_from("<2I", buf, msd_fo)) == [0x14000019, 0xD65F03C0]
+    # Decoy IR=0 instructions and HandlePowerOn must remain untouched.
+    assert list(struct.unpack_from("<4I", buf, decoy_fo)) == [decoy_insn, 0x530A26C8, 0x52A0100B, 0xD65F03C0]
+    msd_power_fo = func_info["__ZN22IOUSBMassStorageDriver13HandlePowerOnEv"][0]
+    assert list(struct.unpack_from("<2I", buf, msd_power_fo)) == [0x37000328, 0xD65F03C0]
 
-    # Decoy instructions outside the 7 target functions must remain untouched.
-    got_decoy = list(struct.unpack_from("<4I", buf, decoy_fo))
-    assert got_decoy == [decoy_insn, 0x530A26C8, 0x52A0100B, 0xD65F03C0]
+    # 1/1 IOUSBMassStorageDriverNub::start dedicated IOWorkLoop site.
+    msd_entries, msd_present, msd_already = mod.apply_msd_workloop_patch(buf)
+    assert msd_present and not msd_already and len(msd_entries) == 1
+    msd_start_fo = func_info[mod.MSD_START_SYM][0]
+    wl_fo = func_info[mod.WORKLOOP_SYM][0]
+    expected_bl = mod.encode_bl(msd_start_fo + 8, wl_fo)
+    got_msd_start = list(struct.unpack_from("<5I", buf, msd_start_fo))
+    assert got_msd_start == [0xD73F0910, 0xAA0003F3, expected_bl, 0xF9016E80, 0xD65F03C0], got_msd_start
 
-    # --check and --allow-already-patched succeed on already-patched binary (even with pre-existing nop).
+    # Idempotency checks.
     entries2, already2 = mod.apply_patches(buf, check_only=True)
-    assert already2 and len(entries2) == 15
+    assert already2 and len(entries2) == 3
     entries3, already3 = mod.apply_patches(buf, allow_already_patched=True)
-    assert already3 and len(entries3) == 15
+    assert already3 and len(entries3) == 3
+    msd2, msd_p2, msd_a2 = mod.apply_msd_workloop_patch(buf, check_only=True)
+    assert msd_p2 and msd_a2 and len(msd2) == 1
+    msd3, msd_p3, msd_a3 = mod.apply_msd_workloop_patch(buf, allow_already_patched=True)
+    assert msd_p3 and msd_a3 and len(msd3) == 1
 
     # Re-patching without --allow-already-patched fails.
-    try:
-        mod.apply_patches(buf)
-        raise AssertionError("expected ValueError when re-patching without --allow-already-patched")
-    except ValueError:
-        pass
+    for fn in (mod.apply_patches, mod.apply_msd_workloop_patch):
+        try:
+            fn(buf)
+            raise AssertionError(f"expected ValueError when re-patching with {fn.__name__}")
+        except ValueError:
+            pass
 
     # __PRELINK_INFO USB HID personality patch + idempotency.
     hid_entries, present, hid_already = mod.apply_prelink_hid_patches(buf)
@@ -356,26 +366,32 @@ def test_patch_and_decoy_preservation() -> None:
 
 def test_mismatch_fails_cli() -> None:
     with tempfile.TemporaryDirectory() as td:
-        missing_path = Path(td) / "missing.macho"
-        extra_path = Path(td) / "extra.macho"
+        cases = [
+            ("missing_suspend.macho", build_synthetic_fileset(drop_suspend_site=True)[0]),
+            ("extra_lpm.macho", build_synthetic_fileset(add_extra_lpm_movk=True)[0]),
+            ("missing_msd.macho", build_synthetic_fileset(drop_msd_store=True)[0]),
+            ("extra_msd.macho", build_synthetic_fileset(add_extra_msd_pair=True)[0]),
+        ]
         out_path = Path(td) / "out.macho"
-        missing_path.write_bytes(build_synthetic_fileset(drop_one_prepare_movz=True)[0])
-        extra_path.write_bytes(build_synthetic_fileset(add_extra_prepare_movk=True)[0])
-
-        for bad in (missing_path, extra_path):
+        for name, data in cases:
+            bad = Path(td) / name
+            bad.write_bytes(data)
             res = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), str(bad), str(out_path)],
                 capture_output=True,
                 text=True,
             )
             assert res.returncode != 0, f"expected non-zero exit for {bad.name}"
-            assert not out_path.exists(), "output file must not be written on failure"
+            assert not out_path.exists(), f"output file must not be written on failure ({bad.name})"
 
 
 def main() -> int:
     test_patch_and_decoy_preservation()
     test_mismatch_fails_cli()
-    print("PASS: test-patch-xhci-single-ir (15/15 patches, decoy preserved, idempotency & mismatch checks)")
+    print(
+        "PASS: test-patch-xhci-single-ir "
+        "(3/3 U3/LPM + 1/1 MSD workloop + 1/1 HID personality, decoys preserved, idempotency & mismatch checks)"
+    )
     return 0
 
 

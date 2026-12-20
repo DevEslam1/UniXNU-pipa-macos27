@@ -27,6 +27,7 @@
 #include "PipaFastCharge.h"
 extern "C" {
 #include "FastChargeBoard.h"
+#include "ExtraDriversPolicy.h"
 }
 
 extern "C" {
@@ -336,9 +337,11 @@ extern "C" void pipa_fastcharge_probe(void) {
     static int started = 0;
     if (started) return;
 
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-fastcharge", &stage, sizeof(stage)) || stage == 0u) return;
-    if (stage > 4u) stage = 4u;
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-fastcharge", &rawStage, sizeof(rawStage)) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof(extraArg));
+    unsigned stage = pipa_extra_resolve_stage(PIPA_EXTRA_FASTCHARGE, hasExplicit, rawStage, extraArg);
+    if (stage == 0u) return;
     started = 1;
 
     gFc.stageReq = stage;

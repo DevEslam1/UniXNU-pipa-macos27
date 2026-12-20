@@ -170,7 +170,11 @@ int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
 }
 void busDelay(void *, unsigned ms) {IOSleep(ms);}
 
-void fail(unsigned step, int code) {native_touch_step = step; native_touch_error = code;}
+void fail(unsigned step, int code) {
+    native_touch_step = step;
+    native_touch_error = code;
+    IOLog("TouchProbe: FAIL step=%u err=%d done=%u/%u\n", step, code, native_touch_stage_done, native_touch_stage_req);
+}
 void rows(const Session &s);
 void mark(const Session &s, unsigned step) {native_touch_step = step; rows(s);}
 
@@ -278,6 +282,12 @@ void rows(const Session &s) {
         "TCH xf rc%d n%u ev%08x gs%08x tx%08x rx%08x dma t%x r%x ti%x ri%x sm%d/%d/e%d pa%llx",
         s.lastRc, s.lastLen, s.xIrq, s.xGeni, s.xTx, s.xRx, s.spi.snap_dma_tx, s.spi.snap_dma_rx, s.spi.snap_dma_txin,
         s.spi.snap_dma_rxin, s.smmuSlot, s.smmuBank, s.smmuErr, (unsigned long long)s.dmaPhys);
+    static uint32_t sLastLogKey = 0xffffffffu;
+    const uint32_t logKey = (native_touch_stage_done << 24) | (native_touch_step << 12) | (static_cast<uint32_t>(native_touch_error) & 0xfffu);
+    if (logKey != sLastLogKey) {
+        sLastLogKey = logKey;
+        IOLog("TouchProbe: %s | %s | %s\n", native_touch_rows[0], native_touch_rows[1], native_touch_rows[2]);
+    }
 }
 
 struct Stroke {int id, x0, y0, x1, y1, frames; uint32_t t0;};
@@ -508,9 +518,12 @@ bool attention(Session &s) {
     return true;
 }
 bool attachAttentionIrq(Session &s) {
-    unsigned irqArg = 1;
+    unsigned irqArg = 0;
     PE_parse_boot_argn("pipa-touch-irq", &irqArg, sizeof irqArg);
-    if (!irqArg || &armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) return false;
+    if (!irqArg || &armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) {
+        IOLog("TouchProbe: using polling mode (irqArg=%u)\n", irqArg);
+        return false;
+    }
     gIrq = {s.tlmmIrq.va, 0, 0, 0};
     armAttention(s, false);
     IOReturn rc = kIOReturnNotReady;
@@ -519,8 +532,12 @@ bool attachAttentionIrq(Session &s) {
         if (rc != kIOReturnNotReady) break;
         IOSleep(50);
     }
-    if (rc != kIOReturnSuccess) return false;
+    if (rc != kIOReturnSuccess) {
+        IOLog("TouchProbe: irq attach INTID %u failed (0x%x); falling back to polling\n", TB_TLMM_SUMMARY_INTID, static_cast<unsigned>(rc));
+        return false;
+    }
     armAttention(s, true);
+    IOLog("TouchProbe: irq attached INTID %u cfg=%08x\n", TB_TLMM_SUMMARY_INTID, s.irqCfg);
     return true;
 }
 }  // namespace
@@ -609,7 +626,7 @@ static void touchThread(void *, wait_result_t) {
         mark(*s, 11);
         gAutoInfo = s->info;
         gAutoReady = true;
-        uint8_t data[NVT_POINT_DATA_LEN];
+        uint8_t data[NVT_POINT_DATA_LEN] = {};
         unsigned sinceRead = 0, pass = 0, published = 0;
         unsigned wdt = 0;
         for (;;) {
@@ -646,6 +663,26 @@ static void touchThread(void *, wait_result_t) {
                 }
             } else {
                 if (++pass % 250 == 0) rows(*s);
+                static unsigned sPollLogs = 0;
+                static bool sLoggedEdge = false, sLoggedOk = false, sLoggedHid = false;
+                const bool milestone = (!sLoggedEdge && s->edges > 0) ||
+                                       (!sLoggedOk && native_touch_valid > 0) ||
+                                       (!sLoggedHid && native_touch_hid_reports > 0);
+                if (milestone || (sPollLogs < 6u && (pass == 500u || pass == 2500u || pass == 5000u || pass == 10000u || pass == 20000u || pass == 40000u))) {
+                    if (!milestone) ++sPollLogs;
+                    if (s->edges > 0) sLoggedEdge = true;
+                    if (native_touch_valid > 0) sLoggedOk = true;
+                    if (native_touch_hid_reports > 0) sLoggedHid = true;
+                    uint8_t sum = 0;
+                    for (unsigned q = 0; q < NVT_POINT_CHECKSUM_LEN - 1u; ++q) sum = static_cast<uint8_t>(sum + data[q]);
+                    const uint8_t want = static_cast<uint8_t>(~sum + 1u);
+                    IOLog("TouchProbe: poll pass=%u edges=%u reads=%u ok=%u bad=%u recov=%u hid=%u ctl=%08x io=%08x cfg=%08x st=%08x d=%02x%02x%02x%02x%02x%02x c=%02x%02x%02x%02x%02x%02x w=%02x\n",
+                          pass, s->edges, s->reads, native_touch_valid, s->bad, s->recov, native_touch_hid_reports,
+                          rd32(s->tlmmIrq.va, 0), rd32(s->tlmmIrq.va, 4),
+                          rd32(s->tlmmIrq.va, TB_TLMM_INTR_CFG), rd32(s->tlmmIrq.va, TB_TLMM_INTR_STATUS),
+                          data[0], data[1], data[2], data[3], data[4], data[5],
+                          data[62], data[63], data[64], data[65], data[66], data[67], want);
+                }
                 if (!attention(*s)) {
                     if (!published) {sinceRead = 0; IOSleep(2); continue;}
                     if (++sinceRead < 500) {IOSleep(1); continue;}

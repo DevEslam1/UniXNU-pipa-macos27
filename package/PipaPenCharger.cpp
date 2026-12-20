@@ -25,6 +25,7 @@
 
 extern "C" {
 #include "PenChargerBoard.h"
+#include "ExtraDriversPolicy.h"
 #include "PipaPenCharger.h"
 
 char native_pen_rows[4][120];
@@ -421,10 +422,12 @@ void penThread(void *, wait_result_t) {
 } // namespace
 
 extern "C" void pipa_pen_charger_probe(void) {
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("pipa-pen", &stage, sizeof stage) || stage < PEN_STAGE_SNAPSHOT || native_pen_stage_req)
+    uint32_t rawStage = 0u, extraArg = 0u;
+    int hasExplicit = PE_parse_boot_argn("pipa-pen", &rawStage, sizeof rawStage) != 0;
+    PE_parse_boot_argn("pipa-extra", &extraArg, sizeof extraArg);
+    unsigned stage = pipa_extra_resolve_stage(PIPA_EXTRA_PEN, hasExplicit, rawStage, extraArg);
+    if (stage < PEN_STAGE_SNAPSHOT || native_pen_stage_req)
         return;
-    if (stage > PEN_STAGE_ACTIVE) stage = PEN_STAGE_ACTIVE;
     native_pen_stage_req = stage;
     thread_t thread = nullptr;
     if (kernel_thread_start(penThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

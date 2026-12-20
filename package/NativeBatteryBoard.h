@@ -122,4 +122,33 @@ static inline int battery_wdog_needs_pet(uint8_t wd51, int external) {
 static inline uint16_t battery_u16(const uint8_t *bytes) {
     return (uint16_t)(bytes[0] | bytes[1] << 8);
 }
+
+// 4-sample exponential moving average (alpha = 1/4) for battery current (mA) so macOS AvgTimeToEmpty/Full
+// stays smooth instead of jumping on transient CPU/GPU spikes. Resets immediately when `initialized == 0`.
+static inline int battery_ema_update_ma(int prev_ema_ma, int sample_ma, int initialized) {
+    if (!initialized) return sample_ma;
+    return (prev_ema_ma * 3 + sample_ma) / 4;
+}
+
+// Compute remaining minutes to full (charging) or empty (discharging) from design capacity (mAh) and current (mA).
+static inline unsigned battery_estimate_minutes(unsigned percent, int charging, int current_ma) {
+    if (percent > 100u) percent = 100u;
+    int mag = current_ma < 0 ? -current_ma : current_ma;
+    if (mag <= 20) return BAT_TIME_UNKNOWN;
+    unsigned long long rem_mah = (unsigned long long)(charging ? (100u - percent) : percent) * (unsigned long long)BAT_DESIGN_MAH / 100ULL;
+    unsigned long long mins = (rem_mah * 60ULL) / (unsigned long long)mag;
+    return mins < 0x7FFFull ? (unsigned)mins : BAT_TIME_UNKNOWN;
+}
+
+// Estimate USB-C adapter power in Watts for macOS IOPMPowerSource `AdapterDetails` (5 W floor when plugged in).
+static inline unsigned battery_adapter_watts(int external, int voltage_mv, int current_ma) {
+    if (!external) return 0u;
+    int mag_ma = current_ma < 0 ? -current_ma : current_ma;
+    if (voltage_mv <= 0) voltage_mv = 5000;
+    unsigned long long mw = ((unsigned long long)voltage_mv * (unsigned long long)mag_ma) / 1000ULL;
+    unsigned watts = (unsigned)((mw + 500ULL) / 1000ULL);
+    if (watts < 5u) watts = 5u;
+    if (watts > 33u) watts = 33u;
+    return watts;
+}
 #endif

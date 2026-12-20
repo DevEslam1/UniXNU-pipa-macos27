@@ -69,5 +69,15 @@ int main(void) {
     CHECK(battery_wdog_needs_pet(BAT_SMB_WD_EN_ON_PLUGIN, 0) == 0);
     CHECK(battery_wdog_needs_pet(0x00u, 1) == 0);
     CHECK(BAT_MAX_VOLTAGE_MV == 4370u);
+    // EMA current smoother, AvgTimeToEmpty/Full, and USB-C AdapterDetails wattage:
+    CHECK(battery_ema_update_ma(0, -1200, 0) == -1200);
+    CHECK(battery_ema_update_ma(-1200, -2000, 1) == -1400);
+    CHECK(battery_estimate_minutes(50u, 0, -2210) == 120u);  // 4420 mAh / 2210 mA = 2h = 120 min
+    CHECK(battery_estimate_minutes(50u, 1,  2210) == 120u);
+    CHECK(battery_estimate_minutes(50u, 0,    10) == BAT_TIME_UNKNOWN);
+    CHECK(battery_adapter_watts(0, 4200, 2000) == 0u);
+    CHECK(battery_adapter_watts(1, 4200,  500) == 5u);       // 5 W floor when plugged in
+    CHECK(battery_adapter_watts(1, 4200, 3500) == 15u);      // 14.7 W -> 15 W
+    CHECK(battery_adapter_watts(1, 9000, 4000) == 33u);      // clamped to 33 W max
     return 0;
 }

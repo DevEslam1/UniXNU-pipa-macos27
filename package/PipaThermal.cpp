@@ -86,6 +86,7 @@ void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
     setU32("SilverActualMHz", static_cast<int64_t>(gov.actual_khz[0] / 1000u));
     setU32("GoldActualMHz", static_cast<int64_t>(gov.actual_khz[1] / 1000u));
     setU32("PrimeActualMHz", static_cast<int64_t>(gov.actual_khz[2] / 1000u));
+    setU32("EFirstShed", static_cast<int64_t>(gov.e_first_shed));
     setU32("OverTempActive", static_cast<int64_t>(gOvertemp.active));
 }
 
@@ -295,12 +296,15 @@ extern "C" void pipa_thermal_probe(void) {
     unsigned modeArg = 1u;
     unsigned perfArg = 0u;
     unsigned globalPerf = 0u;
+    unsigned eshedArg = 1u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
     int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;
     PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof(globalPerf));
+    PE_parse_boot_argn("cpufreq-e-shed", &eshedArg, sizeof(eshedArg));
 
     thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
     if (gMode == 0u || gMode > 2u) return;
+    gGov.e_first_shed = (gProfile == THM_PROFILE_TURBO && eshedArg != 0u) ? 1 : 0;
     started = 1;
 
     IOLog("PipaThermal: probe mode %u profile %u (%s)\n",
