@@ -47,7 +47,7 @@ jobs:
       - name: Install build dependencies (meson, ninja, cmake, bison, flex, glslang, llvm, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install meson ninja cmake pkg-config bison flex glslang llvm python@3.13
+          brew install meson ninja cmake pkg-config bison flex glslang shaderc llvm python@3.13
           echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
           if ! command -v rustup >/dev/null 2>&1; then
