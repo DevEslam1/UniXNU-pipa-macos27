@@ -1,0 +1,31 @@
+macOS: union-mount /private/var/ngpu/daemons over /System/Library/LaunchDaemons when present.
+
+On macOS 27.3, native_owner_macos_data_prepare() does not call the iPadOS
+native_gpu_addon_prepare() (from zzy-native-gpu-addon-mount.patch). Instead it calls
+native_owner_macos_gpu_addon() (which only checks /Library/GPUBundles), followed by
+native_owner_macos_addon_sbin() (which binds /private/var/ngpu/lib and sbin), and
+native_owner_macos_boot_shims(). As a result, /private/var/ngpu/daemons/com.apple.wifip2pd.plist
+(written by native_gpu_addon_install()) was never mounted over /System/Library/LaunchDaemons.
+
+Add {"/private/var/ngpu/daemons", "/System/Library/LaunchDaemons"} to
+native_owner_macos_addon_sbin()'s bind table. It skips cleanly with ENOENT when the addon
+ships no daemons/, uses native_cryptex_os_bind(..., MNT_UNION) with MNT_RDONLY and
+BINDM_FORCE_ROOT (root:wheel ownership required by launchd), runs immediately after
+native_gpu_addon_install() and before launchd starts, and logs:
+  owner Data: addon /private/var/ngpu/daemons over /System/Library/LaunchDaemons: <err>
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9798,7 +9798,11 @@ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch);
+ static void
+ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ {
+-	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
++	static const char *const binds[][2] = {
++		{"/private/var/ngpu/lib", "/usr/lib"},
++		{"/private/var/ngpu/sbin", "/usr/sbin"},
++		{"/private/var/ngpu/daemons", "/System/Library/LaunchDaemons"},
++	};
+ 	int status = 0;
+ 	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
+ 		vnode_t directory = NULLVP;

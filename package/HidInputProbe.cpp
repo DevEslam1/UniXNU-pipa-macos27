@@ -164,7 +164,7 @@ void native_hid_input_probe(void) {
         OSDictionary *match=IOService::serviceMatching("IOHIDResource");
         IOService *resource=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;
         native_hid_resource_found=resource!=nullptr;
-        unsigned sendHome=0;PE_parse_boot_argn("offline-hid-home",&sendHome,sizeof(sendHome));
+        unsigned sendHome=1;PE_parse_boot_argn("offline-hid-home",&sendHome,sizeof(sendHome));
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if(handle) {
