@@ -68,6 +68,12 @@ jobs:
           cd unixnu-upstream
           git log -1 --oneline
           git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
+          # Check out the Adreno650-ABI-compatible AdrenoMetal revision (methods 1..16)
+          git -C drivers/AdrenoMetal fetch --depth 1 origin a4f768f65f08cd7c1b1e33588a1d600774641049
+          git -C drivers/AdrenoMetal checkout --detach a4f768f65f08cd7c1b1e33588a1d600774641049
+          git -C drivers/AdrenoMetal log -1 --oneline
+          # Copy pipa's Adreno650 NativeAdrenoABI.h over Adreno740 so Turnip and AdrenoMetal target pipa's exact ABI
+          cp "$GITHUB_WORKSPACE/pipa/drivers/Adreno650/NativeAdrenoABI.h" drivers/Adreno740/NativeAdrenoABI.h
 
       - name: Fetch pinned Mesa and metal2vulkan sources & create venv
         run: |
