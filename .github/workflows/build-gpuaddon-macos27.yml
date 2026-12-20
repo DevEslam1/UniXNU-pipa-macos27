@@ -185,6 +185,17 @@ jobs:
           mkdir -p "$UNIXNU_OUT/gpu-metal" "$UNIXNU_OUT/profile-binaries"
           cd "$TREE"
 
+          python3 - "$TREE/scripts/rust-pac-rewrite.py" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          src = p.read_text()
+          old = "                if tc_reason is None:\n"
+          new = "                if tc_reason is None and name.startswith('_OUTLINED_FUNCTION_'):\n                    tc_reason = 'outlined_tail_call'\n                if tc_reason is None:\n"
+          if old in src and "outlined_tail_call" not in src:
+              p.write_text(src.replace(old, new, 1))
+              print("Patched rust-pac-rewrite.py to classify _OUTLINED_FUNCTION_* br as tail-call")
+          PY
+
           python3 scripts/build-turnip-darwin.py --target macos27 2>&1 | tee "$UNIXNU_OUT/profile-binaries/turnip-build.log"
           python3 scripts/build-adreno-metal-plugin.py --target macos27 --no-replay --pagesize 4096 2>&1 | tee "$UNIXNU_OUT/profile-binaries/plugin-build.log"
 
