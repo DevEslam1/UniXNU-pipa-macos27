@@ -381,4 +381,82 @@ static inline int gpb_cmd_db_find(const uint8_t *db, size_t bytes, const char *n
 static inline const char *gpb_state_text(enum gpb_state s) {
     return s == GPB_DONE ? "ok" : s == GPB_SKIPPED_PREREQ ? "skip" : s == GPB_SKIPPED_MODE ? "off" : s == GPB_NOMAP ? "nomap" : "-";
 }
+
+// ---- Adreno 650 Hang Blame Ring & Pre-Allocated Spare Buffer Pool ----
+#define GPB_HANG_BLAME_CAP      8u
+#define GPB_SPARE_POOL_MAX      16u
+
+struct gpb_hang_blame_entry {
+    uint32_t pid;
+    uint32_t ctx_id;
+    uint64_t ib1_va;
+    uint32_t rptr;
+    uint32_t wptr;
+    uint32_t status_reg;
+    uint32_t seq;
+};
+
+struct gpb_hang_blame_ring {
+    struct gpb_hang_blame_entry entries[GPB_HANG_BLAME_CAP];
+    uint32_t count;
+};
+
+static inline void gpb_hang_blame_record(struct gpb_hang_blame_ring *ring,
+                                         uint32_t pid, uint32_t ctx_id,
+                                         uint64_t ib1_va, uint32_t rptr,
+                                         uint32_t wptr, uint32_t status_reg) {
+    if (!ring) return;
+    uint32_t slot = ring->count % GPB_HANG_BLAME_CAP;
+    ring->count++;
+    ring->entries[slot].pid = pid;
+    ring->entries[slot].ctx_id = ctx_id;
+    ring->entries[slot].ib1_va = ib1_va;
+    ring->entries[slot].rptr = rptr;
+    ring->entries[slot].wptr = wptr;
+    ring->entries[slot].status_reg = status_reg;
+    ring->entries[slot].seq = ring->count;
+}
+
+static inline const struct gpb_hang_blame_entry *gpb_hang_blame_latest(const struct gpb_hang_blame_ring *ring) {
+    if (!ring || ring->count == 0u) return NULL;
+    return &ring->entries[(ring->count - 1u) % GPB_HANG_BLAME_CAP];
+}
+
+// Pre-allocated spare command-buffer pool tracker to prevent WindowServer stalls under memory pressure.
+struct gpb_spare_buf_pool {
+    uint32_t capacity;
+    uint32_t in_use_mask;
+    uint32_t high_water;
+    uint32_t fallback_hits;
+};
+
+static inline void gpb_spare_pool_init(struct gpb_spare_buf_pool *pool, uint32_t cap) {
+    if (!pool) return;
+    if (cap > GPB_SPARE_POOL_MAX) cap = GPB_SPARE_POOL_MAX;
+    pool->capacity = cap;
+    pool->in_use_mask = 0u;
+    pool->high_water = 0u;
+    pool->fallback_hits = 0u;
+}
+
+static inline int gpb_spare_pool_acquire(struct gpb_spare_buf_pool *pool) {
+    if (!pool) return -1;
+    for (uint32_t i = 0; i < pool->capacity; ++i) {
+        if ((pool->in_use_mask & (1u << i)) == 0u) {
+            pool->in_use_mask |= (1u << i);
+            uint32_t used = 0u;
+            for (uint32_t b = 0; b < pool->capacity; ++b) used += (pool->in_use_mask >> b) & 1u;
+            if (used > pool->high_water) pool->high_water = used;
+            pool->fallback_hits++;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static inline void gpb_spare_pool_release(struct gpb_spare_buf_pool *pool, int slot) {
+    if (!pool || slot < 0 || (uint32_t)slot >= pool->capacity) return;
+    pool->in_use_mask &= ~(1u << (uint32_t)slot);
+}
+
 #endif

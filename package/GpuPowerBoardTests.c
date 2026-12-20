@@ -135,5 +135,15 @@ int main(void) {
     put32(db + 4, 0);
     CHECK(gpb_cmd_db_find(db, sizeof db, "gfx.lvl", &e) == -1);
     puts("PASS: pipa GPU power board (stages 1-3, GMU clocks, command DB)");
+    struct gpb_hang_blame_ring blame = {0};
+    gpb_hang_blame_record(&blame, 412u, 3u, 0x10004000ULL, 0x20u, 0x38u, 0x1u);
+    const struct gpb_hang_blame_entry *lat = gpb_hang_blame_latest(&blame);
+    CHECK(lat && lat->pid == 412u && lat->ctx_id == 3u && lat->seq == 1u);
+    struct gpb_spare_buf_pool sp = {0};
+    gpb_spare_pool_init(&sp, 4u);
+    int s0 = gpb_spare_pool_acquire(&sp), s1 = gpb_spare_pool_acquire(&sp);
+    CHECK(s0 == 0 && s1 == 1 && sp.high_water == 2u);
+    gpb_spare_pool_release(&sp, s0);
+    CHECK(gpb_spare_pool_acquire(&sp) == 0);
     return 0;
 }

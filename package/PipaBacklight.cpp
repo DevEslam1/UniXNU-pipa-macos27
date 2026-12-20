@@ -254,6 +254,7 @@ bool PipaBacklight::start(IOService *provider) {
     setProperty("I2CAddress", static_cast<uint64_t>(KTZ_I2C_ADDR), 32);
     setProperty("I2CBus", "i2c11");
     setProperty("MaxBrightness", static_cast<uint64_t>(KTZ_MAX_BRIGHTNESS), 32);
+    setProperty("backlight-control", kOSBooleanTrue);
     publishTelemetry();
     registerService();
     return true;
@@ -269,6 +270,29 @@ void PipaBacklight::publishTelemetry(void) {
     setProperty("BrightnessPercent", static_cast<uint64_t>(ktz_raw_to_percent(gBl.currentBrightness)), 32);
     setProperty("BacklightEnabled", gBl.currentBrightness > 0 && !gBl.blanked);
     setProperty("SinksMask", static_cast<uint64_t>(gBl.blSinks), 32);
+
+    // Publish standard macOS IODisplayParameters for CoreBrightness / DisplayServices.
+    OSDictionary *params = OSDictionary::withCapacity(2);
+    if (params) {
+        auto addRange = [](OSDictionary *dst, const char *key, uint32_t maxVal, uint32_t curVal) {
+            OSDictionary *entry = OSDictionary::withCapacity(3);
+            if (!entry) return;
+            OSPtr<OSNumber> nMin = OSNumber::withNumber(static_cast<unsigned long long>(0u), 32);
+            OSPtr<OSNumber> nMax = OSNumber::withNumber(static_cast<unsigned long long>(maxVal), 32);
+            OSPtr<OSNumber> nVal = OSNumber::withNumber(static_cast<unsigned long long>(curVal), 32);
+            if (nMin) { entry->setObject("min", nMin); nMin->release(); }
+            if (nMax) { entry->setObject("max", nMax); nMax->release(); }
+            if (nVal) { entry->setObject("value", nVal); nVal->release(); }
+            dst->setObject(key, entry);
+            entry->release();
+        };
+        const uint32_t cur = ktz_clamp_brightness(gBl.currentBrightness);
+        const uint32_t lin = (cur * 65536u + (KTZ_MAX_BRIGHTNESS / 2u)) / KTZ_MAX_BRIGHTNESS;
+        addRange(params, "brightness", KTZ_MAX_BRIGHTNESS, cur);
+        addRange(params, "linear-brightness", 65536u, lin);
+        setProperty("IODisplayParameters", params);
+        params->release();
+    }
 }
 
 IOReturn PipaBacklight::setBrightnessRaw(uint32_t raw) {
@@ -307,6 +331,32 @@ IOReturn PipaBacklight::setProperties(OSObject *properties) {
     }
     if (OSNumber *brtObj = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
         return setBrightnessRaw(brtObj->unsigned32BitValue());
+    }
+    if (OSNumber *linObj = OSDynamicCast(OSNumber, dict->getObject("linear-brightness"))) {
+        uint32_t lin = linObj->unsigned32BitValue();
+        if (lin > 65536u) lin = 65536u;
+        uint32_t raw = (lin * KTZ_MAX_BRIGHTNESS + 32768u) / 65536u;
+        return setBrightnessRaw(raw);
+    }
+    if (OSDictionary *dp = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"))) {
+        auto extractNum = [](OSObject *obj, uint32_t *outVal) -> bool {
+            if (OSNumber *n = OSDynamicCast(OSNumber, obj)) { *outVal = n->unsigned32BitValue(); return true; }
+            if (OSDictionary *d = OSDynamicCast(OSDictionary, obj)) {
+                if (OSNumber *v = OSDynamicCast(OSNumber, d->getObject("value"))) {
+                    *outVal = v->unsigned32BitValue();
+                    return true;
+                }
+            }
+            return false;
+        };
+        uint32_t val = 0;
+        if (extractNum(dp->getObject("brightness"), &val)) {
+            return setBrightnessRaw(val);
+        }
+        if (extractNum(dp->getObject("linear-brightness"), &val)) {
+            if (val > 65536u) val = 65536u;
+            return setBrightnessRaw((val * KTZ_MAX_BRIGHTNESS + 32768u) / 65536u);
+        }
     }
     if (OSNumber *pctObj = OSDynamicCast(OSNumber, dict->getObject("brightness-percent"))) {
         int rc = pipa_backlight_set_percent(pctObj->unsigned32BitValue());

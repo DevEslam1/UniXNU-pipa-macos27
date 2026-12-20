@@ -388,5 +388,15 @@ int main(void) {
     test_iosurface_userptr_submit_and_scanout();
     test_iova_reclaim_and_userptr_overlap();
     puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x7e IOSurface, 0x7d/0x7b userptr, 0x7f zero-copy scanout, IOVA reclaim)");
+    const uint8_t ir[] = {1,2,3,4,5,6,7,8};
+    hmb_shader_cache_v3_hdr_t sh = { HMB_SHADER_CACHE_V3_MAGIC, HMB_SHADER_CACHE_V3_VERSION,
+        HMB_A650_CHIP_ID, 4096u, hmb_shader_hash64(ir, sizeof(ir)), 1u, 0u };
+    sh.checksum = hmb_shader_hdr_checksum(&sh);
+    if (hmb_shader_cache_v3_validate(&sh) != 0) return 1;
+    sh.gpu_id = 0x07040001u;
+    if (hmb_shader_cache_v3_validate(&sh) != -3) return 1;
+    hmb_a650_gmem_plan_t gp = {0};
+    if (hmb_a650_plan_gmem_tiles(1800u, 2880u, 8u, &gp) != 0) return 1;
+    if ((gp.tile_w % HMB_A650_TILE_ALIGN_W) != 0u || gp.gmem_bytes_used > HMB_A650_GMEM_BYTES) return 1;
     return 0;
 }

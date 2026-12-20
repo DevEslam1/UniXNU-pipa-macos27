@@ -822,6 +822,77 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
     }
 }
 
+
+// ---- Direct Metal Format-v3 Disk Shader Cache & Arcturus Adreno 650 GMEM Tile Planner ----
+#define HMB_SHADER_CACHE_V3_MAGIC   0x43334D50u  // 'PM3C'
+#define HMB_SHADER_CACHE_V3_VERSION 3u
+#define HMB_A650_CHIP_ID            0x06050002u
+#define HMB_A650_GMEM_BYTES         (1152u * 1024u)
+#define HMB_A650_TILE_ALIGN_W       96u
+#define HMB_A650_TILE_ALIGN_H       16u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t gpu_id;
+    uint32_t payload_bytes;
+    uint64_t pipeline_hash;
+    uint32_t flags;
+    uint32_t checksum;
+} hmb_shader_cache_v3_hdr_t;
+
+typedef struct {
+    uint32_t tile_w;
+    uint32_t tile_h;
+    uint32_t tiles_x;
+    uint32_t tiles_y;
+    uint32_t gmem_bytes_used;
+} hmb_a650_gmem_plan_t;
+
+static inline uint64_t hmb_shader_hash64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+static inline uint32_t hmb_shader_hdr_checksum(const hmb_shader_cache_v3_hdr_t *hdr) {
+    uint32_t c = hdr->magic ^ (hdr->version * 0x9E3779B1u) ^ hdr->gpu_id ^ hdr->payload_bytes;
+    c ^= (uint32_t)(hdr->pipeline_hash & 0xFFFFFFFFu) ^ (uint32_t)(hdr->pipeline_hash >> 32);
+    return c ^ hdr->flags;
+}
+
+static inline int hmb_shader_cache_v3_validate(const hmb_shader_cache_v3_hdr_t *hdr) {
+    if (!hdr) return -1;
+    if (hdr->magic != HMB_SHADER_CACHE_V3_MAGIC || hdr->version != HMB_SHADER_CACHE_V3_VERSION) return -2;
+    if (hdr->gpu_id != HMB_A650_CHIP_ID || hdr->payload_bytes == 0u) return -3;
+    if (hdr->checksum != hmb_shader_hdr_checksum(hdr)) return -4;
+    return 0;
+}
+
+// Plan Arcturus-aligned Adreno 650 GMEM tiles (96x16 alignment, <= 1152 KiB GMEM).
+static inline int hmb_a650_plan_gmem_tiles(uint32_t fb_w, uint32_t fb_h, uint32_t cpp,
+                                           hmb_a650_gmem_plan_t *out) {
+    if (!out || fb_w == 0u || fb_h == 0u || cpp == 0u || cpp > 16u) return -1;
+    uint32_t tw = HMB_A650_TILE_ALIGN_W * 4u;  // 384 px wide
+    uint32_t th = HMB_A650_TILE_ALIGN_H * 16u; // 256 px high
+    while ((uint64_t)tw * th * cpp > HMB_A650_GMEM_BYTES && th > HMB_A650_TILE_ALIGN_H) {
+        th -= HMB_A650_TILE_ALIGN_H;
+    }
+    while ((uint64_t)tw * th * cpp > HMB_A650_GMEM_BYTES && tw > HMB_A650_TILE_ALIGN_W) {
+        tw -= HMB_A650_TILE_ALIGN_W;
+    }
+    if ((uint64_t)tw * th * cpp > HMB_A650_GMEM_BYTES) return -2;
+    out->tile_w = tw;
+    out->tile_h = th;
+    out->tiles_x = (fb_w + tw - 1u) / tw;
+    out->tiles_y = (fb_h + th - 1u) / th;
+    out->gmem_bytes_used = tw * th * cpp;
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
