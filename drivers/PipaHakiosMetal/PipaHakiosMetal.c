@@ -363,3 +363,31 @@ int pipa_hm_present_iosurface(pipa_hm_device_t *dev, const pipa_hm_bo_t *surface
     req.stride = surface_bo->row_bytes;
     return dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_PRESENT_SCANOUT, &req, sizeof(req));
 }
+
+int pipa_hm_validate_shader_cache_v3(pipa_hm_device_t *dev, const void *hdr_buf, size_t hdr_len) {
+    if (!dev || !dev->ready || !hdr_buf || hdr_len < sizeof(hmb_shader_cache_v3_hdr_t)) return -22;
+    hmb_shader_cache_v3_hdr_t hdr;
+    memcpy(&hdr, hdr_buf, sizeof(hdr));
+    return dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_SHADER_CACHE_V3, &hdr, sizeof(hdr));
+}
+
+int pipa_hm_plan_gmem_tiles(pipa_hm_device_t *dev, uint32_t fb_w, uint32_t fb_h, uint32_t cpp,
+                            uint32_t *tile_w_out, uint32_t *tile_h_out,
+                            uint32_t *tiles_x_out, uint32_t *tiles_y_out,
+                            uint32_t *gmem_bytes_out) {
+    if (!dev || !dev->ready || fb_w == 0u || fb_h == 0u || cpp == 0u) return -22;
+    uint8_t buf[12u + sizeof(hmb_a650_gmem_plan_t)];
+    memset(buf, 0, sizeof(buf));
+    uint32_t in[3] = { fb_w, fb_h, cpp };
+    memcpy(buf, in, sizeof(in));
+    int rc = dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_GMEM_PLAN, buf, sizeof(buf));
+    if (rc != 0) return rc;
+    hmb_a650_gmem_plan_t plan;
+    memcpy(&plan, buf + 12u, sizeof(plan));
+    if (tile_w_out) *tile_w_out = plan.tile_w;
+    if (tile_h_out) *tile_h_out = plan.tile_h;
+    if (tiles_x_out) *tiles_x_out = plan.tiles_x;
+    if (tiles_y_out) *tiles_y_out = plan.tiles_y;
+    if (gmem_bytes_out) *gmem_bytes_out = plan.gmem_bytes_used;
+    return 0;
+}

@@ -6,7 +6,7 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 
 | Profile (`board.toml`) | CLI Flag | Arch / XNU | Defconfig | `kernel_args` | Current Status |
 | --- | --- | --- | --- | --- | --- |
-| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 983 / 1000 B (`996 B` w/ `data-reset=1`) | **Active hardware target** — boots on tablet with SW-PAC, 120 Hz GPU display, touch, BT HID, USB, Wi-Fi & Audio; `9378b7b` fixes & CI `gpuaddon` ready for next flash |
+| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 902 / 1000 B (`915 B` w/ `data-reset=1`) | **Active hardware target** — boots on tablet with `__NATIVE_RODATA`, SW-PAC, 120 Hz GPU display, touch, BT HID, USB, Wi-Fi, Audio, `lite=2`, `WriteBooster`, and A650 Metal defaults |
 | `ipados-17.7.11-21H461` (default) | `--os 17` | `arm64`, `xnu-10063.141.1` | `configs/pipa_defconfig` | 946 / 1000 B | Upstream baseline hardware-proven on `pipa` |
 | `ipados-27.0.1-24A446` (`iPad17,3`) | `--os 27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados27_defconfig` | 877 / 1000 B | Host & static-verified only (not booted on tablet) |
 | `ipados-26.5.2-23F84` (`iPad17,3`) | `--os 26` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados26_defconfig` | 767 / 1000 B | Host & static-verified only (not booted on tablet) |

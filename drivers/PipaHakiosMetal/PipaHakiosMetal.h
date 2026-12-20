@@ -28,6 +28,8 @@ extern "C" {
 #define PIPA_HM_SEL_WAIT_FENCE          0x47u
 #define PIPA_HM_SEL_SUBMITQUEUE_NEW     0x4au
 #define PIPA_HM_SEL_SUBMITQUEUE_CLOSE   0x4bu
+#define PIPA_HM_SEL_SHADER_CACHE_V3     0x79u
+#define PIPA_HM_SEL_GMEM_PLAN           0x7au
 #define PIPA_HM_SEL_USERPTR_IMPORT      0x7du
 #define PIPA_HM_SEL_IOSURFACE_IMPORT    0x7eu
 #define PIPA_HM_SEL_PRESENT_SCANOUT     0x7fu
@@ -122,6 +124,11 @@ int  pipa_hm_cmd_render_pass_gmem(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *colo
 int  pipa_hm_cmd_commit(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *ib_bo, uint32_t *fence_out);
 int  pipa_hm_wait_fence(pipa_hm_device_t *dev, uint32_t fence, uint64_t timeout_ns);
 int  pipa_hm_present_iosurface(pipa_hm_device_t *dev, const pipa_hm_bo_t *surface_bo);
+int  pipa_hm_validate_shader_cache_v3(pipa_hm_device_t *dev, const void *hdr_buf, size_t hdr_len);
+int  pipa_hm_plan_gmem_tiles(pipa_hm_device_t *dev, uint32_t fb_w, uint32_t fb_h, uint32_t cpp,
+                             uint32_t *tile_w_out, uint32_t *tile_h_out,
+                             uint32_t *tiles_x_out, uint32_t *tiles_y_out,
+                             uint32_t *gmem_bytes_out);
 
 #ifdef __cplusplus
 }
