@@ -67,7 +67,7 @@ jobs:
           git clone --depth 1 --branch "${{ inputs.unixnu_ref }}" https://github.com/UniXNU/UniXNU.git unixnu-upstream
           cd unixnu-upstream
           git log -1 --oneline
-          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal kits/AdrenoPM4
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
 
       - name: Fetch pinned Mesa and metal2vulkan sources & create venv
         run: |
