@@ -68,13 +68,10 @@ jobs:
           cd unixnu-upstream
           git log -1 --oneline
           git submodule update --init --depth 1 drivers/Adreno740 drivers/AdrenoMetal drivers/GopFramebuffer kits/AdrenoPM4
-          # Check out the Adreno650-ABI-compatible AdrenoMetal revision (methods 1..16)
+          # Check out the Adreno650-ABI-compatible AdrenoMetal revision (a4f768f6)
           git -C drivers/AdrenoMetal fetch --depth 1 origin a4f768f65f08cd7c1b1e33588a1d600774641049
           git -C drivers/AdrenoMetal checkout --detach a4f768f65f08cd7c1b1e33588a1d600774641049
           git -C drivers/AdrenoMetal log -1 --oneline
-          # Copy pipa's Adreno650 NativeAdrenoABI.h over Adreno740 so Turnip and AdrenoMetal target pipa's exact ABI
-          git -C "$GITHUB_WORKSPACE/pipa" submodule update --init --depth 1 drivers/Adreno650
-          cp "$GITHUB_WORKSPACE/pipa/drivers/Adreno650/NativeAdrenoABI.h" drivers/Adreno740/NativeAdrenoABI.h
 
       - name: Fetch pinned Mesa and metal2vulkan sources & create venv
         run: |
@@ -212,6 +209,23 @@ jobs:
 
           python3 scripts/build-turnip-darwin.py --target macos27 2>&1 | tee "$UNIXNU_OUT/profile-binaries/turnip-build.log"
           python3 scripts/build-adreno-metal-plugin.py --target macos27 --no-replay --pagesize 4096 2>&1 | tee "$UNIXNU_OUT/profile-binaries/plugin-build.log"
+
+          # Ensure full macOS bundle Info.plist keys match the working pipa bundle
+          python3 - "$TREE/build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle/Contents/Info.plist" <<'PY'
+          import pathlib, plistlib, sys
+          p = pathlib.Path(sys.argv[1])
+          d = plistlib.loads(p.read_bytes())
+          d.setdefault("CFBundleDevelopmentRegion", "English")
+          d.setdefault("CFBundleInfoDictionaryVersion", "6.0")
+          d.setdefault("CFBundleName", "NativeAdrenoMetal")
+          d.setdefault("CFBundleSignature", "????")
+          d.setdefault("CFBundleSupportedPlatforms", ["MacOSX"])
+          d.setdefault("DTPlatformName", "macosx")
+          d.setdefault("DTPlatformVersion", "27.3")
+          p.write_bytes(plistlib.dumps(d))
+          print("Updated Info.plist keys:", sorted(d.keys()))
+          PY
+          codesign --force --sign - --pagesize 4096 --identifier org.blu-sharky.NativeAdrenoMetal "$TREE/build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle"
 
           ADRENO_PLUGIN_DIR="$TREE/build/adreno-metal-plugin-macos27" \
             python3 scripts/make-gpu-addon.py --prefix GPUBundles --publish --no-daemon "$UNIXNU_OUT/gpu-metal/gpu-addon-macos27.bin" \
