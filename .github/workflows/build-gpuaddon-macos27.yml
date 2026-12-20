@@ -73,6 +73,7 @@ jobs:
           git -C drivers/AdrenoMetal checkout --detach a4f768f65f08cd7c1b1e33588a1d600774641049
           git -C drivers/AdrenoMetal log -1 --oneline
           # Copy pipa's Adreno650 NativeAdrenoABI.h over Adreno740 so Turnip and AdrenoMetal target pipa's exact ABI
+          git -C "$GITHUB_WORKSPACE/pipa" submodule update --init --depth 1 drivers/Adreno650
           cp "$GITHUB_WORKSPACE/pipa/drivers/Adreno650/NativeAdrenoABI.h" drivers/Adreno740/NativeAdrenoABI.h
 
       - name: Fetch pinned Mesa and metal2vulkan sources & create venv
