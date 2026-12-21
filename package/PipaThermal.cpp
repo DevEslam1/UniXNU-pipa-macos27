@@ -48,6 +48,10 @@ volatile int native_thermal_error;
 namespace {
 struct thm_overtemp_state gOvertemp;
 struct thm_telemetry_cache gTelCache;
+struct thm_l3_gov_state gL3Gov;
+struct thm_epss_lut gL3Lut;
+volatile uint32_t *gEpssL3 = nullptr;
+unsigned gL3WriteEn = 0u;
 }
 
 class PipaThermalService : public IOService {
@@ -153,6 +157,8 @@ bool mapHardware() {
     for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
         gEpss[d] = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(kEpssPhys[d], THM_EPSS_DOMAIN_SIZE)));
     }
+    gEpssL3 = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_EPSS_L3_BASE, THM_EPSS_DOMAIN_SIZE)));
+    PE_parse_boot_argn("pipa-epss-l3", &gL3WriteEn, sizeof(gL3WriteEn));
     return gTsens0Tm != nullptr && gTsens1Tm != nullptr && gEpss[0] != nullptr && gEpss[1] != nullptr && gEpss[2] != nullptr;
 }
 
@@ -169,6 +175,18 @@ void readEpssLuts() {
         IOLog("PipaThermal: EPSS d%u enable=%u rows=%u range=%u..%u MHz\n",
               d, gEpss[d][THM_EPSS_REG_ENABLE / 4u] & 1u, gLuts[d].count,
               gLuts[d].min_khz / 1000u, gLuts[d].max_khz / 1000u);
+    }
+    if (gEpssL3) {
+        uint32_t rawFreq[THM_EPSS_LUT_MAX_ROWS];
+        uint32_t rawVolt[THM_EPSS_LUT_MAX_ROWS];
+        for (unsigned i = 0; i < THM_EPSS_LUT_MAX_ROWS; ++i) {
+            rawFreq[i] = gEpssL3[(THM_EPSS_REG_FREQ_LUT + i * THM_EPSS_LUT_ROW_SIZE) / 4u];
+            rawVolt[i] = gEpssL3[(THM_EPSS_REG_VOLT_LUT + i * THM_EPSS_LUT_ROW_SIZE) / 4u];
+        }
+        thm_epss_parse_lut(rawFreq, rawVolt, THM_EPSS_LUT_MAX_ROWS, &gL3Lut);
+        IOLog("PipaThermal: EPSS L3 enable=%u rows=%u range=%u..%u MHz (write=%u)\n",
+              gEpssL3[THM_EPSS_REG_ENABLE / 4u] & 1u, gL3Lut.count,
+              gL3Lut.min_khz / 1000u, gL3Lut.max_khz / 1000u, gL3WriteEn);
     }
 }
 
@@ -207,6 +225,19 @@ void applyEpssTargets(const struct thm_governor_state &gov) {
         uint32_t cur = gEpss[d][THM_EPSS_REG_PERF_STATE / 4u];
         if (cur != row) {
             gEpss[d][THM_EPSS_REG_PERF_STATE / 4u] = row;
+            dsbBarrier();
+        }
+    }
+    // Demand-proportional L3 EPSS (0x18590000) scaling with step hysteresis (opt-in: pipa-epss-l3=1).
+    if (gL3WriteEn && gEpssL3 && gL3Lut.count > 0u) {
+        unsigned l3Row = thm_epss_l3_step_hyst(&gL3Gov, &gL3Lut,
+                                               gov.actual_khz[1], gLuts[1].max_khz,
+                                               gov.actual_khz[2], gLuts[2].max_khz,
+                                               gov.tier);
+        if (l3Row >= gL3Lut.count) l3Row = gL3Lut.count - 1u;
+        uint32_t curL3 = gEpssL3[THM_EPSS_REG_PERF_STATE / 4u];
+        if (curL3 != l3Row) {
+            gEpssL3[THM_EPSS_REG_PERF_STATE / 4u] = l3Row;
             dsbBarrier();
         }
     }

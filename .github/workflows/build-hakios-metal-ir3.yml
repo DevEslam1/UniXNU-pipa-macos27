@@ -1,0 +1,74 @@
+name: Build PipaHakiosMetal Bundle (Mesa IR3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa git tag/branch for libfreedreno_ir3"
+        required: false
+        default: "mesa-25.0.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build-hakios-metal-ir3:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install meson ninja llvm@19 python@3
+          python3 -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user mako pyyaml
+
+      - name: Build Mesa static libfreedreno_ir3 + libnir + libmesa_util (arm64e)
+        env:
+          MESA_REF: ${{ inputs.mesa_ref || 'mesa-25.0.0' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "${{ runner.temp }}/mesa-src"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          meson setup "${{ runner.temp }}/mesa-build" "${{ runner.temp }}/mesa-src" \
+            -Dbuildtype=release \
+            -Ddefault_library=static \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dllvm=disabled \
+            -Dtools=freedreno \
+            -Dc_args="-arch arm64e -isysroot ${SDK} -mmacosx-version-min=15.0" \
+            -Dcpp_args="-arch arm64e -isysroot ${SDK} -mmacosx-version-min=15.0"
+          ninja -C "${{ runner.temp }}/mesa-build" \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/libcompiler.a \
+            src/util/libmesa_util.a
+
+      - name: Build PipaHakiosMetal NativeAdrenoMetal.bundle (ENABLE_MESA_IR3=1)
+        env:
+          ENABLE_MESA_IR3: "1"
+          MESA_SRC_DIR: ${{ runner.temp }}/mesa-src
+          MESA_BUILD_DIR: ${{ runner.temp }}/mesa-build
+        run: |
+          set -euo pipefail
+          export LLVM_CONFIG="$(brew --prefix llvm@19)/bin/llvm-config"
+          export MACOSX27_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          mkdir -p out/macos-27.3
+          bash scripts/build-hakios-metal-bundle.sh out/macos-27.3/NativeAdrenoMetal-hakios.bundle
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipa-hakios-metal-ir3-bundle
+          path: out/macos-27.3/NativeAdrenoMetal-hakios.bundle
+          retention-days: 14
