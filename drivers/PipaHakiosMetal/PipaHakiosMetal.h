@@ -34,7 +34,7 @@ extern "C" {
 #define PIPA_HM_SEL_IOSURFACE_IMPORT    0x7eu
 #define PIPA_HM_SEL_PRESENT_SCANOUT     0x7fu
 
-#define PIPA_HM_MAX_CMD_WORDS           4096u
+#define PIPA_HM_MAX_CMD_WORDS           16384u
 #define PIPA_HM_MAX_CMD_BOS             32u
 
 typedef struct pipa_hm_transport {
@@ -129,6 +129,65 @@ int  pipa_hm_plan_gmem_tiles(pipa_hm_device_t *dev, uint32_t fb_w, uint32_t fb_h
                              uint32_t *tile_w_out, uint32_t *tile_h_out,
                              uint32_t *tiles_x_out, uint32_t *tiles_y_out,
                              uint32_t *gmem_bytes_out);
+
+
+// Step 5: Adreno 650 (a6xx_gen3) graphics pipeline PM4 encoders & texture/sampler descriptors:
+// Verified against Mesa `a6xx.xml` (strictly single-CP-thread A6xx; hbb=16, ubwc_swizzle=6,
+// macrotile_mode=1; zero A7xx packets and zero CP_EVENT_WRITE bit 31).
+typedef struct a650_tex_desc {
+    uint32_t dwords[11];  // A6XX_TEX_CONST_0..10
+} a650_tex_desc_t;
+
+typedef struct a650_samp_desc {
+    uint32_t dwords[4];   // A6XX_TEX_SAMP_0..3
+} a650_samp_desc_t;
+
+typedef struct a650_gmem_pass_desc {
+    const pipa_hm_bo_t *color_bo;
+    uint32_t width;
+    uint32_t height;
+    uint32_t cpp;
+    uint32_t color_format;     // a6xx_format (e.g. 0x36 = FMT6_8_8_8_8_UNORM)
+    uint8_t  ubwc;             // 1 = UBWC 4.0 surface (uses a650_layout_ubwc_2d flag buffer)
+    uint8_t  clear_color;      // 1 = issue RB_RESOLVE_OPERATION BLIT_EVENT_CLEAR per tile
+    uint32_t clear_rgba[4];    // Clear color DW0..DW3
+    uint64_t vs_iova;          // Optional vertex shader IOVA (0 = skip SP_VS_* binding)
+    uint32_t vs_instrlen;
+    uint64_t fs_iova;          // Optional fragment shader IOVA (0 = skip SP_PS_* binding)
+    uint32_t fs_instrlen;
+    uint64_t fs_tex_iova;      // Optional SP_PS_TEXMEMOBJ_BASE (64B aligned)
+    uint64_t fs_samp_iova;     // Optional SP_PS_SAMPLER_BASE (16B aligned)
+    int    (*tile_draw_fn)(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx);
+    void    *tile_draw_ctx;
+    uint64_t ts_iova;
+    uint32_t ts_seq;
+} a650_gmem_pass_desc_t;
+
+void a650_encode_tex_const_ex(a650_tex_desc_t *out, uint64_t base_iova,
+                              const a650_surface_layout_t *layout, uint32_t fmt_id);
+void a650_encode_tex_const(a650_tex_desc_t *out, uint64_t iova, uint32_t width, uint32_t height,
+                           uint32_t pitch, uint32_t fmt_id, int ubwc);
+void a650_encode_tex_samp(a650_samp_desc_t *out, int linear_filter, int clamp_to_edge);
+
+int pipa_hm_cmd_set_viewport(pipa_hm_cmdbuf_t *cb, float x, float y, float w, float h,
+                             float znear, float zfar);
+int pipa_hm_cmd_set_scissor(pipa_hm_cmdbuf_t *cb, uint32_t min_x, uint32_t min_y,
+                            uint32_t max_x, uint32_t max_y);
+int pipa_hm_cmd_set_blend_state(pipa_hm_cmdbuf_t *cb, uint32_t mrt_index, int enable_premul_alpha);
+int pipa_hm_cmd_set_depth_stencil(pipa_hm_cmdbuf_t *cb, int depth_test, int depth_write);
+int pipa_hm_cmd_draw_primitives(pipa_hm_cmdbuf_t *cb, uint32_t prim_type,
+                                uint32_t vertex_start, uint32_t vertex_count,
+                                uint32_t instance_count);
+int pipa_hm_cmd_draw_indexed_ex(pipa_hm_cmdbuf_t *cb, uint32_t prim_type, uint64_t index_iova,
+                                uint32_t index_count, uint32_t instance_count,
+                                int index_is_u32, uint32_t first_index, uint32_t vertex_offset);
+int pipa_hm_cmd_draw_indexed(pipa_hm_cmdbuf_t *cb, uint32_t prim_type, uint64_t index_iova,
+                             uint32_t index_count, uint32_t instance_count);
+int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc,
+                                    a650_gmem_grid_t *grid_out);
+int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq);
+int pipa_hm_validate_shader_cache_v3_full(pipa_hm_device_t *dev, const void *hdr_buf,
+                                          const void *payload, size_t payload_len);
 
 #ifdef __cplusplus
 }

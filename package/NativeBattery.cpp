@@ -316,6 +316,7 @@ public:
 OSDefineMetaClassAndStructors(NativeBattery, IOPMPowerSource)
 
 static NativeBattery *gBattery;
+static struct bat_telemetry_cache gBatTelCache;
 
 void NativeBattery::setNumber(const OSSymbol *key, long long value) {
     OSNumber *number = OSNumber::withNumber((unsigned long long)value, 32);
@@ -561,7 +562,12 @@ static void battery_thread(void *argument, int result) {
                 }
             }
             if (gBattery) {
-                gBattery->update(sample);
+                if (bat_telemetry_is_dirty(&gBatTelCache, sample.percent, sample.charging ? 1 : 0,
+                                           sample.external ? 1 : 0, sample.stage, sample.present ? 1 : 0,
+                                           sample.temp_valid ? 1 : 0, sample.voltage_mv,
+                                           sample.current_ma, sample.temp_centi_c)) {
+                    gBattery->update(sample);
+                }
                 if (!native_battery_match) {
                     unsigned found = verify_match(gBattery);
                     if (found) {

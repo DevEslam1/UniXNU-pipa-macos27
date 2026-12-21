@@ -355,7 +355,8 @@ static inline bool swpacIsPatchedNativeInsn(uint32_t insn) {
     return (insn == 0xd503201fu || insn == 0xd65f03c0u ||
             (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
             (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
-            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u);
+            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u ||
+            (insn & 0xffffffe0u) == 0xaa1f03e0u);
 }
 
 extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_state, uint64_t esr, int is_el1) {

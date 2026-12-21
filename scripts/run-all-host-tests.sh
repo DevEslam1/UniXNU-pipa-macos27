@@ -5,7 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-TMP_BIN="$(mktemp -d /tmp/pipa-host-tests.XXXXXX)"
+CC="${CC:-$(command -v gcc || command -v cc || command -v clang)}"
+TMP_BIN="$(mktemp -d "${TMPDIR:-/tmp}/pipa-host-tests.XXXXXX")"
 trap 'rm -rf "$TMP_BIN"' EXIT
 
 C11_TESTS=(
@@ -16,6 +17,7 @@ C11_TESTS=(
   CameraTests
   DisplayPortTests
   DisplayTests
+  Dpu6BackendTests
   ExtraDriversPolicyTests
   FastChargeTests
   GesturesTests
@@ -50,10 +52,28 @@ for t in "${C11_TESTS[@]}"; do
     echo "SKIP: $src (not found)"
     continue
   fi
-  gcc -std=c11 -O2 -Wall -Wextra -Werror "$src" -o "$TMP_BIN/$t"
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror "$src" -o "$TMP_BIN/$t"
   "$TMP_BIN/$t"
   pass=$((pass + 1))
 done
+
+
+echo "=== Direct Adreno 650 Metal (PipaHakiosMetal) host tests ==="
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -DPIPA_HOST_TEST_MOCK_IR3 -Idrivers/PipaHakiosMetal \
+  drivers/PipaHakiosMetal/A650AirCompiler.c drivers/PipaHakiosMetal/A650AirCompilerTests.c \
+  -o "$TMP_BIN/A650AirCompilerTests"
+"$TMP_BIN/A650AirCompilerTests"
+pass=$((pass + 1))
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -Ipackage -Idrivers/PipaHakiosMetal \
+  drivers/PipaHakiosMetal/A650ShaderCache.c drivers/PipaHakiosMetal/A650ShaderCacheTests.c \
+  -o "$TMP_BIN/A650ShaderCacheTests"
+"$TMP_BIN/A650ShaderCacheTests"
+pass=$((pass + 1))
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -Ipackage -Idrivers/PipaHakiosMetal \
+  drivers/PipaHakiosMetal/PipaHakiosMetal.c drivers/PipaHakiosMetal/PipaHakiosMetalTests.c \
+  -o "$TMP_BIN/PipaHakiosMetalTests"
+"$TMP_BIN/PipaHakiosMetalTests"
+pass=$((pass + 1))
 
 echo "=== Python board & post-process tests ==="
 python3 scripts/check-pipa.py --board-only

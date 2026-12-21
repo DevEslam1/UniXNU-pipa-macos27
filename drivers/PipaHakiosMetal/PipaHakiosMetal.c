@@ -265,31 +265,16 @@ int pipa_hm_cmd_dispatch_compute(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *shade
 int pipa_hm_cmd_render_pass_gmem(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *color_bo,
                                  uint32_t width, uint32_t height, uint32_t cpp,
                                  uint64_t ts_iova, uint32_t ts_seq, a650_gmem_grid_t *grid_out) {
-    if (!cb || !color_bo) return -22;
-    a650_gmem_grid_t grid;
-    int rc = a650_compute_tile_grid(width, height, cpp, 0u, &grid);
-    if (rc != 0) return rc;
-
-    cb->gmem_mode = 1;
-    hm_ensure_batch_init(cb);
-    rc = pipa_hm_cmd_use_bo(cb, color_bo, 1);
-    if (rc != 0) return rc;
-
-    // GMEM pass begin -> MRT0 GMEM base 0 -> render tiles -> resolve/flush color CCU + UCHE:
-    a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_START);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_WINDOW_OFFSET, 0u);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_TL, 0u);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_BR,
-                      ((height - 1u) << 16) | (width - 1u));
-    a650_pm4_emit_reg64(&cb->pm4, A650_REG_RB_MRT_BASE(0u), color_bo->iova);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BASE_GMEM(0u), 0u);
-    a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RESOLVE);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq + 1u);
-    a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_END);
-
-    if (grid_out) *grid_out = grid;
-    return cb->pm4.overflow ? -12 : 0;
+    a650_gmem_pass_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.color_bo     = color_bo;
+    desc.width        = width;
+    desc.height       = height;
+    desc.cpp          = cpp;
+    desc.color_format = 0x36u;  // FMT6_8_8_8_8_UNORM
+    desc.ts_iova      = ts_iova;
+    desc.ts_seq       = ts_seq;
+    return pipa_hm_cmd_render_pass_gmem_ex(cb, &desc, grid_out);
 }
 
 int pipa_hm_cmd_commit(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *ib_bo, uint32_t *fence_out) {
@@ -390,4 +375,399 @@ int pipa_hm_plan_gmem_tiles(pipa_hm_device_t *dev, uint32_t fb_w, uint32_t fb_h,
     if (tiles_y_out) *tiles_y_out = plan.tiles_y;
     if (gmem_bytes_out) *gmem_bytes_out = plan.gmem_bytes_used;
     return 0;
+}
+
+// ---- Step 5: Complete Adreno 650 (a6xx_gen3) Graphics Pipeline PM4 Encoders ----
+// Every register offset and bitfield below is verified directly against Mesa/Linux `a6xx.xml`:
+#define A6XX_GRAS_CL_VIEWPORT_0             0x8010u  // 6 floats: XOFF,XSCALE,YOFF,YSCALE,ZOFF,ZSCALE
+#define A6XX_GRAS_CL_VIEWPORT_ZCLAMP_0      0x8070u  // 2 floats: MIN, MAX
+#define A6XX_GRAS_SC_SCREEN_SCISSOR_0       0x80b0u  // TL, BR (a6xx_scissor_xy)
+#define A6XX_GRAS_SC_VIEWPORT_SCISSOR_0     0x80d0u  // TL, BR (a6xx_scissor_xy)
+#define A6XX_RB_MRT_CONTROL_0               0x8820u  // stride 8
+#define A6XX_RB_MRT_BLEND_CONTROL_0         0x8821u  // stride 8
+#define A6XX_RB_BLEND_CNTL                  0x8865u
+#define A6XX_RB_DEPTH_CNTL                  0x8871u
+#define A6XX_RB_VIEWPORT_ZCLAMP_MIN         0x88c0u
+#define A6XX_RB_VIEWPORT_ZCLAMP_MAX         0x88c1u
+#define A6XX_RB_RESOLVE_CNTL_0              0x88d0u
+#define A6XX_RB_RESOLVE_CNTL_1              0x88d1u  // TL xy
+#define A6XX_RB_RESOLVE_CNTL_2              0x88d2u  // BR xy
+#define A6XX_RB_RESOLVE_CNTL_3              0x88d3u  // BINW (shr 5) | BINH (shr 4 << 8)
+#define A6XX_RB_RESOLVE_WINDOW_OFFSET       0x88d4u
+#define A6XX_RB_RESOLVE_GMEM_BUFFER_INFO    0x88d5u
+#define A6XX_RB_RESOLVE_GMEM_BUFFER_BASE    0x88d6u
+#define A6XX_RB_RESOLVE_SYS_BUFFER_INFO     0x88d7u
+#define A6XX_RB_RESOLVE_SYS_BUFFER_BASE     0x88d8u  // 64-bit
+#define A6XX_RB_RESOLVE_SYS_BUFFER_PITCH    0x88dau  // shr 6
+#define A6XX_RB_RESOLVE_SYS_ARRAY_PITCH     0x88dbu  // shr 6
+#define A6XX_RB_RESOLVE_SYS_FLAG_BASE       0x88dcu  // 64-bit
+#define A6XX_RB_RESOLVE_SYS_FLAG_PITCH      0x88deu  // PITCH(0..10 shr 6) | ARRAY_PITCH(11..28 shr 7)
+#define A6XX_RB_RESOLVE_CLEAR_COLOR_DW0     0x88dfu  // 4 dwords: 0x88df..0x88e2
+#define A6XX_RB_RESOLVE_OPERATION           0x88e3u  // TYPE(0..1): 0=STORE, 1=STORE_CLEAR, 2=CLEAR, 3=LOAD
+#define A6XX_PC_PRIMITIVE_CNTL_6            0x9b06u
+#define A6XX_VFD_INDEX_OFFSET               0xa00eu
+#define A6XX_VFD_INSTANCE_START_OFFSET      0xa00fu
+#define A6XX_SP_VS_BASE                     0xa81cu  // 64-bit
+#define A6XX_SP_VS_INSTR_SIZE               0xa824u
+#define A6XX_SP_PS_BASE                     0xa983u  // 64-bit
+#define A6XX_SP_PS_SAMPLER_BASE             0xa9e0u  // 64-bit
+#define A6XX_SP_PS_TEXMEMOBJ_BASE           0xa9e4u  // 64-bit
+#define A6XX_SP_PS_INSTR_SIZE               0xab05u
+
+// adreno_rb_blend_factor & a3xx_rb_blend_opcode (adreno_common.xml):
+#define A6XX_BLEND_FACTOR_ONE                 1u
+#define A6XX_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA 7u
+#define A6XX_BLEND_OP_ADD                     0u
+
+// CP_DRAW_INDX_OFFSET word 0 fields (adreno_pm4.xml):
+#define A6XX_DI_SRC_SEL_DMA                   0u
+#define A6XX_DI_SRC_SEL_AUTO_INDEX            2u
+#define A6XX_INDEX_SIZE_16_BIT                1u
+#define A6XX_INDEX_SIZE_32_BIT                2u
+
+static uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static int hm_emit_pkt4_seq(a650_pm4_buf_t *b, uint32_t reg, const uint32_t *vals, uint32_t n) {
+    if (!b || !vals || n == 0u) return -22;
+    if (b->count + 1u + n > b->cap) return -12;
+    a650_pm4_push(b, a650_pm4_pkt4_hdr(reg, n));
+    for (uint32_t i = 0; i < n; i++) a650_pm4_push(b, vals[i]);
+    return b->overflow ? -12 : 0;
+}
+
+static int hm_emit_pkt7_seq(a650_pm4_buf_t *b, uint32_t opcode, const uint32_t *vals, uint32_t n) {
+    if (!b || (n > 0u && !vals)) return -22;
+    if (b->count + 1u + n > b->cap) return -12;
+    a650_pm4_push(b, a650_pm4_pkt7_hdr(opcode, n));
+    for (uint32_t i = 0; i < n; i++) a650_pm4_push(b, vals[i]);
+    return b->overflow ? -12 : 0;
+}
+
+int pipa_hm_validate_shader_cache_v3_full(pipa_hm_device_t *dev, const void *hdr_buf,
+                                          const void *payload, size_t payload_len) {
+    if (!dev || !dev->ready || !hdr_buf) return -22;
+    if (!payload || payload_len == 0u) {
+        return pipa_hm_validate_shader_cache_v3(dev, hdr_buf, sizeof(hmb_shader_cache_v3_hdr_t));
+    }
+    if (payload_len > 4096u) {
+        return pipa_hm_validate_shader_cache_v3(dev, hdr_buf, sizeof(hmb_shader_cache_v3_hdr_t));
+    }
+    uint8_t wire[sizeof(hmb_shader_cache_v3_hdr_t) + 4096u];
+    memcpy(wire, hdr_buf, sizeof(hmb_shader_cache_v3_hdr_t));
+    memcpy(wire + sizeof(hmb_shader_cache_v3_hdr_t), payload, payload_len);
+    return dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_SHADER_CACHE_V3,
+                               wire, sizeof(hmb_shader_cache_v3_hdr_t) + payload_len);
+}
+
+// Mesa `a6xx.xml` A6XX_TEX_CONST_0..10 encoder (including UBWC 4.0 flag buffer in dwords[7..10]):
+void a650_encode_tex_const_ex(a650_tex_desc_t *out, uint64_t base_iova,
+                              const a650_surface_layout_t *layout, uint32_t fmt_id) {
+    if (!out || !layout) return;
+    memset(out, 0, sizeof(*out));
+    uint32_t tile_mode = layout->ubwc ? 3u : 0u;  // TILE6_3 (UBWC) vs TILE6_LINEAR
+    // Identity RGBA swizzle: X=0(R), Y=1(G), Z=2(B), W=3(A)
+    uint32_t swiz = (0u << 4) | (1u << 7) | (2u << 10) | (3u << 13);
+    out->dwords[0] = (tile_mode & 0x3u) | swiz | ((fmt_id & 0xFFu) << 22);
+    // A6XX_TEX_CONST_1: WIDTH[14:0], HEIGHT[29:15]
+    out->dwords[1] = (layout->width & 0x7FFFu) | ((layout->height & 0x7FFFu) << 15);
+    // A6XX_TEX_CONST_2: PITCH[28:7] (bytes), TYPE[31:29] (1 = A6XX_TEX_2D)
+    out->dwords[2] = ((layout->pitch & 0x3FFFFFu) << 7) | (1u << 29);
+    // A6XX_TEX_CONST_3: ARRAY_PITCH[26:0] (shr 12), FLAG[28] (UBWC enable)
+    uint64_t slice_bytes = (uint64_t)layout->aligned_height * (uint64_t)layout->pitch;
+    out->dwords[3] = ((uint32_t)(slice_bytes >> 12) & 0x07FFFFFFu)
+                   | (layout->ubwc ? (1u << 28) : 0u);
+    // A6XX_TEX_CONST_4..5: pixel data BASE_LO / BASE_HI + DEPTH[29:17]=1
+    uint64_t pixel_iova = base_iova + layout->pixel_offset;
+    out->dwords[4] = (uint32_t)(pixel_iova & 0xFFFFFFFFULL);
+    out->dwords[5] = ((uint32_t)((pixel_iova >> 32) & 0x1FFFFULL)) | (1u << 17);
+    out->dwords[6] = 0u;
+    if (layout->ubwc) {
+        // A6XX_TEX_CONST_7..10: UBWC 4.0 flag buffer base & pitch
+        out->dwords[7]  = (uint32_t)(base_iova & 0xFFFFFFFFULL);
+        out->dwords[8]  = (uint32_t)((base_iova >> 32) & 0x1FFFFULL);
+        out->dwords[9]  = (layout->ubwc_flag_size >> 4) & 0x1FFFFu;
+        out->dwords[10] = (layout->ubwc_flag_pitch >> 6) & 0x7Fu;
+    }
+}
+
+void a650_encode_tex_const(a650_tex_desc_t *out, uint64_t iova, uint32_t width, uint32_t height,
+                           uint32_t pitch, uint32_t fmt_id, int ubwc) {
+    if (!out) return;
+    a650_surface_layout_t lay;
+    memset(&lay, 0, sizeof(lay));
+    if (ubwc) {
+        if (a650_layout_ubwc_2d(width, height, 4u, &lay) != 0) {
+            memset(out, 0, sizeof(*out));
+            return;
+        }
+    } else {
+        if (a650_layout_linear_2d(width, height, 4u, pitch, &lay) != 0) {
+            memset(out, 0, sizeof(*out));
+            return;
+        }
+    }
+    a650_encode_tex_const_ex(out, iova, &lay, fmt_id);
+}
+
+void a650_encode_tex_samp(a650_samp_desc_t *out, int linear_filter, int clamp_to_edge) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    uint32_t wrap = clamp_to_edge ? 2u : 0u;  // A6XX_TEX_CLAMP_TO_EDGE
+    uint32_t filt = linear_filter ? 1u : 0u;  // A6XX_TEX_LINEAR
+    out->dwords[0] = (filt << 4) | (filt << 6) | (wrap << 8) | (wrap << 11) | (wrap << 14);
+}
+
+int pipa_hm_cmd_set_viewport(pipa_hm_cmdbuf_t *cb, float x, float y, float w, float h,
+                             float znear, float zfar) {
+    if (!cb || w <= 0.0f || h <= 0.0f) return -22;
+    uint32_t vals[6] = {
+        f32_bits(x + w * 0.5f), f32_bits(w * 0.5f),
+        f32_bits(y + h * 0.5f), f32_bits(-h * 0.5f),
+        f32_bits(znear),        f32_bits(zfar - znear),
+    };
+    int rc = hm_emit_pkt4_seq(&cb->pm4, A6XX_GRAS_CL_VIEWPORT_0, vals, 6u);
+    if (rc != 0) return rc;
+    uint32_t zc[2] = { f32_bits(znear), f32_bits(zfar) };
+    rc = hm_emit_pkt4_seq(&cb->pm4, A6XX_GRAS_CL_VIEWPORT_ZCLAMP_0, zc, 2u);
+    if (rc != 0) return rc;
+    return hm_emit_pkt4_seq(&cb->pm4, A6XX_RB_VIEWPORT_ZCLAMP_MIN, zc, 2u);
+}
+
+int pipa_hm_cmd_set_scissor(pipa_hm_cmdbuf_t *cb, uint32_t min_x, uint32_t min_y,
+                            uint32_t max_x, uint32_t max_y) {
+    if (!cb || max_x < min_x || max_y < min_y) return -22;
+    uint32_t vals[2] = {
+        (min_x & 0xFFFFu) | ((min_y & 0xFFFFu) << 16),
+        (max_x & 0xFFFFu) | ((max_y & 0xFFFFu) << 16),
+    };
+    int rc = hm_emit_pkt4_seq(&cb->pm4, A6XX_GRAS_SC_SCREEN_SCISSOR_0, vals, 2u);
+    if (rc != 0) return rc;
+    return hm_emit_pkt4_seq(&cb->pm4, A6XX_GRAS_SC_VIEWPORT_SCISSOR_0, vals, 2u);
+}
+
+int pipa_hm_cmd_set_blend_state(pipa_hm_cmdbuf_t *cb, uint32_t mrt_index, int enable_premul_alpha) {
+    if (!cb || mrt_index >= 8u) return -22;
+    if (cb->pm4.count + 6u > cb->pm4.cap) return -12;
+    // Mesa a6xx.xml: RB_MRT[i].CONTROL (0x8820 + 8*i)
+    //   COLOR_BLEND_EN(0) | ALPHA_BLEND_EN(1) | COMPONENT_ENABLE(7..10 = 0xF)
+    uint32_t mrt_ctrl = (0xFu << 7) | (enable_premul_alpha ? 0x3u : 0x0u);
+    // Mesa a6xx.xml: RB_MRT[i].BLEND_CONTROL (0x8821 + 8*i)
+    //   Premultiplied Over: RGB/ALPHA src=ONE(1), op=ADD(0), dst=ONE_MINUS_SRC_ALPHA(7)
+    uint32_t blend_ctrl = enable_premul_alpha
+        ? ((A6XX_BLEND_FACTOR_ONE << 0) |
+           (A6XX_BLEND_OP_ADD << 5) |
+           (A6XX_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA << 8) |
+           (A6XX_BLEND_FACTOR_ONE << 16) |
+           (A6XX_BLEND_OP_ADD << 21) |
+           (A6XX_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA << 24))
+        : 0u;
+    uint32_t pair[2] = { mrt_ctrl, blend_ctrl };
+    int rc = hm_emit_pkt4_seq(&cb->pm4, A6XX_RB_MRT_CONTROL_0 + mrt_index * 8u, pair, 2u);
+    if (rc != 0) return rc;
+    // Mesa a6xx.xml: RB_BLEND_CNTL (0x8865)
+    //   BLEND_READS_DEST[7:0] | INDEPENDENT_BLEND(8) | SAMPLE_MASK[31:16]=0xFFFF
+    uint32_t rb_blend = (enable_premul_alpha ? (1u << mrt_index) : 0u)
+                      | (1u << 8)
+                      | (0xFFFFu << 16);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_RB_BLEND_CNTL, rb_blend);
+    return cb->pm4.overflow ? -12 : 0;
+}
+
+int pipa_hm_cmd_set_depth_stencil(pipa_hm_cmdbuf_t *cb, int depth_test, int depth_write) {
+    if (!cb) return -22;
+    if (cb->pm4.count + 2u > cb->pm4.cap) return -12;
+    // Mesa a6xx.xml: RB_DEPTH_CNTL (0x8871)
+    //   Z_TEST_ENABLE(0) | Z_WRITE_ENABLE(1) | ZFUNC(2..4 = 3 LESS_EQUAL) | Z_READ_ENABLE(6)
+    uint32_t cntl = (depth_test ? ((1u << 0) | (3u << 2) | (1u << 6)) : 0u)
+                  | (depth_write ? (1u << 1) : 0u);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_RB_DEPTH_CNTL, cntl);
+    return cb->pm4.overflow ? -12 : 0;
+}
+
+int pipa_hm_cmd_draw_primitives(pipa_hm_cmdbuf_t *cb, uint32_t prim_type,
+                                uint32_t vertex_start, uint32_t vertex_count,
+                                uint32_t instance_count) {
+    if (!cb || vertex_count == 0u || instance_count == 0u) return -22;
+    if (cb->pm4.count + 10u > cb->pm4.cap) return -12;
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VFD_INDEX_OFFSET, vertex_start);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VFD_INSTANCE_START_OFFSET, 0u);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_PC_PRIMITIVE_CNTL_6, 0u);
+    uint32_t payload[3] = {
+        (prim_type & 0x3Fu) | (A6XX_DI_SRC_SEL_AUTO_INDEX << 6),
+        instance_count,
+        vertex_count,
+    };
+    return hm_emit_pkt7_seq(&cb->pm4, A650_CP_DRAW_INDX_OFFSET, payload, 3u);
+}
+
+int pipa_hm_cmd_draw_indexed_ex(pipa_hm_cmdbuf_t *cb, uint32_t prim_type, uint64_t index_iova,
+                                uint32_t index_count, uint32_t instance_count,
+                                int index_is_u32, uint32_t first_index, uint32_t vertex_offset) {
+    if (!cb || index_iova == 0ULL || index_count == 0u || instance_count == 0u) return -22;
+    if (cb->pm4.count + 16u > cb->pm4.cap) return -12;
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VFD_INDEX_OFFSET, vertex_offset);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VFD_INSTANCE_START_OFFSET, 0u);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_PC_PRIMITIVE_CNTL_6, 0u);
+    uint32_t idx_sz = index_is_u32 ? A6XX_INDEX_SIZE_32_BIT : A6XX_INDEX_SIZE_16_BIT;
+    uint32_t payload[7] = {
+        (prim_type & 0x3Fu) | (A6XX_DI_SRC_SEL_DMA << 6) | (idx_sz << 10),
+        instance_count,
+        index_count,
+        first_index,
+        (uint32_t)(index_iova & 0xFFFFFFFFULL),
+        (uint32_t)(index_iova >> 32),
+        index_count,  // On A5xx+/A650, INDX_SIZE is MAX_INDICES (not byte count!)
+    };
+    return hm_emit_pkt7_seq(&cb->pm4, A650_CP_DRAW_INDX_OFFSET, payload, 7u);
+}
+
+int pipa_hm_cmd_draw_indexed(pipa_hm_cmdbuf_t *cb, uint32_t prim_type, uint64_t index_iova,
+                             uint32_t index_count, uint32_t instance_count) {
+    return pipa_hm_cmd_draw_indexed_ex(cb, prim_type, index_iova, index_count,
+                                       instance_count, 1, 0u, 0u);
+}
+
+int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc,
+                                    a650_gmem_grid_t *grid_out) {
+    if (!cb || !desc || !desc->color_bo || desc->width == 0u || desc->height == 0u) return -22;
+    a650_gmem_grid_t grid;
+    int rc = a650_compute_tile_grid(desc->width, desc->height, desc->cpp, 0u, &grid);
+    if (rc != 0) return rc;
+
+    a650_surface_layout_t lay;
+    if (desc->ubwc) {
+        rc = a650_layout_ubwc_2d(desc->width, desc->height, desc->cpp, &lay);
+    } else {
+        rc = a650_layout_linear_2d(desc->width, desc->height, desc->cpp,
+                                   desc->color_bo->row_bytes, &lay);
+    }
+    if (rc != 0) return rc;
+
+    cb->gmem_mode = 1;
+    hm_ensure_batch_init(cb);
+    rc = pipa_hm_cmd_use_bo(cb, desc->color_bo, 1);
+    if (rc != 0) return rc;
+
+    // Optional SP_VS / SP_PS shader & descriptor base bindings:
+    if (desc->vs_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_VS_BASE, desc->vs_iova);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_SP_VS_INSTR_SIZE, desc->vs_instrlen);
+    }
+    if (desc->fs_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_BASE, desc->fs_iova);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_SP_PS_INSTR_SIZE, desc->fs_instrlen);
+    }
+    if (desc->fs_tex_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_TEXMEMOBJ_BASE, desc->fs_tex_iova);
+    }
+    if (desc->fs_samp_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_SAMPLER_BASE, desc->fs_samp_iova);
+    }
+
+    // Configure MRT0 for GMEM tile rendering:
+    uint32_t tile_mode = desc->ubwc ? 3u : 0u;
+    uint32_t mrt_buf_info = (desc->color_format & 0xFFu) | ((tile_mode & 3u) << 8);
+    uint64_t pixel_iova = desc->color_bo->iova + lay.pixel_offset;
+    uint32_t gmem_pitch = grid.tile_w * desc->cpp;
+    uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
+
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), gmem_pitch >> 6);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), (grid.tile_h * gmem_pitch) >> 6);
+    a650_pm4_emit_reg64(&cb->pm4, A650_REG_RB_MRT_BASE(0u), pixel_iova);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BASE_GMEM(0u), 0u);
+    if (desc->ubwc) {
+        a650_pm4_emit_reg64(&cb->pm4, A650_REG_RB_MRT_FLAG_ADDR(0u), desc->color_bo->iova);
+        uint32_t flag_pitch_reg = ((lay.ubwc_flag_pitch >> 6) & 0x7FFu)
+                                | (((lay.ubwc_flag_size >> 7) & 0x3FFFFu) << 11);
+        a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_FLAG_PITCH(0u), flag_pitch_reg);
+    }
+
+    // Real per-tile GMEM loop (96x16 aligned tiles) with clear -> draw -> RB_RESOLVE store:
+    uint32_t sys_buf_info = (tile_mode & 3u)
+                          | (desc->ubwc ? (1u << 2) : 0u)
+                          | ((desc->color_format & 0xFFu) << 7);
+    uint32_t blit_op = 0u;  // CP_BLIT OP_SCALE / resolve trigger
+
+    for (uint32_t ty = 0u; ty < grid.tiles_y; ++ty) {
+        uint32_t y0 = ty * grid.tile_h;
+        uint32_t y1 = y0 + grid.tile_h - 1u;
+        if (y1 >= desc->height) y1 = desc->height - 1u;
+        for (uint32_t tx = 0u; tx < grid.tiles_x; ++tx) {
+            uint32_t x0 = tx * grid.tile_w;
+            uint32_t x1 = x0 + grid.tile_w - 1u;
+            if (x1 >= desc->width) x1 = desc->width - 1u;
+
+            uint32_t tl = (x0 & 0x3FFFu) | ((y0 & 0x3FFFu) << 16);
+            uint32_t br = (x1 & 0x3FFFu) | ((y1 & 0x3FFFu) << 16);
+
+            a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_START);
+            a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_TL, tl);
+            a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_BR, br);
+            a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_WINDOW_OFFSET, tl);
+
+            if (desc->clear_color) {
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_1, tl);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_2, br);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_WINDOW_OFFSET, tl);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE, 0u);
+                hm_emit_pkt4_seq(&cb->pm4, A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, desc->clear_rgba, 4u);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_OPERATION, 2u /* BLIT_EVENT_CLEAR */ | (0xFu << 4));
+                hm_emit_pkt7_seq(&cb->pm4, A650_CP_BLIT, &blit_op, 1u);
+            }
+
+            if (desc->tile_draw_fn) {
+                rc = desc->tile_draw_fn(cb, tx, ty, desc->tile_draw_ctx);
+                if (rc != 0) return rc;
+            }
+
+            a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_END_OF_DRAWS);
+            a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RESOLVE);
+
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_1, tl);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_2, br);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_3,
+                              ((grid.tile_w >> 5) & 0x3Fu) | (((grid.tile_h >> 4) & 0x7Fu) << 8));
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_WINDOW_OFFSET, tl);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO, 0u);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE, 0u);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_INFO, sys_buf_info);
+            a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_BASE, pixel_iova);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_PITCH, lay.pitch >> 6);
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_ARRAY_PITCH, sys_array_pitch >> 6);
+            if (desc->ubwc) {
+                a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_BASE, desc->color_bo->iova);
+                uint32_t fp = ((lay.ubwc_flag_pitch >> 6) & 0x7FFu)
+                            | (((lay.ubwc_flag_size >> 7) & 0x3FFFFu) << 11);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_PITCH, fp);
+            }
+            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_OPERATION, 0u /* BLIT_EVENT_STORE */ | (0xFu << 4));
+            hm_emit_pkt7_seq(&cb->pm4, A650_CP_BLIT, &blit_op, 1u);
+
+            if (cb->pm4.overflow) return -12;
+        }
+    }
+
+    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
+    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
+    a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_END);
+
+    if (grid_out) *grid_out = grid;
+    return cb->pm4.overflow ? -12 : 0;
+}
+
+int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq) {
+    if (!cb) return -22;
+    if (cb->pm4.count + 11u > cb->pm4.cap) return -12;
+    // Strictly A6xx cache invalidation/flush (no A7xx CP_THREAD_CONTROL / CACHE_FLUSH7, no bit 31).
+    a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_INVALIDATE);
+    a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_DEPTH);
+    a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_COLOR);
+    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
+    return cb->pm4.overflow ? -12 : 0;
 }

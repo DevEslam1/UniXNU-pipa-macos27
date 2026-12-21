@@ -568,4 +568,124 @@ static inline int thm_overtemp_step(struct thm_overtemp_state *st, int soc_mc, i
     return 0;
 }
 
+
+// Adaptive poll interval (ms) to cut idle wakeups when SoC is well below thermal trip while
+// preserving THM_DTS_POLL_PASSIVE_MS (250 ms) fast reaction once approaching or inside thermal ramp.
+static inline unsigned thm_poll_interval_ms(enum thm_profile profile,
+                                            enum thm_tier tier,
+                                            int max_soc_mc) {
+    if (tier >= THM_TIER_WARM) return THM_DTS_POLL_PASSIVE_MS;
+    if (profile == THM_PROFILE_TURBO) {
+        if (max_soc_mc >= 70000) return THM_DTS_POLL_PASSIVE_MS;
+        if (max_soc_mc < 62000) return 1500u;
+        return 1000u;
+    }
+    if (max_soc_mc >= 60000) return THM_DTS_POLL_PASSIVE_MS;
+    if (max_soc_mc < 55000) return 1500u;
+    return 1000u;
+}
+
+// Demand-proportional L3 EPSS (0x18590000) target LUT row derived from Gold/Prime active clocks
+// and thermal tier. Hardware write remains opt-in until verified on pipa silicon.
+static inline unsigned thm_epss_l3_target_row(const struct thm_epss_lut *l3_lut,
+                                              uint32_t d1_khz, uint32_t d1_max_khz,
+                                              uint32_t d2_khz, uint32_t d2_max_khz,
+                                              enum thm_tier tier) {
+    if (!l3_lut || l3_lut->count == 0u) return 0u;
+    if (tier == THM_TIER_CRITICAL) return 0u;
+    unsigned pct1 = (d1_max_khz > 0u) ? (unsigned)(((uint64_t)d1_khz * 100u) / d1_max_khz) : 100u;
+    unsigned pct2 = (d2_max_khz > 0u) ? (unsigned)(((uint64_t)d2_khz * 100u) / d2_max_khz) : 100u;
+    unsigned pct  = (pct2 > pct1) ? pct2 : pct1;
+    if (tier == THM_TIER_SEVERE && pct > 60u) pct = 60u;
+    else if (tier == THM_TIER_HOT && pct > 75u) pct = 75u;
+    if (pct > 100u) pct = 100u;
+    uint32_t target_khz = (uint32_t)(((uint64_t)l3_lut->max_khz * pct) / 100u);
+    return thm_epss_row_for_cap(l3_lut, target_khz);
+}
+
+// Change-gated IORegistry telemetry cache to avoid 18 OSNumber allocations/poll when steady.
+struct thm_telemetry_cache {
+    int valid;
+    int max_cpu_mc;
+    int max_gpu_mc;
+    enum thm_tier tier;
+    uint32_t target_khz[THM_EPSS_DOMAINS];
+    uint32_t actual_khz[THM_EPSS_DOMAINS];
+    uint32_t lmh_mask;
+};
+
+static inline int thm_telemetry_is_dirty(struct thm_telemetry_cache *cache,
+                                         int max_cpu_mc, int max_gpu_mc,
+                                         enum thm_tier tier,
+                                         const uint32_t target_khz[THM_EPSS_DOMAINS],
+                                         const uint32_t actual_khz[THM_EPSS_DOMAINS],
+                                         uint32_t lmh_mask) {
+    if (!cache) return 1;
+    int dirty = !cache->valid || cache->tier != tier || cache->lmh_mask != lmh_mask;
+    if (!dirty) {
+        int dcpu = max_cpu_mc - cache->max_cpu_mc;
+        int dgpu = max_gpu_mc - cache->max_gpu_mc;
+        if (dcpu < 0) dcpu = -dcpu;
+        if (dgpu < 0) dgpu = -dgpu;
+        if (dcpu >= 1000 || dgpu >= 1000) dirty = 1;
+    }
+    if (!dirty) {
+        for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+            if (target_khz[d] != cache->target_khz[d] || actual_khz[d] != cache->actual_khz[d]) {
+                dirty = 1;
+                break;
+            }
+        }
+    }
+    if (dirty) {
+        cache->valid = 1;
+        cache->max_cpu_mc = max_cpu_mc;
+        cache->max_gpu_mc = max_gpu_mc;
+        cache->tier = tier;
+        cache->lmh_mask = lmh_mask;
+        for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+            cache->target_khz[d] = target_khz[d];
+            cache->actual_khz[d] = actual_khz[d];
+        }
+    }
+    return dirty;
+}
+
+
+// Step hysteresis for L3 EPSS (0x18590000) demand scaling: instant ramp-up and instant CRITICAL drop,
+// but requires THM_L3_DOWN_HYST_SAMPLES consecutive lower samples before stepping down to prevent
+// OPP oscillation near cluster frequency thresholds. MMIO writes remain opt-in until silicon-verified.
+#define THM_L3_DOWN_HYST_SAMPLES 3u
+
+struct thm_l3_gov_state {
+    int initialized;
+    unsigned cur_row;
+    unsigned down_streak;
+};
+
+static inline unsigned thm_epss_l3_step_hyst(struct thm_l3_gov_state *st,
+                                             const struct thm_epss_lut *l3_lut,
+                                             uint32_t d1_khz, uint32_t d1_max_khz,
+                                             uint32_t d2_khz, uint32_t d2_max_khz,
+                                             enum thm_tier tier) {
+    unsigned raw = thm_epss_l3_target_row(l3_lut, d1_khz, d1_max_khz, d2_khz, d2_max_khz, tier);
+    if (!st) return raw;
+    if (!st->initialized || tier == THM_TIER_CRITICAL || raw > st->cur_row) {
+        st->initialized = 1;
+        st->cur_row = raw;
+        st->down_streak = 0u;
+        return st->cur_row;
+    }
+    if (raw < st->cur_row) {
+        st->down_streak++;
+        if (st->down_streak >= THM_L3_DOWN_HYST_SAMPLES) {
+            st->cur_row = raw;
+            st->down_streak = 0u;
+        }
+    } else {
+        st->down_streak = 0u;
+    }
+    return st->cur_row;
+}
+
 #endif  // PIPA_THERMAL_BOARD_H

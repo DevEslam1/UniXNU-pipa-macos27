@@ -509,4 +509,81 @@ static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct 
     return -2;
 }
 
+
+// Adaptive Hall GPIO polling cadence: 50 ms during active debounce transition, 250 ms at steady state
+// (cuts idle kernel-thread wakeups by 5x from 20 Hz -> 4 Hz without affecting 3-sample debounce accuracy).
+#define SENS_HALL_POLL_ACTIVE_MS 50u
+#define SENS_HALL_POLL_IDLE_MS   250u
+
+static inline unsigned sens_hall_poll_interval_ms(unsigned lid_count, unsigned folio_count) {
+    return (lid_count > 0u || folio_count > 0u) ? SENS_HALL_POLL_ACTIVE_MS : SENS_HALL_POLL_IDLE_MS;
+}
+
+
+// Change-gated IORegistry telemetry caches for PipaSensors & PipaSleep (skip redundant OSNumber allocations).
+struct sens_telemetry_cache {
+    int valid;
+    uint32_t lid_closed;
+    uint32_t folio_closed;
+    uint32_t pen_hall_raw;
+};
+
+static inline int sens_telemetry_is_dirty(struct sens_telemetry_cache *c,
+                                          uint32_t lid_closed,
+                                          uint32_t folio_closed,
+                                          uint32_t pen_hall_raw) {
+    if (!c) return 1;
+    if (c->valid && c->lid_closed == lid_closed &&
+        c->folio_closed == folio_closed && c->pen_hall_raw == pen_hall_raw) {
+        return 0;
+    }
+    c->valid = 1;
+    c->lid_closed = lid_closed;
+    c->folio_closed = folio_closed;
+    c->pen_hall_raw = pen_hall_raw;
+    return 1;
+}
+
+struct sleep_telemetry_cache {
+    int valid;
+    uint32_t psci_ver;
+    uint32_t feat_mask;
+    int powerdown_allowed;
+    int perf_mode;
+    uint32_t aosd_count;
+    uint32_t cxsd_count;
+    uint32_t idle_entries;
+    uint32_t shallow_picks;
+    uint32_t cluster_picks;
+    uint32_t cluster_suppressed;
+};
+
+static inline int sleep_telemetry_is_dirty(struct sleep_telemetry_cache *c,
+                                           uint32_t psci_ver, uint32_t feat_mask,
+                                           int powerdown_allowed, int perf_mode,
+                                           uint32_t aosd_count, uint32_t cxsd_count,
+                                           uint32_t idle_entries, uint32_t shallow_picks,
+                                           uint32_t cluster_picks, uint32_t cluster_suppressed) {
+    if (!c) return 1;
+    if (c->valid && c->psci_ver == psci_ver && c->feat_mask == feat_mask &&
+        c->powerdown_allowed == powerdown_allowed && c->perf_mode == perf_mode &&
+        c->aosd_count == aosd_count && c->cxsd_count == cxsd_count &&
+        c->idle_entries == idle_entries && c->shallow_picks == shallow_picks &&
+        c->cluster_picks == cluster_picks && c->cluster_suppressed == cluster_suppressed) {
+        return 0;
+    }
+    c->valid = 1;
+    c->psci_ver = psci_ver;
+    c->feat_mask = feat_mask;
+    c->powerdown_allowed = powerdown_allowed;
+    c->perf_mode = perf_mode;
+    c->aosd_count = aosd_count;
+    c->cxsd_count = cxsd_count;
+    c->idle_entries = idle_entries;
+    c->shallow_picks = shallow_picks;
+    c->cluster_picks = cluster_picks;
+    c->cluster_suppressed = cluster_suppressed;
+    return 1;
+}
+
 #endif

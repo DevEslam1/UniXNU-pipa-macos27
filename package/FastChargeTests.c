@@ -148,6 +148,20 @@ int main(void) {
     CHECK(fc_read_telemetry(&io, FC_VENDOR_BQ25970, &tel) == 0);
     CHECK(fc_safety_allow_pump(FC_VENDOR_BQ25970, &tel) == 0);
 
+
+    // Dirty-gated telemetry cache:
+    {
+        struct fc_telemetry_cache fcc;
+        memset(&fcc, 0, sizeof(fcc));
+        struct fc_telemetry sample = tel;
+        CHECK(fc_telemetry_is_dirty(&fcc, &sample, 0) == 1);
+        sample.vbus_mv += 10; sample.tdie_deci_c += 5;
+        CHECK(fc_telemetry_is_dirty(&fcc, &sample, 0) == 0); // within hysteresis -> skip
+        sample.vbus_mv += 20;
+        CHECK(fc_telemetry_is_dirty(&fcc, &sample, 0) == 1); // >= 25 mV delta -> dirty
+        CHECK(fc_telemetry_is_dirty(&fcc, &sample, 1) == 1); // pump toggle -> dirty
+    }
+
     puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS safety gate)");
     return 0;
 }

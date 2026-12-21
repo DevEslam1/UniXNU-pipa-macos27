@@ -229,7 +229,7 @@ SYSREG_DIT_SSBS_OPS = {
 }
 
 LDAPR_MNEMONICS = frozenset({"ldaprb", "ldaprh", "ldapr32", "ldapr64"})
-PSTATE_MNEMONICS = frozenset({"msr_dit_imm", "msr_ssbs_imm", "mrs_dit", "msr_dit_reg", "mrs_ssbs", "msr_ssbs_reg"})
+PSTATE_MNEMONICS = frozenset({"sb", "msr_dit_imm", "msr_ssbs_imm", "mrs_dit", "msr_dit_reg", "mrs_ssbs", "msr_ssbs_reg"})
 
 # Status tokens returned by decode_and_rewrite_word:
 #   "unchanged"       - normal non-PAC instruction
@@ -337,6 +337,9 @@ def decode_and_rewrite_word(word: int) -> tuple[int, str, str]:
         return ldar_base | (word & 0x3FF), "rewritten", name
 
     # 11. ARMv8.4/v8.5 PSTATE immediate: MSR SSBS/DIT, #imm4 -> NOP
+    if word == 0xD50330FF:
+        return ARM64_NOP, "rewritten", "sb"
+
     pstate_name = PSTATE_IMM_OPS.get(word & 0xFFFFF0FF)
     if pstate_name is not None:
         return ARM64_NOP, "rewritten", pstate_name

@@ -41,4 +41,16 @@ static inline int buttons_debounce_step(struct buttons_debounce *d, uint32_t mas
     if (d->seen >= samples && d->candidate != d->stable) {d->stable = d->candidate; return 1;}
     return 0;
 }
+
+// Adaptive button SPMI polling cadence: 10 ms while any key is held/debouncing (or synthetic power-at active),
+// 40 ms when all keys are released and stable (cuts idle SPMI observer wakeups by 4x: 100 Hz -> 25 Hz).
+#define BTN_POLL_ACTIVE_MS 10u
+#define BTN_POLL_IDLE_MS   40u
+
+static inline unsigned buttons_poll_interval_ms(const struct buttons_debounce *d, unsigned power_at_pending) {
+    if (power_at_pending || !d) return BTN_POLL_ACTIVE_MS;
+    if (d->stable != 0u || d->candidate != d->stable) return BTN_POLL_ACTIVE_MS;
+    return BTN_POLL_IDLE_MS;
+}
+
 #endif

@@ -304,7 +304,7 @@ index 815dfc5..a1dd133 100644
 +	}
 +	const uint64_t rec_mask = os_atomic_load(&idle_pset->recommended_bitmask, relaxed);
 +	const int rec_cpus = bit_count(rec_mask);
-+	return rec_cpus > 0 && rec_cpus <= 4 && (rec_mask & (1ULL << 6)) == 0;
++	return rec_cpus > 0 && rec_cpus <= 3 && (rec_mask & (1ULL << 7)) == 0;
 +}
 +#endif
 +
@@ -370,7 +370,7 @@ index 815dfc5..a1dd133 100644
 +	}
 +	const uint64_t rec_mask = os_atomic_load(&p_pset->recommended_bitmask, relaxed);
 +	const int rec_cpus = bit_count(rec_mask);
-+	if (rec_cpus <= 0 || rec_cpus > 4 || (rec_mask & (1ULL << 6)) != 0) {
++	if (rec_cpus <= 0 || rec_cpus > 3 || (rec_mask & (1ULL << 7)) != 0) {
 +		return false;
 +	}
 +	if (sheng_sched_thread_prime_role_ext(thread) != 0u) {
@@ -845,13 +845,13 @@ index b2aae03..38c42f2 100644
 +				return sheng_edge_prime_cpu;
 +			}
 +		} else if ((map & ~prime_bit) != 0) {
-+			/* Keep idle Prime X3 clear for active GPU render (or FG/critical when idle) when Gold is idle;
-+			 * steer WindowServer (role == 2) onto A715 (cpu3-4) ahead of A710 (cpu5). */
++			/* Keep idle Prime (cpu7) clear for active GPU render when Gold is idle;
++			 * on SM8250 (4E [0..3] + 3G [4..6] + 1P [7]), steer WindowServer (role == 2) onto Gold cpu4-5 ahead of cpu6. */
 +			map &= ~prime_bit;
 +			if (role == 2u) {
-+				const uint64_t a715_map = map & ((1ULL << 3) | (1ULL << 4));
-+				if (a715_map != 0) {
-+					map = a715_map;
++				const uint64_t gold_pref_map = map & ((1ULL << 4) | (1ULL << 5));
++				if (gold_pref_map != 0) {
++					map = gold_pref_map;
 +				}
 +			}
 +		}
@@ -905,7 +905,7 @@ index b2aae03..38c42f2 100644
 +							const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
 +							const uint32_t role = sheng_sched_thread_prime_role(thread);
 +							const bool prime_reserved = sheng_prime_reserved_for_render(pset, thread, role);
-+							if (role != 0u && !prime_reserved && processor->cpu_id != sheng_edge_prime_cpu) {
++							if (role >= 2u && !prime_reserved && processor->cpu_id != sheng_edge_prime_cpu) {
 +								if ((idle_map & prime_bit) != 0) {
 +									processor = PROCESSOR_NULL;
 +									break;
@@ -1055,8 +1055,8 @@ index b2aae03..38c42f2 100644
 +			        ((thread_prime_role == 0u &&
 +			          lp_processor->cpu_id == sheng_edge_prime_cpu && cpuid != sheng_edge_prime_cpu) ||
 +			         (prime_reserved && thread_prime_role == 2u &&
-+			          (cpuid == 3 || cpuid == 4) &&
-+			          lp_processor->cpu_id != 3 && lp_processor->cpu_id != 4)))
++			          (cpuid == 4 || cpuid == 5) &&
++			          lp_processor->cpu_id != 4 && lp_processor->cpu_id != 5)))
 +#endif
 +			    ) {
  				lowest_priority = cpri;

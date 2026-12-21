@@ -445,4 +445,58 @@ static inline int fc_set_pump_enable(const struct fc_io *io, int enable) {
     return io->i2c_write8(io->cookie, BQ_I2C_ADDR, BQ_REG_CTRL2, ctrl2);
 }
 
+
+// Change-gated IORegistry telemetry cache for PipaFastCharge (avoids 10+ OSNumber allocations/2s when steady).
+struct fc_telemetry_cache {
+    int valid;
+    int pump_enabled;
+    int adapter_present;
+    int vbat_present;
+    int fault_active;
+    uint8_t flt_stat;
+    int vbus_mv;
+    int ibus_ma;
+    int vbat_mv;
+    int ibat_ma;
+    int tdie_deci_c;
+};
+
+static inline int fc_telemetry_is_dirty(struct fc_telemetry_cache *c,
+                                        const struct fc_telemetry *t,
+                                        int pump_enabled) {
+    if (!c || !t) return 1;
+    int dirty = !c->valid || c->pump_enabled != pump_enabled ||
+                c->adapter_present != t->adapter_present ||
+                c->vbat_present != t->vbat_present ||
+                c->fault_active != t->fault_active ||
+                c->flt_stat != t->flt_stat;
+    if (!dirty) {
+        int dvbus = t->vbus_mv - c->vbus_mv;
+        int dibus = t->ibus_ma - c->ibus_ma;
+        int dvbat = t->vbat_mv - c->vbat_mv;
+        int dibat = t->ibat_ma - c->ibat_ma;
+        int dtdie = t->tdie_deci_c - c->tdie_deci_c;
+        if (dvbus < 0) dvbus = -dvbus;
+        if (dibus < 0) dibus = -dibus;
+        if (dvbat < 0) dvbat = -dvbat;
+        if (dibat < 0) dibat = -dibat;
+        if (dtdie < 0) dtdie = -dtdie;
+        if (dvbus >= 25 || dibus >= 25 || dvbat >= 10 || dibat >= 25 || dtdie >= 10) dirty = 1;
+    }
+    if (dirty) {
+        c->valid = 1;
+        c->pump_enabled = pump_enabled;
+        c->adapter_present = t->adapter_present;
+        c->vbat_present = t->vbat_present;
+        c->fault_active = t->fault_active;
+        c->flt_stat = t->flt_stat;
+        c->vbus_mv = t->vbus_mv;
+        c->ibus_ma = t->ibus_ma;
+        c->vbat_mv = t->vbat_mv;
+        c->ibat_ma = t->ibat_ma;
+        c->tdie_deci_c = t->tdie_deci_c;
+    }
+    return dirty;
+}
+
 #endif  // PIPA_FASTCHARGE_BOARD_H

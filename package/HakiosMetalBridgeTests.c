@@ -382,21 +382,148 @@ static void test_iova_reclaim_and_userptr_overlap(void) {
     hmb_client_close(&c, &ops);
 }
 
+static int m_wait_fence_pending(void *ctx, uint32_t fence, uint64_t timeout_ns) {
+    uint32_t *completed = (uint32_t *)ctx;
+    (void)timeout_ns;
+    return (fence <= *completed) ? 0 : -110;  // ETIMEDOUT if still in-flight
+}
+
+static int m_submit_seq(void *ctx, const uint64_t *iovas, const uint32_t *words, uint32_t n, uint32_t *fence_out) {
+    (void)ctx; (void)iovas; (void)words; (void)n;
+    static uint32_t seq = 10u;
+    *fence_out = ++seq;
+    return 0;
+}
+
+static int m_copy_from_user_direct(void *ctx, uint64_t ptr, void *dst, size_t len) {
+    (void)ctx;
+    memcpy(dst, (const void *)(uintptr_t)ptr, len);
+    return 0;
+}
+
+static void test_dispatch_0x79_0x7a_quota_and_deferred_retire(void) {
+    hmb_va_quota_mgr_t qm;
+    hmb_va_quota_init(&qm);
+
+    hmb_client_t c;
+    hmb_client_init(&c);
+    CHECK(hmb_client_attach_quota(&c, &qm, HMB_CLIENT_BACKGROUND) == 0);  // 16 MiB quota
+
+    mock_bridge_t m;
+    memset(&m, 0, sizeof(m));
+    m.next_phys = 0x91000000ULL;
+    uint32_t hw_completed_fence = 0u;
+
+    hmb_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx = &m;
+    ops.alloc_bo = m_alloc_bo;
+    ops.release_bo = m_release_bo;
+    ops.submit_ibs = m_submit_seq;
+    ops.copy_from_user = m_copy_from_user_direct;
+
+    // 1. Selector 0x79 (HMB_SEL_SHADER_CACHE_V3) via hmb_client_dispatch()
+    const uint8_t ir[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    hmb_shader_cache_v3_hdr_t sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.magic = HMB_SHADER_CACHE_V3_MAGIC;
+    sh.version = HMB_SHADER_CACHE_V3_VERSION;
+    sh.gpu_id = HMB_A650_CHIP_ID;
+    sh.payload_bytes = sizeof(ir);
+    sh.pipeline_hash = hmb_shader_hash64(ir, sizeof(ir));
+    sh.flags = 1u;
+    sh.payload_checksum = hmb_shader_payload_checksum(ir, sizeof(ir));
+    sh.header_checksum = hmb_shader_hdr_checksum(&sh);
+
+    uint8_t wire[sizeof(sh) + sizeof(ir)];
+    memcpy(wire, &sh, sizeof(sh));
+    memcpy(wire + sizeof(sh), ir, sizeof(ir));
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_SHADER_CACHE_V3, &sh, sizeof(sh)) == 0);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_SHADER_CACHE_V3, wire, sizeof(wire)) == 0);
+    wire[sizeof(sh) + 3] ^= 0x55u;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_SHADER_CACHE_V3, wire, sizeof(wire)) == -6);
+
+    // 2. Selector 0x7a (HMB_SEL_GMEM_PLAN) via hmb_client_dispatch()
+    uint8_t gbuf[12u + sizeof(hmb_a650_gmem_plan_t)];
+    memset(gbuf, 0, sizeof(gbuf));
+    uint32_t gin[3] = { 1800u, 2880u, 4u };
+    memcpy(gbuf, gin, sizeof(gin));
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GMEM_PLAN, gbuf, sizeof(gbuf)) == 0);
+    hmb_a650_gmem_plan_t gp;
+    memcpy(&gp, gbuf + 12u, sizeof(gp));
+    CHECK(gp.tile_w > 0u && (gp.tile_w % HMB_A650_TILE_ALIGN_W) == 0u);
+    CHECK(gp.tile_h > 0u && (gp.tile_h % HMB_A650_TILE_ALIGN_H) == 0u);
+    CHECK(gp.gmem_bytes_used <= HMB_A650_GMEM_BYTES);
+
+    // 3. VA quota enforcement inside HMB_SEL_GEM_NEW (background client = 16 MiB cap)
+    hmb_gem_new_req_t b1 = { 12ULL * 1024ULL * 1024ULL, 0u, 0u };
+    hmb_gem_new_req_t b2 = {  8ULL * 1024ULL * 1024ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b1, sizeof(b1)) == 0);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b2, sizeof(b2)) == -12);  // exceeds 16 MiB
+
+    // 4. Deferred t970-bo-safe BO retirement inside HMB_SEL_GEM_CLOSE + HMB_SEL_GEM_SUBMIT + HMB_SEL_WAIT_FENCE
+    // Allocate a second small BO so handle >= 2 (verifies .flags and .handle are NOT swapped!).
+    hmb_gem_new_req_t b_small = { 4096ULL, 0u, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b_small, sizeof(b_small)) == 0);
+    CHECK(b_small.handle >= 2u && b_small.handle != HMB_SUBMIT_BO_READ);
+    hmb_submit_bo_t sbo_small = { .flags = HMB_SUBMIT_BO_READ, .handle = b_small.handle, .presumed = 0ULL };
+    hmb_submit_cmd_t scmd_small = { HMB_SUBMIT_CMD_BUF, 0u, 0u, 16u, 0u, 0u, 0ULL };
+    hmb_gem_submit_req_t sub_small;
+    memset(&sub_small, 0, sizeof(sub_small));
+    sub_small.nr_bos = 1u; sub_small.nr_cmds = 1u;
+    sub_small.bos = (uint64_t)(uintptr_t)&sbo_small;
+    sub_small.cmds = (uint64_t)(uintptr_t)&scmd_small;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_SUBMIT, &sub_small, sizeof(sub_small)) == 0);
+    // Close b_small after completing its fence so only b1 remains for deferred-retire test:
+    hmb_client_mark_fence_complete(&c, sub_small.fence);
+    hmb_gem_close_req_t cl_small = { b_small.handle, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_CLOSE, &cl_small, sizeof(cl_small)) == 0);
+
+    hmb_submit_bo_t sbo = { .flags = HMB_SUBMIT_BO_READ, .handle = b1.handle, .presumed = 0ULL };
+    hmb_submit_cmd_t scmd = { HMB_SUBMIT_CMD_BUF, 0u, 0u, 16u, 0u, 0u, 0ULL };
+    hmb_gem_submit_req_t sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.nr_bos = 1u; sub.nr_cmds = 1u;
+    sub.bos = (uint64_t)(uintptr_t)&sbo;
+    sub.cmds = (uint64_t)(uintptr_t)&scmd;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_SUBMIT, &sub, sizeof(sub)) == 0);
+    CHECK(sub.fence > 0u);
+
+    // Switch wait_fence to pending (hw_completed_fence = 0 < sub.fence):
+    hmb_ops_t ops_wait = ops;
+    ops_wait.ctx = &hw_completed_fence;
+    ops_wait.wait_fence = m_wait_fence_pending;
+    ops_wait.release_bo = NULL;
+
+    // Close b1 while in-flight -> MUST defer retirement (live_bos stays 1, deferred_retires == 1)
+    hmb_gem_close_req_t cl = { b1.handle, 0u };
+    CHECK(hmb_client_dispatch(&c, &ops_wait, HMB_SEL_GEM_CLOSE, &cl, sizeof(cl)) == 0);
+    CHECK(c.deferred_retires == 1u && c.live_bos == 1u);
+
+    // Re-submitting a retiring BO MUST be rejected with -2 (ENOENT)
+    CHECK(hmb_client_dispatch(&c, &ops_wait, HMB_SEL_GEM_SUBMIT, &sub, sizeof(sub)) == -2);
+
+    // Complete fence via HMB_SEL_WAIT_FENCE -> MUST reap retired BO and free VA quota!
+    hw_completed_fence = sub.fence;
+    hmb_wait_fence_req_t wf;
+    memset(&wf, 0, sizeof(wf));
+    wf.fence = sub.fence;
+    CHECK(hmb_client_dispatch(&c, &ops_wait, HMB_SEL_WAIT_FENCE, &wf, sizeof(wf)) == 0);
+    CHECK(c.reaped_retires == 1u && c.live_bos == 0u);
+    CHECK(qm.client_used[c.va_quota_cid] == 0ULL);
+
+    // Now 8 MiB allocation succeeds because quota was released!
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b2, sizeof(b2)) == 0);
+    hmb_client_close(&c, &ops);
+    CHECK(qm.active_clients == 0u && qm.allocated_bytes == 0ULL);
+}
+
 int main(void) {
     test_backend_gating();
     test_params_and_gem_lifecycle();
     test_iosurface_userptr_submit_and_scanout();
     test_iova_reclaim_and_userptr_overlap();
-    puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x7e IOSurface, 0x7d/0x7b userptr, 0x7f zero-copy scanout, IOVA reclaim)");
-    const uint8_t ir[] = {1,2,3,4,5,6,7,8};
-    hmb_shader_cache_v3_hdr_t sh = { HMB_SHADER_CACHE_V3_MAGIC, HMB_SHADER_CACHE_V3_VERSION,
-        HMB_A650_CHIP_ID, 4096u, hmb_shader_hash64(ir, sizeof(ir)), 1u, 0u };
-    sh.checksum = hmb_shader_hdr_checksum(&sh);
-    if (hmb_shader_cache_v3_validate(&sh) != 0) return 1;
-    sh.gpu_id = 0x07040001u;
-    if (hmb_shader_cache_v3_validate(&sh) != -3) return 1;
-    hmb_a650_gmem_plan_t gp = {0};
-    if (hmb_a650_plan_gmem_tiles(1800u, 2880u, 8u, &gp) != 0) return 1;
-    if ((gp.tile_w % HMB_A650_TILE_ALIGN_W) != 0u || gp.gmem_bytes_used > HMB_A650_GMEM_BYTES) return 1;
+    test_dispatch_0x79_0x7a_quota_and_deferred_retire();
+    puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x79/0x7a/0x7d/0x7e/0x7f dispatch, VA quota, t970-bo-safe deferred retire)");
     return 0;
 }

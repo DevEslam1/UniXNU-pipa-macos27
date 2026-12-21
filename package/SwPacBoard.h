@@ -475,10 +475,6 @@ static inline int swpac_op_patchable(enum swpac_op op) {
     case SWPAC_OP_RMIF:
     case SWPAC_OP_SETF8:
     case SWPAC_OP_SETF16:
-    case SWPAC_OP_MRS_DIT:
-    case SWPAC_OP_MSR_DIT_REG:
-    case SWPAC_OP_MRS_SSBS:
-    case SWPAC_OP_MSR_SSBS_REG:
     case SWPAC_OP_EOR3:
     case SWPAC_OP_BCAX:
     case SWPAC_OP_RAX1:

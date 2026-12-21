@@ -37,6 +37,13 @@ extern "C" {
 #define SWPAC_MASK_MSR_PSTATE_IMM       0xfffff0ffu
 #define SWPAC_VAL_MSR_DIT_IMM           0xd503405fu  // MSR DIT, #imm
 #define SWPAC_VAL_MSR_SSBS_IMM          0xd503403fu  // MSR SSBS, #imm
+#define SWPAC_INSN_SB                   0xd50330ffu  // ARMv8.5 FEAT_SB: SB -> NOP
+#define SWPAC_INSN_MOV_XZR_BASE         0xaa1f03e0u  // MOV Xt, XZR (ORR Xt, XZR, XZR)
+#define SWPAC_MASK_SYSREG_RT            0xffffffe0u
+#define SWPAC_VAL_MRS_DIT               0xd53b42a0u  // MRS Xt, DIT  -> MOV Xt, XZR (or NOP if Rt==31)
+#define SWPAC_VAL_MSR_DIT_REG           0xd51b42a0u  // MSR DIT, Xt  -> NOP
+#define SWPAC_VAL_MRS_SSBS              0xd53b42c0u  // MRS Xt, SSBS -> MOV Xt, XZR (or NOP if Rt==31)
+#define SWPAC_VAL_MSR_SSBS_REG          0xd51b42c0u  // MSR SSBS, Xt -> NOP
 
 // Trapping ARMv8.3-A PAC / Pointer Auth / JS-Convert encodings:
 #define SWPAC_INSN_RETAA                0xd65f0bffu
@@ -317,13 +324,25 @@ static inline int swpac_compute_rewrite(uint32_t insn, int canonical_mode,
         return SWPAC_PATCH_OK;
     }
 
-    // 10. ARMv8.4/v8.5 PSTATE immediate forms: MSR DIT, #imm / MSR SSBS, #imm -> NOP.
-    // Note: system-register forms (`MSR DIT/SSBS, Xt` & `MRS Xt, DIT/SSBS`), FEAT_FCMA (`FCADD`/`FCMLA`),
-    // and FEAT_FlagM (`CFINV`/`RMIF`/`SETF8`/`SETF16`) do NOT match and remain strict Tier-3 fallbacks.
+    // 10. ARMv8.4/v8.5 PSTATE immediate forms (MSR DIT/SSBS, #imm), FEAT_SB (SB), and
+    // system-register forms (MRS/MSR DIT/SSBS, parity with Tier-1 static rewriter).
+    // FEAT_FCMA (`FCADD`/`FCMLA`) and FEAT_FlagM (`CFINV`/`RMIF`/`SETF8`/`SETF16`) remain strict Tier-3 fallbacks.
     if ((insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_DIT_IMM ||
-        (insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_SSBS_IMM) {
+        (insn & SWPAC_MASK_MSR_PSTATE_IMM) == SWPAC_VAL_MSR_SSBS_IMM ||
+        insn == SWPAC_INSN_SB ||
+        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MSR_DIT_REG ||
+        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MSR_SSBS_REG) {
         plan->new_insn = SWPAC_INSN_NOP;
         plan->kind     = SWPAC_RW_NOP_PSTATE_IMM;
+        plan->rc       = SWPAC_PATCH_OK;
+        return SWPAC_PATCH_OK;
+    }
+    if ((insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MRS_DIT ||
+        (insn & SWPAC_MASK_SYSREG_RT) == SWPAC_VAL_MRS_SSBS) {
+        uint8_t rt = (uint8_t)(insn & 31u);
+        plan->new_insn = (rt == 31u) ? SWPAC_INSN_NOP : (SWPAC_INSN_MOV_XZR_BASE | rt);
+        plan->kind     = SWPAC_RW_NOP_PSTATE_IMM;
+        plan->rt       = rt;
         plan->rc       = SWPAC_PATCH_OK;
         return SWPAC_PATCH_OK;
     }

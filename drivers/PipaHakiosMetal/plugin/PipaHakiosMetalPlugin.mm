@@ -1,0 +1,899 @@
+// SPDX-License-Identifier: MIT OR BSD-2-Clause-Patent
+// macOS 27.3 (MacOSX27.0.sdk) Direct Metal.framework Plugin for Adreno 650 (a6xx_gen3, chip_id 0x06050002).
+// Connects to kernel IOService "HakiosGPU" (PipaHakiosMetalBridge.cpp) via IOConnectCallStructMethod.
+// Wires Format-v3 disk shader cache (0x79), GMEM planner (0x7a), userptr (0x7d), IOSurface (0x7e),
+// and zero-copy DPU scanout present (0x7f). Never submits mock IR3 binaries to real silicon.
+#import "PipaHakiosMetalPlugin.h"
+#include <stdlib.h>
+#include <string.h>
+
+static int iokit_hm_transport_call(void *ctx, uint32_t selector, void *io_buf, size_t io_size) {
+    io_connect_t conn = (io_connect_t)(uintptr_t)ctx;
+    if (!conn || !io_buf || io_size == 0) return -22;
+    size_t out_size = io_size;
+    kern_return_t kr = IOConnectCallStructMethod(conn, selector, io_buf, io_size, io_buf, &out_size);
+    return (kr == KERN_SUCCESS) ? 0 : -5;
+}
+
+static uint32_t mtl_pixel_format_to_a6xx(MTLPixelFormat fmt) {
+    switch (fmt) {
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+        return 0x36u;  // FMT6_8_8_8_8_UNORM
+    case MTLPixelFormatRGBA16Float:
+        return 0x62u;  // FMT6_16_16_16_16_FLOAT
+    default:
+        return 0x36u;
+    }
+}
+
+static a650_pixel_fmt_t mtl_pixel_format_to_a650_pfmt(MTLPixelFormat fmt) {
+    switch (fmt) {
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+        return A650_PFMT_BGRA8_UNORM_SRGB;
+    case MTLPixelFormatRGBA16Float:
+        return A650_PFMT_RGBA16_FLOAT;
+    case MTLPixelFormatBGR10_XR:
+    case MTLPixelFormatBGR10_XR_sRGB:
+        return A650_PFMT_BGR10_XR;
+    default:
+        return A650_PFMT_BGRA8_UNORM;
+    }
+}
+
+static uint32_t mtl_pixel_format_cpp(MTLPixelFormat fmt) {
+    return (fmt == MTLPixelFormatRGBA16Float) ? 8u : 4u;
+}
+
+static uint32_t mtl_prim_to_a6xx(MTLPrimitiveType p) {
+    switch (p) {
+    case MTLPrimitiveTypePoint:         return 1u;  // DI_PT_POINTLIST
+    case MTLPrimitiveTypeLine:          return 2u;  // DI_PT_LINELIST
+    case MTLPrimitiveTypeLineStrip:     return 3u;  // DI_PT_LINESTRIP
+    case MTLPrimitiveTypeTriangle:      return 4u;  // DI_PT_TRILIST
+    case MTLPrimitiveTypeTriangleStrip: return 6u;  // DI_PT_TRISTRIP
+    default:                            return 4u;
+    }
+}
+
+// Compile or load a verified hardware IR3 program via compact Format-v3 cache + kernel selector 0x79.
+// Returns heap pointer via `*cpuPtrOut` so the owning PSO frees it strictly after `pipa_hm_bo_close()`.
+static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
+                                   const a650_air_compile_opts_t *opts,
+                                   pipa_hm_bo_t *bo_out, void **cpuPtrOut,
+                                   a650_ir3_program_t *prog_out,
+                                   NSError **error) {
+    if (!dev || !fn || !opts || !bo_out || !cpuPtrOut || !prog_out) return NO;
+    *cpuPtrOut = NULL;
+    memset(prog_out, 0, sizeof(*prog_out));
+
+    // Compute cache key from AIR hash + options
+    uint8_t opt_bytes[8] = {
+        (uint8_t)fn.info.stage, (uint8_t)opts->color_format, opts->enable_ubwc,
+        opts->enable_blend, opts->enable_fb_fetch, opts->tex_slot, opts->samp_slot, 0x65u
+    };
+    uint64_t key = fn.info.air_hash64;
+    for (size_t i = 0; i < sizeof(opt_bytes); ++i) {
+        key ^= (uint64_t)opt_bytes[i];
+        key *= 0x100000001B3ULL;
+    }
+
+    // 1. Try Format-v3 on-disk shader cache (compact blob: 48B header + insn_count * 8B) + 0x79:
+    size_t max_blob = sizeof(a650_ir3_blob_hdr_t) + A650_IR3_MAX_INSTRUCTIONS * sizeof(uint64_t);
+    uint8_t *blob = (uint8_t *)malloc(max_blob);
+    a650_scache_v3_hdr_t hdr;
+    size_t cached_bytes = 0;
+    BOOL loaded_from_cache = NO;
+    if (blob &&
+        a650_scache_get_hdr(dev.shaderCache, key, &hdr, blob, max_blob, &cached_bytes) == 0 &&
+        pipa_hm_validate_shader_cache_v3_full(dev.hmDevice, &hdr, blob, cached_bytes) == 0 &&
+        a650_ir3_deserialize(blob, cached_bytes, prog_out) == 0 &&
+        a650_ir3_validate_for_hw(prog_out) == 0) {
+        loaded_from_cache = YES;
+    }
+
+    // 2. Cache miss -> invoke real AIR -> NIR -> libfreedreno_ir3 backend and store compact blob:
+    if (!loaded_from_cache) {
+        int rc = a650_air_compile_to_ir3((const uint8_t *)fn.metallibData.bytes,
+                                         fn.metallibData.length, opts, prog_out);
+        if (rc != 0 || a650_ir3_validate_for_hw(prog_out) != 0) {
+            free(blob);
+            if (error) {
+                *error = [NSError errorWithDomain:@"PipaHakiosMetal"
+                                             code:(rc != 0 ? rc : -95)
+                                         userInfo:@{NSLocalizedDescriptionKey:
+                                             @"No real AIR->NIR->libfreedreno_ir3 backend linked or shader rejected for A650 HW"}];
+            }
+            return NO;
+        }
+        size_t compact_len = 0;
+        if (blob && a650_ir3_serialize(prog_out, blob, max_blob, &compact_len) == 0) {
+            (void)a650_scache_put(dev.shaderCache, key, 0u, blob, compact_len);
+        }
+    }
+    free(blob);
+
+    // 3. Upload verified IR3 binary to page-aligned userptr BO (selector 0x7d):
+    size_t bin_bytes = (size_t)prog_out->insn_count * sizeof(uint64_t);
+    size_t alloc_bytes = (bin_bytes + 4095u) & ~(size_t)4095u;
+    void *mem = NULL;
+    if (posix_memalign(&mem, 4096u, alloc_bytes) != 0 || !mem) return NO;
+    memset(mem, 0, alloc_bytes);
+    memcpy(mem, prog_out->insns, bin_bytes);
+    if (pipa_hm_bo_import_userptr(dev.hmDevice, (uint64_t)(uintptr_t)mem, alloc_bytes, 1u, bo_out) != 0) {
+        free(mem);
+        return NO;
+    }
+    *cpuPtrOut = mem;
+    return YES;
+}
+
+// ============================================================================
+// PipaMTLBuffer
+// ============================================================================
+@implementation PipaMTLBuffer {
+    __weak PipaMTLDevice *_device;
+    pipa_hm_bo_t _bo;
+    void *_cpuPtr;
+    NSUInteger _length;
+}
+@synthesize bo = _bo, length = _length;
+
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device length:(NSUInteger)length bytes:(nullable const void *)bytes {
+    if (!device || length == 0) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        _length = length;
+        size_t aligned = (length + 4095u) & ~(size_t)4095u;
+        if (posix_memalign(&_cpuPtr, 4096u, aligned) != 0 || !_cpuPtr) return nil;
+        if (bytes) memcpy(_cpuPtr, bytes, length);
+        else memset(_cpuPtr, 0, aligned);
+        // Zero-copy pin via selector 0x7d (userptr)
+        if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_cpuPtr, aligned, 0u, &_bo) != 0) {
+            free(_cpuPtr);
+            _cpuPtr = NULL;
+            return nil;
+        }
+    }
+    return self;
+}
+- (void *)contents { return _cpuPtr; }
+- (uint64_t)gpuAddress { return _bo.iova; }
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    PipaMTLDevice *dev = _device;
+    if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
+    if (_cpuPtr) { free(_cpuPtr); _cpuPtr = NULL; }
+}
+@end
+
+// ============================================================================
+// PipaMTLTexture
+// ============================================================================
+@implementation PipaMTLTexture {
+    __weak PipaMTLDevice *_device;
+    pipa_hm_bo_t _bo;
+    pipa_hm_bo_t _descBo;
+    a650_tex_desc_t _texDesc;
+    NSUInteger _width;
+    NSUInteger _height;
+    MTLPixelFormat _pixelFormat;
+    IOSurfaceRef _iosurface;
+    void *_cpuBacking;
+    void *_descCpuPtr;
+}
+@synthesize bo = _bo, descBo = _descBo, texDesc = _texDesc, width = _width, height = _height,
+            pixelFormat = _pixelFormat, iosurface = _iosurface;
+
+- (BOOL)uploadDescriptorToGPU:(PipaMTLDevice *)device {
+    if (posix_memalign(&_descCpuPtr, 4096u, 4096u) != 0 || !_descCpuPtr) return NO;
+    memset(_descCpuPtr, 0, 4096u);
+    memcpy(_descCpuPtr, &_texDesc, sizeof(_texDesc));
+    if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_descCpuPtr, 4096u, 1u, &_descBo) != 0) {
+        free(_descCpuPtr);
+        _descCpuPtr = NULL;
+        return NO;
+    }
+    return YES;
+}
+
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLTextureDescriptor *)desc {
+    if (!device || !desc || desc.width == 0 || desc.height == 0) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        _width = desc.width;
+        _height = desc.height;
+        _pixelFormat = desc.pixelFormat;
+        uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
+        a650_surface_layout_t lay;
+        if (a650_layout_linear_2d((uint32_t)_width, (uint32_t)_height, cpp, 0u, &lay) != 0) return nil;
+        if (posix_memalign(&_cpuBacking, 4096u, (size_t)lay.total_size) != 0 || !_cpuBacking) return nil;
+        memset(_cpuBacking, 0, (size_t)lay.total_size);
+        if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_cpuBacking,
+                                      lay.total_size, 0u, &_bo) != 0) {
+            free(_cpuBacking); _cpuBacking = NULL; return nil;
+        }
+        _bo.width = (uint32_t)_width;
+        _bo.height = (uint32_t)_height;
+        _bo.row_bytes = lay.pitch;
+        a650_encode_tex_const_ex(&_texDesc, _bo.iova, &lay, mtl_pixel_format_to_a6xx(_pixelFormat));
+        if (![self uploadDescriptorToGPU:device]) return nil;
+    }
+    return self;
+}
+
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device
+                             descriptor:(MTLTextureDescriptor *)desc
+                              iosurface:(IOSurfaceRef)surface
+                                  plane:(NSUInteger)plane {
+    (void)plane;
+    if (!device || !surface) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        _iosurface = surface;
+        CFRetain(_iosurface);
+        uint32_t sid = IOSurfaceGetID(surface);
+        if (pipa_hm_bo_import_iosurface(device.hmDevice, sid, &_bo) != 0) {
+            CFRelease(_iosurface); _iosurface = NULL; return nil;
+        }
+        _width = desc ? desc.width : _bo.width;
+        _height = desc ? desc.height : _bo.height;
+        _pixelFormat = desc ? desc.pixelFormat : MTLPixelFormatBGRA8Unorm;
+        a650_encode_tex_const(&_texDesc, _bo.iova, (uint32_t)_width, (uint32_t)_height,
+                              _bo.row_bytes, mtl_pixel_format_to_a6xx(_pixelFormat), 0);
+        if (![self uploadDescriptorToGPU:device]) return nil;
+    }
+    return self;
+}
+
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+            withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow {
+    (void)level;
+    if (!pixelBytes) return;
+    uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
+    uint8_t *dstBase = NULL;
+    size_t dstPitch = _bo.row_bytes;
+    if (_iosurface) {
+        IOSurfaceLock(_iosurface, 0, NULL);
+        dstBase = (uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
+        dstPitch = IOSurfaceGetBytesPerRow(_iosurface);
+    } else {
+        dstBase = (uint8_t *)_cpuBacking;
+    }
+    if (dstBase) {
+        size_t copyBytes = region.size.width * cpp;
+        for (NSUInteger y = 0; y < region.size.height; ++y) {
+            memcpy(dstBase + (region.origin.y + y) * dstPitch + region.origin.x * cpp,
+                   ((const uint8_t *)pixelBytes) + y * bytesPerRow,
+                   copyBytes);
+        }
+    }
+    if (_iosurface) IOSurfaceUnlock(_iosurface, 0, NULL);
+}
+
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    PipaMTLDevice *dev = _device;
+    if (dev && _descBo.handle) pipa_hm_bo_close(dev.hmDevice, &_descBo);
+    if (_descCpuPtr) { free(_descCpuPtr); _descCpuPtr = NULL; }
+    if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
+    if (_iosurface) { CFRelease(_iosurface); _iosurface = NULL; }
+    if (_cpuBacking) { free(_cpuBacking); _cpuBacking = NULL; }
+}
+@end
+
+// ============================================================================
+// PipaMTLSamplerState, PipaMTLFunction, PipaMTLLibrary, Pipelines
+// ============================================================================
+@implementation PipaMTLSamplerState {
+    __weak PipaMTLDevice *_device;
+    a650_samp_desc_t _sampDesc;
+    pipa_hm_bo_t _bo;
+    void *_cpuPtr;
+}
+@synthesize sampDesc = _sampDesc, bo = _bo;
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLSamplerDescriptor *)desc {
+    if (!device) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        int lin = (!desc || desc.minFilter == MTLSamplerMinMagFilterLinear) ? 1 : 0;
+        int clamp = (!desc || desc.sAddressMode == MTLSamplerAddressModeClampToEdge) ? 1 : 0;
+        a650_encode_tex_samp(&_sampDesc, lin, clamp);
+        if (posix_memalign(&_cpuPtr, 4096u, 4096u) != 0 || !_cpuPtr) return nil;
+        memset(_cpuPtr, 0, 4096u);
+        memcpy(_cpuPtr, &_sampDesc, sizeof(_sampDesc));
+        if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_cpuPtr, 4096u, 1u, &_bo) != 0) {
+            free(_cpuPtr); _cpuPtr = NULL; return nil;
+        }
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    PipaMTLDevice *dev = _device;
+    if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
+    if (_cpuPtr) { free(_cpuPtr); _cpuPtr = NULL; }
+}
+@end
+
+@implementation PipaMTLFunction {
+    __weak PipaMTLDevice *_device;
+    NSData *_metallibData;
+    a650_metallib_info_t _info;
+    NSString *_name;
+}
+@synthesize metallibData = _metallibData, info = _info, name = _name;
+- (instancetype)initWithDevice:(PipaMTLDevice *)device data:(NSData *)data info:(a650_metallib_info_t)info {
+    if ((self = [super init])) {
+        _device = device;
+        _metallibData = data;
+        _info = info;
+        _name = [NSString stringWithUTF8String:info.entry_name];
+    }
+    return self;
+}
+- (MTLFunctionType)functionType {
+    if (_info.stage == A650_STAGE_VERTEX) return MTLFunctionTypeVertex;
+    if (_info.stage == A650_STAGE_COMPUTE) return MTLFunctionTypeKernel;
+    return MTLFunctionTypeFragment;
+}
+- (id<MTLDevice>)device { return _device; }
+@end
+
+@implementation PipaMTLLibrary {
+    __weak PipaMTLDevice *_device;
+    NSData *_data;
+    a650_metallib_info_t _info;
+}
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device data:(NSData *)data error:(NSError **)error {
+    if (!device || !data) return nil;
+    a650_metallib_info_t info;
+    int rc = a650_air_parse_metallib((const uint8_t *)data.bytes, data.length, &info);
+    if (rc != 0) {
+        if (error) *error = [NSError errorWithDomain:@"PipaHakiosMetal" code:rc userInfo:nil];
+        return nil;
+    }
+    if ((self = [super init])) {
+        _device = device;
+        _data = data;
+        _info = info;
+    }
+    return self;
+}
+- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
+    (void)functionName;
+    return [[PipaMTLFunction alloc] initWithDevice:_device data:_data info:_info];
+}
+- (id<MTLDevice>)device { return _device; }
+@end
+
+@implementation PipaMTLRenderPipelineState {
+    __weak PipaMTLDevice *_device;
+    pipa_hm_bo_t _vsBo, _fsBo;
+    void *_vsCpuPtr, *_fsCpuPtr;
+    uint32_t _vsInstrlen, _fsInstrlen;
+    BOOL _blendEnabled;
+}
+@synthesize vsBo = _vsBo, vsInstrlen = _vsInstrlen, fsBo = _fsBo,
+            fsInstrlen = _fsInstrlen, blendEnabled = _blendEnabled;
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device
+                             descriptor:(MTLRenderPipelineDescriptor *)desc
+                                  error:(NSError **)error {
+    if (!device || !desc) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        _blendEnabled = desc.colorAttachments[0].blendingEnabled;
+        a650_pixel_fmt_t pfmt = mtl_pixel_format_to_a650_pfmt(desc.colorAttachments[0].pixelFormat);
+        if ([desc.vertexFunction isKindOfClass:[PipaMTLFunction class]]) {
+            a650_air_compile_opts_t opts = { .stage = A650_STAGE_VERTEX, .color_format = pfmt };
+            a650_ir3_program_t prog;
+            if (!compile_and_upload_ir3(device, (PipaMTLFunction *)desc.vertexFunction,
+                                        &opts, &_vsBo, &_vsCpuPtr, &prog, error)) {
+                return nil;
+            }
+            _vsInstrlen = prog.instrlen_blocks;
+        }
+        if ([desc.fragmentFunction isKindOfClass:[PipaMTLFunction class]]) {
+            a650_air_compile_opts_t opts = {
+                .stage = A650_STAGE_FRAGMENT,
+                .color_format = pfmt,
+                .enable_blend = _blendEnabled ? 1u : 0u,
+            };
+            a650_ir3_program_t prog;
+            if (!compile_and_upload_ir3(device, (PipaMTLFunction *)desc.fragmentFunction,
+                                        &opts, &_fsBo, &_fsCpuPtr, &prog, error)) {
+                return nil;
+            }
+            _fsInstrlen = prog.instrlen_blocks;
+        }
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    PipaMTLDevice *dev = _device;
+    if (dev && _vsBo.handle) pipa_hm_bo_close(dev.hmDevice, &_vsBo);
+    if (_vsCpuPtr) { free(_vsCpuPtr); _vsCpuPtr = NULL; }
+    if (dev && _fsBo.handle) pipa_hm_bo_close(dev.hmDevice, &_fsBo);
+    if (_fsCpuPtr) { free(_fsCpuPtr); _fsCpuPtr = NULL; }
+}
+@end
+
+@implementation PipaMTLComputePipelineState {
+    __weak PipaMTLDevice *_device;
+    pipa_hm_bo_t _csBo;
+    void *_csCpuPtr;
+    uint32_t _csInstrlen, _csConstlen, _csFullRegs, _csHalfRegs;
+}
+@synthesize csBo = _csBo, csInstrlen = _csInstrlen, csConstlen = _csConstlen,
+            csFullRegs = _csFullRegs, csHalfRegs = _csHalfRegs;
+- (nullable instancetype)initWithDevice:(PipaMTLDevice *)device function:(PipaMTLFunction *)fn error:(NSError **)error {
+    if (!device || !fn) return nil;
+    if ((self = [super init])) {
+        _device = device;
+        a650_air_compile_opts_t opts = { .stage = A650_STAGE_COMPUTE };
+        a650_ir3_program_t prog;
+        if (!compile_and_upload_ir3(device, fn, &opts, &_csBo, &_csCpuPtr, &prog, error)) return nil;
+        _csInstrlen = prog.instrlen_blocks;
+        _csConstlen = prog.constlen;
+        _csFullRegs = prog.full_regs;
+        _csHalfRegs = prog.half_regs;
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+    PipaMTLDevice *dev = _device;
+    if (dev && _csBo.handle) pipa_hm_bo_close(dev.hmDevice, &_csBo);
+    if (_csCpuPtr) { free(_csCpuPtr); _csCpuPtr = NULL; }
+}
+@end
+
+// ============================================================================
+// Encoders & CommandBuffer / CommandQueue
+// ============================================================================
+typedef struct {
+    BOOL is_indexed;
+    uint32_t prim_type;
+    uint32_t start_or_first;
+    uint32_t count;
+    uint32_t instances;
+    uint64_t index_iova;
+    BOOL index_is_u32;
+} pipa_recorded_draw_t;
+
+static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx);
+
+@implementation PipaMTLRenderCommandEncoder {
+    PipaMTLCommandBuffer *_cmdBuf;
+    PipaMTLTexture *_colorTex;
+    PipaMTLRenderPipelineState *_pso;
+    PipaMTLTexture *_fragTex0;
+    PipaMTLSamplerState *_fragSamp0;
+    BOOL _hasClear;
+    uint32_t _clearRgba[4];
+    MTLViewport _viewport;
+    BOOL _hasViewport;
+    MTLScissorRect _scissor;
+    BOOL _hasScissor;
+    pipa_recorded_draw_t _draws[32];
+    uint32_t _drawCount;
+}
+
+- (nullable instancetype)initWithCommandBuffer:(PipaMTLCommandBuffer *)cmdBuf descriptor:(MTLRenderPassDescriptor *)desc {
+    if (!cmdBuf || !desc) return nil;
+    if ((self = [super init])) {
+        _cmdBuf = cmdBuf;
+        id<MTLTexture> tex = desc.colorAttachments[0].texture;
+        if ([tex isKindOfClass:[PipaMTLTexture class]]) {
+            _colorTex = (PipaMTLTexture *)tex;
+        }
+        if (desc.colorAttachments[0].loadAction == MTLLoadActionClear) {
+            _hasClear = YES;
+            MTLClearColor cc = desc.colorAttachments[0].clearColor;
+            _clearRgba[0] = (uint32_t)(cc.red   * 255.0);
+            _clearRgba[1] = (uint32_t)(cc.green * 255.0);
+            _clearRgba[2] = (uint32_t)(cc.blue  * 255.0);
+            _clearRgba[3] = (uint32_t)(cc.alpha * 255.0);
+        }
+    }
+    return self;
+}
+- (void)setViewport:(MTLViewport)viewport { _viewport = viewport; _hasViewport = YES; }
+- (void)setScissorRect:(MTLScissorRect)rect { _scissor = rect; _hasScissor = YES; }
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+    if ([pipelineState isKindOfClass:[PipaMTLRenderPipelineState class]]) {
+        _pso = (PipaMTLRenderPipelineState *)pipelineState;
+    }
+}
+- (void)setVertexBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)offset; (void)index;
+    if ([buffer isKindOfClass:[PipaMTLBuffer class]]) {
+        pipa_hm_bo_t bo = ((PipaMTLBuffer *)buffer).bo;
+        (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &bo, 0);
+    }
+}
+- (void)setFragmentBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)offset; (void)index;
+    if ([buffer isKindOfClass:[PipaMTLBuffer class]]) {
+        pipa_hm_bo_t bo = ((PipaMTLBuffer *)buffer).bo;
+        (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &bo, 0);
+    }
+}
+- (void)setFragmentTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index == 0 && [texture isKindOfClass:[PipaMTLTexture class]]) {
+        _fragTex0 = (PipaMTLTexture *)texture;
+        pipa_hm_bo_t bo = _fragTex0.bo;
+        pipa_hm_bo_t dbo = _fragTex0.descBo;
+        (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &bo, 0);
+        (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &dbo, 0);
+    }
+}
+- (void)setFragmentSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index == 0 && [sampler isKindOfClass:[PipaMTLSamplerState class]]) {
+        _fragSamp0 = (PipaMTLSamplerState *)sampler;
+        pipa_hm_bo_t bo = _fragSamp0.bo;
+        (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &bo, 0);
+    }
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount {
+    if (_drawCount >= 32u) return;
+    _draws[_drawCount++] = (pipa_recorded_draw_t){
+        .is_indexed = NO, .prim_type = mtl_prim_to_a6xx(primitiveType),
+        .start_or_first = (uint32_t)vertexStart, .count = (uint32_t)vertexCount, .instances = 1u
+    };
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset {
+    if (_drawCount >= 32u || ![indexBuffer isKindOfClass:[PipaMTLBuffer class]]) return;
+    pipa_hm_bo_t ibo = ((PipaMTLBuffer *)indexBuffer).bo;
+    (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &ibo, 0);
+    _draws[_drawCount++] = (pipa_recorded_draw_t){
+        .is_indexed = YES, .prim_type = mtl_prim_to_a6xx(primitiveType),
+        .start_or_first = 0u, .count = (uint32_t)indexCount, .instances = 1u,
+        .index_iova = ibo.iova + indexBufferOffset,
+        .index_is_u32 = (indexType == MTLIndexTypeUInt32)
+    };
+}
+- (int)emitTileDraws:(pipa_hm_cmdbuf_t *)cb {
+    if (_hasViewport) {
+        (void)pipa_hm_cmd_set_viewport(cb, (float)_viewport.originX, (float)_viewport.originY,
+                                       (float)_viewport.width, (float)_viewport.height,
+                                       (float)_viewport.znear, (float)_viewport.zfar);
+    }
+    if (_hasScissor) {
+        (void)pipa_hm_cmd_set_scissor(cb, (uint32_t)_scissor.x, (uint32_t)_scissor.y,
+                                      (uint32_t)(_scissor.x + _scissor.width - 1),
+                                      (uint32_t)(_scissor.y + _scissor.height - 1));
+    }
+    (void)pipa_hm_cmd_set_blend_state(cb, 0u, _pso ? (_pso.blendEnabled ? 1 : 0) : 0);
+    for (uint32_t i = 0; i < _drawCount; ++i) {
+        pipa_recorded_draw_t *d = &_draws[i];
+        int rc = d->is_indexed
+            ? pipa_hm_cmd_draw_indexed_ex(cb, d->prim_type, d->index_iova, d->count, d->instances,
+                                          d->index_is_u32 ? 1 : 0, d->start_or_first, 0u)
+            : pipa_hm_cmd_draw_primitives(cb, d->prim_type, d->start_or_first, d->count, d->instances);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+- (void)endEncoding {
+    if (!_colorTex) return;
+    // Query kernel GMEM tile planner (selector 0x7a)
+    uint32_t tw = 0, th = 0, tx = 0, ty = 0, gmem_b = 0;
+    uint32_t cpp = mtl_pixel_format_cpp(_colorTex.pixelFormat);
+    (void)pipa_hm_plan_gmem_tiles(_cmdBuf.pipaDevice.hmDevice,
+                                  (uint32_t)_colorTex.width, (uint32_t)_colorTex.height, cpp,
+                                  &tw, &th, &tx, &ty, &gmem_b);
+    pipa_hm_bo_t cbo = _colorTex.bo;
+    a650_gmem_pass_desc_t pdesc;
+    memset(&pdesc, 0, sizeof(pdesc));
+    pdesc.color_bo     = &cbo;
+    pdesc.width        = (uint32_t)_colorTex.width;
+    pdesc.height       = (uint32_t)_colorTex.height;
+    pdesc.cpp          = cpp;
+    pdesc.color_format = mtl_pixel_format_to_a6xx(_colorTex.pixelFormat);
+    pdesc.clear_color  = _hasClear ? 1u : 0u;
+    memcpy(pdesc.clear_rgba, _clearRgba, sizeof(_clearRgba));
+    if (_pso) {
+        pdesc.vs_iova     = _pso.vsBo.iova;
+        pdesc.vs_instrlen = _pso.vsInstrlen;
+        pdesc.fs_iova     = _pso.fsBo.iova;
+        pdesc.fs_instrlen = _pso.fsInstrlen;
+    }
+    if (_fragTex0)  pdesc.fs_tex_iova  = _fragTex0.descBo.iova;
+    if (_fragSamp0) pdesc.fs_samp_iova = _fragSamp0.bo.iova;
+    pdesc.tile_draw_fn  = replay_recorded_draws;
+    pdesc.tile_draw_ctx = (__bridge void *)self;
+    (void)pipa_hm_cmd_render_pass_gmem_ex(_cmdBuf.hmCmdBuf, &pdesc, NULL);
+}
+@end
+
+static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx) {
+    (void)tx; (void)ty;
+    PipaMTLRenderCommandEncoder *enc = (__bridge PipaMTLRenderCommandEncoder *)ctx;
+    return [enc emitTileDraws:cb];
+}
+
+@implementation PipaMTLBlitCommandEncoder {
+    PipaMTLCommandBuffer *_cmdBuf;
+}
+- (instancetype)initWithCommandBuffer:(PipaMTLCommandBuffer *)cmdBuf {
+    if ((self = [super init])) _cmdBuf = cmdBuf;
+    return self;
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset
+              toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset
+                  size:(NSUInteger)size {
+    if (![sourceBuffer isKindOfClass:[PipaMTLBuffer class]] ||
+        ![destinationBuffer isKindOfClass:[PipaMTLBuffer class]]) return;
+    pipa_hm_bo_t sbo = ((PipaMTLBuffer *)sourceBuffer).bo;
+    pipa_hm_bo_t dbo = ((PipaMTLBuffer *)destinationBuffer).bo;
+    (void)pipa_hm_cmd_blit_copy(_cmdBuf.hmCmdBuf, &dbo, destinationOffset, &sbo, sourceOffset, (uint32_t)size);
+}
+- (void)endEncoding {}
+@end
+
+@implementation PipaMTLComputeCommandEncoder {
+    PipaMTLCommandBuffer *_cmdBuf;
+    PipaMTLComputePipelineState *_pso;
+}
+- (instancetype)initWithCommandBuffer:(PipaMTLCommandBuffer *)cmdBuf {
+    if ((self = [super init])) _cmdBuf = cmdBuf;
+    return self;
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    if ([state isKindOfClass:[PipaMTLComputePipelineState class]]) _pso = (PipaMTLComputePipelineState *)state;
+}
+- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+    if (!_pso) return;
+    pipa_hm_bo_t sbo = _pso.csBo;
+    a650_cs_dispatch_t d;
+    memset(&d, 0, sizeof(d));
+    d.shader_iova = sbo.iova;
+    d.instrlen = _pso.csInstrlen;
+    d.constlen = _pso.csConstlen;
+    d.full_regs = _pso.csFullRegs;
+    d.half_regs = _pso.csHalfRegs;
+    d.local_size[0] = (uint32_t)tg.width;  d.local_size[1] = (uint32_t)tg.height;  d.local_size[2] = (uint32_t)tg.depth;
+    d.num_groups[0] = (uint32_t)grid.width; d.num_groups[1] = (uint32_t)grid.height; d.num_groups[2] = (uint32_t)grid.depth;
+    d.local_id_regid = A650_REGID_NONE;
+    d.wgid_regid = A650_REGID_NONE;
+    (void)pipa_hm_cmd_dispatch_compute(_cmdBuf.hmCmdBuf, &sbo, &d);
+}
+- (void)endEncoding {}
+@end
+
+@implementation PipaMTLCommandBuffer {
+    PipaMTLCommandQueue *_queue;
+    PipaMTLDevice *_device;
+    pipa_hm_cmdbuf_t _cb;
+    uint32_t _fence;
+    PipaMTLTexture *_presentTex;
+    NSMutableArray<MTLCommandBufferHandler> *_handlers;
+}
+@synthesize pipaDevice = _device;
+- (pipa_hm_cmdbuf_t *)hmCmdBuf { return &_cb; }
+
+- (instancetype)initWithQueue:(PipaMTLCommandQueue *)queue device:(PipaMTLDevice *)device {
+    if ((self = [super init])) {
+        _queue = queue;
+        _device = device;
+        _handlers = [NSMutableArray array];
+        pipa_hm_cmd_begin(&_cb, device.hmDevice, 1);
+    }
+    return self;
+}
+- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
+    return [[PipaMTLRenderCommandEncoder alloc] initWithCommandBuffer:self descriptor:descriptor];
+}
+- (nullable id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    return [[PipaMTLBlitCommandEncoder alloc] initWithCommandBuffer:self];
+}
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    return [[PipaMTLComputeCommandEncoder alloc] initWithCommandBuffer:self];
+}
+- (void)presentIOSurfaceTexture:(PipaMTLTexture *)texture {
+    _presentTex = texture;
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (block) [_handlers addObject:[block copy]];
+}
+- (void)commit {
+    if (_cb.pm4.count > 0u) {
+        (void)[_device submitAsyncPM4:&_cb fenceOut:&_fence];
+    }
+    NSArray<MTLCommandBufferHandler> *pendingHandlers = [_handlers copy];
+    [_handlers removeAllObjects];
+    PipaMTLTexture *presentTex = _presentTex;
+    _presentTex = nil;
+    uint32_t waitFence = _fence;
+    PipaMTLDevice *dev = _device;
+
+    if (presentTex || pendingHandlers.count > 0) {
+        dispatch_async(dev.completionQueue, ^{
+            if (waitFence) {
+                (void)pipa_hm_wait_fence(dev.hmDevice, waitFence, 2000000000ULL);
+            }
+            if (presentTex) {
+                pipa_hm_bo_t pbo = presentTex.bo;
+                (void)pipa_hm_present_iosurface(dev.hmDevice, &pbo);  // Selector 0x7f
+            }
+            for (MTLCommandBufferHandler h in pendingHandlers) {
+                h(self);
+            }
+        });
+    }
+}
+- (void)waitUntilCompleted {
+    if (_fence) (void)pipa_hm_wait_fence(_device.hmDevice, _fence, 2000000000ULL);
+}
+- (id<MTLDevice>)device { return _device; }
+- (id<MTLCommandQueue>)commandQueue { return _queue; }
+@end
+
+@implementation PipaMTLCommandQueue {
+    PipaMTLDevice *_device;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device {
+    if ((self = [super init])) _device = device;
+    return self;
+}
+- (nullable id<MTLCommandBuffer>)commandBuffer {
+    return [[PipaMTLCommandBuffer alloc] initWithQueue:self device:_device];
+}
+- (id<MTLDevice>)device { return _device; }
+@end
+
+// ============================================================================
+// PipaMTLDevice (MetalPluginClassName)
+// ============================================================================
+#define PIPA_IB_RING_SLOTS 8u
+typedef struct {
+    void        *cpuPtr;
+    size_t       capBytes;
+    pipa_hm_bo_t bo;
+    uint32_t     lastFence;
+} pipa_ib_ring_slot_t;
+
+@implementation PipaMTLDevice {
+    io_connect_t _conn;
+    pipa_hm_device_t _hmDev;
+    a650_scache_t _scache;
+    BOOL _xr10Enabled;
+    pipa_ib_ring_slot_t _ibRing[PIPA_IB_RING_SLOTS];
+    uint32_t _ibRingCursor;
+    dispatch_queue_t _completionQueue;
+}
+
+- (pipa_hm_device_t *)hmDevice { return &_hmDev; }
+- (a650_scache_t *)shaderCache { return &_scache; }
+- (BOOL)xr10Enabled { return _xr10Enabled; }
+
+- (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
+    if (!acceleratorPort) return [self initWithHakiosService];
+    if ((self = [super init])) {
+        kern_return_t kr = IOServiceOpen(acceleratorPort, mach_task_self(), 0, &_conn);
+        if (kr != KERN_SUCCESS || !_conn) return nil;
+        pipa_hm_transport_t tr = { (void *)(uintptr_t)_conn, iokit_hm_transport_call };
+        if (pipa_hm_device_open(&_hmDev, &tr) != 0) {
+            IOServiceClose(_conn); _conn = 0; return nil;
+        }
+        (void)a650_scache_init(&_scache, NULL);
+        const char *xr10Env = getenv("PIPA_METAL_XR10");
+        _xr10Enabled = (xr10Env && xr10Env[0] == '1') ? YES : NO;
+        _completionQueue = dispatch_queue_create("com.pipa.hakios.metal.completion", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (nullable instancetype)initWithHakiosService {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+    if (!svc) return nil;
+    id obj = [self initWithAcceleratorPort:svc];
+    IOObjectRelease(svc);
+    return obj;
+}
+
+- (dispatch_queue_t)completionQueue { return _completionQueue; }
+
+- (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb fenceOut:(uint32_t *)fenceOut {
+    if (!cb || cb->pm4.count == 0u) return NO;
+    size_t need = ((size_t)cb->pm4.count * 4u + 4095u) & ~(size_t)4095u;
+    @synchronized (self) {
+        pipa_ib_ring_slot_t *slot = &_ibRing[_ibRingCursor % PIPA_IB_RING_SLOTS];
+        _ibRingCursor++;
+        if (slot->lastFence != 0u) {
+            (void)pipa_hm_wait_fence(&_hmDev, slot->lastFence, 2000000000ULL);
+            slot->lastFence = 0u;
+        }
+        if (slot->capBytes < need) {
+            if (slot->bo.handle) pipa_hm_bo_close(&_hmDev, &slot->bo);
+            if (slot->cpuPtr) { free(slot->cpuPtr); slot->cpuPtr = NULL; }
+            slot->capBytes = 0;
+            size_t allocSz = need < (64u * 1024u) ? (64u * 1024u) : need;
+            if (posix_memalign(&slot->cpuPtr, 4096u, allocSz) != 0 || !slot->cpuPtr) return NO;
+            if (pipa_hm_bo_import_userptr(&_hmDev, (uint64_t)(uintptr_t)slot->cpuPtr, allocSz, 1u, &slot->bo) != 0) {
+                free(slot->cpuPtr); slot->cpuPtr = NULL; return NO;
+            }
+            slot->capBytes = allocSz;
+        }
+        memcpy(slot->cpuPtr, cb->words, (size_t)cb->pm4.count * 4u);
+        uint32_t fence = 0u;
+        if (pipa_hm_cmd_commit(cb, &slot->bo, &fence) != 0) return NO;
+        slot->lastFence = fence;
+        if (fenceOut) *fenceOut = fence;
+        return YES;
+    }
+}
+
+- (void)dealloc {
+    for (uint32_t i = 0u; i < PIPA_IB_RING_SLOTS; ++i) {
+        if (_ibRing[i].lastFence) {
+            (void)pipa_hm_wait_fence(&_hmDev, _ibRing[i].lastFence, 2000000000ULL);
+        }
+        if (_ibRing[i].bo.handle) pipa_hm_bo_close(&_hmDev, &_ibRing[i].bo);
+        if (_ibRing[i].cpuPtr) { free(_ibRing[i].cpuPtr); _ibRing[i].cpuPtr = NULL; }
+    }
+    pipa_hm_device_close(&_hmDev);
+    if (_conn) { IOServiceClose(_conn); _conn = 0; }
+}
+
+- (NSString *)name { return @"Qualcomm Adreno 650 (Direct Metal)"; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 64; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
+- (BOOL)supportsExtendedXR10Formats { return _xr10Enabled; }
+
+- (nullable id<MTLCommandQueue>)newCommandQueue {
+    return [[PipaMTLCommandQueue alloc] initWithDevice:self];
+}
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options;
+    return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:NULL];
+}
+- (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options;
+    return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:pointer];
+}
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor];
+}
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                          iosurface:(IOSurfaceRef)iosurface
+                                              plane:(NSUInteger)plane {
+    return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+- (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
+    return [[PipaMTLSamplerState alloc] initWithDevice:self descriptor:descriptor];
+}
+- (nullable id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+    NSData *nsData = (NSData *)data;
+    return [[PipaMTLLibrary alloc] initWithDevice:self data:nsData error:error];
+}
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                                      error:(NSError **)error {
+    return [[PipaMTLRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                                      error:(NSError **)error {
+    if (![computeFunction isKindOfClass:[PipaMTLFunction class]]) return nil;
+    return [[PipaMTLComputePipelineState alloc] initWithDevice:self function:(PipaMTLFunction *)computeFunction error:error];
+}
+
+// macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)
+- (nullable id)newMTL4CommandQueue { return [self newCommandQueue]; }
+- (nullable id)newMTL4ArchiveWithURL:(NSURL *)url error:(NSError **)error {
+    (void)url; if (error) *error = nil; return nil;
+}
+- (nullable id)newTensorWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return nil;
+}
+- (nullable id)newTextureViewPoolWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return nil;
+}
+
+@end

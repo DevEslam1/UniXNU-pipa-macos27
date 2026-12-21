@@ -179,6 +179,25 @@ int main(void) {
     CHECK(sens_orient_from_accel(-980, 100, 0) == SENS_ORIENT_LANDSCAPE_RIGHT);
     CHECK(sens_orient_from_accel(100, 100, 980) == SENS_ORIENT_UNKNOWN);
 
+
+    // Adaptive Hall polling backoff: 250 ms steady vs 50 ms active debounce
+    CHECK(sens_hall_poll_interval_ms(0u, 0u) == SENS_HALL_POLL_IDLE_MS);
+    CHECK(sens_hall_poll_interval_ms(1u, 0u) == SENS_HALL_POLL_ACTIVE_MS);
+    CHECK(sens_hall_poll_interval_ms(0u, 2u) == SENS_HALL_POLL_ACTIVE_MS);
+
+
+    // Dirty-gated telemetry caches for PipaSensors & PipaSleep
+    {
+        struct sens_telemetry_cache scache = {0};
+        CHECK(sens_telemetry_is_dirty(&scache, 0u, 0u, 0x3u) == 1);
+        CHECK(sens_telemetry_is_dirty(&scache, 0u, 0u, 0x3u) == 0);
+        CHECK(sens_telemetry_is_dirty(&scache, 1u, 0u, 0x3u) == 1);
+        struct sleep_telemetry_cache slcache = {0};
+        CHECK(sleep_telemetry_is_dirty(&slcache, 0x10001u, 0xfu, 1, 1, 2u, 4u, 100u, 80u, 10u, 10u) == 1);
+        CHECK(sleep_telemetry_is_dirty(&slcache, 0x10001u, 0xfu, 1, 1, 2u, 4u, 100u, 80u, 10u, 10u) == 0);
+        CHECK(sleep_telemetry_is_dirty(&slcache, 0x10001u, 0xfu, 1, 1, 2u, 4u, 101u, 80u, 10u, 10u) == 1);
+    }
+
     puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats, perf idle governor)");
     return 0;
 }

@@ -26,6 +26,16 @@ int main(void) {
     CHECK(!buttons_debounce_step(&d, BTN_POWER, 2));
     // Release.
     CHECK(!buttons_debounce_step(&d, 0, 2) && buttons_debounce_step(&d, 0, 2) && d.stable == 0);
+    // Adaptive polling interval: 40 ms when released & stable, 10 ms during press/debounce/powerAt.
+    CHECK(buttons_poll_interval_ms(&d, 0) == BTN_POLL_IDLE_MS);
+    CHECK(buttons_poll_interval_ms(&d, 1) == BTN_POLL_ACTIVE_MS);
+    CHECK(!buttons_debounce_step(&d, BTN_VOLUME_UP, 2));
+    CHECK(buttons_poll_interval_ms(&d, 0) == BTN_POLL_ACTIVE_MS);
+    CHECK(buttons_debounce_step(&d, BTN_VOLUME_UP, 2));
+    CHECK(buttons_poll_interval_ms(&d, 0) == BTN_POLL_ACTIVE_MS);
+    CHECK(!buttons_debounce_step(&d, 0, 2) && buttons_debounce_step(&d, 0, 2));
+    CHECK(buttons_poll_interval_ms(&d, 0) == BTN_POLL_IDLE_MS);
+
     puts("PASS: pipa buttons (decoding and debounce)");
     return 0;
 }

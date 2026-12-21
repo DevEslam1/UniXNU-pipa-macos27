@@ -343,6 +343,49 @@ int main(void) {
         CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_CRITICAL, 96000, 2u, 1) == 30u);
     }
 
+
+    // 11. Adaptive poll interval, L3 EPSS demand scaling, and dirty-gated telemetry cache:
+    {
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 55000) == 1500u);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 65000) == 1000u);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 71000) == THM_DTS_POLL_PASSIVE_MS);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_WARM, 76000) == THM_DTS_POLL_PASSIVE_MS);
+
+        struct thm_epss_lut l3_lut;
+        const uint32_t l3_f[] = { 0u, (1u<<30)|36u, (1u<<30)|56u, (1u<<30)|78u, (1u<<30)|78u };
+        thm_epss_parse_lut(l3_f, NULL, 5u, &l3_lut);
+        CHECK(thm_epss_l3_target_row(&l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        CHECK(thm_epss_l3_target_row(&l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) <= 1u);
+        CHECK(thm_epss_l3_target_row(&l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_CRITICAL) == 0u);
+        // L3 hysteresis: instant ramp-up, damped step-down (3 consecutive low samples), instant CRITICAL drop:
+        struct thm_l3_gov_state l3st;
+        memset(&l3st, 0, sizeof(l3st));
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        // 1st and 2nd low samples hold row 3 (no oscillation):
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        // High sample resets streak:
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_NOMINAL) == 3u && l3st.down_streak == 0u);
+        // 3 consecutive low samples step down cleanly:
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 710400u, 2419200u, 844800u, 3187200u, THM_TIER_NOMINAL) <= 1u);
+        // Instant ramp-up on burst:
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_NOMINAL) == 3u);
+        // Instant drop to row 0 on CRITICAL:
+        CHECK(thm_epss_l3_step_hyst(&l3st, &l3_lut, 2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_CRITICAL) == 0u);
+
+
+        struct thm_telemetry_cache cache;
+        memset(&cache, 0, sizeof(cache));
+        uint32_t tk[3] = { 1804800u, 2419200u, 3187200u };
+        uint32_t ak[3] = { 1804800u, 2419200u, 3187200u };
+        CHECK(thm_telemetry_is_dirty(&cache, 52000, 51000, THM_TIER_NOMINAL, tk, ak, 0u) == 1);
+        CHECK(thm_telemetry_is_dirty(&cache, 52400, 51500, THM_TIER_NOMINAL, tk, ak, 0u) == 0);
+        CHECK(thm_telemetry_is_dirty(&cache, 53100, 51500, THM_TIER_NOMINAL, tk, ak, 0u) == 1);
+        CHECK(thm_telemetry_is_dirty(&cache, 53100, 51500, THM_TIER_NOMINAL, tk, ak, 4u) == 1);
+    }
+
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, balanced + turbo E-first shed + kIOPMOverTemp)");
     return 0;
 }

@@ -355,6 +355,8 @@ class TestInstructionRewriter(unittest.TestCase):
         self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42C2), (0xAA1F03E2, "rewritten", "mrs_ssbs"))
         self.assertEqual(MOD.decode_and_rewrite_word(0xD53B42DF), (MOD.ARM64_NOP, "rewritten", "mrs_ssbs"))
         self.assertEqual(MOD.decode_and_rewrite_word(0xD51B42C3), (MOD.ARM64_NOP, "rewritten", "msr_ssbs_reg"))
+        # FEAT_SB (Speculation Barrier 0xD50330FF) -> NOP
+        self.assertEqual(MOD.decode_and_rewrite_word(0xD50330FF), (MOD.ARM64_NOP, "rewritten", "sb"))
 
     def test_strict_fallbacks_and_hint_nops_and_non_pac(self):
         # ERETAA/ERETAB -> ERET (0xD69F03E0)

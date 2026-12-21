@@ -336,7 +336,7 @@ static void test_flagm_and_dit_ssbs(void) {
     swpac_emulate(&st, 0xD503415FU, &ccfg, NULL, &res); // MSR DIT, #1
     assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U && (st.cpsr & SWPAC_PSR_DIT_BIT));
     swpac_emulate(&st, 0xD53B42A3U, &ccfg, NULL, &res); // MRS X3, DIT
-    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 0U && st.x[3] == SWPAC_PSR_DIT_BIT);
+    assert(res.status == SWPAC_RES_OK && res.can_tier2_patch == 1U && st.x[3] == SWPAC_PSR_DIT_BIT);
     st.x[3] = 0ULL;
     swpac_emulate(&st, 0xD51B42A3U, &ccfg, NULL, &res); // MSR DIT, X3 (clear)
     assert(res.status == SWPAC_RES_OK && (st.cpsr & SWPAC_PSR_DIT_BIT) == 0U);

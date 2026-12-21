@@ -47,6 +47,7 @@ volatile int native_thermal_error;
 
 namespace {
 struct thm_overtemp_state gOvertemp;
+struct thm_telemetry_cache gTelCache;
 }
 
 class PipaThermalService : public IOService {
@@ -268,10 +269,9 @@ void thermalThread(void *, wait_result_t) {
                   static_cast<unsigned>(lastLoggedTier), static_cast<unsigned>(gGov.tier), native_thermal_row);
             lastLoggedTier = gGov.tier;
         }
-        // Poll at 250 ms when Warm or above (or approaching 75 C in Turbo), 1000 ms when cool Nominal.
-        bool fastPoll = (gGov.tier >= THM_TIER_WARM) ||
-                        (gProfile == THM_PROFILE_TURBO && snap.max_soc_mc >= 70000);
-        uint32_t pollMs = fastPoll ? THM_DTS_POLL_PASSIVE_MS : 1000u;
+        // Adaptive poll: 1500 ms when cool Nominal (< 62 C Turbo / < 55 C Balanced),
+        // 1000 ms approaching trip, 250 ms when Warm+ or near 75 C Turbo threshold.
+        uint32_t pollMs = thm_poll_interval_ms(gProfile, gGov.tier, snap.max_soc_mc);
 
         int32_t battMc = (&native_battery_temp_mc) ? native_battery_temp_mc : 0;
         if (thm_overtemp_step(&gOvertemp, snap.max_soc_mc, battMc, pollMs)) {
@@ -282,7 +282,11 @@ void thermalThread(void *, wait_result_t) {
             if (domain) domain->receivePowerNotification(kIOPMOverTemp);
         }
 
-        if (gService) gService->publishTelemetry(snap, gGov, gMode);
+        if (gService && thm_telemetry_is_dirty(&gTelCache, snap.max_cpu_mc, snap.max_gpu_mc,
+                                               gGov.tier, gGov.target_khz, gGov.actual_khz,
+                                               static_cast<uint32_t>(native_thermal_stats[11]))) {
+            gService->publishTelemetry(snap, gGov, gMode);
+        }
         IOSleep(pollMs);
     }
 }

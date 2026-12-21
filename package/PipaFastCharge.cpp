@@ -107,6 +107,7 @@ struct FastChargeCtx {
     uint8_t devIdRaw = 0;
     enum fc_chip_vendor vendor = FC_VENDOR_UNKNOWN;
     struct fc_telemetry tel = {};
+    struct fc_telemetry_cache telCache = {};
     int pumpEnabled = 0;
     PipaFastChargeService *svc = nullptr;
 };
@@ -326,7 +327,9 @@ void fastchargeThread(void *, wait_result_t) {
             gFc.pumpEnabled = 0;
         }
         updateRow();
-        if (gFc.svc) gFc.svc->publish(gFc.vendor, gFc.devIdRaw, gFc.tel, gFc.pumpEnabled);
+        if (gFc.svc && fc_telemetry_is_dirty(&gFc.telCache, &gFc.tel, gFc.pumpEnabled)) {
+            gFc.svc->publish(gFc.vendor, gFc.devIdRaw, gFc.tel, gFc.pumpEnabled);
+        }
         IOSleep(2000u);
     }
 }

@@ -330,11 +330,74 @@ static void test_end_to_end_runtime(void) {
     hmb_client_close(&env.client, &env.ops);
 }
 
+static int test_tile_draw_cb(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx) {
+    uint32_t *draws = (uint32_t *)ctx;
+    (void)tx; (void)ty;
+    (*draws)++;
+    return pipa_hm_cmd_draw_indexed_ex(cb, 4u, 0x25000000ULL, 6u, 1u, 0 /* uint16 */, 0u, 0u);
+}
+
 int main(void) {
     test_a650_mesa_constants();
     test_pm4_parity_and_validation();
     test_gmem_ccu_and_ubwc_layouts();
     test_end_to_end_runtime();
-    puts("PASS: PipaHakiosMetal (Adreno 650 a6xx_gen3 constants, 12 magic regs, PM4 parity, 3-CCU GMEM, UBWC 4.0, 0x7e/0x7d/0x7f end-to-end)");
+
+    // Priority 3: Mesa a6xx.xml-verified texture/sampler, blend, depth, u16/u32 indexed draw, and GMEM tile loop
+    a650_tex_desc_t td;
+    a650_samp_desc_t sd;
+    a650_encode_tex_const(&td, 0x24000000ULL, 1800u, 2880u, 7200u, 0x36u, 1);
+    a650_encode_tex_samp(&sd, 1, 1);
+    CHECK((td.dwords[0] & 3u) == 3u);                          // TILE6_3 UBWC
+    CHECK((td.dwords[1] & 0x7FFFu) == 1800u);                  // WIDTH[14:0]
+    CHECK(((td.dwords[1] >> 15) & 0x7FFFu) == 2880u);          // HEIGHT[29:15]
+    CHECK((td.dwords[3] & (1u << 28)) != 0u);                  // FLAG bit enabled
+    CHECK(td.dwords[7] == 0x24000000u && td.dwords[10] != 0u); // UBWC 4.0 flag base & pitch populated
+    CHECK(sd.dwords[0] != 0u);
+
+    pipa_hm_device_t gfx_dev;
+    memset(&gfx_dev, 0, sizeof(gfx_dev));
+    pipa_hm_cmdbuf_t gfx_cb;
+    pipa_hm_cmd_begin(&gfx_cb, &gfx_dev, 1);
+    CHECK(pipa_hm_cmd_set_viewport(&gfx_cb, 0.0f, 0.0f, 1800.0f, 2880.0f, 0.0f, 1.0f) == 0);
+    CHECK(pipa_hm_cmd_set_scissor(&gfx_cb, 0u, 0u, 1799u, 2879u) == 0);
+    CHECK(pipa_hm_cmd_set_blend_state(&gfx_cb, 0u, 1) == 0);
+    CHECK(pipa_hm_cmd_set_depth_stencil(&gfx_cb, 1, 1) == 0);
+    CHECK(pipa_hm_cmd_draw_primitives(&gfx_cb, 4u, 0u, 3u, 1u) == 0);
+    CHECK(pipa_hm_cmd_draw_indexed_ex(&gfx_cb, 4u, 0x25000000ULL, 6u, 1u, 0 /* u16 */, 0u, 0u) == 0);
+    CHECK(pipa_hm_cmd_draw_indexed_ex(&gfx_cb, 4u, 0x25001000ULL, 12u, 2u, 1 /* u32 */, 3u, 1u) == 0);
+
+    // Real multi-tile GMEM render pass with clear + per-tile draw callback + RB_RESOLVE + CP_BLIT:
+    pipa_hm_bo_t rt_bo;
+    memset(&rt_bo, 0, sizeof(rt_bo));
+    rt_bo.handle = 99u;
+    rt_bo.iova = 0x28000000ULL;
+    rt_bo.size = 4u * 1024u * 1024u;
+    rt_bo.row_bytes = 512u * 4u;
+
+    uint32_t tile_draws = 0u;
+    a650_gmem_pass_desc_t pdesc;
+    memset(&pdesc, 0, sizeof(pdesc));
+    pdesc.color_bo = &rt_bo;
+    pdesc.width = 512u;
+    pdesc.height = 512u;
+    pdesc.cpp = 4u;
+    pdesc.color_format = 0x36u;
+    pdesc.ubwc = 1u;
+    pdesc.clear_color = 1u;
+    pdesc.clear_rgba[3] = 255u;
+    pdesc.tile_draw_fn = test_tile_draw_cb;
+    pdesc.tile_draw_ctx = &tile_draws;
+    pdesc.ts_iova = 0x26000000ULL;
+    pdesc.ts_seq = 99u;
+    a650_gmem_grid_t grid;
+    CHECK(pipa_hm_cmd_render_pass_gmem_ex(&gfx_cb, &pdesc, &grid) == 0);
+    CHECK(tile_draws == grid.tiles_x * grid.tiles_y && tile_draws >= 1u);
+    CHECK(pipa_hm_cmd_flush_a6xx_caches(&gfx_cb, 0x26000000ULL, 101u) == 0);
+
+    pipa_hm_pm4_stats_t gfx_st;
+    CHECK(pipa_hm_validate_pm4(gfx_cb.words, gfx_cb.pm4.count, &gfx_st) == 0);
+    CHECK(gfx_st.gen4_lpac_violations == 0u && gfx_st.timestamp_bit_violations == 0u);
+    puts("PASS: PipaHakiosMetal (a6xx.xml TEX_CONST_0..10 UBWC4, RB_MRT_BLEND_CONTROL, u16/u32 draw, multi-tile GMEM+RB_RESOLVE, 0x79/0x7a/0x7d/0x7e/0x7f)");
     return 0;
 }

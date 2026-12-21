@@ -151,4 +151,52 @@ static inline unsigned battery_adapter_watts(int external, int voltage_mv, int c
     if (watts > 33u) watts = 33u;
     return watts;
 }
+
+// Change-gated IORegistry telemetry cache for NativeBattery (avoids repeated OSNumber/OSDictionary
+// allocations when SOC, charger state, voltage (5 mV), current (15 mA), and temp (0.25 C) are steady).
+struct bat_telemetry_cache {
+    int valid;
+    unsigned percent;
+    int charging;
+    int external;
+    unsigned stage;
+    int present;
+    int temp_valid;
+    int voltage_mv;
+    int current_ma;
+    int temp_centi_c;
+};
+
+static inline int bat_telemetry_is_dirty(struct bat_telemetry_cache *c,
+                                         unsigned percent, int charging, int external,
+                                         unsigned stage, int present, int temp_valid,
+                                         int voltage_mv, int current_ma, int temp_centi_c) {
+    if (!c) return 1;
+    int dirty = !c->valid || c->percent != percent || c->charging != charging ||
+                c->external != external || c->stage != stage ||
+                c->present != present || c->temp_valid != temp_valid;
+    if (!dirty) {
+        int dv = voltage_mv - c->voltage_mv;
+        int di = current_ma - c->current_ma;
+        int dt = temp_centi_c - c->temp_centi_c;
+        if (dv < 0) dv = -dv;
+        if (di < 0) di = -di;
+        if (dt < 0) dt = -dt;
+        if (dv >= 5 || di >= 15 || (temp_valid && dt >= 25)) dirty = 1;
+    }
+    if (dirty) {
+        c->valid = 1;
+        c->percent = percent;
+        c->charging = charging;
+        c->external = external;
+        c->stage = stage;
+        c->present = present;
+        c->temp_valid = temp_valid;
+        c->voltage_mv = voltage_mv;
+        c->current_ma = current_ma;
+        c->temp_centi_c = temp_centi_c;
+    }
+    return dirty;
+}
+
 #endif

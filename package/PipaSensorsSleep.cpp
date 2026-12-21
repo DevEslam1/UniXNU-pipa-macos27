@@ -90,6 +90,8 @@ struct SleepState {
 
 SensorsState gSens;
 SleepState gSleep;
+struct sens_telemetry_cache gSensTelCache = {};
+struct sleep_telemetry_cache gSleepTelCache = {};
 PipaSensors *gSensSvc = nullptr;
 PipaSleep *gSleepSvc = nullptr;
 
@@ -161,7 +163,7 @@ void hallPollThread(void *arg, int waitResult) {
             IOLog("PipaSensors: hall change lid=%u folio=%u\n",
                   pipa_hall_lid_closed, pipa_hall_folio_closed);
         }
-        IOSleep(kHallPollMs);
+        IOSleep(sens_hall_poll_interval_ms(gSens.lidCount, gSens.folioCount));
     }
 }
 
@@ -208,6 +210,9 @@ void PipaSensors::stop(IOService *provider) {
 }
 
 void PipaSensors::publishTelemetry(void) {
+    if (!sens_telemetry_is_dirty(&gSensTelCache, pipa_hall_lid_closed, pipa_hall_folio_closed, gSens.penHallRaw)) {
+        return;
+    }
     setProperty("AppleClamshellState", pipa_hall_lid_closed != 0u);
     setProperty("HallLidClosed", static_cast<uint64_t>(pipa_hall_lid_closed), 32);
     setProperty("HallFolioClosed", static_cast<uint64_t>(pipa_hall_folio_closed), 32);
@@ -231,16 +236,27 @@ void PipaSleep::stop(IOService *provider) {
 }
 
 void PipaSleep::publishTelemetry(void) {
+    uint32_t aosdCnt = gSleep.haveAosd ? gSleep.aosd.count : 0u;
+    uint32_t cxsdCnt = gSleep.haveCxsd ? gSleep.cxsd.count : 0u;
+    uint32_t idleEnt = __atomic_load_n(&pipa_sleep_idle_entries, __ATOMIC_RELAXED);
+    uint32_t shPicks = __atomic_load_n(&pipa_sleep_shallow_picks, __ATOMIC_RELAXED);
+    uint32_t clPicks = __atomic_load_n(&pipa_sleep_cluster_picks, __ATOMIC_RELAXED);
+    uint32_t clSupp  = __atomic_load_n(&pipa_sleep_cluster_suppressed, __ATOMIC_RELAXED);
+    if (!sleep_telemetry_is_dirty(&gSleepTelCache, gSleep.psciVer, gSleep.featMask,
+                                  gSleep.powerdownAllowed ? 1 : 0, gSleep.perfMode ? 1 : 0,
+                                  aosdCnt, cxsdCnt, idleEnt, shPicks, clPicks, clSupp)) {
+        return;
+    }
     setProperty("PSCIVersion", static_cast<uint64_t>(gSleep.psciVer), 32);
     setProperty("PSCIFeaturesMask", static_cast<uint64_t>(gSleep.featMask), 32);
     setProperty("PowerCollapseEnabled", gSleep.powerdownAllowed);
     setProperty("IdleGovernorProfile", gSleep.perfMode ? "perf" : "balanced");
-    setProperty("AOSDCount", static_cast<uint64_t>(gSleep.haveAosd ? gSleep.aosd.count : 0u), 32);
-    setProperty("CXSDCount", static_cast<uint64_t>(gSleep.haveCxsd ? gSleep.cxsd.count : 0u), 32);
-    setProperty("IdleEntries", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_idle_entries, __ATOMIC_RELAXED)), 32);
-    setProperty("ShallowPicks", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_shallow_picks, __ATOMIC_RELAXED)), 32);
-    setProperty("ClusterPicks", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_cluster_picks, __ATOMIC_RELAXED)), 32);
-    setProperty("ClusterSuppressed", static_cast<uint64_t>(__atomic_load_n(&pipa_sleep_cluster_suppressed, __ATOMIC_RELAXED)), 32);
+    setProperty("AOSDCount", static_cast<uint64_t>(aosdCnt), 32);
+    setProperty("CXSDCount", static_cast<uint64_t>(cxsdCnt), 32);
+    setProperty("IdleEntries", static_cast<uint64_t>(idleEnt), 32);
+    setProperty("ShallowPicks", static_cast<uint64_t>(shPicks), 32);
+    setProperty("ClusterPicks", static_cast<uint64_t>(clPicks), 32);
+    setProperty("ClusterSuppressed", static_cast<uint64_t>(clSupp), 32);
 }
 
 extern "C" void pipa_sensors_probe(void) {

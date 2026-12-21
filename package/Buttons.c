@@ -94,7 +94,7 @@ static void buttons_thread(void *parameter, int wait_result) {
     uint32_t ticks = 0;
     unsigned powerSent = 0;
     for (;;) {
-        IOSleep(POLL_MS);
+        IOSleep(buttons_poll_interval_ms(&d, (powerAt && !powerSent) ? 1u : 0u));
         if (powerAt && !powerSent && ++ticks >= powerAt * (1000u / POLL_MS)) {
             powerSent = 1;
             void (*cb)(void *, uint32_t) = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);

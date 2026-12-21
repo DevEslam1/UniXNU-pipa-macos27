@@ -79,5 +79,14 @@ int main(void) {
     CHECK(battery_adapter_watts(1, 4200,  500) == 5u);       // 5 W floor when plugged in
     CHECK(battery_adapter_watts(1, 4200, 3500) == 15u);      // 14.7 W -> 15 W
     CHECK(battery_adapter_watts(1, 9000, 4000) == 33u);      // clamped to 33 W max
+    // Dirty-gated telemetry cache (hysteresis: 5 mV, 15 mA, 0.25 C; immediate on SOC/charger/stage change):
+    {
+        struct bat_telemetry_cache bc = {0};
+        CHECK(bat_telemetry_is_dirty(&bc, 80u, 0, 0, 0u, 1, 1, 4120, -650, 3200) == 1);
+        CHECK(bat_telemetry_is_dirty(&bc, 80u, 0, 0, 0u, 1, 1, 4123, -640, 3210) == 0); // within hysteresis -> skip
+        CHECK(bat_telemetry_is_dirty(&bc, 80u, 0, 0, 0u, 1, 1, 4126, -640, 3210) == 1); // >= 5 mV delta -> dirty
+        CHECK(bat_telemetry_is_dirty(&bc, 79u, 0, 0, 0u, 1, 1, 4126, -640, 3210) == 1); // SOC change -> dirty
+        CHECK(bat_telemetry_is_dirty(&bc, 79u, 1, 1, 2u, 1, 1, 4126, -640, 3210) == 1); // charger plug -> dirty
+    }
     return 0;
 }

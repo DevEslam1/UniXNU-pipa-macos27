@@ -374,11 +374,17 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     CHECK(swpac_compute_rewrite(0xd500419fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
     CHECK(swpac_compute_rewrite(0xd50343dfu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
 
-    // System-register forms of DIT/SSBS + FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
-    CHECK(swpac_compute_rewrite(0xd51b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR DIT, x0
-    CHECK(swpac_compute_rewrite(0xd53b42a0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, DIT
-    CHECK(swpac_compute_rewrite(0xd51b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MSR SSBS, x0
-    CHECK(swpac_compute_rewrite(0xd53b42c0u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // MRS x0, SSBS
+    // FEAT_SB (SB 0xD50330FF -> NOP) and system-register forms of DIT/SSBS (parity with Tier-1 static rewriter):
+    CHECK(swpac_compute_rewrite(SWPAC_INSN_SB, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP && p.kind == SWPAC_RW_NOP_PSTATE_IMM);
+    CHECK(swpac_compute_rewrite(SWPAC_INSN_SB, 0, &p) == SWPAC_PATCH_ERR_MODE);
+    CHECK(swpac_compute_rewrite(0xd51b42a0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MSR DIT, x0 -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42a0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xaa1f03e0u);          // MRS x0, DIT -> MOV x0, xzr
+    CHECK(swpac_compute_rewrite(0xd53b42bfu, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MRS xzr, DIT -> NOP
+    CHECK(swpac_compute_rewrite(0xd51b42c3u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MSR SSBS, x3 -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42c2u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xaa1f03e2u);          // MRS x2, SSBS -> MOV x2, xzr
+    CHECK(swpac_compute_rewrite(0xd53b42dfu, 1, &p) == SWPAC_PATCH_OK && p.new_insn == SWPAC_INSN_NOP);       // MRS xzr, SSBS -> NOP
+    CHECK(swpac_compute_rewrite(0xd53b42a0u, 0, &p) == SWPAC_PATCH_ERR_MODE);                                 // QARMA mode still refuses!
+    // FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
     CHECK(swpac_compute_rewrite(0x6e82e420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCADD v0.4s, v1.4s, v2.4s, #90
     CHECK(swpac_compute_rewrite(0x6e82c420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCMLA v0.4s, v1.4s, v2.4s, #0
     CHECK(swpac_compute_rewrite(0xd500401fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // CFINV
