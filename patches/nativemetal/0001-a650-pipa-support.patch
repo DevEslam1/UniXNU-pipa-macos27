@@ -164,7 +164,7 @@ index 784955e..54a1a46 100644
  
      pub fn owned_is_coherent(&self) -> bool {
 -        (self.params.flags & params_flags::OWNED_COHERENT) != 0
-+        self.device_info.chip_id != native_metal_schema::ADRENO650_CHIP_ID
++        self.device_info().chip_id != native_metal_schema::ADRENO650_CHIP_ID
 +            && (self.params.flags & params_flags::OWNED_COHERENT) != 0
      }
  
@@ -173,7 +173,7 @@ index 784955e..54a1a46 100644
  
      pub fn import_rw_coherent_supported(&self) -> bool {
          self.owned_is_coherent()
-+            && self.device_info.chip_id != native_metal_schema::ADRENO650_CHIP_ID
++            && self.device_info().chip_id != native_metal_schema::ADRENO650_CHIP_ID
              && (self.params.flags & params_flags::IMPORT_RW_COHERENT) != 0
              && Self::coherent_client_iosurface_enabled()
      }
