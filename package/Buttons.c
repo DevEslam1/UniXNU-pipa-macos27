@@ -121,8 +121,9 @@ static void buttons_thread(void *parameter, int wait_result) {
 
 void native_buttons_probe(void) {
     static int started;
-    unsigned on = 0;
-    if (started || !PE_parse_boot_argn("pipa-buttons", &on, sizeof on) || !on) return;
+    unsigned on = 1;
+    PE_parse_boot_argn("pipa-buttons", &on, sizeof on);
+    if (started || !on) return;
     started = 1;
     void *thread = 0;
     if (kernel_thread_start(buttons_thread, 0, &thread) == 0) thread_deallocate(thread);
