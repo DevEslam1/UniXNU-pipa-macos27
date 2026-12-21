@@ -874,10 +874,46 @@ PIPA_LABEL_AND_FORWARD()
 PIPA_LABEL_AND_FORWARD()
 @end
 
+static NSData *pipa_unwrap_fat_metallib(NSData *data) {
+    if (!data || data.length < 28) return data;
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    uint32_t magic = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    if (magic == 0xCAFEBABEu) {
+        uint32_t nfat = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
+        for (uint32_t i = 0; i < nfat && (8u + (i + 1u) * 20u) <= data.length; ++i) {
+            const uint8_t *e = b + 8u + i * 20u;
+            uint32_t cpu = ((uint32_t)e[0] << 24) | ((uint32_t)e[1] << 16) | ((uint32_t)e[2] << 8) | e[3];
+            uint32_t off = ((uint32_t)e[8] << 24) | ((uint32_t)e[9] << 16) | ((uint32_t)e[10] << 8) | e[11];
+            uint32_t sz  = ((uint32_t)e[12] << 24) | ((uint32_t)e[13] << 16) | ((uint32_t)e[14] << 8) | e[15];
+            if (cpu == 0x01000017u && off <= data.length && sz <= data.length - off) {
+                return [data subdataWithRange:NSMakeRange(off, sz)];
+            }
+        }
+    }
+    return data;
+}
+
+@interface PipaMTLDepthStencilState : NSObject <MTLDepthStencilState>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device;
+@end
+
+@implementation PipaMTLDepthStencilState {
+    __weak PipaMTLDevice *_device;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device {
+    if ((self = [super init])) _device = device;
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
+@end
+
 @implementation PipaMTLCommandQueue {
     PipaMTLDevice *_device;
     NSUInteger _gpuPriority;
     NSUInteger _bgGpuPriority;
+    dispatch_queue_t _completionQueue;
+    dispatch_queue_t _submissionQueue;
 }
 - (instancetype)initWithDevice:(PipaMTLDevice *)device {
     if ((self = [super init])) {
@@ -891,6 +927,8 @@ PIPA_LABEL_AND_FORWARD()
     return [[PipaMTLCommandBuffer alloc] initWithQueue:self device:_device];
 }
 - (id<MTLDevice>)device { return _device; }
+- (void)setCompletionQueue:(dispatch_queue_t)queue { _completionQueue = queue; }
+- (void)setSubmissionQueue:(dispatch_queue_t)queue { _submissionQueue = queue; }
 - (NSUInteger)getGPUPriority { return _gpuPriority; }
 - (NSUInteger)getBackgroundGPUPriority { return _bgGpuPriority; }
 - (BOOL)setGPUPriority:(NSUInteger)prio { _gpuPriority = prio; return YES; }
@@ -931,6 +969,7 @@ typedef struct {
         {"PipaMTLRenderCommandEncoder", "MTLRenderCommandEncoder"},
         {"PipaMTLBlitCommandEncoder", "MTLBlitCommandEncoder"},
         {"PipaMTLComputeCommandEncoder", "MTLComputeCommandEncoder"},
+        {"PipaMTLDepthStencilState", "MTLDepthStencilState"},
     };
     for (size_t i = 0; i < sizeof(kConformances) / sizeof(kConformances[0]); ++i) {
         Class cls = objc_getClass(kConformances[i][0]);
@@ -1287,24 +1326,37 @@ typedef struct {
     return nil;
 }
 - (nullable id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
-    fprintf(stderr, "PipaMTLDevice: newDefaultLibraryWithBundle -> nil\n"); fflush(stderr);
-    (void)bundle; if (error) *error = nil; return nil;
+    NSURL *url = bundle ? [bundle URLForResource:@"default" withExtension:@"metallib"] : nil;
+    fprintf(stderr, "PipaMTLDevice: newDefaultLibraryWithBundle -> %s\n",
+            url ? url.path.UTF8String : "<nil>");
+    fflush(stderr);
+    return url ? [self newLibraryWithURL:url error:error] : nil;
 }
 - (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
-    fprintf(stderr, "PipaMTLDevice: newLibraryWithURL -> nil\n"); fflush(stderr);
-    (void)url; if (error) *error = nil; return nil;
+    NSData *raw = url ? [NSData dataWithContentsOfURL:url options:0 error:error] : nil;
+    NSData *data = pipa_unwrap_fat_metallib(raw);
+    id<MTLLibrary> lib = data ? [[PipaMTLLibrary alloc] initWithDevice:self data:data error:error] : nil;
+    fprintf(stderr, "PipaMTLDevice: newLibraryWithURL(%s) raw=%lu slice=%lu lib=%p\n",
+            url ? url.path.UTF8String : "<nil>",
+            (unsigned long)(raw ? raw.length : 0),
+            (unsigned long)(data ? data.length : 0),
+            (__bridge void *)lib);
+    fflush(stderr);
+    return lib;
 }
 - (nullable id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
-    fprintf(stderr, "PipaMTLDevice: newLibraryWithFile -> nil\n"); fflush(stderr);
-    (void)filepath; if (error) *error = nil; return nil;
+    if (!filepath) return nil;
+    return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
 }
 - (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error {
     fprintf(stderr, "PipaMTLDevice: newLibraryWithSource -> nil\n"); fflush(stderr);
     (void)source; (void)options; if (error) *error = nil; return nil;
 }
 - (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newDepthStencilState -> nil\n"); fflush(stderr); }
-    (void)descriptor; return nil;
+    (void)descriptor;
+    static int c = 0;
+    if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newDepthStencilState -> OK\n"); fflush(stderr); }
+    return [[PipaMTLDepthStencilState alloc] initWithDevice:self];
 }
 - (nullable id)newHeapWithDescriptor:(id)descriptor {
     static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newHeap -> nil\n"); fflush(stderr); }
