@@ -37,13 +37,32 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch llvmorg-19.1.7 https://github.com/llvm/llvm-project.git "${{ runner.temp }}/llvm-src"
+          # Build native arm64 llvm-min-tblgen first so macOS never SIGKILLs unsigned arm64e tablegen
+          cmake -S "${{ runner.temp }}/llvm-src/llvm" -B "${{ runner.temp }}/llvm-host-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DLLVM_TARGETS_TO_BUILD="" \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_RTTI=OFF \
+            -DLLVM_ENABLE_EH=OFF
+          ninja -C "${{ runner.temp }}/llvm-host-build" llvm-min-tblgen
+
           cmake -S "${{ runner.temp }}/llvm-src/llvm" -B "${{ runner.temp }}/llvm-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64e \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_CROSSCOMPILING=ON \
+            -DCMAKE_SYSTEM_NAME=Darwin \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/llvm-arm64e-install" \
-            -DLLVM_OPTIMIZED_TABLEGEN=ON \
-            -DCROSS_TOOLCHAIN_FLAGS_NATIVE="-DCMAKE_OSX_ARCHITECTURES=arm64;-DCMAKE_BUILD_TYPE=Release" \
+            -DLLVM_NATIVE_TOOL_DIR="${{ runner.temp }}/llvm-host-build/bin" \
+            -DLLVM_TABLEGEN="${{ runner.temp }}/llvm-host-build/bin/llvm-min-tblgen" \
             -DLLVM_TARGETS_TO_BUILD="" \
             -DLLVM_BUILD_LLVM_DYLIB=OFF \
             -DLLVM_LINK_LLVM_DYLIB=OFF \
