@@ -96,14 +96,12 @@ jobs:
           #define PIPA_MTL26_COMPAT_SHIM 1
           typedef NS_ENUM(NSInteger, MTLBufferSparseTier) { MTLBufferSparseTierNone = 0 };
           typedef NS_ENUM(NSInteger, MTLTextureSparseTier) { MTLTextureSparseTierNone = 0 };
-          @interface MTLFunctionReflection : NSObject
-          @end
           #endif
           #endif
           '''
           needle = "@interface NMV2FunctionReflection : MTLFunctionReflection"
           if needle in s:
-              s = s.replace(needle, shim + "\n" + needle, 1)
+              s = s.replace(needle, shim + "\n@interface NMV2FunctionReflection : NSObject", 1)
           else:
               s = shim + "\n" + s
           p.write_text(s)
