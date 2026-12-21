@@ -258,6 +258,17 @@ int trapReadMem(void *ctx, uint64_t addr, uint8_t sizeBytes, uint64_t *outVal) {
     return 0;
 }
 
+int trapWriteMem(void *ctx, uint64_t addr, uint8_t sizeBytes, uint64_t val) {
+    if (sizeBytes != 1U && sizeBytes != 2U && sizeBytes != 4U && sizeBytes != 8U) return -1;
+    TrapMemCtx *m = static_cast<TrapMemCtx *>(ctx);
+    if (!m->isEl1) {
+        return (copyout(&val, addr, sizeBytes) == 0) ? 0 : -1;
+    }
+    if (kvtophys(addr) == 0ULL || kvtophys(addr + (uint64_t)(sizeBytes - 1U)) == 0ULL) return -1;
+    memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(addr)), &val, sizeBytes);
+    return 0;
+}
+
 int trapRead64(void *ctx, uint64_t addr, uint64_t *outVal) {
     return trapReadMem(ctx, addr, 8U, outVal);
 }
@@ -459,7 +470,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     st.elr_nested = ss->pc;
 
     TrapMemCtx mctx = { is_el1, ns };
-    struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128 };
+    struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128, trapWriteMem };
     struct swpac_exec_result res;
     swpac_emulate_decoded(&st, &d, &gCfg, &mops, &res);
 
@@ -492,6 +503,8 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     case SWPAC_OP_LDAPRH:
     case SWPAC_OP_LDAPR32:
     case SWPAC_OP_LDAPR64:
+    case SWPAC_OP_LDAPUR:
+    case SWPAC_OP_STLUR:
         incRelaxed(&pipa_swpac_ldapr);
         break;
     case SWPAC_OP_FCADD:

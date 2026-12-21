@@ -110,6 +110,9 @@ enum swpac_op {
     SWPAC_OP_LDAPRH,
     SWPAC_OP_LDAPR32,
     SWPAC_OP_LDAPR64,
+    // ARMv8.4 FEAT_LRCPC2 unscaled acquire-load / release-store
+    SWPAC_OP_LDAPUR,
+    SWPAC_OP_STLUR,
     // ARMv8.3 FEAT_FCMA complex vector FP
     SWPAC_OP_FCADD,
     SWPAC_OP_FCMLA_VEC,
@@ -162,14 +165,14 @@ struct swpac_decoded {
 static inline int swpac_may_be_emulated(uint32_t insn) {
     static const uint64_t kTop8Mask[4] = {
         /* 0x00..0x3F: 0x1E (FJCVTZS), 0x2E/0x2F (FCMA Q=0), 0x38 (LDAPRB), 0x3A (SETF8/16) */
-        (1ULL << 0x1EU) | (1ULL << 0x2EU) | (1ULL << 0x2FU) | (1ULL << 0x38U) | (1ULL << 0x3AU),
+        (1ULL << 0x1EU) | (1ULL << 0x2EU) | (1ULL << 0x2FU) | (1ULL << 0x19U) | (1ULL << 0x38U) | (1ULL << 0x3AU),
         /* 0x40..0x7F: 0x6E/0x6F (FCMA Q=1), 0x78 (LDAPRH) */
-        (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x78U - 0x40U)),
+        (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x59U - 0x40U)) | (1ULL << (0x78U - 0x40U)),
         /* 0x80..0xBF: 0x9A (PACGA), 0xB8 (LDAPR32), 0xBA (RMIF) */
-        (1ULL << (0x9AU - 0x80U)) | (1ULL << (0xB8U - 0x80U)) | (1ULL << (0xBAU - 0x80U)),
+        (1ULL << (0x9AU - 0x80U)) | (1ULL << (0x99U - 0x80U)) | (1ULL << (0xB8U - 0x80U)) | (1ULL << (0xBAU - 0x80U)),
         /* 0xC0..0xFF: 0xCE (SHA3/SHA512), 0xD5 (CFINV/DIT/SSBS), 0xD6/0xD7 (PAC br/ret), 0xDA (1-src PAC), 0xF8 (LDRAA/LDAPR64) */
         (1ULL << (0xCEU - 0xC0U)) | (1ULL << (0xD5U - 0xC0U)) | (1ULL << (0xD6U - 0xC0U))
-            | (1ULL << (0xD7U - 0xC0U)) | (1ULL << (0xDAU - 0xC0U)) | (1ULL << (0xF8U - 0xC0U)),
+            | (1ULL << (0xD7U - 0xC0U)) | (1ULL << (0xD9U - 0xC0U)) | (1ULL << (0xDAU - 0xC0U)) | (1ULL << (0xF8U - 0xC0U)),
     };
     uint32_t top8 = insn >> 24;
     return (int)((kTop8Mask[top8 >> 6] >> (top8 & 63U)) & 1ULL);
@@ -285,6 +288,29 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
         if ((insn & 0xFFFFFC00U) == 0xF8BFC000U) {
             d.op   = SWPAC_OP_LDAPR64;
             d.aux0 = 8U;
+        }
+        return d;
+    }
+
+    case 0x19U:
+    case 0x59U:
+    case 0x99U:
+    case 0xD9U: {
+        // ARMv8.4 FEAT_LRCPC2: STLUR/LDAPUR/LDAPURS* (size 0..3, opc 0..3, imm9 signed byte offset)
+        // Encoding: size[31:30] 0 11001 opc[23:22] 0 imm9[20:12] 00 Rn[9:5] Rt[4:0]
+        if ((insn & 0x3F200C00U) == 0x19000000U) {
+            uint32_t sz = (insn >> 30) & 3U;
+            uint32_t opc = (insn >> 22) & 3U;
+            int32_t imm9 = (int32_t)((insn >> 12) & 0x1FFU);
+            if (imm9 & 0x100) imm9 -= 0x200;
+            d.aux0 = (uint8_t)(1U << sz);
+            d.simm = imm9;
+            d.key  = (uint8_t)opc; // reuse key field for opc (0=STLUR, 1=LDAPUR, 2=sign64, 3=sign32)
+            if (opc == 0U) {
+                d.op = SWPAC_OP_STLUR;
+            } else if (opc == 1U || (opc == 2U && sz < 3U) || (opc == 3U && sz < 2U)) {
+                d.op = SWPAC_OP_LDAPUR;
+            }
         }
         return d;
     }
@@ -1185,6 +1211,7 @@ struct swpac_mem_ops {
     int (*read_mem)(void *ctx, uint64_t addr, uint8_t size_bytes, uint64_t *out_val);
     int (*read_vec128)(void *ctx, uint8_t vreg, uint64_t out_q[2]);
     int (*write_vec128)(void *ctx, uint8_t vreg, const uint64_t in_q[2]);
+    int (*write_mem)(void *ctx, uint64_t addr, uint8_t size_bytes, uint64_t val);
 };
 
 enum swpac_exec_status {
@@ -1413,6 +1440,59 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         swpac_fjcvtzs(dn_bits, &w, &z);
         swpac_write_gpr_xzr(st, d.rd, (uint64_t)w);
         st->cpsr = (st->cpsr & ~SWPAC_PSR_NZCV_MASK) | (z ? SWPAC_PSR_Z_BIT : 0U);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
+
+    case SWPAC_OP_LDAPUR: {
+        uint64_t addr = swpac_read_gpr_sp(st, d.rn) + (uint64_t)(int64_t)d.simm;
+        uint64_t loaded = 0ULL;
+        int mrc = -1;
+        if (mem && mem->read_mem) {
+            mrc = mem->read_mem(mem->ctx, addr, d.aux0, &loaded);
+        } else if (mem && mem->read64 && d.aux0 == 8U) {
+            mrc = mem->read64(mem->ctx, addr, &loaded);
+        }
+        if (mrc != 0) {
+            res->fault_addr = addr;
+            res->status = SWPAC_RES_MEM_FAULT;
+            return;
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t opc = (uint32_t)d.key;
+        if (opc == 1U) {
+            if (d.aux0 == 1U) loaded &= 0xFFULL;
+            else if (d.aux0 == 2U) loaded &= 0xFFFFULL;
+            else if (d.aux0 == 4U) loaded &= 0xFFFFFFFFULL;
+        } else if (opc == 2U) {
+            if (d.aux0 == 1U) loaded = (uint64_t)(int64_t)(int8_t)loaded;
+            else if (d.aux0 == 2U) loaded = (uint64_t)(int64_t)(int16_t)loaded;
+            else if (d.aux0 == 4U) loaded = (uint64_t)(int64_t)(int32_t)loaded;
+        } else if (opc == 3U) {
+            if (d.aux0 == 1U) loaded = (uint64_t)(uint32_t)(int32_t)(int8_t)loaded;
+            else if (d.aux0 == 2U) loaded = (uint64_t)(uint32_t)(int32_t)(int16_t)loaded;
+        }
+        swpac_write_gpr_xzr(st, d.rd, loaded);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
+
+    case SWPAC_OP_STLUR: {
+        uint64_t addr = swpac_read_gpr_sp(st, d.rn) + (uint64_t)(int64_t)d.simm;
+        uint64_t val = swpac_read_gpr_xzr(st, d.rd);
+        if (!mem || !mem->write_mem) {
+            res->fault_addr = addr;
+            res->status = SWPAC_RES_MEM_FAULT;
+            return;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (mem->write_mem(mem->ctx, addr, d.aux0, val) != 0) {
+            res->fault_addr = addr;
+            res->status = SWPAC_RES_MEM_FAULT;
+            return;
+        }
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
         return;

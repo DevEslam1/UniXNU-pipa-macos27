@@ -157,6 +157,9 @@ static void test_decoder_exhaustive(void) {
     assert(swpac_decode(0x78BFC000U).op == SWPAC_OP_LDAPRH  && swpac_op_patchable(SWPAC_OP_LDAPRH) == 1);
     assert(swpac_decode(0xB8BFC000U).op == SWPAC_OP_LDAPR32 && swpac_op_patchable(SWPAC_OP_LDAPR32) == 1);
     assert(swpac_decode(0xF8BFC000U).op == SWPAC_OP_LDAPR64 && swpac_op_patchable(SWPAC_OP_LDAPR64) == 1);
+    assert(swpac_may_be_emulated(0xD9490000U) == 1);
+    assert(swpac_decode(0xD9490000U).op == SWPAC_OP_LDAPUR && swpac_decode(0xD9490000U).simm == 0x90 && swpac_decode(0xD9490000U).aux0 == 8U);
+    assert(swpac_may_be_emulated(0x19000000U) == 1 && swpac_decode(0x19000000U).op == SWPAC_OP_STLUR);
     assert(swpac_decode(0xD500401FU).op == SWPAC_OP_CFINV   && swpac_op_patchable(SWPAC_OP_CFINV) == 0);
     assert(swpac_decode(0xBA01842AU).op == SWPAC_OP_RMIF    && swpac_op_patchable(SWPAC_OP_RMIF) == 0);
     assert(swpac_decode(0x3A00080DU).op == SWPAC_OP_SETF8   && swpac_decode(0x3A00480DU).op == SWPAC_OP_SETF16);
@@ -187,7 +190,7 @@ static void test_pac_qarma_ldraa_and_fjcvtzs(void) {
     struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128, NULL };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
 
@@ -254,7 +257,7 @@ static void test_lrcpc_acquire_loads(void) {
     struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128, NULL };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
 
@@ -364,7 +367,7 @@ static void test_fcma_pure_integer_ieee754(void) {
     struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128, NULL };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
     memset(&st, 0, sizeof(st));
@@ -437,7 +440,7 @@ static void test_fast_path_prefilter_and_throughput(void) {
             assert(swpac_decode((b << 24) | 0xBFC000U).op == SWPAC_OP_NONE);
         }
     }
-    assert(active_top8 == 17U);
+    assert(active_top8 == 21U);
 
     // Every emulated instruction family must pass swpac_may_be_emulated() == 1.
     const uint32_t all_valid[] = {
@@ -553,7 +556,7 @@ static void test_sha3_and_sha512_crypto(void) {
     struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
     struct mock_env env;
     memset(&env, 0, sizeof(env));
-    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128 };
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128, NULL };
     struct swpac_cpu_state st;
     struct swpac_exec_result res;
     memset(&st, 0, sizeof(st));
