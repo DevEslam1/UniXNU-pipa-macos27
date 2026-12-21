@@ -34,6 +34,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
+#include "freedreno/ir3/ir3_nir.h"
 #include "freedreno/ir3/ir3_shader.h"
 #include "util/ralloc.h"
 
@@ -63,7 +64,6 @@ struct Ir3CompilerHolder {
         struct ir3_compiler_options opts{};
         opts.bindless_fb_read_descriptor = -1;
         opts.bindless_fb_read_slot       = -1;
-        opts.robust_ubo_access           = true;
         opts.push_ubo_with_preamble      = true;   // Hoist UBO loads into Adreno 650 SHPS preamble
         opts.disable_cache               = false;
 
@@ -350,7 +350,7 @@ static int lower_air_function_to_nir(llvm::Function &fn,
     bool progress = false;
     do {
         progress = false;
-        NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+        NIR_PASS(progress, b.shader, nir_copy_prop);
         NIR_PASS(progress, b.shader, nir_opt_cse);
         NIR_PASS(progress, b.shader, nir_opt_peephole_select, 8, true, true);
         NIR_PASS(progress, b.shader, nir_opt_algebraic);
@@ -409,7 +409,7 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     gl_shader_stage mesa_stage = to_mesa_stage(out->stage);
     nir_shader *nir = nullptr;
     bool uses_tex = false;
-    int rc = lower_air_function_to_nir(*entry, mesa_stage, opts, compiler->nir_options, &nir, &uses_tex);
+    int rc = lower_air_function_to_nir(*entry, mesa_stage, opts, ir3_get_compiler_options(compiler), &nir, &uses_tex);
     if (rc != 0 || !nir) return rc != 0 ? rc : -EINVAL;
 
     // 4. Compile NIR -> Adreno 650 (a6xx_gen3) IR3 machine code via libfreedreno_ir3.
