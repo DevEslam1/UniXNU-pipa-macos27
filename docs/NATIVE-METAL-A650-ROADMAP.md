@@ -13,3 +13,11 @@ Upstream `UniXNU` has deprecated `AdrenoMetal` (`metal2vulkan` + Mesa Turnip) in
 2. **PM4 emitter (`cpp/pm4-a650/`):** Fork `cpp/pm4-a740/` using Mesa `a6xx.xml` (pinned `85fda3b36405`), dropping A7xx-only `CP_BV_*` / `SP_CS_CNTL_0/1` (`0xa9c2/0xa9c3`) packets and using A6xx `HLSQ_CS_CNTL_0/1` + `CP_SET_DRAW_STATE`. Validate offline with Mesa `cffdump`.
 3. **Kernel `Adreno650` ABI:** Add `Method 21 (SubmitManifestFlex)` and `IOConnectMapMemory64('STAT')` RO status page while keeping `pipa`'s proven `A650Gmu.c`, `a650_hwcg`, `a650_protect`, `CP_APRIV_CNTL=0x6e`, and `gpuRestart` auto-recovery.
 4. **SM8250 Safety Rule:** Do **not** enable `NativeAdrenoParamsOwnedCoherent` (hardware IO-coherency) on SM8250 without full validation — it caused 30 s kernel hangs on `UniXNU-elish` and zero-IB hangs (`int-147`) on `UniXNU-tb371fc`.
+
+## Current `NativeAdrenoMetal` + Turnip Track (Status)
+- **Asymmetric client VM windows** (`NativeAdrenoMaxClients = 25`: slot 0 = `768 MiB`, slots 1..8 = `80 MiB`, slots 9..24 = `8 MiB`) resolved `ERROR_OUT_OF_DEVICE_MEMORY` and userland `Adreno650: ref` errors in `LOG.BIN v26`.
+- **Shader cache sandbox fallback** (`SharedShaderCache.h` + `NativeAdrenoMetalPlugin.mm`) uses `sandbox_check` before `mkdir` and falls back to `/private/var/tmp/NativeAdrenoMetal.cache-<uid>/ir3`.
+- **No `llvm-strip -x`** on `NativeAdrenoMetal`: always assert `LC_SYMTAB.symoff % 8 == 0 && stroff % 8 == 0` after signing with `CommandLineTools/usr/bin/ld` (`arm64e`).
+- **No `/private/var/ngpu/tu_debug` file read**: removed to prevent split-brain `TU_DEBUG` between unsandboxed `WindowServer` and sandboxed apps (`tu-debug=` boot arg remains available for uniform overrides).
+- **SM8250 DPU v6.0 direct scanout spec** is host-tested in `package/Dpu6BackendBoard.h` / `package/Dpu6BackendTests.c` (`CTL0_FLUSH=0x01018`, `0x9c000000`/7200, Apps SMMU CB4 `SID=0x820`, mask `0x402`). Keep `supportsExtendedXR10Formats = 0` until DPU v6.0 10-bit scanout is live.
+- See [docs/LESSONS-LEARNED.md](LESSONS-LEARNED.md) for the full root-cause log and open items (including blank `Terminal` on the latest `boot.img`).

@@ -364,7 +364,7 @@ kernel_args = [
   "pipa-buttons=1",
   "pipa-battery=1",
   "adsp=4",
-  "pipa-extra=1",
+  "pipa-extra=0",
   "pipa-gpu=12",
   "gpu-addon=1",
   "gpu-bundle-system=1",
@@ -374,6 +374,8 @@ kernel_args = [
   "ci-mps=0",
   "ramoops-quiet=0",
   "phase1-obs=1",
+  "m2v-pass-fusion=1",
+  "m2v-fb-inpass=1",
 ]
 # Note: 0x5de1134 text_fixups removed — NOPing it forces WindowServer onto unsupported 'b3a8'/RGB10A82PXR10 instead of RGhA + fb-half=2 GPU scanout.
 

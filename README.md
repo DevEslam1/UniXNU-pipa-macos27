@@ -6,7 +6,7 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
 
 | Profile (`board.toml`) | CLI Flag | Arch / XNU | Defconfig | `kernel_args` | Current Status |
 | --- | --- | --- | --- | --- | --- |
-| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 902 / 1000 B (`915 B` w/ `data-reset=1`) | **Active hardware target** — boots on tablet with `__NATIVE_RODATA`, SW-PAC, 120 Hz GPU display, touch, BT HID, USB, Wi-Fi, Audio, `lite=2`, `WriteBooster`, and A650 Metal defaults |
+| `macos-27.3-26C5035r` (`Mac17,11`) | `--os macos-27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_macos_defconfig` | 965 / 1000 B (`978 B` w/ `data-reset=1` in `board.toml`; `unixnu.toml` currently on proven `983 / 1000 B`) | **Active hardware target** — boots with `__NATIVE_RODATA`, SW-PAC, 120 Hz GPU display, touch, BT HID, USB, Wi-Fi, Audio, and `pipa-extra=0` (see [LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md)) |
 | `ipados-17.7.11-21H461` (default) | `--os 17` | `arm64`, `xnu-10063.141.1` | `configs/pipa_defconfig` | 946 / 1000 B | Upstream baseline hardware-proven on `pipa` |
 | `ipados-27.0.1-24A446` (`iPad17,3`) | `--os 27` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados27_defconfig` | 877 / 1000 B | Host & static-verified only (not booted on tablet) |
 | `ipados-26.5.2-23F84` (`iPad17,3`) | `--os 26` | `arm64e`, `xnu-12377.121.6`, `HAS_SW_PAC` | `configs/pipa_ipados26_defconfig` | 767 / 1000 B | Host & static-verified only (not booted on tablet) |
@@ -24,6 +24,7 @@ Multi-OS **UniXNU** device repository (Format 2) for the **Xiaomi Pad 6 (`pipa`,
   * `com.apple.wifip2pd` auto-disable in `BootWatchdogPolicy.c` (prevents `airportd` XPC deadlock) + `kVirtualIfRole`/`kVirtualIfParent` in `PipaAirport`.
   * E-First Thermal Shedding (`cpufreq-e-shed=1`), 4-sample EMA battery ETA + `Watts`/`CycleCount`, contiguous UFS `readv` coalescing, `org.unixnu.swaptune` (`vm.compressor_mode=4`), and unified `pipa-extra=1` opt-in policy.
 * **Experimental / deferred (no macOS userspace consumer yet):**
+  * **Known open items & boot safety rules:** Keep **`pipa-extra=0`** (`pipa-extra=1` hits `OSMetaClass: preModLoad() wasn't called for class PipaDisplayPortService` and hangs at `t=18.095s`). `Terminal` shader-cache error and `ERROR_OUT_OF_DEVICE_MEMORY` are fixed and verified in `LOG.BIN v26`; `NativeAdrenoMetal.bundle` no longer reads stale `/private/var/ngpu/tu_debug` (preventing split-brain compositor/app Turnip flags). On the latest flash (`86b6563b33...`), `Terminal` still rendered blank — tracked in [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md).
   * `PipaVenus` (Iris2 hardware video codec) and `PipaCamera` (CAMSS) stay gated behind `pipa-extra=2`; macOS VideoToolbox and AVFoundation expect Apple Silicon media blocks.
   * `PipaWcd9380` (mics & analog USB-C audio) is opt-in and excluded from default `macos-27.3` `kernel_args`.
 
@@ -44,7 +45,7 @@ All 19 drivers are verified by `scripts/check-pipa.py --board-only` and backed b
 | **Bluetooth (QCA6390 H4)** | `PipaBluetooth.cpp`, `PipaBluetoothTty.c` | `pipa-bt=4` | QCA6390 coex + UART + `QUP0` `HW_CTRL` clock fix | **HID keyboard & mouse verified on hardware**; A2DP pending |
 | **Audio (Quad AW88261 + HAL)** | `PipaAudio.cpp`, `PipaSound.cpp`, `hal/PipaAudioPlugIn.c` | `adsp=4` | CoreAudio HAL plugin, `-12 dB` safe cap + 500 ms silence guard, `QUP0` `HW_CTRL` clock fix | Hardware-booted; `HW_CTRL` fix ready to test |
 | **Touch, Buttons & Keyboard** | `TouchProbe.cpp`, `PipaKeyboard.cpp`, `PipaMacHidInput.cpp` | `pipa-touch=5`, `pipa-kbd=4`, `pipa-buttons=1` | NT36532 polling default (`irqArg=0`, opt-in `pipa-touch-irq=1`), `nanosic,803` magnetic keyboard | Touch & buttons hardware-booted; keyboard ready to test |
-| **Opt-In Tier 1 (`pipa-extra=1`)** | `ExtraDriversPolicy.h`, `PipaSensorsSleep`, `PipaFastCharge`, `PipaPenCharger`, `PipaDisplayPort` | `pipa-extra=1` | Safe defaults: Hall sensors (stage 3), WFI-only sleep (stage 2, deep collapse off), FastCharge ADC + 30 s watchdog with **`CHG_EN=0`** (stage 3; 33 W stage 4 strictly opt-in), RX1665 pen (stage 4), DP Alt Mode probe (stage 2) | Host-verified; enabled in `board.toml` for next flash |
+| **Opt-In Tier 1 (`pipa-extra=1`)** | `ExtraDriversPolicy.h`, `PipaSensorsSleep`, `PipaFastCharge`, `PipaPenCharger`, `PipaDisplayPort` | **`pipa-extra=0`** (default safe) | Safe defaults: Hall sensors (stage 3), WFI-only sleep (stage 2, deep collapse off), FastCharge ADC + 30 s watchdog with **`CHG_EN=0`** (stage 3; 33 W stage 4 strictly opt-in), RX1665 pen (stage 4), DP Alt Mode probe (stage 2) | **Gated off (`0`)** — `pipa-extra=1` hangs at `t=18.095s` (`PipaDisplayPortService` `preModLoad()`) |
 | **Opt-In Tier 2 (`pipa-extra=2`)** | `PipaVenus.cpp`, `PipaCamera.cpp`, `PipaWcd9380.cpp` | Read-only snapshot (`pipa-extra=1`) / active (`pipa-extra=2` or explicit arg) | Venus Iris2 codec, CAMSS OV13B10/Hi-846, WCD9380 mics/analog USB-C | Experimental / deferred |
 
 ## 3-Tier Software PAC & ARMv8.3+ Layer (`HAS_SW_PAC`)
@@ -117,10 +118,11 @@ python3 scripts/extract-venus-firmware.py --check
 
 ## Additional Documentation
 
-* [AGENTS.md](https://www.google.com/search?q=AGENTS.md) — Hardware invariants, boot-arg budget (`<= 1000 B`), `boot.img` size limit (`<= 192 MiB`), and build notes
-* [docs/WIFI_BT_HANDOFF.md](https://www.google.com/search?q=docs%2FWIFI_BT_HANDOFF.md) — Wi-Fi, Bluetooth, GPU, and Touch bring-up status & diagnostics
-* [docs/NATIVE-METAL-A650-ROADMAP.md](https://www.google.com/search?q=docs%2FNATIVE-METAL-A650-ROADMAP.md) — Adreno 650 NativeMetal roadmap (`pipa-metal=hakios`)
-* [docs/MULTIBOOT.md](https://www.google.com/search?q=docs%2FMULTIBOOT.md) — Safe `--dry-run`-default HyperOS + macOS 27.3 / iPadOS GPT multiboot guide
+* [AGENTS.md](AGENTS.md) — Hardware invariants, boot-arg budget (`<= 1000 B`), `boot.img` size limit (`<= 192 MiB`), and build notes
+* [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md) — Root causes, exact fixes, toolchain gotchas, and open items from macOS 27.3 hardware testing
+* [docs/WIFI_BT_HANDOFF.md](docs/WIFI_BT_HANDOFF.md) — Wi-Fi, Bluetooth, GPU, and Touch bring-up status & diagnostics
+* [docs/NATIVE-METAL-A650-ROADMAP.md](docs/NATIVE-METAL-A650-ROADMAP.md) — Adreno 650 NativeMetal roadmap (`pipa-metal=hakios`), DPU v6.0 spec, and `NativeAdrenoMetal` status
+* [docs/MULTIBOOT.md](docs/MULTIBOOT.md) — Safe `--dry-run`-default HyperOS + macOS 27.3 / iPadOS GPT multiboot guide
 
 ## HakiOS-Informed Shims & Opt-In Direct Adreno 650 Metal
 
@@ -129,6 +131,6 @@ python3 scripts/extract-venus-firmware.py --check
 
 ## License & Third-Party Attributions
 
-* **Core repository:** **BSD-2-Clause-Patent** (see [LICENSE](https://www.google.com/search?q=LICENSE)).
+* **Core repository:** **BSD-2-Clause-Patent** (see [LICENSE](LICENSE)).
 * **HakiOS-informed shims & IOKit/daemon ABI conventions:** informed by `oosexgang/hakios-xnu-kernel` (**MIT** for `components/metal/plugin`, **APSL-2.0** for `drivers/iokit` & `components/{audio,brightness,statusbar,sep}`).
-* **Adreno 650 (`a6xx_gen3`) hardware constants & magic registers:** verified against Mesa Freedreno (**MIT**, see [drivers/PipaHakiosMetal/LICENSE](https://www.google.com/search?q=drivers%2FPipaHakiosMetal%2FLICENSE)).
+* **Adreno 650 (`a6xx_gen3`) hardware constants & magic registers:** verified against Mesa Freedreno (**MIT**, see [drivers/PipaHakiosMetal/LICENSE](drivers/PipaHakiosMetal/LICENSE)).
