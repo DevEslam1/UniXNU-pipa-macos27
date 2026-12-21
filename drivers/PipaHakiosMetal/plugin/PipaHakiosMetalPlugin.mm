@@ -5,6 +5,7 @@
 // and zero-copy DPU scanout present (0x7f). Never submits mock IR3 binaries to real silicon.
 #import "PipaHakiosMetalPlugin.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -802,6 +803,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
 }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
+- (void)setResponsibleTaskIDs:(const uint32_t *)ids count:(NSUInteger)count { (void)ids; (void)count; }
 - (NSMutableDictionary *)userDictionary {
     static char kUserDictKey;
     @synchronized (self) {
@@ -867,6 +869,7 @@ typedef struct {
     io_service_t _acceleratorPort;
     id _deviceWrapper;
     id _acceleratorService;
+    id _targetArch;
     unsigned long _gpuPriority;
     unsigned long _bgGpuPriority;
 }
@@ -1139,8 +1142,6 @@ typedef struct {
     case MTLGPUFamilyApple1:
     case MTLGPUFamilyApple2:
     case MTLGPUFamilyApple3:
-    case MTLGPUFamilyApple4:
-    case MTLGPUFamilyApple5:
     case MTLGPUFamilyMac2:
         return YES;
     default:
@@ -1240,6 +1241,27 @@ typedef struct {
 - (NSString *)productName { return @"Qualcomm Adreno 650"; }
 - (NSString *)familyName { return @"Adreno 6xx"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
+
+// Darwin 26/27 MTLLoader asserts non-nil from -targetDeviceArchitecture (see hakios ArcturusEngineCA.m).
+// Returning cpuType=0 ensures every precompiled slice misses and pipelines compile from AIR.
+- (id)targetDeviceArchitecture {
+    if (!_targetArch) {
+        Class archCls = NSClassFromString(@"MTLTargetDeviceArchitecture");
+        id a = archCls ? [[archCls alloc] init] : nil;
+        if (a) {
+            SEL setCpu = sel_getUid("setCpuType:");
+            SEL setSub = sel_getUid("setSubType:");
+            SEL setVer = sel_getUid("setDriverVersion:");
+            if ([a respondsToSelector:setCpu]) ((void (*)(id, SEL, uint32_t))objc_msgSend)(a, setCpu, 0);
+            if ([a respondsToSelector:setSub]) ((void (*)(id, SEL, uint32_t))objc_msgSend)(a, setSub, 0);
+            if ([a respondsToSelector:setVer]) ((void (*)(id, SEL, uint64_t))objc_msgSend)(a, setVer, 0);
+        }
+        _targetArch = a;
+        fprintf(stderr, "PipaMTLDevice: targetDeviceArchitecture -> %p\n", (__bridge void *)a);
+        fflush(stderr);
+    }
+    return _targetArch;
+}
 
 // IOGPUMetalDevice ABI methods expected by Metal.framework / SkyLight on macOS 27.3
 // (matched verbatim against UniXNU's drivers/AdrenoMetal/IOGPUMetalDeviceShim.h).
