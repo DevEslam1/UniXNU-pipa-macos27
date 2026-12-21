@@ -150,13 +150,21 @@ jobs:
             [ -d "$PLUGIN_DIR" ] || PLUGIN_DIR="$TREE/build/adreno-metal-plugin-macos27"
           fi
 
-          # Sign bundle with 4 KiB pagesize for SM8250.
+          # Tier 1 static ARM64e PAC/LRCPC/PSTATE rewrite for SM8250 (Cortex-A77 lacks FEAT_PAuth),
+          # then ad-hoc sign with 4 KiB pagesize so WindowServer AIR->NIR->IR3 compilation runs natively.
           BUNDLE=$(find "$PLUGIN_DIR" -maxdepth 2 -name "*.bundle" | head -n 1)
-          if [ -n "$BUNDLE" ]; then
-            codesign --force --sign - --pagesize 4096 "$BUNDLE"
-          fi
-
           if [ -n "$BUNDLE" ] && [ -d "$BUNDLE" ]; then
+            REWRITER="${{ github.workspace }}/pipa/scripts/rewrite-arm64e-pac.py"
+            for bin in "$BUNDLE"/Contents/MacOS/*; do
+              [ -f "$bin" ] || continue
+              echo "Running Tier 1 static ARM64e PAC rewriter on $bin ..."
+              python3 "$REWRITER" "$bin" --in-place --allow-arm64 --verify --stats \
+                2>&1 | tee "$UNIXNU_OUT/logs/swpac-tier1-$(basename "$bin").log"
+            done
+
+            codesign --force --sign - --pagesize 4096 "$BUNDLE"
+            codesign -dvv "$BUNDLE" 2>&1 | grep -E "Identifier=|CDHash=|Page size" || true
+
             cp -R "$BUNDLE" "$UNIXNU_OUT/gpu-metal/NativeAdrenoMetal.bundle"
             python3 - "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" <<'PY'
           import struct, sys
@@ -168,6 +176,7 @@ jobs:
               if cmd == 0x2:
                   symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", data, off + 8)
                   print(f"LC_SYMTAB symoff={symoff} (mod8={symoff%8}) stroff={stroff} (mod8={stroff%8})")
+                  assert symoff % 8 == 0 and stroff % 8 == 0, "Misaligned LC_SYMTAB!"
               off += cmdsize
           PY
           fi
