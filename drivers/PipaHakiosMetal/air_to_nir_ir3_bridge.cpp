@@ -413,8 +413,6 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     if (rc != 0 || !nir) return rc != 0 ? rc : -EINVAL;
 
     // 4. Compile NIR -> Adreno 650 (a6xx_gen3) IR3 machine code via libfreedreno_ir3.
-    ir3_finalize_nir(compiler, nir);
-
     struct ir3_shader_options sh_opts{};
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts, nullptr);
     if (!shader) {
