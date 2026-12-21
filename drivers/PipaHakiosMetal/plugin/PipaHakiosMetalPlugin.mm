@@ -165,6 +165,8 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (void *)contents { return _cpuPtr; }
 - (uint64_t)gpuAddress { return _bo.iova; }
 - (id<MTLDevice>)device { return _device; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (void)makeAliasable {}
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
@@ -289,6 +291,8 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 }
 
 - (id<MTLDevice>)device { return _device; }
+- (void)setResponsibleProcess:(int)pid { (void)pid; }
+- (void)makeAliasable {}
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (!_descSubAllocated) {
@@ -798,19 +802,43 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
 }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
+- (NSMutableDictionary *)userDictionary {
+    static char kUserDictKey;
+    @synchronized (self) {
+        NSMutableDictionary *d = objc_getAssociatedObject(self, &kUserDictKey);
+        if (!d) {
+            d = [NSMutableDictionary dictionary];
+            objc_setAssociatedObject(self, &kUserDictKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return d;
+    }
+}
 @end
 
 @implementation PipaMTLCommandQueue {
     PipaMTLDevice *_device;
+    NSUInteger _gpuPriority;
+    NSUInteger _bgGpuPriority;
 }
 - (instancetype)initWithDevice:(PipaMTLDevice *)device {
-    if ((self = [super init])) _device = device;
+    if ((self = [super init])) {
+        _device = device;
+        _gpuPriority = 1;
+        _bgGpuPriority = 2;
+    }
     return self;
 }
 - (nullable id<MTLCommandBuffer>)commandBuffer {
     return [[PipaMTLCommandBuffer alloc] initWithQueue:self device:_device];
 }
 - (id<MTLDevice>)device { return _device; }
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+- (NSUInteger)getBackgroundGPUPriority { return _bgGpuPriority; }
+- (BOOL)setGPUPriority:(NSUInteger)prio { _gpuPriority = prio; return YES; }
+- (BOOL)setGPUPriority:(NSUInteger)prio offset:(NSUInteger)off { (void)off; _gpuPriority = prio; return YES; }
+- (BOOL)_setGPUPriority:(NSUInteger)prio backgroundPriority:(NSUInteger)bg {
+    _gpuPriority = prio; _bgGpuPriority = bg; return YES;
+}
 @end
 
 // ============================================================================
@@ -850,6 +878,12 @@ typedef struct {
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
     if ((self = [super init])) {
+        // Keep self retained so -[IOGPUMetalDevice dealloc] never tears down uninitialized superclass state.
+        static NSMutableArray *sKept;
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{ sKept = [NSMutableArray array]; });
+        @synchronized (sKept) { [sKept addObject:self]; }
+        if (acceleratorPort) IOObjectRetain(acceleratorPort);
         _acceleratorPort = acceleratorPort;
         fprintf(stderr, "PipaMTLDevice: initWithAcceleratorPort(%u) enter\n", (unsigned)acceleratorPort);
         // Always prefer the dedicated HakiosGPU IOService (PipaHakiosMetalBridge.cpp) so
@@ -1176,16 +1210,26 @@ typedef struct {
 - (NSString *)familyName { return @"Adreno 6xx"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
 
-// IOGPUMetalDevice ABI methods expected by Metal.framework / SkyLight on macOS 27.3:
+// IOGPUMetalDevice ABI methods expected by Metal.framework / SkyLight on macOS 27.3
+// (matched verbatim against UniXNU's drivers/AdrenoMetal/IOGPUMetalDeviceShim.h).
 - (io_service_t)acceleratorPort { return _acceleratorPort; }
-- (id)deviceWrapper { return _deviceWrapper; }
+- (id)_deviceWrapper { return _deviceWrapper ? _deviceWrapper : self; }
+- (void)_setDeviceWrapper:(id)wrapper { _deviceWrapper = wrapper; }
+- (void)_setAcceleratorService:(id)svc { _acceleratorService = svc; }
+- (id)deviceWrapper { return _deviceWrapper ? _deviceWrapper : self; }
 - (void)setDeviceWrapper:(id)wrapper { _deviceWrapper = wrapper; }
 - (void)setAcceleratorService:(id)svc { _acceleratorService = svc; }
 - (BOOL)isBuiltIn { return YES; }
-- (NSUInteger)gpuCoreCount { return 6; }
+- (BOOL)supportPriorityBand { return NO; }
+- (BOOL)isSlotted { return NO; }
+- (BOOL)supportsResourceDetachBacking { return NO; }
+- (BOOL)supportsVertexAmplification { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
+- (NSUInteger)gpuCoreCount { return 8; }
 - (uint64_t)workingSetSize { return 3ULL << 30; }
 - (NSUInteger)amplificationCount:(NSUInteger)count { (void)count; return 1; }
-- (NSUInteger)commandBufferArgumentsSize { return 0; }
+- (NSUInteger)commandBufferArgumentsSize { return 48; }
+- (NSUInteger)cmdBufArgsSize { return 48; }
 - (unsigned long)getGPUPriority { return _gpuPriority; }
 - (void)setGPUPriority:(unsigned long)prio { _gpuPriority = prio; }
 - (unsigned long)getBackgroundGPUPriority { return _bgGpuPriority; }
@@ -1200,11 +1244,18 @@ typedef struct {
 - (NSDictionary *)userDictionary { return @{}; }
 - (uint64_t)peerGroupID { return 0; }
 - (uint32_t)peerIndex { return 0; }
-- (uint32_t)peerCount { return 0; }
+- (uint32_t)peerCount { return 1; }
 - (NSInteger)location { return 0; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)dedicatedMemorySize { return 0; }
 - (uint64_t)sharedMemorySize { return 3ULL << 30; }
+- (uint32_t)hwResourcePoolCount { return 0; }
+- (uint64_t)featureProfile { return 0; }
+- (void)kickCleanupQueue {}
+- (void)updateGPUSelectionProperties {}
+- (void)updateResourcePoolPurgeability {}
+- (void)periodicUpdateResourcePoolPurgeability {}
+- (void)cancelPeriodicUpdateResourcePoolPurgeability {}
 - (BOOL)supportsBackgroundAppRole { return NO; }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { (void)layerCount; return NO; }
 
