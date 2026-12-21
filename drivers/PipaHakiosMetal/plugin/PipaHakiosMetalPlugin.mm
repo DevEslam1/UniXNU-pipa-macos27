@@ -842,10 +842,19 @@ typedef struct {
 - (BOOL)xr10Enabled { return _xr10Enabled; }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
-    if (!acceleratorPort) return [self initWithHakiosService];
     if ((self = [super init])) {
-        kern_return_t kr = IOServiceOpen(acceleratorPort, mach_task_self(), 0, &_conn);
-        if (kr != KERN_SUCCESS || !_conn) return nil;
+        // Always prefer the dedicated HakiosGPU IOService (PipaHakiosMetalBridge.cpp) so
+        // selector 0x09 / 0x40..0x4b / 0x79..0x7f never go to AGXAccelerator (0xe00002c7).
+        io_service_t hakiosSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+        io_service_t targetPort = hakiosSvc ? hakiosSvc : acceleratorPort;
+        kern_return_t kr = targetPort ? IOServiceOpen(targetPort, mach_task_self(), 0, &_conn) : kIOReturnNoDevice;
+        if (hakiosSvc) IOObjectRelease(hakiosSvc);
+        if (kr != KERN_SUCCESS || !_conn) {
+            if (acceleratorPort && acceleratorPort != targetPort) {
+                kr = IOServiceOpen(acceleratorPort, mach_task_self(), 0, &_conn);
+            }
+            if (kr != KERN_SUCCESS || !_conn) return nil;
+        }
         pipa_hm_transport_t tr = { (void *)(uintptr_t)_conn, iokit_hm_transport_call };
         if (pipa_hm_device_open(&_hmDev, &tr) != 0) {
             IOServiceClose(_conn); _conn = 0; return nil;
@@ -1019,6 +1028,133 @@ typedef struct {
         completionHandler(pso, err);
     });
 }
+
+// ============================================================================
+// Standard MTLDevice / MTLDeviceSPI Surface Required by SkyLight & QuartzCore
+// ============================================================================
+- (uint64_t)registryID { return 0x06050002ULL; }
+- (BOOL)isLowPower { return YES; }
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isRemovable { return NO; }
+- (BOOL)hasUnifiedMemory { return YES; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (uint64_t)recommendedMaxWorkingSetSize { return 3ULL << 30; }
+- (NSUInteger)maxBufferLength { return 512ULL << 20; }
+- (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
+- (NSUInteger)currentAllocatedSize { return 0; }
+- (NSUInteger)maxTransferRate { return 44000; }
+- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areBarycentricCoordsSupported { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsRaytracingFromRender { return NO; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supportsRenderDynamicLibraries { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointersFromRender { return NO; }
+- (BOOL)supportsPullModelInterpolation { return NO; }
+- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
+- (BOOL)supports32BitFloatFiltering { return YES; }
+- (BOOL)supports32BitMSAA { return YES; }
+- (BOOL)supportsQueryTextureLOD { return YES; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)isAnisoSampleFixSupported { return YES; }
+- (BOOL)isLargeMRTSupported { return YES; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count <= 1; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
+}
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    switch (gpuFamily) {
+    case MTLGPUFamilyCommon1:
+    case MTLGPUFamilyCommon2:
+    case MTLGPUFamilyCommon3:
+    case MTLGPUFamilyApple1:
+    case MTLGPUFamilyApple2:
+    case MTLGPUFamilyApple3:
+    case MTLGPUFamilyApple4:
+    case MTLGPUFamilyApple5:
+    case MTLGPUFamilyMac2:
+        return YES;
+    default:
+        return NO;
+    }
+}
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet {
+    (void)featureSet;
+    return YES;
+}
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
+    (void)samplingPoint;
+    return NO;
+}
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
+    (void)format;
+    return 64;
+}
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
+    (void)format;
+    return 64;
+}
+- (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
+    (void)maxCommandBufferCount;
+    return [self newCommandQueue];
+}
+- (nullable id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor {
+    (void)descriptor;
+    return [self newCommandQueue];
+}
+- (nullable id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer
+                                            length:(NSUInteger)length
+                                           options:(MTLResourceOptions)options
+                                       deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+    (void)options;
+    (void)deallocator;
+    return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:pointer];
+}
+- (nullable id<MTLLibrary>)newDefaultLibrary { return nil; }
+- (nullable id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    (void)bundle; if (error) *error = nil; return nil;
+}
+- (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    (void)url; if (error) *error = nil; return nil;
+}
+- (nullable id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+    (void)filepath; if (error) *error = nil; return nil;
+}
+- (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error {
+    (void)source; (void)options; if (error) *error = nil; return nil;
+}
+- (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+- (nullable id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+- (nullable id)newEvent { return nil; }
+- (nullable id)newSharedEvent { return nil; }
+- (nullable id)newFence { return nil; }
+- (nullable id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return nil;
+}
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    (void)options;
+    MTLSizeAndAlign sa = { .size = (length + 63u) & ~(NSUInteger)63u, .align = 64 };
+    return sa;
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    NSUInteger sz = (desc ? desc.width * desc.height * 4u : 4096u);
+    MTLSizeAndAlign sa = { .size = (sz + 4095u) & ~(NSUInteger)4095u, .align = 4096 };
+    return sa;
+}
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
+    if (cpuTimestamp) *cpuTimestamp = 0;
+    if (gpuTimestamp) *gpuTimestamp = 0;
+}
+- (NSString *)productName { return @"Qualcomm Adreno 650"; }
+- (NSString *)familyName { return @"Adreno 6xx"; }
+- (NSString *)vendorName { return @"Qualcomm"; }
 
 // macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)
 - (nullable id)newMTL4CommandQueue { return [self newCommandQueue]; }
