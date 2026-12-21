@@ -38,7 +38,7 @@ namespace {
 volatile uint32_t gPatcherClaimed = 0u;
 volatile uint32_t gPatcherReady   = 0u;
 volatile uint32_t gPatcherEnabled    = 0u;
-volatile uint32_t gStandaloneEnabled = 1u;
+volatile uint32_t gStandaloneEnabled = 0u;
 volatile uint32_t gFipsPassed        = 0u;
 swpac_patcher_stats_t gStats = {};
 
@@ -161,7 +161,7 @@ extern "C" void pipa_swpac_patcher_init(void) {
     if (PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite)) && rewrite != 0u) {
         __atomic_store_n(&gPatcherEnabled, 1u, __ATOMIC_RELEASE);
     }
-    uint32_t standalone = 1u;
+    uint32_t standalone = 0u;
     PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
     __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
     mirrorStatsToTelemetry();
@@ -214,8 +214,10 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     };
 
     swpac_patcher_stats_t delta = {};
-    int rc = is_el1
-        ? swpac_patcher_apply(enabled, va, orig_insn, 1, canonical_mode, &ops, &delta)
+    // Keep single-instruction patching on EL0 by default; page-batch + standalone patching broke
+    // launchd/xpcproxy (exit status 0x1 loop in LOG.BIN v28). Opt-in only via sw-pac-standalone=1.
+    int rc = (is_el1 || !allowStandalone)
+        ? swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta)
         : swpac_patcher_apply_page_batch(enabled, va, orig_insn, 0, canonical_mode, &ops, &delta);
 
     // Accumulate lock-free atomic counters so concurrent EL0/EL1 traps on SMP never lose counts.
