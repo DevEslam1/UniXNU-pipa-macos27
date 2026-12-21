@@ -182,6 +182,12 @@ static int lower_air_function_to_nir(llvm::Function &fn,
     for (llvm::BasicBlock &bb : fn) {
         for (llvm::Instruction &inst : bb) {
             unsigned opc = inst.getOpcode();
+            static int s_log_ops = 0;
+            if (s_log_ops < 6) {
+                ++s_log_ops;
+                fprintf(stderr, "PipaIR3: 5c[%d] opc=%u (%s)\n", s_log_ops, opc, inst.getOpcodeName());
+                fflush(stderr);
+            }
             if (opc == llvm::Instruction::FAdd || opc == llvm::Instruction::FSub ||
                 opc == llvm::Instruction::FMul || opc == llvm::Instruction::FDiv) {
                 nir_def *lhs = get_val(inst.getOperand(0));
@@ -346,7 +352,8 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                     return -ENOSYS;
                 }
             } else {
-                // Any unhandled LLVM/AIR instruction returns -ENOSYS cleanly.
+                fprintf(stderr, "PipaIR3: 5c unhandled opc=%u (%s)\n", opc, inst.getOpcodeName());
+                fflush(stderr);
                 ralloc_free(b.shader);
                 return -ENOSYS;
             }
@@ -415,7 +422,11 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     }
     if (!entry) {
         for (llvm::Function &f : *mod) {
-            if (!f.isDeclaration()) { entry = &f; break; }
+            if (f.isDeclaration() || f.empty()) continue;
+            llvm::StringRef nm = f.getName();
+            if (nm.starts_with("_GLOBAL__sub_I_") || nm.starts_with("llvm.") || nm.starts_with("__")) continue;
+            entry = &f;
+            break;
         }
     }
     fprintf(stderr, "PipaIR3: 4 entry=%p decl=%d\n", (void *)entry, entry ? (int)entry->isDeclaration() : -1); fflush(stderr);
