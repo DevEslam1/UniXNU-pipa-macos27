@@ -564,13 +564,15 @@ struct gpb_llcc_config {
 
 static inline void gpb_llcc_a650_default(struct gpb_llcc_config *cfg) {
     if (!cfg) return;
-    uint32_t s = GPB_SM8250_LLCC_SCID_GPU & 0x1Fu;
+    uint32_t g = GPB_SM8250_LLCC_SCID_GPU & 0x1Fu;     // 11 (3072 KiB LLCC_GPU)
+    uint32_t h = GPB_SM8250_LLCC_SCID_GPUHTW & 0x1Fu;  // 12 (512 KiB LLCC_GPUHTW)
     cfg->gpu_scid     = GPB_SM8250_LLCC_SCID_GPU;
     cfg->gpuhtw_scid  = GPB_SM8250_LLCC_SCID_GPUHTW;
-    // Linux a6xx_llc_activate(): enable read/write system-cache allocation in GBIF_SCACHE_CNTL0.
-    cfg->scache_cntl0 = (1u << 8) | (1u << 10);
-    // Replicate 5-bit GPU SCID across GBIF client slots 0..5 (bits [29:0]).
-    cfg->scache_cntl1 = s | (s << 5) | (s << 10) | (s << 15) | (s << 20) | (s << 25);
+    // Linux mainline a6xx_gpu.c a6xx_llc_activate():
+    //   REG_A6XX_GBIF_SCACHE_CNTL0 (0x3c01): FIELD_PREP(GENMASK(14, 10), gpu_scid) | BIT(8) = 0x00002d00
+    //   REG_A6XX_GBIF_SCACHE_CNTL1 (0x3c02): gpu_scid in slots 0..4 [24:0] | gpuhtw_scid in slot 5 [29:25] = 0x18b5ad6b
+    cfg->scache_cntl0 = (g << 10) | (1u << 8);
+    cfg->scache_cntl1 = g | (g << 5) | (g << 10) | (g << 15) | (g << 20) | (h << 25);
 }
 
 // Program GBIF System Cache (LLCC) registers when GX power domain is active.

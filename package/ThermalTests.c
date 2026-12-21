@@ -237,8 +237,8 @@ int main(void) {
         tsnap.tsens0_mc[THM_S0_CPU4_TOP] = 62000;
         tsnap.tsens0_mc[THM_S0_GPU_TOP] = 55000;
 
-        // 74.9 C (< 75 C): MUST hold full 3.19 GHz Prime (3187.2 MHz) & 2.42 GHz Gold (2419.2 MHz)!
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 74900;
+        // 81.9 C (< 82 C): MUST hold full 3.19 GHz Prime (3187.2 MHz) & 2.42 GHz Gold (2419.2 MHz)!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 81900;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.profile == THM_PROFILE_TURBO && tgov.tier == THM_TIER_NOMINAL);
@@ -246,15 +246,27 @@ int main(void) {
         CHECK(tgov.target_khz[1] == 2419200u);
         CHECK(tgov.target_khz[2] == 3187200u);
 
-        // Smooth multi-step ramp 75..92 C: verify monotonic decrease across >= 5 distinct Prime steps
-        // and no premature floor clamp before 95 C!
-        const int ramp_temps[] = { 75000, 78000, 81000, 84000, 87000, 90000, 92000 };
+        // 2-sample upward burst debounce: a single transient 83 C spike holds NOMINAL (3187 MHz):
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 83000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_NOMINAL && tgov.turbo_up_streak == 1u && tgov.target_khz[2] == 3187200u);
+        // Cooling back below 82 C resets burst debounce streak:
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 79000;
+        thm_summarize_snapshot(&tsnap);
+        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        CHECK(tgov.tier == THM_TIER_NOMINAL && tgov.turbo_up_streak == 0u);
+
+        // Smooth multi-step ramp 82..94 C (2 consecutive samples per tier step):
+        const int ramp_temps[] = { 82000, 84000, 86000, 88000, 90000, 92000, 94000 };
         uint32_t prev_prime = tgov.target_khz[2];
         uint32_t prev_gold  = tgov.target_khz[1];
         unsigned distinct_prime_steps = 0u;
         for (size_t i = 0; i < sizeof(ramp_temps) / sizeof(ramp_temps[0]); ++i) {
             tsnap.tsens0_mc[THM_S0_CPU7_TOP] = ramp_temps[i];
             thm_summarize_snapshot(&tsnap);
+            // Apply 2 consecutive polls so sustained temperature commits any tier escalation:
+            thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
             thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
             CHECK(tgov.tier >= THM_TIER_WARM && tgov.tier < THM_TIER_CRITICAL);
             CHECK(tgov.target_khz[2] <= prev_prime);
@@ -265,18 +277,13 @@ int main(void) {
             prev_gold  = tgov.target_khz[1];
         }
         CHECK(distinct_prime_steps >= 5u);
-        // At 92 C end of ramp: Prime ~45% (1434 MHz -> L=71 = 1363.2 MHz, row 1), Gold ~50% (1209 MHz -> row 1):
-        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 2u) == 45u);
-        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 1u) == 50u);
-        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 92000, 0u) == 65u);
-
-        // 94 C holds pre-clamp ramp floor (not CRITICAL yet):
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 94000;
-        thm_summarize_snapshot(&tsnap);
-        thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
+        // At 94 C end of ramp: Prime ~45% (row 1), Gold ~50% (row 1), Silver 65%:
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 94000, 2u) == 45u);
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 94000, 1u) == 50u);
+        CHECK(thm_turbo_domain_pct_cap(THM_TIER_SEVERE, 94000, 0u) == 65u);
         CHECK(tgov.tier == THM_TIER_SEVERE && tgov.target_row[2] == 1u);
 
-        // >= 95 C: hard safety clamp drops ALL 3 domains immediately to floor row 0 (30% cap)!
+        // >= 95 C: hard safety clamp drops ALL 3 domains IMMEDIATELY on sample 1 (no debounce)!
         tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 95000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
@@ -294,13 +301,13 @@ int main(void) {
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_SEVERE && tgov.target_row[2] >= 1u);
 
-        // Ramp exit hysteresis: cooling to 73 C stays WARM; cooling to 71 C (< 72 C) restores full 3.19 GHz boost!
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 73000;
+        // Ramp exit hysteresis: cooling to 76 C stays WARM; cooling to 74 C (< 75 C) restores full 3.19 GHz boost!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 76000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_WARM);
 
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 71000;
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 74000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_NOMINAL);
@@ -334,10 +341,10 @@ int main(void) {
 
     // 10. E-First Thermal Shedding (`cpufreq-e-shed=1`): Silver sheds first at 75..88 C so Gold/Prime stay higher:
     {
-        unsigned s_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 0u, 1);
-        unsigned g_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 1u, 1);
-        unsigned p_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 2u, 1);
-        unsigned p_plain = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 81500, 2u, 0);
+        unsigned s_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 85500, 0u, 1);
+        unsigned g_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 85500, 1u, 1);
+        unsigned p_eshed = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 85500, 2u, 1);
+        unsigned p_plain = thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 85500, 2u, 0);
         CHECK(s_eshed < g_eshed && s_eshed < p_eshed);   // Silver sheds harder than Gold & Prime
         CHECK(p_eshed > p_plain);                        // Prime retains higher clock ceiling with E-shed
         CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_CRITICAL, 96000, 2u, 1) == 30u);
@@ -346,9 +353,9 @@ int main(void) {
 
     // 11. Adaptive poll interval, L3 EPSS demand scaling, and dirty-gated telemetry cache:
     {
-        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 55000) == 1500u);
-        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 65000) == 1000u);
-        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 71000) == THM_DTS_POLL_PASSIVE_MS);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 68000) == 1500u);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 76000) == 1000u);
+        CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_NOMINAL, 80500) == THM_DTS_POLL_PASSIVE_MS);
         CHECK(thm_poll_interval_ms(THM_PROFILE_TURBO, THM_TIER_WARM, 76000) == THM_DTS_POLL_PASSIVE_MS);
 
         struct thm_epss_lut l3_lut;
@@ -428,6 +435,41 @@ int main(void) {
         CHECK((bcm_cmd & THM_BCM_VALID_BIT) != 0u && (bcm_cmd & THM_BCM_COMMIT_BIT) != 0u);
         CHECK(((bcm_cmd >> 14) & THM_BCM_VCD_MAX_VAL) == 2750u);  // 2750 MHz LPDDR5
         CHECK((thm_rpmh_bcm_encode_vote(0u, 0u, 16u, 1000u) & THM_BCM_VALID_BIT) == 0u);
+    }
+
+    // De-escalation dwell hysteresis (prevents 250 ms tier 0<->1 flapping on real silicon):
+    {
+        struct thm_governor_state dgov;
+        memset(&dgov, 0, sizeof(dgov));
+        dgov.min_cool_samples = 4u;
+        struct thm_snapshot hot = snap;
+        hot.max_cpu_mc = 83000;
+        hot.max_soc_mc = 83000;
+        hot.max_gpu_mc = 52000;
+        hot.valid_count = 25;
+        // 2-poll Turbo upward debounce commits WARM (no single-spike escalation):
+        thm_governor_step_profile(&dgov, &hot, luts, NULL, THM_PROFILE_TURBO);
+        CHECK(dgov.tier == THM_TIER_NOMINAL && dgov.turbo_up_streak == 1u);
+        thm_governor_step_profile(&dgov, &hot, luts, NULL, THM_PROFILE_TURBO);
+        CHECK(dgov.tier == THM_TIER_WARM && dgov.cool_streak == 0u && dgov.turbo_up_streak == 0u);
+        // 3 cool samples (< 75 C clear) hold WARM (no 250 ms flap):
+        struct thm_snapshot cool = hot;
+        cool.max_cpu_mc = 74000;
+        cool.max_soc_mc = 74000;
+        for (unsigned k = 0; k < 3u; ++k) {
+            thm_governor_step_profile(&dgov, &cool, luts, NULL, THM_PROFILE_TURBO);
+            CHECK(dgov.tier == THM_TIER_WARM && dgov.cool_streak == k + 1u);
+        }
+        // A warm bounce resets cool_streak:
+        thm_governor_step_profile(&dgov, &hot, luts, NULL, THM_PROFILE_TURBO);
+        CHECK(dgov.tier == THM_TIER_WARM && dgov.cool_streak == 0u);
+        // 4 consecutive cool samples step down cleanly to NOMINAL:
+        for (unsigned k = 0; k < 3u; ++k) {
+            thm_governor_step_profile(&dgov, &cool, luts, NULL, THM_PROFILE_TURBO);
+            CHECK(dgov.tier == THM_TIER_WARM);
+        }
+        thm_governor_step_profile(&dgov, &cool, luts, NULL, THM_PROFILE_TURBO);
+        CHECK(dgov.tier == THM_TIER_NOMINAL && dgov.cool_streak == 0u);
     }
 
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + kIOPMOverTemp)");

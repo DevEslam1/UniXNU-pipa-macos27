@@ -360,6 +360,9 @@ extern "C" void pipa_thermal_probe(void) {
     thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
     if (gMode == 0u || gMode > 2u) return;
     gGov.e_first_shed = (gProfile == THM_PROFILE_TURBO && eshedArg != 0u) ? 1 : 0;
+    // Require 4 consecutive cool samples (~1.0 s at 250 ms poll) before stepping down a tier
+    // (escalation remains immediate); prevents 250 ms tier 0<->1 EPSS thrashing on real silicon.
+    gGov.min_cool_samples = 4u;
     started = 1;
 
     IOLog("PipaThermal: probe mode %u profile %u (%s)\n",

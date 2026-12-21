@@ -659,6 +659,16 @@ void hwInit() {
     PE_parse_boot_argn("pipa-gpu-gmem16m", &gmem16m, sizeof gmem16m);
     gUcheGmem16M = gmem16m != 0;
     for (uint32_t reg = 0x3C03; reg <= 0x3C06; ++reg) gw(reg, 0x00071620);   // GBIF_QSB_SIDE0..3 (a650 family)
+    // SM8250 LLCC System Cache (3 MiB LLCC_GPU SCID=11 + 512 KiB LLCC_GPUHTW SCID=12, Linux a6xx_llc_activate).
+    // Default on (zero extra boot args); pass pipa-gpu-llcc=0 to leave GBIF_SCACHE_CNTL0/1 unprogrammed.
+    unsigned llccOn = 1;
+    PE_parse_boot_argn("pipa-gpu-llcc", &llccOn, sizeof llccOn);
+    if (llccOn) {
+        gpb_llcc_config llcc;
+        gpb_llcc_a650_default(&llcc);
+        gw(0x3C02, llcc.scache_cntl1);                                  // GBIF_SCACHE_CNTL1 (0x18b5ad6b)
+        gw(0x3C01, llcc.scache_cntl0);                                  // GBIF_SCACHE_CNTL0 (0x00002d00)
+    }
     gw(0x0011, 0x3);                                                    // RBBM_GBIF_CLIENT_QOS_CNTL
     gw(0x050B, 0xffffffff);                                             // RBBM_PERFCTR_GPU_BUSY_MASKED
     gw64(0xE05, 0x0001ffffffffffc0ull);                                 // UCHE_WRITE_RANGE_MAX

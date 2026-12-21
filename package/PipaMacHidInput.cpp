@@ -7,6 +7,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
 #include <stdint.h>
@@ -603,6 +604,10 @@ public:
     OSString *newTransportString() const override { return OSString::withCString("SPI"); }
     OSString *newProductString() const override {
         return OSString::withCString(penRole ? "Xiaomi Pad 6 Pen" : touchRole ? "Xiaomi Pad 6 Touch Screen" : "Xiaomi Pad 6 Touch & Keys");
+    }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x2717u, 32); }
+    OSNumber *newProductIDNumber() const override {
+        return OSNumber::withNumber(penRole ? 0x6533u : touchRole ? 0x6534u : 0x6535u, 32);
     }
     void setTouchRole() { touchRole = true; }
     void setPenRole() { penRole = true; }

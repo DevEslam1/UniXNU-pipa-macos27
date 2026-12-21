@@ -277,17 +277,19 @@ enum thm_profile {
 #define THM_TRIP_CRITICAL_MC            95000
 #define THM_CLEAR_CRITICAL_MC           90000
 
-// Turbo profile (`pipa-thermal-perf=1`) thresholds (milliCelsius):
-#define THM_TURBO_BOOST_MAX_MC          75000  // full 3.19 GHz Prime / 2.42 GHz Gold below 75 C
-#define THM_TURBO_CLEAR_BOOST_MC        72000  // 3 C hysteresis before re-entering full boost
-#define THM_TURBO_RAMP_START_MC         75000  // start of smooth multi-step thermal ramp
-#define THM_TURBO_RAMP_END_MC           92000  // end of smooth multi-step thermal ramp
-#define THM_TURBO_TRIP_HOT_MC           81000
-#define THM_TURBO_CLEAR_HOT_MC          78000
-#define THM_TURBO_TRIP_SEVERE_MC        87000
-#define THM_TURBO_CLEAR_SEVERE_MC       84000
+// Turbo profile (`pipa-thermal-perf=1`) thresholds (milliCelsius) tuned to SM8250 silicon
+// (LOG.BIN showed Prime bursts naturally peaking 75..81 C while GPU stays 55..59 C):
+#define THM_TURBO_BOOST_MAX_MC          82000  // full 3.19 GHz Prime / 2.42 GHz Gold below 82 C
+#define THM_TURBO_CLEAR_BOOST_MC        75000  // 7 C hysteresis before re-entering full boost
+#define THM_TURBO_RAMP_START_MC         82000  // start of smooth multi-step thermal ramp
+#define THM_TURBO_RAMP_END_MC           94000  // end of smooth multi-step thermal ramp
+#define THM_TURBO_TRIP_HOT_MC           87000
+#define THM_TURBO_CLEAR_HOT_MC          81000  // 6 C hysteresis
+#define THM_TURBO_TRIP_SEVERE_MC        91000
+#define THM_TURBO_CLEAR_SEVERE_MC       86000  // 5 C hysteresis
 #define THM_TURBO_HARD_CLAMP_MC         95000  // hard safety clamp >= 95 C (well below 110 C DTS crit)
 #define THM_TURBO_CLEAR_CLAMP_MC        90000  // 5 C hysteresis before releasing hard safety clamp
+#define THM_TURBO_UP_DEBOUNCE           2u     // consecutive polls required for non-CRITICAL escalation
 
 struct thm_snapshot {
     int tsens0_mc[THM_TSENS0_SENSORS];
@@ -313,6 +315,9 @@ struct thm_governor_state {
     uint32_t actual_khz[THM_EPSS_DOMAINS];
     int lmh_throttled[THM_EPSS_DOMAINS];
     unsigned transitions;
+    unsigned min_cool_samples;  // 0/1 = immediate step-down; >1 = require N consecutive cool polls before de-escalating
+    unsigned cool_streak;
+    uint8_t turbo_up_streak;
 };
 
 // Summarize a 25-sensor TSENS snapshot into per-cluster / GPU / SoC maxima.
@@ -426,7 +431,7 @@ static inline unsigned thm_turbo_domain_pct_cap(enum thm_tier tier, int control_
 // Sheds Silver (d0, E-cores) first during 75..88 C (78% -> 50% efficiency knee) to free LMh/thermal
 // headroom so Gold (d1, 2.42 GHz) stays 100% -> 76% and Prime (d2, 3.19 GHz) stays 100% -> 72%.
 // Above 88..94.9 C converges smoothly to safe pre-clamp floors (45/50/45%); >= 95 C hard clamps to 30%.
-#define THM_ESHED_MID_MC  88000
+#define THM_ESHED_MID_MC  89000
 static inline unsigned thm_turbo_domain_pct_cap_eshed(enum thm_tier tier, int control_temp_mc,
                                                       unsigned domain, int e_first_shed) {
     if (!e_first_shed) return thm_turbo_domain_pct_cap(tier, control_temp_mc, domain);
@@ -492,9 +497,35 @@ static inline void thm_governor_step_profile(struct thm_governor_state *gov,
             ctrl = snap->max_gpu_mc + 5000;
         }
         if (snap->max_soc_mc > ctrl) ctrl = snap->max_soc_mc;
-        gov->tier = (profile == THM_PROFILE_TURBO)
-                        ? thm_next_tier_turbo(gov->tier, ctrl)
-                        : thm_next_tier(gov->tier, ctrl);
+        enum thm_tier cand = (profile == THM_PROFILE_TURBO)
+                                 ? thm_next_tier_turbo(gov->tier, ctrl)
+                                 : thm_next_tier(gov->tier, ctrl);
+        if (cand < gov->tier) {
+            gov->turbo_up_streak = 0u;
+            if (gov->min_cool_samples > 1u) {
+                gov->cool_streak++;
+                if (gov->cool_streak >= gov->min_cool_samples) {
+                    gov->tier = cand;
+                    gov->cool_streak = 0u;
+                }
+            } else {
+                gov->cool_streak = 0u;
+                gov->tier = cand;
+            }
+        } else if (profile == THM_PROFILE_TURBO && cand > gov->tier && cand < THM_TIER_CRITICAL) {
+            // Non-CRITICAL Turbo escalation requires THM_TURBO_UP_DEBOUNCE consecutive hot polls.
+            gov->cool_streak = 0u;
+            gov->turbo_up_streak++;
+            if (gov->turbo_up_streak >= THM_TURBO_UP_DEBOUNCE) {
+                gov->tier = cand;
+                gov->turbo_up_streak = 0u;
+            }
+        } else {
+            // Equal tier, balanced escalation, or CRITICAL (>= 95 C) hard clamp: apply immediately.
+            gov->cool_streak = 0u;
+            gov->turbo_up_streak = 0u;
+            gov->tier = cand;
+        }
     }
     if (gov->tier != prev) gov->transitions++;
 
@@ -576,8 +607,8 @@ static inline unsigned thm_poll_interval_ms(enum thm_profile profile,
                                             int max_soc_mc) {
     if (tier >= THM_TIER_WARM) return THM_DTS_POLL_PASSIVE_MS;
     if (profile == THM_PROFILE_TURBO) {
-        if (max_soc_mc >= 70000) return THM_DTS_POLL_PASSIVE_MS;
-        if (max_soc_mc < 62000) return 1500u;
+        if (max_soc_mc >= 80000) return THM_DTS_POLL_PASSIVE_MS;
+        if (max_soc_mc < 72000) return 1500u;
         return 1000u;
     }
     if (max_soc_mc >= 60000) return THM_DTS_POLL_PASSIVE_MS;

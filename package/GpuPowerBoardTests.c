@@ -168,7 +168,9 @@ int main(void) {
     struct gpb_llcc_config llcc;
     gpb_llcc_a650_default(&llcc);
     CHECK(llcc.gpu_scid == 11u && llcc.gpuhtw_scid == 12u);
-    CHECK((llcc.scache_cntl1 & 0x1Fu) == 11u && ((llcc.scache_cntl1 >> 25) & 0x1Fu) == 11u);
+    CHECK(llcc.scache_cntl0 == ((11u << 10) | (1u << 8)));
+    CHECK((llcc.scache_cntl1 & 0x1Fu) == 11u && ((llcc.scache_cntl1 >> 20) & 0x1Fu) == 11u);
+    CHECK(((llcc.scache_cntl1 >> 25) & 0x1Fu) == 12u && llcc.scache_cntl1 == 0x18B5AD6Bu);
     reset_model();
     gpb_run(&io, 3, all, &r);
     CHECK(gpb_llcc_program_gbif(&io, &r, &llcc) == 1);  // GX is off -> safe skip

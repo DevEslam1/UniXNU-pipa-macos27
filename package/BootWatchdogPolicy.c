@@ -42,6 +42,10 @@ static const char *const pipa_trimmed_daemons[] = {
  "com.apple.mediaanalysisd",
  "com.apple.assistantd",
  "com.apple.siriactionsd",
+ "com.apple.managedcorespotlightd",
+ "com.apple.spotlightknowledged",
+ "com.apple.itunescloudd",
+ "com.apple.liveactivitiesd",
 };
 
 #define PIPA_RAMOOPS_PASS_MS_DEFAULT 100U
