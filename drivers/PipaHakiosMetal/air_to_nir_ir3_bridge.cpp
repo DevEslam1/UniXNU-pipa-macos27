@@ -15,6 +15,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -370,15 +371,19 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
                                          a650_ir3_program_t *out) {
     if (!metallib || !info || !opts || !out) return -EINVAL;
 
+    fprintf(stderr, "PipaIR3: 1 compiler.get enter entry=%s len=%zu\n", info->entry_name, len); fflush(stderr);
     struct ir3_compiler *compiler = g_ir3_holder.get();
+    fprintf(stderr, "PipaIR3: 1 compiler=%p\n", (void *)compiler); fflush(stderr);
     if (!compiler) return -ENODEV;
 
     // 1. Extract embedded LLVM bitcode from .metallib container.
     const uint8_t *bc_ptr = nullptr;
     size_t bc_len = 0;
     if (!find_embedded_bitcode(metallib, len, &bc_ptr, &bc_len)) {
+        fprintf(stderr, "PipaIR3: 2 no bitcode\n"); fflush(stderr);
         return -ENOEXEC;
     }
+    fprintf(stderr, "PipaIR3: 2 bitcode off=%zu len=%zu\n", (size_t)(bc_ptr - metallib), bc_len); fflush(stderr);
 
     llvm::LLVMContext llvm_ctx;
     llvm::MemoryBufferRef mbref(
@@ -387,6 +392,7 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
 
     llvm::Expected<std::unique_ptr<llvm::Module>> mod_or_err =
         llvm::parseBitcodeFile(mbref, llvm_ctx);
+    fprintf(stderr, "PipaIR3: 3 parseBitcode ok=%d\n", (int)(bool)mod_or_err); fflush(stderr);
     if (!mod_or_err) {
         llvm::consumeError(mod_or_err.takeError());
         return -EINVAL;
@@ -403,25 +409,32 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
             if (!f.isDeclaration()) { entry = &f; break; }
         }
     }
+    fprintf(stderr, "PipaIR3: 4 entry=%p decl=%d\n", (void *)entry, entry ? (int)entry->isDeclaration() : -1); fflush(stderr);
     if (!entry || entry->isDeclaration()) return -ENOENT;
 
     // 3. Lower Apple AIR LLVM IR -> Mesa NIR.
     gl_shader_stage mesa_stage = to_mesa_stage(out->stage);
     nir_shader *nir = nullptr;
     bool uses_tex = false;
+    fprintf(stderr, "PipaIR3: 5 lower_air enter stage=%d\n", (int)mesa_stage); fflush(stderr);
     int rc = lower_air_function_to_nir(*entry, mesa_stage, opts, ir3_get_compiler_options(compiler), &nir, &uses_tex);
+    fprintf(stderr, "PipaIR3: 5 lower_air rc=%d nir=%p\n", rc, (void *)nir); fflush(stderr);
     if (rc != 0 || !nir) return rc != 0 ? rc : -EINVAL;
 
     // 4. Compile NIR -> Adreno 650 (a6xx_gen3) IR3 machine code via libfreedreno_ir3.
     struct ir3_shader_options sh_opts{};
+    fprintf(stderr, "PipaIR3: 6 ir3_shader_from_nir enter\n"); fflush(stderr);
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts, nullptr);
+    fprintf(stderr, "PipaIR3: 6 shader=%p\n", (void *)shader); fflush(stderr);
     if (!shader) {
         return -ENOMEM;
     }
 
     struct ir3_shader_key key{};
     bool created = false;
+    fprintf(stderr, "PipaIR3: 7 ir3_shader_get_variant enter\n"); fflush(stderr);
     struct ir3_shader_variant *v = ir3_shader_get_variant(shader, &key, false, false, &created);
+    fprintf(stderr, "PipaIR3: 7 variant=%p bin=%p sz=%u\n", (void *)v, v ? (void *)v->bin : nullptr, v ? (unsigned)v->info.size : 0u); fflush(stderr);
     if (!v || !v->bin || v->info.size == 0u) {
         ir3_shader_destroy(shader);
         return -EIO;
