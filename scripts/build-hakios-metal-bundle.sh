@@ -41,6 +41,8 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
     -I"$MESA_SRC_DIR/include"
     -I"$MESA_SRC_DIR/src"
     -I"$MESA_SRC_DIR/src/compiler/nir"
+    -I"$MESA_BUILD_DIR/src"
+    -I"$MESA_BUILD_DIR/src/util/format"
     -I"$MESA_BUILD_DIR/src/compiler/nir"
     -I"$MESA_BUILD_DIR/src/freedreno/ir3"
     -I"$LLVM_INC"
