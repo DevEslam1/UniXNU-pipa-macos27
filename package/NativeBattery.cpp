@@ -27,6 +27,7 @@
 #include <pexpert/pexpert.h>
 #include "NativeBatteryBoard.h"
 
+extern "C" int pipa_fastcharge_pump_active(void) __attribute__((weak_import));
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
@@ -349,12 +350,14 @@ void NativeBattery::update(const battery_sample &s) {
     if (s.external) {
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
+            const bool fcActive = (&pipa_fastcharge_pump_active != nullptr && pipa_fastcharge_pump_active() != 0);
             unsigned watts = battery_adapter_watts(1, s.voltage_mv, fEmaCurrentMa);
+            if (fcActive && watts < 33u) watts = 33u;
             int magMa = fEmaCurrentMa < 0 ? -fEmaCurrentMa : fEmaCurrentMa;
             OSNumber *nWatts = OSNumber::withNumber((unsigned long long)watts, 32);
             OSNumber *nCur = OSNumber::withNumber((unsigned long long)magMa, 32);
             OSNumber *nVolt = OSNumber::withNumber((unsigned long long)(s.voltage_mv > 0 ? s.voltage_mv : 5000), 32);
-            OSString *desc = OSString::withCString("USB-C Power Adapter");
+            OSString *desc = OSString::withCString(fcActive ? "USB-C 33W Fast Charger" : "USB-C Power Adapter");
             if (nWatts) { adapter->setObject("Watts", nWatts); nWatts->release(); }
             if (nCur) { adapter->setObject("Current", nCur); nCur->release(); }
             if (nVolt) { adapter->setObject("Voltage", nVolt); nVolt->release(); }

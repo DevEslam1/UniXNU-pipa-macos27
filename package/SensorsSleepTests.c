@@ -185,6 +185,9 @@ int main(void) {
     CHECK(sens_hall_poll_interval_ms(1u, 0u) == SENS_HALL_POLL_ACTIVE_MS);
     CHECK(sens_hall_poll_interval_ms(0u, 2u) == SENS_HALL_POLL_ACTIVE_MS);
     CHECK(SENS_HALL_DEBOUNCE_SAMPLES * SENS_HALL_POLL_ACTIVE_MS == SENS_HALL_DEBOUNCE_MS);
+    CHECK(SENS_TLMM_SUMMARY_INTID == 240u);
+    CHECK((sens_tlmm_intr_cfg_both_edges() & SENS_TLMM_INTR_DET_BOTH) == SENS_TLMM_INTR_DET_BOTH);
+    CHECK((sens_tlmm_intr_cfg_both_edges() & SENS_TLMM_INTR_TARGET_APSS) == SENS_TLMM_INTR_TARGET_APSS);
 
 
     // Dirty-gated telemetry caches for PipaSensors & PipaSleep

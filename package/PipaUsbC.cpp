@@ -35,6 +35,7 @@ int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void pipa_usbc_static_init(void) __asm__("__GLOBAL__sub_I_PipaUsbC.cpp");
 extern void pipa_usb_host_notify_vbus(int vbus_present) __attribute__((weak_import));
+extern void pipa_fastcharge_notify_vbus(int vbus_present, uint32_t advertised_ma) __attribute__((weak_import));
 extern int pipa_wcd9380_notify_usb_audio(int mode) __attribute__((weak_import));
 
 char native_usbc_row[160];
@@ -512,6 +513,7 @@ void usbcThread(void *, wait_result_t) {
         if (curVbus != lastVbus) {
             lastVbus = curVbus;
             if (pipa_usb_host_notify_vbus) pipa_usb_host_notify_vbus(curVbus);
+            if (pipa_fastcharge_notify_vbus) pipa_fastcharge_notify_vbus(curVbus, gUsbC.port.advertised_sink_ma);
         }
         IOSleep(500u);
     }

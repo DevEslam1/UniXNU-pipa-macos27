@@ -497,6 +497,11 @@ bool startOutput() {
     fillOut();
     __atomic_or_fetch(&gCtl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     IOLog("PipaSound: [audio-io] playing (48 kHz stereo -> AW88261 TDM)\n");
+    if (pipa_audio_amps("check", 0) != 0) {
+        // Recover quad AW88261 smart amps if they dropped out after sleep or ADSP reset.
+        (void)pipa_audio_amps("setup", 0);
+        (void)pipa_audio_amps("on", kAmpSafeCapSteps);
+    }
     pipa_audio_line(1);
     return true;
 }

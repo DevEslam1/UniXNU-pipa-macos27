@@ -133,6 +133,7 @@ int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
 unsigned gScanCursor, gScanning;
+uint64_t gScanStartedMs = 0;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -437,21 +438,37 @@ int apple80211(bool set, apple80211req &rq) {
         scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
       }
       { static unsigned said; if (said++ < 16) log(6, "PipaAirport: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
-      // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      const uint64_t now = continuous_ms();
+      // Auto-clear stale in-flight scan flag (> 12 s) so a dropped firmware scan-done callback can never wedge airportd.
+      if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) && gScanStartedMs && (now - gScanStartedMs) > 12000ull) {
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        log(6, "PipaAirport: cleared stale in-flight scan after %llu ms", static_cast<unsigned long long>(now - gScanStartedMs));
+      }
+      // The held results are asked for: reset cursor and deliver kEvScanDone asynchronously (50 ms) so macOS 27
+      // airportd / CWWiFiClient never hangs waiting for scan completion on kScanTypeCached.
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        gScanStartedMs = now;
+        __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
+        gScanCursor = 0; gResultsShown = 24;
+        uint64_t at; clock_interval_to_deadline(50, kMillisecondScale, &at);
+        thread_call_enter_delayed(gCachedScan, at);
+        return 0;
+      }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
-      const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
       if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "PipaAirport: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        gScanStartedMs = now; __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = 24;
+        uint64_t at; clock_interval_to_deadline(250, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      gScanStartedMs = now;
+      __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
@@ -507,7 +524,10 @@ int apple80211(bool set, apple80211req &rq) {
     case kPowerSave: return 0;
     case kScanCacheClear: memset(&gAir, 0, sizeof gAir); return 0;
     case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
-    case kAbortScan: return 0;
+    case kAbortScan: {
+      if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) post_event(kEvScanDone, nullptr, 0);
+      return 0;
+    }
     case kVirtualIfState: return 0;
     case kProtocolCleanupComplete: {
       uint32_t id = static_cast<uint32_t>(rq.req_val);

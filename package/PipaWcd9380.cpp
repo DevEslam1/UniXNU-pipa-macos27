@@ -481,7 +481,12 @@ extern "C" void pipa_wcd9380_probe(void) {
     if (gWcd.hwReady || pipa_wcd9380_stage_done >= 2u) return;
 
     uint32_t stage = 0u;
-    PE_parse_boot_argn("pipa-wcd9380", &stage, sizeof stage);
+    const bool hasExplicit = PE_parse_boot_argn("pipa-wcd9380", &stage, sizeof stage) != 0;
+    if (!hasExplicit) {
+        uint32_t adspStage = 0u;
+        PE_parse_boot_argn("adsp", &adspStage, sizeof adspStage);
+        if (adspStage >= 3u) stage = 4u; // Auto-enable quad AMIC + MBHC alongside active ADSP without extra boot args
+    }
     pipa_wcd9380_stage_req = stage;
     if (stage == 0u) return;
 

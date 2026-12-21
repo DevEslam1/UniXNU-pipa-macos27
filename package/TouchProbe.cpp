@@ -493,12 +493,21 @@ struct IrqState {
 };
 IrqState gIrq;
 
+extern "C" int pipa_sensors_on_tlmm_irq(void) __attribute__((weak_import));
+
 void touchIrq(void *) {
+    bool handled = false;
     if (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u) {
         wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS, 0);
-        gIrq.unowned = 0;
         __atomic_store_n(&gIrq.pending, 1u, __ATOMIC_RELEASE);
         thread_wakeup(static_cast<event_t>(&gIrq));
+        handled = true;
+    }
+    if (&pipa_sensors_on_tlmm_irq != nullptr && pipa_sensors_on_tlmm_irq()) {
+        handled = true;
+    }
+    if (handled) {
+        gIrq.unowned = 0;
     } else if (++gIrq.unowned >= 16u) {
         if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
         wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_CFG, TB_TLMM_CFG_RISE_POLL);
@@ -518,7 +527,8 @@ bool attention(Session &s) {
     return true;
 }
 bool attachAttentionIrq(Session &s) {
-    unsigned irqArg = 0;
+    // Default ON for low-latency IRQ-driven touch (shares TLMM summary INTID 240 with Hall lid); override via pipa-touch-irq=0.
+    unsigned irqArg = 1;
     PE_parse_boot_argn("pipa-touch-irq", &irqArg, sizeof irqArg);
     if (!irqArg || &armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) {
         IOLog("TouchProbe: using polling mode (irqArg=%u)\n", irqArg);

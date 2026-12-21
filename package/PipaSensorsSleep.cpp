@@ -23,9 +23,12 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "QcomScm.h"
 #include "SensorsSleepBoard.h"
 #include "ExtraDriversPolicy.h"
 #include "PipaSensorsSleep.h"
@@ -34,6 +37,10 @@ extern "C" {
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void IOSleep(unsigned milliseconds);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
+const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
 }
 
 char pipa_sensors_row[128];
@@ -71,6 +78,12 @@ struct SensorsState {
     unsigned folioCount = 0;
     uint32_t penHallRaw = 0;
     uint32_t mapMask = 0;
+    bool hallIrqAttached = false;
+    bool slpiIpccArmed = false;
+    bool slpiFwPresent = false;
+    uint32_t slpiFwBytes = 0;
+    volatile uint32_t hallIrqCount = 0;
+    volatile uint32_t hallWake = 0;
 };
 
 struct SleepState {
@@ -146,6 +159,36 @@ void updateSleepRow(const char *note) {
              note ? note : "");
 }
 
+int hallCheckTlmmIrq(void) {
+    if (!gSens.tlmmNorth.va) return 0;
+    const uint32_t lidSt = rd32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF);
+    const uint32_t folSt = rd32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF);
+    if (lidSt & 1u) wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
+    if (folSt & 1u) wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
+    if ((lidSt | folSt) & 1u) {
+        __atomic_fetch_add(&gSens.hallIrqCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gSens.hallWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gSens.hallWake);
+        return 1;
+    }
+    return 0;
+}
+
+void hallTlmmSpiHandler(void *) {
+    (void)hallCheckTlmmIrq();
+}
+
+void notifyRootDomainClamshell(bool closed) {
+    IOPMrootDomain *domain = IOService::getPMRootDomain();
+    if (!domain) return;
+    domain->setProperty("AppleClamshellState", closed);
+#ifdef kIOPMSetClamshellState
+    domain->receivePowerNotification(kIOPMSetClamshellState | (closed ? kIOPMSetValue : 0));
+#elif defined(kIOPMSetClamshellStateOnWake)
+    domain->receivePowerNotification(kIOPMSetClamshellStateOnWake | (closed ? kIOPMSetValue : 0));
+#endif
+}
+
 void hallPollThread(void *arg, int waitResult) {
     (void)arg;
     (void)waitResult;
@@ -159,10 +202,18 @@ void hallPollThread(void *arg, int waitResult) {
             pipa_hall_folio_closed = static_cast<uint32_t>(gSens.folioClosed);
             updateSensorsRow("hall-chg");
             if (gSensSvc) gSensSvc->publishTelemetry();
-            IOLog("PipaSensors: hall change lid=%u folio=%u\n",
-                  pipa_hall_lid_closed, pipa_hall_folio_closed);
+            if (ch1) notifyRootDomainClamshell(pipa_hall_lid_closed != 0u);
+            IOLog("PipaSensors: hall change lid=%u folio=%u irq=%u\n",
+                  pipa_hall_lid_closed, pipa_hall_folio_closed,
+                  __atomic_load_n(&gSens.hallIrqCount, __ATOMIC_RELAXED));
         }
-        IOSleep(sens_hall_poll_interval_ms(gSens.lidCount, gSens.folioCount));
+        uint64_t deadline;
+        unsigned ms = sens_hall_poll_interval_ms(gSens.lidCount, gSens.folioCount);
+        if (gSens.hallIrqAttached && gSens.lidCount == 0u && gSens.folioCount == 0u) ms = 1000u;
+        clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+        assert_wait_deadline((event_t)&gSens.hallWake, THREAD_UNINT, deadline);
+        if (__atomic_exchange_n(&gSens.hallWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+        thread_block(THREAD_CONTINUE_NULL);
     }
 }
 
@@ -201,7 +252,11 @@ bool PipaSensors::start(IOService *provider) {
     setProperty("QMISensorServiceID", static_cast<uint64_t>(SENS_QMI_SNS_CLIENT_SVC), 32);
     setProperty("HallDebounceMs", static_cast<uint64_t>(SENS_HALL_DEBOUNCE_MS), 32);
     setProperty("HallWakeSourceGpio", static_cast<uint64_t>(SENS_GPIO_HALL_LID), 32);
-    setProperty("HallPollingMode", "adaptive-5ms-active-250ms-idle");
+    setProperty("HallIrqAttached", gSens.hallIrqAttached);
+    setProperty("HallPollingMode", gSens.hallIrqAttached ? "tlmm-irq-15ms-debounce" : "adaptive-5ms-active-250ms-idle");
+    setProperty("SlpiIpccArmed", gSens.slpiIpccArmed);
+    setProperty("SlpiFwPresent", gSens.slpiFwPresent);
+    setProperty("SlpiFwBytes", static_cast<uint64_t>(gSens.slpiFwBytes), 32);
     publishTelemetry();
     registerService();
     return true;
@@ -301,10 +356,37 @@ extern "C" void pipa_sensors_probe(void) {
     updateSensorsRow("snap");
     if (stage < 2u) return;
 
-    // Stage 2: configure Hall lid/folio pins as pull-up inputs and start debounced polling thread.
+    // Stage 2: configure Hall lid/folio pins as pull-up inputs + dual-edge TLMM IRQ wake (Linux 0052 parity).
     uint32_t inCfg = sens_pin_input_pullup();
     wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE, inCfg);
     wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE, inCfg);
+    uint32_t intrCfg = sens_tlmm_intr_cfg_both_edges();
+    wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
+    wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
+    wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_CFG_OFF, intrCfg);
+    wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_CFG_OFF, intrCfg);
+    if (&armcpu_spi_attach != nullptr) {
+        uint32_t rb = 0;
+        uint64_t router = 0;
+        IOReturn irc = armcpu_spi_attach(SENS_TLMM_SUMMARY_INTID, false, hallTlmmSpiHandler, nullptr, &rb, &router);
+        // kIOReturnExclusiveAccess means TouchProbe owns INTID 240 and fans out to pipa_sensors_on_tlmm_irq().
+        if (irc == kIOReturnSuccess || irc == kIOReturnExclusiveAccess) {
+            gSens.hallIrqAttached = true;
+            if (irc == kIOReturnSuccess && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(SENS_TLMM_SUMMARY_INTID, false);
+        }
+    }
+    if (gSens.ipcc.va) {
+        wr32(gSens.ipcc.va, QCOM_IPCC_RECV_ENABLE, sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, QCOM_IPCC_SIGNAL_GLINK_QMP));
+        wr32(gSens.ipcc.va, QCOM_IPCC_RECV_ENABLE, sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, QCOM_IPCC_SIGNAL_SMP2P));
+        gSens.slpiIpccArmed = true;
+    }
+    if (&pipa_addon_firmware != nullptr) {
+        size_t fwSz = 0;
+        if (pipa_addon_firmware("slpi.mbn", &fwSz) != nullptr && fwSz > 0) {
+            gSens.slpiFwPresent = true;
+            gSens.slpiFwBytes = static_cast<uint32_t>(fwSz);
+        }
+    }
     thread_t th = nullptr;
     if (kernel_thread_start(hallPollThread, nullptr, &th) == kIOReturnSuccess) {
         thread_deallocate(th);
@@ -458,6 +540,10 @@ extern "C" void pipa_sleep_probe(void) {
 }
 
 static struct sens_imu_als_sample gLiveImuAls = {};
+
+extern "C" int pipa_sensors_on_tlmm_irq(void) {
+    return hallCheckTlmmIrq();
+}
 
 extern "C" int pipa_sensors_feed_qmi_ind(const uint8_t *pkt, size_t len) {
     const uint8_t *pb = nullptr;

@@ -75,6 +75,22 @@
 #define SENS_GPIO_HALL_PEN_4        138u            // WEST (hall_intr4_active)
 #define SENS_HALL_DEBOUNCE_SAMPLES  3u
 
+// SM8250 TLMM summary interrupt (tlmm: pinctrl@f100000, GIC SPI 208 -> INTID 240) and per-pin IRQ regs.
+#define SENS_TLMM_SUMMARY_SPI       208u
+#define SENS_TLMM_SUMMARY_INTID     (SENS_TLMM_SUMMARY_SPI + 32u)
+#define SENS_GPIO_INTR_CFG_OFF      0x08u
+#define SENS_GPIO_INTR_STATUS_OFF   0x0cu
+#define SENS_TLMM_INTR_ENABLE       (1u << 0)
+#define SENS_TLMM_INTR_POL_HIGH     (1u << 1)
+#define SENS_TLMM_INTR_DET_BOTH     (3u << 2)       // dual-edge detection (lid close + lid open)
+#define SENS_TLMM_INTR_RAW_EN       (1u << 4)
+#define SENS_TLMM_INTR_TARGET_APSS  (3u << 5)       // route summary IRQ to APSS (HLOS)
+
+static inline uint32_t sens_tlmm_intr_cfg_both_edges(void) {
+    return SENS_TLMM_INTR_ENABLE | SENS_TLMM_INTR_POL_HIGH | SENS_TLMM_INTR_DET_BOTH |
+           SENS_TLMM_INTR_RAW_EN | SENS_TLMM_INTR_TARGET_APSS;
+}
+
 // PSCI 1.0 SMC function IDs (Linux include/uapi/linux/psci.h).
 #define PSCI_FN_VERSION             0x84000000u
 #define PSCI_FN_CPU_SUSPEND_32      0x84000001u

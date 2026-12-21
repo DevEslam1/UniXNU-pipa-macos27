@@ -336,6 +336,20 @@ void fastchargeThread(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" int pipa_fastcharge_pump_active(void) {
+    return gFc.pumpEnabled ? 1 : 0;
+}
+
+extern "C" void pipa_fastcharge_notify_vbus(int vbus_present, uint32_t advertised_ma) {
+    (void)advertised_ma;
+    if (!vbus_present && gFc.pumpEnabled && gFc.i2c16.va) {
+        struct fc_io io = { &gFc, cbRead8, cbWrite8 };
+        (void)fc_set_pump_enable(&io, 0);
+        gFc.pumpEnabled = 0;
+        IOLog("PipaFastCharge: USB-C VBUS dropped -> immediate fail-safe CHG_EN=0\n");
+    }
+}
+
 extern "C" void pipa_fastcharge_probe(void) {
     static int started = 0;
     if (started) return;

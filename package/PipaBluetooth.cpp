@@ -41,6 +41,10 @@
 #include "PipaBluetoothTty.h"
 #include "PipaWifiPcie.h"
 extern "C" int qbt_transport_init(const struct qbt_transport_ops *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
+#include "SmmuBypass.h"
 #include "BluetoothBoard.h"
 #include "PipaBluetooth.h"
 
@@ -83,6 +87,9 @@ struct BtState {
     IOLock *lock = nullptr;
     bool uartReady = false;
     bool flowEnabled = true;
+    bool irqAttached = false;
+    bool smmuBypassed = false;
+    volatile uint32_t irqCount = 0;
     unsigned rxBytesPerWord = 4;
     bool seInited = false;
     uint32_t fwRev = 0;
@@ -630,6 +637,47 @@ void ttyWake(void *) {
     __atomic_store_n(&gTtyWake, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTtyWake);
 }
+
+void btGeniSpiHandler(void *) {
+    if (gBt.se.va) {
+        // Oneshot mask SE_IRQ_EN to prevent level-IRQ storm while btTtyThread drains RX FIFO.
+        wr32(gBt.se.va, BT_GENI_SE_IRQ_EN, 0u);
+    }
+    __atomic_fetch_add(&gBt.irqCount, 1u, __ATOMIC_RELAXED);
+    ttyWake(nullptr);
+}
+
+void btConfigureSmmuAndIrq(void) {
+    Region smmu;
+    if (mapRegion(0x15000000ULL, 0x20000ULL, smmu)) {
+        struct smmu_io io = {
+            .ctx = reinterpret_cast<void *>(smmu.va),
+            .read32 = [](void *c, uint32_t off) -> uint32_t {
+                return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(c) + off);
+            },
+            .write32 = [](void *c, uint32_t off, uint32_t v) {
+                *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(c) + off) = v;
+                __asm__ volatile("dsb sy" ::: "memory");
+            },
+        };
+        struct smmu_plan plan = smmu_plan_bypass(&io, BT_QUP_SMMU_SID, 0x80000000ULL, 0x80000000ULL);
+        const char *err = smmu_configure_bypass(&io, &plan, BT_QUP_SMMU_SID);
+        gBt.smmuBypassed = (err == nullptr);
+    }
+    unsigned useIrq = 1u;
+    PE_parse_boot_argn("pipa-bt-irq", &useIrq, sizeof useIrq);
+    if (useIrq && &armcpu_spi_attach != nullptr && gBt.se.va) {
+        uint32_t rb = 0;
+        uint64_t router = 0;
+        IOReturn rc = armcpu_spi_attach(BT_SE_INTID, false, btGeniSpiHandler, nullptr, &rb, &router);
+        if (rc == kIOReturnSuccess || rc == kIOReturnExclusiveAccess) {
+            gBt.irqAttached = true;
+            if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(BT_SE_INTID, false);
+            IOLog("PipaBluetooth: attached GENI SE6 SPI %u (intid=%u smmu=%u)\n",
+                  BT_SE_GIC_SPI, BT_SE_INTID, gBt.smmuBypassed ? 1u : 0u);
+        }
+    }
+}
 int ttyPower(void *, bool on) {
     __atomic_store_n(&gTtyPower, on ? 1u : 2u, __ATOMIC_RELEASE);
     ttyWake(nullptr);
@@ -945,7 +993,7 @@ void traceRxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
     }
 }
 void btTtyThread(void *, int) {
-    static uint8_t rx[512], tx[512];
+    static uint8_t rx[2048], tx[2048];
     static bt_h4_walk rxWalk;
     static HciTraceState hciTrace;
     bool answerWake = false, hostAwake = false, askedWake = false, wasActive = false;
@@ -1075,8 +1123,14 @@ void btTtyThread(void *, int) {
         if (moved) { quiet = 0; continue; }
         // A packet's bytes come 3 us apart: stay for 200 us after the last one, then look once a millisecond (20 ms while nobody has it open).
         if (++quiet < 10u) { IODelay(20); continue; }
+        if (gBt.irqAttached && gBt.se.va) {
+            IOLockLock(gBt.lock);
+            wr32(gBt.se.va, BT_GENI_SE_IRQ_EN, 1u);
+            IOLockUnlock(gBt.lock);
+        }
         uint64_t deadline;
-        clock_interval_to_deadline(active ? 1u : 20u, kMillisecondScale, &deadline);
+        const unsigned waitMs = gBt.irqAttached ? (active ? 20u : 100u) : (active ? 1u : 20u);
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
         assert_wait_deadline((event_t)&gTtyWake, THREAD_UNINT, deadline);
         if (__atomic_exchange_n(&gTtyWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
         thread_block(THREAD_CONTINUE_NULL);
@@ -1281,6 +1335,7 @@ void btBringupThread(void *arg, int waitResult) {
         gService = svc;
         gService->publishTelemetry();
         publishRadio();
+        btConfigureSmmuAndIrq();
         if (&qbt_transport_init) {
             static const qbt_transport_ops ops = { nullptr, ttyWake, ttyPower };
             thread_t thread = nullptr;
@@ -1329,6 +1384,9 @@ void PipaBluetooth::publishTelemetry(void) {
     setProperty("BaudRate", static_cast<uint64_t>(gBt.currentBaud), 32);
     setProperty("RampatchLoaded", gBt.patchLoaded);
     setProperty("NVMLoaded", gBt.nvmLoaded);
+    setProperty("IrqAttached", gBt.irqAttached);
+    setProperty("SmmuBypassed", gBt.smmuBypassed);
+    setProperty("IrqCount", static_cast<uint64_t>(__atomic_load_n(&gBt.irqCount, __ATOMIC_RELAXED)), 32);
 }
 
 IOReturn PipaBluetooth::sendHCICommand(const uint8_t *h4Packet, size_t len,
