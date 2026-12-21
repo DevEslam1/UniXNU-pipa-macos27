@@ -1489,7 +1489,7 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
 // back to scattered pages, scattered BOs in all), and the GPU's busy share of the last beat in per mille + active perf level.
 [[noreturn]] void heartbeat() {
     unsigned dcvsArg = 1;
-    unsigned perfArg = 0;
+    unsigned perfArg = 1;
     unsigned spanArg = 3;
     unsigned thermalArg = 1;
     PE_parse_boot_argn("pipa-gpu-dcvs", &dcvsArg, sizeof dcvsArg);

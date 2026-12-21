@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -30,7 +31,7 @@ source = next(
 if not source.is_file():
     sys.exit(f'build-pipa-ufs: missing {source} (UNIXNU_DEVICE={os.environ.get("UNIXNU_DEVICE", "")})')
 
-recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+recipe = xnu_recipe_path(ROOT, 'iokit', 'IOPlatformExpert.cpo.json')
 record = json.loads(recipe.read_text().strip().rstrip(','))
 
 out = ROOT / 'build/pipa-ufs'

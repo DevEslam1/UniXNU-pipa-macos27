@@ -491,7 +491,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  }
  {
   // Boot-time SWAP + VM compressor health check & UFS I/O tuning (default ON under pipa-perf=1, disable via pipa-swap-tune=0).
-  int swap_tune = -1, perf_tmp = 0;
+  int swap_tune = -1, perf_tmp = 1;
   PE_parse_boot_argn("pipa-perf", &perf_tmp, sizeof(perf_tmp));
   int has_swap = PE_parse_boot_argn("pipa-swap-tune", &swap_tune, sizeof(swap_tune)) != 0;
   int want_swap = has_swap ? (swap_tune != 0) : (perf_tmp != 0);
@@ -501,7 +501,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    pipa_unlink_if_exists(p, scratch, "/Library/LaunchDaemons/org.unixnu.swaptune.plist");
   }
  }
- int enabled = 0, trim_arg = 0, perf_arg = 0, error = 0, fd = -1;
+ int enabled = 0, trim_arg = 0, perf_arg = 1, error = 0, fd = -1;
  int32_t result = 0;
  PE_parse_boot_argn("sheng-disable-watchdogd", &enabled, sizeof(enabled));
  PE_parse_boot_argn("trim-daemons", &trim_arg, sizeof(trim_arg));

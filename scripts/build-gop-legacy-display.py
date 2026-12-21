@@ -16,6 +16,7 @@ IPSW.
 import hashlib
 import json
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 import struct
 import subprocess
 import sys
@@ -65,7 +66,7 @@ if not _have_full_inputs:
         if tc and (Path(tc)/'bin'/name).is_file():return Path(tc)/'bin'/name
         return Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin'/name
     objcopy=_llvm_tool('llvm-objcopy')
-    r=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    r=json.loads((xnu_recipe_path(ROOT,'iokit','IOPlatformExpert.cpo.json')).read_text().strip().rstrip(','))
     cmd=[];args=r['arguments'];i=0;placeholder='__PIPA_SRC__'
     while i<len(args):
         value=args[i]
@@ -77,7 +78,7 @@ if not _have_full_inputs:
     device_dir=Path(os.environ['UNIXNU_DEVICE']).expanduser() if os.environ.get('UNIXNU_DEVICE') else ROOT
     ath11k_inc=next((p for p in (device_dir/'drivers/PipaAth11kWifi/include',ROOT/'drivers/PipaAth11kWifi/include') if p.is_dir()),
                     ROOT/'drivers/PipaAth11kWifi/include')
-    cmd+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
+    cmd+=['-mtune=cortex-a77','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unnecessary-virtual-specifier',
           '-Wno-c99-designator','-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion',
           '-Wno-deprecated-anon-enum-enum-conversion','-Wno-deprecated-volatile',
           '-Wno-unknown-warning-option','-Wno-missing-designated-field-initializers','-Wno-unused-but-set-global',
@@ -1479,7 +1480,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'W volatile unsigned native_mdss_step = 0;\n'
         )
     weak_c.write_text(''.join(weak_lines))
-    c_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
+    c_rec=json.loads((xnu_recipe_path(ROOT,'bsd','bsd_init.o.json')).read_text().strip().rstrip(','))
     c_tmpl=[];ca=c_rec['arguments'];cj=0
     while cj<len(ca):
         v=ca[cj]
@@ -1545,7 +1546,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
     if _use_macos27_display:
         # /dev/cu.BLTH for bluetoothd (QcaBluetooth's serial front end) and the audio DSP's protocol code
         # (PipaAdsp.cpp, from UniXNU-sheng) with the APR sysctls, compiled as BSD kernel sources.
-        tty_rec=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+        tty_rec=json.loads((xnu_recipe_path(ROOT,'bsd','kern_exec.o.json')).read_text().strip().rstrip(','))
         for bsd_name in ('PipaBluetoothTty','PipaAdspFirmware','PipaAprSysctl','QcomGlink','QcomMdt','QcomQmp','QcomRpmh','QcomSmem','QcomSmp2p','FatVolume'):
             tty_src=ROOT/'kits/pipa'/f'{bsd_name}.c';tty_o=fp_dir/f'{bsd_name}.o';tty_cmd=[];ta=tty_rec['arguments'];ti=0
             while ti<len(ta):
@@ -1836,7 +1837,7 @@ run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-
 def code(data,info):
     sec=next(s for g in info['segments'] for s in g['sections'] if s['name']=='__text');return data[sec['fileoff']:sec['fileoff']+sec['size']]
 require(code(raw,image)==code(late.read_bytes(),macho(late.read_bytes())),'Only owned initializer section registration changes')
-r=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+r=json.loads((xnu_recipe_path(ROOT,'iokit','IOPlatformExpert.cpo.json')).read_text().strip().rstrip(','))
 cmd=[];args=r['arguments'];i=0;source=ROOT/'kits/pipa/LegacyDisplayProbe.cpp'
 while i<len(args):
     value=args[i]
@@ -2032,7 +2033,7 @@ firmware_c=touch_dir/'NovatekFirmware.c'
 firmware_c.write_text(f'// {firmware.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
                       'const uint8_t native_touch_firmware[] __attribute__((aligned(16))) = {'+','.join(map(str,blob))+'};\n'
                       f'const uint32_t native_touch_firmware_size = {len(blob)};\n')
-c_record=json.loads((ROOT/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+c_record=json.loads((xnu_recipe_path(ROOT,'osfmk','startup.o.json')).read_text().strip().rstrip(','))
 def c_compile(c_source,c_obj):
     out=[];a=c_record['arguments'];j=0
     while j<len(a):

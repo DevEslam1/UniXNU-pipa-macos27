@@ -1450,7 +1450,7 @@ void boot_progress_start(void) {
   PE_parse_boot_argn("pipa-restart-after", &restart_after, sizeof restart_after);
   PE_parse_boot_argn("pipa-panic-restart-after", &panic_restart_after, sizeof panic_restart_after);
   PE_parse_boot_argn("pipa-restart-crashes", &restart_crashes, sizeof restart_crashes);
-  u32 quiet_arg = 0, perf_arg = 0;
+  u32 quiet_arg = 0, perf_arg = 1;
   /* An explicit ramoops-quiet= wins over pipa-perf: pass ramoops-quiet=0 (e.g. via --kernel-arg,
    * board kernel_args has no headroom for it) to keep the perf preset and still record periodic
    * LIVE/SUBMIT/PipaDisplay telemetry in LOG.BIN. Absent, pipa-perf=1 implies quiet as before. */
@@ -1469,7 +1469,7 @@ void boot_progress_start(void) {
   watchdog_start();
   snprintf(text, sizeof text, "about %u MHz (a counted loop against the counter)", cpu_mhz_estimate());
   line("boot cpu: ", text);
-  u32 want_cpufreq = 0;
+  u32 want_cpufreq = 1;
   PE_parse_boot_argn("pipa-cpufreq", &want_cpufreq, sizeof want_cpufreq);
   cpufreq(want_cpufreq == 1);
   if (want_cpufreq == 1) {

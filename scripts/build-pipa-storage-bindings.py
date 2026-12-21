@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -58,7 +59,7 @@ if canonical == 'VirtioMmioBlock':
     storage_cpp = ROOT / 'refer/IOStorageFamily/IOBlockStorageDevice.cpp'
     if not storage_cpp.is_file():
         sys.exit(f'build-pipa-storage-bindings: missing {storage_cpp}')
-    recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+    recipe = xnu_recipe_path(ROOT, 'iokit', 'IOPlatformExpert.cpo.json')
     record = json.loads(recipe.read_text().strip().rstrip(','))
     bindings_obj = out / 'original-bindings.o'
     cmd: list[str] = []

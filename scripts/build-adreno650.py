@@ -9,10 +9,11 @@ pipa-gpu=<mode>) drives these objects. No firmware is embedded here: the GMU, SQ
 (build-gop-legacy-display.py)."""
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = Path(os.environ['UNIXNU_DEVICE']).expanduser() if os.environ.get('UNIXNU_DEVICE') else ROOT
-c_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json').read_text().strip().rstrip(','))
-cxx_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+c_recipe = json.loads((xnu_recipe_path(ROOT, 'bsd', 'bsd_init.o.json')).read_text().strip().rstrip(','))
+cxx_recipe = json.loads((xnu_recipe_path(ROOT, 'iokit', 'IOPlatformExpert.cpo.json')).read_text().strip().rstrip(','))
 out = ROOT / 'build/adreno650'
 out.mkdir(parents=True, exist_ok=True)
 driver = next((p for p in (DEVICE / 'drivers/Adreno650', ROOT / 'drivers/Adreno650') if (p / 'NativeAdrenoGpuContext.cpp').is_file()), ROOT / 'drivers/Adreno650')
@@ -57,7 +58,7 @@ for source in sources:
         i += 1
     command += ['-I', str(ROOT / 'kits/AdrenoPM4'), '-I', str(smmu_dir), '-I', str(ROOT / 'kits/AdrenoFirmware'),
                 '-I', str(ROOT / 'kits/pipa'), '-I', str(ROOT / '.cache/xnu-work/osfmk'),
-                '-I', str(driver), '-Wall', '-Wextra', '-Werror',
+                '-I', str(driver), '-mtune=cortex-a77', '-Wall', '-Wextra', '-Werror',
                 '-Wno-unused-parameter', '-Wno-incompatible-sysroot', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
                 '-Wno-missing-designated-field-initializers',

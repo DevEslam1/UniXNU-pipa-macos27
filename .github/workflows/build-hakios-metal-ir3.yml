@@ -32,6 +32,13 @@ jobs:
           set -euo pipefail
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "${{ runner.temp }}/mesa-src"
+          python3 - "${{ runner.temp }}/mesa-src/src/freedreno/ir3/ir3_disk_cache.c" << 'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          if "PIPA_MACOS_STUB" not in s:
+              p.write_text("/* PIPA_MACOS_STUB */\n#if defined(__APPLE__)\n#include \"ir3_disk_cache.h\"\nvoid ir3_disk_cache_init(struct ir3_compiler *compiler) { (void)compiler; }\nvoid ir3_disk_cache_init_shader_key(struct ir3_compiler *compiler, struct ir3_shader *shader) { (void)compiler; (void)shader; }\nstruct ir3_shader_variant *ir3_retrieve_variant(struct blob_reader *blob, struct ir3_compiler *compiler, void *mem_ctx) { (void)blob; (void)compiler; (void)mem_ctx; return NULL; }\nvoid ir3_store_variant(struct blob *blob, const struct ir3_shader_variant *v) { (void)blob; (void)v; }\nstruct ir3_shader_variant *ir3_disk_cache_retrieve(struct ir3_shader *shader, const struct ir3_shader_key *key) { (void)shader; (void)key; return NULL; }\nvoid ir3_disk_cache_store(struct ir3_shader *shader, struct ir3_shader_variant *v) { (void)shader; (void)v; }\n#else\n" + s + "\n#endif\n")
+          PY
           SDK="$(xcrun --sdk macosx --show-sdk-path)"
           cat > "${{ runner.temp }}/cross-arm64e.ini" << EOF
           [binaries]

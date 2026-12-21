@@ -37,8 +37,9 @@ namespace {
 
 volatile uint32_t gPatcherClaimed = 0u;
 volatile uint32_t gPatcherReady   = 0u;
-volatile uint32_t gPatcherEnabled = 0u;
-volatile uint32_t gFipsPassed     = 0u;
+volatile uint32_t gPatcherEnabled    = 0u;
+volatile uint32_t gStandaloneEnabled = 1u;
+volatile uint32_t gFipsPassed        = 0u;
 swpac_patcher_stats_t gStats = {};
 
 // Lock-free hardware VA -> PA translation via ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1`.
@@ -135,13 +136,14 @@ inline void mirrorStatsToTelemetry() {
     native_swpac_patcher_stats[14] = gPatcherEnabled;
     native_swpac_patcher_stats[15] = gStats.patched_ldapr;
     native_swpac_patcher_stats[16] = gStats.patched_pstate;
+    native_swpac_patcher_stats[17] = gStats.patched_batch;
 }
 
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "en=%u tot=%u (el0=%u el1=%u) ret=%u br=%u blr=%u nop=%u ldr=%u ldapr=%u ps=%u ref(m=%u op=%u rng=%u cas=%u flt=%u)",
+             "en=%u tot=%u (el0=%u el1=%u b=%u) ret=%u br=%u blr=%u nop=%u ldr=%u ldapr=%u ps=%u ref(m=%u op=%u rng=%u cas=%u flt=%u)",
              gPatcherEnabled, gStats.patched_total, gStats.patched_el0, gStats.patched_el1,
-             gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
+             gStats.patched_batch, gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
              gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr, gStats.patched_pstate,
              gStats.refused_mode, gStats.refused_opcode, gStats.refused_range,
              gStats.refused_cas, gStats.refused_fault);
@@ -159,6 +161,9 @@ extern "C" void pipa_swpac_patcher_init(void) {
     if (PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite)) && rewrite != 0u) {
         __atomic_store_n(&gPatcherEnabled, 1u, __ATOMIC_RELEASE);
     }
+    uint32_t standalone = 1u;
+    PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
+    __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
     mirrorStatsToTelemetry();
     formatRow();
     __atomic_store_n(&gPatcherReady, 1u, __ATOMIC_RELEASE);
@@ -192,11 +197,11 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         }
     }
 
-    // Restrict EL0 Tier 2 in-place patching to the uncompressed dyld_shared_cache
-    // shared region [0x180000000, 0x280000000). Standalone executables below 0x180000000
-    // may be APFS decmpfs-compressed (16 KiB UPL clusters), where modifying one 4 KiB
-    // page breaks decmpfs_pagein_compressed verification on sibling page-in.
-    if (!is_el1 && (va < 0x180000000ULL || va >= 0x280000000ULL)) {
+    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x280000000)
+    // and standalone 64-bit Mach-O executables [0x100000000, 0x180000000) (safe under
+    // 08-decmpfs-swpac-verify-clean.patch + pipa_swpac_pa_is_cs_ready(); opt-out sw-pac-standalone=0).
+    int allowStandalone = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {
         return SWPAC_PATCH_ERR_DISABLED;
     }
 
@@ -209,7 +214,9 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     };
 
     swpac_patcher_stats_t delta = {};
-    int rc = swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta);
+    int rc = is_el1
+        ? swpac_patcher_apply(enabled, va, orig_insn, 1, canonical_mode, &ops, &delta)
+        : swpac_patcher_apply_page_batch(enabled, va, orig_insn, 0, canonical_mode, &ops, &delta);
 
     // Accumulate lock-free atomic counters so concurrent EL0/EL1 traps on SMP never lose counts.
     if (delta.patched_total)   __atomic_fetch_add(&gStats.patched_total,   delta.patched_total,   __ATOMIC_RELAXED);
@@ -228,6 +235,7 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     if (delta.patched_ldraa)   __atomic_fetch_add(&gStats.patched_ldraa,   delta.patched_ldraa,   __ATOMIC_RELAXED);
     if (delta.patched_ldapr)   __atomic_fetch_add(&gStats.patched_ldapr,   delta.patched_ldapr,   __ATOMIC_RELAXED);
     if (delta.patched_pstate)  __atomic_fetch_add(&gStats.patched_pstate,  delta.patched_pstate,  __ATOMIC_RELAXED);
+    if (delta.patched_batch)   __atomic_fetch_add(&gStats.patched_batch,   delta.patched_batch,   __ATOMIC_RELAXED);
 
     mirrorStatsToTelemetry();
     if (rc == SWPAC_PATCH_OK && (gStats.patched_total <= 16u || (gStats.patched_total & 0xffu) == 0u)) {

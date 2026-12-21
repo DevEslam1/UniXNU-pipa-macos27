@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 
 HERE = Path(__file__).resolve().parents[1]
 CANDIDATES = []
@@ -69,7 +70,7 @@ stub_c.write_text(
     "int pipa_ath11k_stub_present(void) { return 0; }\n"
 )
 stub_o = out_dir / "PipaAth11kStub.o"
-c_recipe = HERE / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json"
+c_recipe = xnu_recipe_path(HERE, "bsd", "bsd_init.o.json")
 if c_recipe.is_file():
     rec = json.loads(c_recipe.read_text().strip().rstrip(","))
     cmd, a, j = [], rec["arguments"], 0

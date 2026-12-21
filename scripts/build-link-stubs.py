@@ -2,6 +2,7 @@
 """Archive the no-op probe hooks of kits/pipa/LinkStubs.c for the kernel link (CONFIG_XNU_EXTRA_LD_ARCHIVES)."""
 import json
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,7 +10,7 @@ source = ROOT / 'kits/pipa/LinkStubs.c'
 out = ROOT / 'build/link-stubs'
 out.mkdir(parents=True, exist_ok=True)
 obj, archive = out / 'LinkStubs.o', out / 'libLinkStubs.a'
-c_recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
+c_recipe = xnu_recipe_path(ROOT, 'bsd', 'bsd_init.o.json')
 if c_recipe.is_file():
     rec = json.loads(c_recipe.read_text().strip().rstrip(','))
     cmd, a, j = [], rec['arguments'], 0

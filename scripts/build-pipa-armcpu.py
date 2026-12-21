@@ -9,6 +9,7 @@ SM8250), compiles with -Werror, audits the object, and writes build/armcpu/libAr
 """
 import json
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 import subprocess
 import sys
 
@@ -101,7 +102,7 @@ if 'volatile uint32_t armcpu_spi_ipi_base = 0;' not in text:
 staged = out / 'ArmCpu.cpp'
 staged.write_text(text)
 
-recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
+recipe = xnu_recipe_path(ROOT, 'iokit', 'IOPlatformExpert.cpo.json')
 record = json.loads(recipe.read_text().strip().rstrip(','))
 destination = out / 'ArmCpu.o'
 arguments = record['arguments']

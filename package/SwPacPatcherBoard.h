@@ -97,6 +97,23 @@ extern "C" {
 #define SWPAC_PAR_ATTR_SHIFT            56u
 #define SWPAC_PAR_ATTR_NORMAL_MASK      0xf0u  // Device memory has ATTR[7:4] == 0
 
+// EL0 Tier-2 VA regions (64-bit macOS arm64e):
+//   - Standalone Mach-O executables: [0x100000000, 0x180000000) (safe with 08-decmpfs + cs_ready)
+//   - Uncompressed dyld_shared_cache: [0x180000000, 0x280000000)
+#define SWPAC_EL0_STANDALONE_MIN        0x100000000ULL
+#define SWPAC_EL0_SHARED_CACHE_MIN      0x180000000ULL
+#define SWPAC_EL0_SHARED_CACHE_MAX      0x280000000ULL
+
+static inline int swpac_patcher_el0_va_allowed(uint64_t va, int allow_standalone) {
+    if (va >= SWPAC_EL0_SHARED_CACHE_MIN && va < SWPAC_EL0_SHARED_CACHE_MAX) {
+        return 1;
+    }
+    if (allow_standalone && va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
+        return 1;
+    }
+    return 0;
+}
+
 // ============================================================================
 // 2. Rewrite Result Codes, Kinds & Telemetry Structures
 // ============================================================================
@@ -154,6 +171,7 @@ typedef struct swpac_patcher_stats {
     uint32_t patched_ldraa;
     uint32_t patched_ldapr;
     uint32_t patched_pstate;
+    uint32_t patched_batch;
 } swpac_patcher_stats_t;
 
 // ============================================================================

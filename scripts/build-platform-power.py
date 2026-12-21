@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 import struct
 import subprocess
 import sys
@@ -38,7 +39,7 @@ if os.environ.get('UNIXNU_XNU_ARCH', 'arm64') == 'arm64e' or not reference.is_fi
     stub = OUT / 'FirstPassStub.c'
     stub.write_text('// No reference kernel yet: the bridge needs one, so the first kernel links without it.\n'
                     'void sheng_pmgr_run(void);\nvoid sheng_pmgr_run(void)\n{\n}\n')
-    c_recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
+    c_recipe = xnu_recipe_path(ROOT, 'bsd', 'bsd_init.o.json')
     if c_recipe.is_file():
         rec = json.loads(c_recipe.read_text().strip().rstrip(','))
         cmd, a, j = [], rec['arguments'], 0
@@ -97,7 +98,7 @@ sources = sorted(ROOT.glob('kits/*/ShengPlatformPower.cpp'))
 require(len(sources) == 1, 'Expected one board kit with ShengPlatformPower.cpp')
 source = sources[0]
 obj = OUT / 'ShengPlatformPower.o'
-record = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+record = json.loads((xnu_recipe_path(ROOT, 'iokit', 'IOPlatformExpert.cpo.json')).read_text().strip().rstrip(','))
 command, i = [], 0
 arguments = record['arguments']
 while i < len(arguments):

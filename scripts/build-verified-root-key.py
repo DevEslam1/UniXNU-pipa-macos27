@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from xnu_obj_config import xnu_recipe_path
 
 ROOT = Path(__file__).resolve().parents[1]
 VR_KEY_BYTES = 395
@@ -63,7 +64,7 @@ anchor_c.write_text(
 )
 
 c_record = json.loads(
-    (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json')
+    (xnu_recipe_path(ROOT, 'bsd', 'bsd_init.o.json'))
     .read_text().strip().rstrip(',')
 )
 
