@@ -1355,7 +1355,7 @@ static void writer(void *argument, int result) {
     panic_text(0);
     if (!quiet) {
       if (pass % 100 == 0) {display_status(); cpu_status(); touch_status(); gpu_stack_status(); framebuffer_status(); process_status(0); ddr_status(); ufs_status();}
-      if (pass == 2000) process_status(1);   // the UI's stacks 200 s after the zone was mapped
+      if (pass == 1000 || pass == 1300 || pass == 2000) process_status(1);   // UI stacks at 100/130/200 s
       // Two corner crops every 50 s: a round can end on a panic before the 200 s mark (2026-10-24's unaligned_store round did), and
       // the crops of a round that turned the pages are the ones worth reading.
       if (pass % 500 == 0) framebuffer_crops();
