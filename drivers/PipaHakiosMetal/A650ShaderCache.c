@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR BSD-2-Clause-Patent
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "A650ShaderCache.h"
 
 #include <errno.h>

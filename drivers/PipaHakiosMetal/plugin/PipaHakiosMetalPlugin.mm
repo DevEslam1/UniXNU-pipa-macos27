@@ -428,7 +428,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
             a650_air_compile_opts_t opts = {
                 .stage = A650_STAGE_FRAGMENT,
                 .color_format = pfmt,
-                .enable_blend = _blendEnabled ? 1u : 0u,
+                .enable_blend = (uint8_t)(_blendEnabled ? 1u : 0u),
             };
             a650_ir3_program_t prog;
             if (!compile_and_upload_ir3(device, (PipaMTLFunction *)desc.fragmentFunction,

@@ -587,7 +587,7 @@ static inline void a650_pm4_emit_wait_mem_writes(a650_pm4_buf_t *b) {
     a650_pm4_push(b, a650_pm4_pkt7_hdr(A650_CP_WAIT_MEM_WRITES, 0u));
 }
 
-static inline void a650_pm4_emit_marker(a650_pm4_buf_t *b, enum a650_marker_mode mode) {
+static inline void a650_pm4_emit_marker(a650_pm4_buf_t *b, unsigned int mode) {
     a650_pm4_push(b, a650_pm4_pkt7_hdr(A650_CP_SET_MARKER, 1u));
     a650_pm4_push(b, (uint32_t)mode);
 }

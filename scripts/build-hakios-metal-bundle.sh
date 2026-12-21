@@ -36,6 +36,8 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
 
   EXTRA_CFLAGS+=(
     -DPIPA_HAVE_MESA_IR3=1
+    -DHAVE_PTHREAD=1
+    -DHAVE_STRUCT_TIMESPEC=1
     -I"$MESA_SRC_DIR/include"
     -I"$MESA_SRC_DIR/src"
     -I"$MESA_SRC_DIR/src/compiler/nir"
