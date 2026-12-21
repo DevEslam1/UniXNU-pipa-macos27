@@ -43,6 +43,7 @@ int pipa_wifi_get_mac(uint8_t mac_out[6]) __attribute__((weak_import));
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pipa_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_PipaEthernet.cpp");
+extern "C" void boot_progress_stage(const char *text);
 
 // The radio runs: it answers the wireless requests and reports the link (pipa_eth_set_link's first call).
 static volatile bool gRadio;
@@ -548,6 +549,7 @@ extern "C" void pipa_ethernet_probe(void) {
     static bool started = false;
     if (started) return;
     started = true;
+    boot_progress_stage("eth: kext-load");
     const kern_return_t kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
     if (kext) {
         IOLog("PipaEthernet: IONetworkingFamily load failed: 0x%x\n", (unsigned)kext);
@@ -561,6 +563,7 @@ extern "C" void pipa_ethernet_probe(void) {
               parent ? (unsigned)parent->getClassSize() : 0u);
         return;
     }
+    boot_progress_stage("eth: preModLoad");
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
         IOLog("PipaEthernet: preModLoad failed\n");
@@ -568,6 +571,7 @@ extern "C" void pipa_ethernet_probe(void) {
     }
     pipa_ethernet_static_init();
     const IOReturn loaded = OSMetaClass::postModLoad(handle);
+    boot_progress_stage("eth: postModLoad");
     if (loaded) {
         IOLog("PipaEthernet: postModLoad failed: 0x%x\n", (unsigned)loaded);
         return;

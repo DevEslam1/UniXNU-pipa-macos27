@@ -33,6 +33,7 @@ extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 int snprintf(char *, unsigned long, const char *, ...);
 int PE_parse_boot_arg_str(const char *arg_string, char *arg_ptr, int strlen);
+void IOSleep(unsigned milliseconds);
 #ifndef copyin
 int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 #endif
@@ -443,6 +444,10 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
 }
 
 static void hakiosMetalStartThread(void *, wait_result_t) {
+    // Wait until LegacyDisplayProbe finishes all synchronous OSMetaClass::preModLoad() calls
+    // (PipaEthernet, PipaDisplay, PipaBacklight, PipaBluetooth, PipaWifiPcie) to avoid racing
+    // on the non-reentrant global kmod load lock.
+    IOSleep(2000u);
     IOLog("PipaHakiosMetalBridge: startThread enter\n");
     int rc = loadBridgeClasses();
     if (rc != 0) {

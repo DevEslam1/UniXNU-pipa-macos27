@@ -659,6 +659,7 @@ void native_legacy_display_late_probe(void) {
     pipa_hakios_metal_probe();
     boot_progress_stage("probe: post-hakios");
     pipa_camera_probe();
+    boot_progress_stage("probe: pre-eth");
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     {
         unsigned eth = 1;
