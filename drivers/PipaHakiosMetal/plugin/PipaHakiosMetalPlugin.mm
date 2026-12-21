@@ -301,7 +301,33 @@ PIPA_LABEL_AND_FORWARD()
         CFRetain(_iosurface);
         uint32_t sid = IOSurfaceGetID(surface);
         if (pipa_hm_bo_import_iosurface(device.hmDevice, sid, &_bo) != 0) {
-            CFRelease(_iosurface); _iosurface = NULL; return nil;
+            // Fallback: kernel kernLookupIoSurface is not yet wired to IOSurfaceRoot (returns -2).
+            // Pin the userland IOSurface backing pages directly via verified userptr selector 0x7d.
+            void *base = IOSurfaceGetBaseAddress(surface);
+            size_t allocSz = IOSurfaceGetAllocSize(surface);
+            size_t w = desc ? desc.width : IOSurfaceGetWidth(surface);
+            size_t h = desc ? desc.height : IOSurfaceGetHeight(surface);
+            size_t bpr = IOSurfaceGetBytesPerRow(surface);
+            if (!bpr) bpr = w * 4u;
+            if (!allocSz) allocSz = bpr * h;
+            size_t alignedSz = (allocSz + 4095u) & ~(size_t)4095u;
+            uintptr_t baseAddr = (uintptr_t)base;
+            uintptr_t pageAddr = baseAddr & ~(uintptr_t)4095u;
+            size_t pinSz = ((baseAddr - pageAddr) + alignedSz + 4095u) & ~(size_t)4095u;
+            if (!base || pinSz == 0u ||
+                pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)pageAddr, pinSz, 0u, &_bo) != 0) {
+                fprintf(stderr, "PipaMTLTexture: IOSurface sid=%u fallback FAIL base=%p sz=%zu\n",
+                        sid, base, pinSz);
+                fflush(stderr);
+                CFRelease(_iosurface); _iosurface = NULL; return nil;
+            }
+            _bo.iova += (uint64_t)(baseAddr - pageAddr);
+            _bo.width = (uint32_t)w;
+            _bo.height = (uint32_t)h;
+            _bo.row_bytes = (uint32_t)bpr;
+            fprintf(stderr, "PipaMTLTexture: IOSurface sid=%u userptr OK %zux%zu bpr=%zu iova=0x%llx\n",
+                    sid, w, h, bpr, (unsigned long long)_bo.iova);
+            fflush(stderr);
         }
         _width = desc ? desc.width : _bo.width;
         _height = desc ? desc.height : _bo.height;
