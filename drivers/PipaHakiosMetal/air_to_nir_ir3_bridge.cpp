@@ -130,7 +130,11 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                                      const nir_shader_compiler_options *nir_opts,
                                      nir_shader **out_nir,
                                      bool *out_uses_tex) {
+    if (!nir_opts) { fprintf(stderr, "PipaIR3: 5a nir_opts is NULL\n"); fflush(stderr); return -ENODEV; }
+    fprintf(stderr, "PipaIR3: 5a init_simple_shader fn=%s stage=%d nir_opts=%p\n", fn.getName().str().c_str(), (int)stage, (const void *)nir_opts); fflush(stderr);
     nir_builder b = nir_builder_init_simple_shader(stage, nir_opts, "%s", fn.getName().str().c_str());
+    fprintf(stderr, "PipaIR3: 5b shader=%p args=%zu\n", (void *)b.shader, (size_t)fn.arg_size()); fflush(stderr);
+    if (!b.shader) return -ENOMEM;
     *out_uses_tex = false;
 
     std::unordered_map<const llvm::Value *, nir_def *> vmap;
@@ -174,6 +178,7 @@ static int lower_air_function_to_nir(llvm::Function &fn,
         }
     }
 
+    fprintf(stderr, "PipaIR3: 5c loop enter\n"); fflush(stderr);
     for (llvm::BasicBlock &bb : fn) {
         for (llvm::Instruction &inst : bb) {
             unsigned opc = inst.getOpcode();
@@ -181,7 +186,7 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 opc == llvm::Instruction::FMul || opc == llvm::Instruction::FDiv) {
                 nir_def *lhs = get_val(inst.getOperand(0));
                 nir_def *rhs = get_val(inst.getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) { ralloc_free(b.shader); return -ENOSYS; }
                 switch (opc) {
                     case llvm::Instruction::FAdd: vmap[&inst] = nir_fadd(&b, lhs, rhs); break;
                     case llvm::Instruction::FSub: vmap[&inst] = nir_fsub(&b, lhs, rhs); break;
@@ -242,7 +247,7 @@ static int lower_air_function_to_nir(llvm::Function &fn,
             } else if (const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&inst)) {
                 if (const llvm::Value *rv = ret->getReturnValue()) {
                     nir_def *out_val = get_val(rv);
-                    if (!out_val) { ralloc_free(b.shader); return -ENOSYS; }
+                    if (!out_val || out_val->num_components != 4u || out_val->bit_size != 32u) { ralloc_free(b.shader); return -ENOSYS; }
                     if (stage == MESA_SHADER_VERTEX) {
                         nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
                         pos->data.location = VARYING_SLOT_POS;
@@ -257,7 +262,9 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 nir_def *vec = get_val(inst.getOperand(0));
                 const auto *idx = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(1));
                 if (!vec || !idx) { ralloc_free(b.shader); return -ENOSYS; }
-                vmap[&inst] = nir_channel(&b, vec, static_cast<unsigned>(idx->getZExtValue()));
+                unsigned lane = static_cast<unsigned>(idx->getZExtValue());
+                if (lane >= vec->num_components) { ralloc_free(b.shader); return -ENOSYS; }
+                vmap[&inst] = nir_channel(&b, vec, lane);
             } else if (opc == llvm::Instruction::InsertElement && inst.getNumOperands() == 3u) {
                 nir_def *vec = get_val(inst.getOperand(0));
                 nir_def *elt = get_val(inst.getOperand(1));
@@ -347,7 +354,9 @@ static int lower_air_function_to_nir(llvm::Function &fn,
     }
 
     // Run standard NIR cleanup/optimization passes before ir3 backend lowering.
+    fprintf(stderr, "PipaIR3: 5d validate\n"); fflush(stderr);
     nir_validate_shader(b.shader, "pipa_air_to_nir");
+    fprintf(stderr, "PipaIR3: 5e opt passes\n"); fflush(stderr);
     bool progress = false;
     do {
         progress = false;
@@ -413,11 +422,13 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     if (!entry || entry->isDeclaration()) return -ENOENT;
 
     // 3. Lower Apple AIR LLVM IR -> Mesa NIR.
-    gl_shader_stage mesa_stage = to_mesa_stage(out->stage);
+    gl_shader_stage mesa_stage = to_mesa_stage(opts->stage);
     nir_shader *nir = nullptr;
     bool uses_tex = false;
     fprintf(stderr, "PipaIR3: 5 lower_air enter stage=%d\n", (int)mesa_stage); fflush(stderr);
-    int rc = lower_air_function_to_nir(*entry, mesa_stage, opts, ir3_get_compiler_options(compiler), &nir, &uses_tex);
+    const nir_shader_compiler_options *nir_opts = ir3_get_compiler_options(compiler);
+    fprintf(stderr, "PipaIR3: 5 get_opts=%p stage=%d\n", (const void *)nir_opts, (int)mesa_stage); fflush(stderr);
+    int rc = lower_air_function_to_nir(*entry, mesa_stage, opts, nir_opts, &nir, &uses_tex);
     fprintf(stderr, "PipaIR3: 5 lower_air rc=%d nir=%p\n", rc, (void *)nir); fflush(stderr);
     if (rc != 0 || !nir) return rc != 0 ? rc : -EINVAL;
 
