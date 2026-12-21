@@ -4,6 +4,7 @@
 // Wires Format-v3 disk shader cache (0x79), GMEM planner (0x7a), userptr (0x7d), IOSurface (0x7e),
 // and zero-copy DPU scanout present (0x7f). Never submits mock IR3 binaries to real silicon.
 #import "PipaHakiosMetalPlugin.h"
+#import <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1197,6 +1198,51 @@ typedef struct {
 }
 - (uint64_t)bitCodeHash { return 0x06050002ULL; }
 - (NSDictionary *)userDictionary { return @{}; }
+- (uint64_t)peerGroupID { return 0; }
+- (uint32_t)peerIndex { return 0; }
+- (uint32_t)peerCount { return 0; }
+- (NSInteger)location { return 0; }
+- (NSUInteger)locationNumber { return 0; }
+- (uint64_t)dedicatedMemorySize { return 0; }
+- (uint64_t)sharedMemorySize { return 3ULL << 30; }
+- (BOOL)supportsBackgroundAppRole { return NO; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { (void)layerCount; return NO; }
+
+// Log & safely absorb unknown optional MTLDeviceSPI / IOGPUMetalDevice queries from SkyLight/QuartzCore.
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
+    if (sig) return sig;
+    static volatile int logCount = 0;
+    int n = __atomic_fetch_add(&logCount, 1, __ATOMIC_RELAXED);
+    const char *name = sel_getName(aSelector);
+    if (n < 32 && name) {
+        fprintf(stderr, "PipaMTLDevice: UNKNOWN SEL %s\n", name);
+    }
+    // Count ':' to build a matching ObjC method signature returning pointer-sized 0/NO/nil.
+    size_t colons = 0;
+    if (name) {
+        for (const char *p = name; *p; ++p) {
+            if (*p == ':') colons++;
+        }
+    }
+    char types[64];
+    size_t len = 0;
+    types[len++] = 'Q';
+    types[len++] = '@';
+    types[len++] = ':';
+    for (size_t i = 0; i < colons && len < sizeof(types) - 2; ++i) {
+        types[len++] = 'Q';
+    }
+    types[len] = '\0';
+    return [NSMethodSignature signatureWithObjCTypes:types];
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    uint64_t zero = 0;
+    if (invocation.methodSignature.methodReturnLength >= sizeof(zero)) {
+        [invocation setReturnValue:&zero];
+    }
+}
 
 // macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)
 - (nullable id)newMTL4CommandQueue { return [self newCommandQueue]; }
