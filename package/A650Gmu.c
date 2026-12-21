@@ -335,6 +335,8 @@ static int hfi_wait(void *cookie) {A650GmuDevice *d = cookie; return d->services
  * copy moved 41 MB in 2.6 ms, about 16 GB/s, where the LPDDR5 reaches twice that). kgsl lets the GMU vote the same BCMs. 0 by default
  * (the host tests' table), the board sets it. */
 unsigned A650GmuDdrVote;
+unsigned A650GmuTurboOpp;
+void A650GmuEnableMaxPerf(void) { A650GmuDdrVote = 1u; A650GmuTurboOpp = 1u; }
 A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxResult *r)
 {
     if (!r) return A650GmuArgument;
@@ -487,9 +489,18 @@ AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes,
 {
     /* DTS gpu-opp-table_v2 (opp-hz, opp-microvolt = RPMh level), with the off entry Linux's a6xx_gmu_pwrlevels_probe adds;
      * the GMU's single OPP of sm8250.dtsi gmu_opp_table (200 MHz, RPMH_REGULATOR_LEVEL_MIN_SVS = 48). */
-    static const uint64_t gpu_hz[8] = {0, 305000000, 400000000, 441600000, 490000000, 525000000, 587000000, 670000000};
-    static const uint32_t gpu_level[8] = {0, 64, 128, 144, 192, 224, 256, 320};
-    static const uint64_t gmu_hz[2] = {0, 200000000};
+    /* Opt-in SM8250-AC max-perf table from maakiopus/linux-pipa-patches
+     * 0085-arm64-dts-qcom-sm8250-optimize-GPU-OPP-table.patch (683 MHz GPU + 300 MHz GMU).
+     * Default remains stock 305..670 MHz / 200 MHz GMU unless A650GmuTurboOpp != 0. */
+    static const uint64_t gpu_hz_stock[8] = {0, 305000000, 400000000, 441600000, 490000000, 525000000, 587000000, 670000000};
+    static const uint32_t gpu_level_stock[8] = {0, 64, 128, 144, 192, 224, 256, 320};
+    static const uint64_t gpu_hz_turbo[8] = {0, 150000000, 205000000, 330000000, 400000000, 510000000, 587000000, 683000000};
+    static const uint32_t gpu_level_turbo[8] = {0, 64, 64, 64, 128, 224, 256, 320};
+    static const uint64_t gmu_hz_stock[2] = {0, 200000000};
+    static const uint64_t gmu_hz_turbo[2] = {0, 300000000};
+    const uint64_t *gpu_hz = A650GmuTurboOpp ? gpu_hz_turbo : gpu_hz_stock;
+    const uint32_t *gpu_level = A650GmuTurboOpp ? gpu_level_turbo : gpu_level_stock;
+    const uint64_t *gmu_hz = A650GmuTurboOpp ? gmu_hz_turbo : gmu_hz_stock;
     static const uint32_t gmu_level[2] = {0, 48};
     if (!out || !gfx || !mx || !cx || !mc0 || !sh0 || !acv || !cn0) return AdrenoHfiStartupInvalid;
     AdrenoHfiStartupConfig c = {0};

@@ -189,9 +189,15 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 
     // 2. Cache miss -> invoke real AIR -> NIR -> libfreedreno_ir3 backend and store compact blob:
     if (!loaded_from_cache) {
-        int rc = a650_air_compile_to_ir3((const uint8_t *)fn.metallibData.bytes,
-                                         fn.metallibData.length, opts, prog_out);
-        if (rc != 0 || a650_ir3_validate_for_hw(prog_out) != 0) {
+        const uint8_t *mlBytes = fn.metallibData ? (const uint8_t *)fn.metallibData.bytes : NULL;
+        size_t mlLen = fn.metallibData ? (size_t)fn.metallibData.length : 0u;
+        int rc = (mlBytes && mlLen) ? a650_air_compile_to_ir3(mlBytes, mlLen, opts, prog_out) : -22;
+        int vrc = (rc == 0) ? a650_ir3_validate_for_hw(prog_out) : -1;
+        fprintf(stderr, "PipaMTL: ir3 compile fn=%s stage=%u len=%zu rc=%d vrc=%d insns=%u\n",
+                fn.name.UTF8String ?: "?", (unsigned)opts->stage, mlLen, rc, vrc,
+                (unsigned)prog_out->insn_count);
+        fflush(stderr);
+        if (rc != 0 || vrc != 0) {
             free(blob);
             if (error) {
                 *error = [NSError errorWithDomain:@"PipaHakiosMetal"
@@ -210,12 +216,15 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 
     // 3. Upload verified IR3 binary to page-aligned userptr BO (selector 0x7d):
     size_t bin_bytes = (size_t)prog_out->insn_count * sizeof(uint64_t);
-    size_t alloc_bytes = (bin_bytes + 4095u) & ~(size_t)4095u;
+    size_t alloc_bytes = bin_bytes ? ((bin_bytes + 4095u) & ~(size_t)4095u) : 4096u;
     void *mem = NULL;
     if (posix_memalign(&mem, 4096u, alloc_bytes) != 0 || !mem) return NO;
     memset(mem, 0, alloc_bytes);
-    memcpy(mem, prog_out->insns, bin_bytes);
-    if (pipa_hm_bo_import_userptr(dev.hmDevice, (uint64_t)(uintptr_t)mem, alloc_bytes, 1u, bo_out) != 0) {
+    if (bin_bytes) memcpy(mem, prog_out->insns, bin_bytes);
+    int brc = pipa_hm_bo_import_userptr(dev.hmDevice, (uint64_t)(uintptr_t)mem, alloc_bytes, 1u, bo_out);
+    if (brc != 0) {
+        fprintf(stderr, "PipaMTL: ir3 bo_import failed rc=%d bytes=%zu\n", brc, alloc_bytes);
+        fflush(stderr);
         free(mem);
         return NO;
     }
@@ -670,13 +679,21 @@ PIPA_LABEL_AND_FORWARD()
     if (!device || !desc) return nil;
     if ((self = [super init])) {
         _device = device;
-        _blendEnabled = desc.colorAttachments[0].blendingEnabled;
-        a650_pixel_fmt_t pfmt = mtl_pixel_format_to_a650_pfmt(desc.colorAttachments[0].pixelFormat);
+        MTLRenderPipelineColorAttachmentDescriptor *ca0 = desc.colorAttachments ? desc.colorAttachments[0] : nil;
+        _blendEnabled = ca0 ? ca0.blendingEnabled : NO;
+        MTLPixelFormat mtlFmt = ca0 ? ca0.pixelFormat : MTLPixelFormatBGRA8Unorm;
+        a650_pixel_fmt_t pfmt = mtl_pixel_format_to_a650_pfmt(mtlFmt);
+        fprintf(stderr, "PipaMTL: PSO enter vs=%s fs=%s fmt=%lu blend=%d\n",
+                desc.vertexFunction ? (desc.vertexFunction.name.UTF8String ?: "?") : "nil",
+                desc.fragmentFunction ? (desc.fragmentFunction.name.UTF8String ?: "?") : "nil",
+                (unsigned long)mtlFmt, (int)_blendEnabled);
+        fflush(stderr);
         if ([desc.vertexFunction isKindOfClass:[PipaMTLFunction class]]) {
             a650_air_compile_opts_t opts = { .stage = A650_STAGE_VERTEX, .color_format = pfmt };
             a650_ir3_program_t prog;
             if (!compile_and_upload_ir3(device, (PipaMTLFunction *)desc.vertexFunction,
                                         &opts, &_vsBo, &_vsCpuPtr, &prog, error)) {
+                fprintf(stderr, "PipaMTL: PSO vs compile failed -> nil\n"); fflush(stderr);
                 return nil;
             }
             _vsInstrlen = prog.instrlen_blocks;
@@ -690,10 +707,14 @@ PIPA_LABEL_AND_FORWARD()
             a650_ir3_program_t prog;
             if (!compile_and_upload_ir3(device, (PipaMTLFunction *)desc.fragmentFunction,
                                         &opts, &_fsBo, &_fsCpuPtr, &prog, error)) {
+                fprintf(stderr, "PipaMTL: PSO fs compile failed -> nil\n"); fflush(stderr);
                 return nil;
             }
             _fsInstrlen = prog.instrlen_blocks;
         }
+        fprintf(stderr, "PipaMTL: PSO OK self=%p vsLen=%u fsLen=%u\n",
+                (__bridge void *)self, (unsigned)_vsInstrlen, (unsigned)_fsInstrlen);
+        fflush(stderr);
     }
     return self;
 }

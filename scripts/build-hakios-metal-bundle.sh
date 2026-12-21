@@ -97,7 +97,11 @@ for csrc in \
   "$ROOT/drivers/PipaHakiosMetal/A650ShaderCache.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650HazardTracker.c" \
-  "$ROOT/drivers/PipaHakiosMetal/A650FunctionConstants.c"; do
+  "$ROOT/drivers/PipaHakiosMetal/A650FunctionConstants.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650UbwcScanout.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650GmemPlanner.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650StatusPage.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650Ir3PerfPolicy.c"; do
   obj="$OBJ_DIR/$(basename "$csrc").o"
   clang "${C_FLAGS[@]}" -c "$csrc" -o "$obj"
   OBJS+=("$obj")

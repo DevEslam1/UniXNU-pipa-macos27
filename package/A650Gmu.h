@@ -84,6 +84,9 @@ typedef struct {
 } A650GmuGxResult;
 /* Nonzero: the bandwidth table gets a top DDR level and GX power votes it (A650Gmu.c). Set before A650GmuBuildStartup. */
 extern unsigned A650GmuDdrVote;
+/* Nonzero: enables maakiopus/linux-pipa-patches 0085 SM8250-AC 683 MHz GPU + 300 MHz GMU OPP table. */
+extern unsigned A650GmuTurboOpp;
+void A650GmuEnableMaxPerf(void);
 A650GmuStatus A650GmuPowerGx(A650GmuDevice *, unsigned perf_index, A650GmuGxResult *);
 /* Change GX perf level (1..7) on an already-powered GMU via HFI GX_BW_PERF_VOTE (msg 30). Caller serializes access. */
 A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *, unsigned perf_index, uint32_t *vote_status, uint32_t *vote_error);
