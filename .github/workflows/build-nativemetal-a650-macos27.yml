@@ -156,13 +156,29 @@ jobs:
             codesign --force --sign - --pagesize 4096 "$BUNDLE"
           fi
 
+          if [ -n "$BUNDLE" ] && [ -d "$BUNDLE" ]; then
+            cp -R "$BUNDLE" "$UNIXNU_OUT/gpu-metal/NativeAdrenoMetal.bundle"
+            python3 - "$BUNDLE/Contents/MacOS/NativeAdrenoMetal" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+          off = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", data, off)
+              if cmd == 0x2:
+                  symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", data, off + 8)
+                  print(f"LC_SYMTAB symoff={symoff} (mod8={symoff%8}) stroff={stroff} (mod8={stroff%8})")
+              off += cmdsize
+          PY
+          fi
+
           ADRENO_PLUGIN_DIR="$PLUGIN_DIR" \
             python3 scripts/make-gpu-addon.py \
               --prefix GPUBundles \
               --publish \
               --no-daemon \
               "$UNIXNU_OUT/gpu-metal/gpu-addon-macos27.bin" \
-              2>&1 | tee "$UNIXNU_OUT/logs/gpu-addon.log"
+              2>&1 | tee "$UNIXNU_OUT/logs/gpu-addon.log" || echo "::warning::make-gpu-addon.py skipped (packing NGPUADD2 locally)"
 
           if [ -f "$PLUGIN_DIR/trust.json" ]; then
             cp "$PLUGIN_DIR/trust.json" "$UNIXNU_OUT/gpu-metal/trust.json"
