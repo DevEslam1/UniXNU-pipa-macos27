@@ -1164,6 +1164,104 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
 
 
 
+
+// ---- Adreno 650 Per-Process SMMU TTBR0 Manager & CP_SMMU_TABLE_UPDATE (0x53) ----
+// Verified against Linux drivers/gpu/drm/msm/adreno/a6xx_gpu.c (a6xx_set_pagetable):
+//   CP_SMMU_TABLE_UPDATE (Type-7 opcode 0x53, 4 payload words):
+//     word0 = ttbr0_lo
+//     word1 = ttbr0_hi | ((asid & 0xFFFF) << 16)
+//     word2 = contextidr (pid/ctx tag)
+//     word3 = 0
+#define HMB_PT_MAX_CONTEXTS             32u
+#define HMB_CP_SMMU_TABLE_UPDATE        0x53u
+#define HMB_CP_WAIT_FOR_ME              0x13u
+#define HMB_CP_WAIT_FOR_IDLE            0x26u
+
+typedef struct hmb_pagetable_ctx {
+    uint32_t asid;
+    uint32_t pid;
+    uint64_t ttbr0_phys;       // 4 KiB aligned ARMv8 L1 pagetable physical base
+    uint8_t  in_use;
+} hmb_pagetable_ctx_t;
+
+typedef struct hmb_pt_manager {
+    hmb_pagetable_ctx_t ctxs[HMB_PT_MAX_CONTEXTS];
+    uint32_t            active_asid;
+    uint32_t            switches_emitted;
+    uint32_t            switches_skipped;
+} hmb_pt_manager_t;
+
+static inline uint32_t hmb_pm4_odd_parity(uint32_t v) {
+    v ^= v >> 16; v ^= v >> 8; v ^= v >> 4; v &= 0xFu;
+    return ((0x6996u >> v) & 1u) ^ 1u;
+}
+
+static inline uint32_t hmb_pm4_pkt7_hdr(uint32_t opcode, uint32_t count) {
+    uint32_t p_op  = hmb_pm4_odd_parity(opcode & 0x7Fu);
+    uint32_t p_cnt = hmb_pm4_odd_parity(count & 0x7FFFu);
+    return (7u << 28) | ((opcode & 0x7Fu) << 16) | (p_op << 23) | (count & 0x7FFFu) | (p_cnt << 15);
+}
+
+static inline void hmb_pt_mgr_init(hmb_pt_manager_t *m) {
+    if (!m) return;
+    __builtin_memset(m, 0, sizeof(*m));
+}
+
+// Allocate an isolated per-process ASID (1..HMB_PT_MAX_CONTEXTS) for a 4 KiB-aligned TTBR0.
+static inline int hmb_pt_create(hmb_pt_manager_t *m, uint32_t pid, uint64_t ttbr0_phys,
+                                uint32_t *asid_out) {
+    if (!m || !asid_out || ttbr0_phys == 0ULL || (ttbr0_phys & 0xFFFULL) != 0ULL) return -22;
+    for (uint32_t i = 0u; i < HMB_PT_MAX_CONTEXTS; ++i) {
+        if (!m->ctxs[i].in_use) {
+            m->ctxs[i].asid       = i + 1u;
+            m->ctxs[i].pid        = pid;
+            m->ctxs[i].ttbr0_phys = ttbr0_phys;
+            m->ctxs[i].in_use     = 1u;
+            *asid_out             = m->ctxs[i].asid;
+            return 0;
+        }
+    }
+    return -12;  // -ENOMEM
+}
+
+static inline int hmb_pt_destroy(hmb_pt_manager_t *m, uint32_t asid) {
+    if (!m || asid == 0u || asid > HMB_PT_MAX_CONTEXTS) return -22;
+    hmb_pagetable_ctx_t *c = &m->ctxs[asid - 1u];
+    if (!c->in_use) return -2;
+    if (m->active_asid == asid) m->active_asid = 0u;
+    __builtin_memset(c, 0, sizeof(*c));
+    return 0;
+}
+
+// Emit CP_SMMU_TABLE_UPDATE (0x53) + CP_WAIT_FOR_ME + CP_WAIT_FOR_IDLE into `out_words`
+// ONLY when switching to a different ASID. Writes 0 words (returns 0) if already active.
+static inline int hmb_pt_emit_switch_pm4(hmb_pt_manager_t *m, uint32_t asid,
+                                         uint32_t *out_words, uint32_t cap_words,
+                                         uint32_t *written_out) {
+    if (!m || !out_words || !written_out || asid == 0u || asid > HMB_PT_MAX_CONTEXTS) return -22;
+    hmb_pagetable_ctx_t *c = &m->ctxs[asid - 1u];
+    if (!c->in_use) return -2;
+    if (m->active_asid == asid) {
+        m->switches_skipped++;
+        *written_out = 0u;
+        return 0;
+    }
+    if (cap_words < 7u) return -12;
+    uint32_t ttbr0_lo = (uint32_t)(c->ttbr0_phys & 0xFFFFFFFFULL);
+    uint32_t ttbr0_hi = (uint32_t)((c->ttbr0_phys >> 32) & 0xFFFFu) | ((c->asid & 0xFFFFu) << 16);
+    out_words[0] = hmb_pm4_pkt7_hdr(HMB_CP_WAIT_FOR_IDLE, 0u);
+    out_words[1] = hmb_pm4_pkt7_hdr(HMB_CP_WAIT_FOR_ME, 0u);
+    out_words[2] = hmb_pm4_pkt7_hdr(HMB_CP_SMMU_TABLE_UPDATE, 4u);
+    out_words[3] = ttbr0_lo;
+    out_words[4] = ttbr0_hi;
+    out_words[5] = c->pid;
+    out_words[6] = 0u;
+    m->active_asid = asid;
+    m->switches_emitted++;
+    *written_out = 7u;
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

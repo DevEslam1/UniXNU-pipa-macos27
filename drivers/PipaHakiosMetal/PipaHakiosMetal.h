@@ -159,6 +159,10 @@ typedef struct a650_gmem_pass_desc {
     uint64_t fs_samp_iova;     // Optional SP_PS_SAMPLER_BASE (16B aligned)
     int    (*tile_draw_fn)(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx);
     void    *tile_draw_ctx;
+    uint64_t ib2_iova;         // Optional pre-recorded IB2 (CP_INDIRECT_BUFFER 0x3f per tile)
+    uint32_t ib2_dwords;       // Number of dwords in IB2 (0 = use tile_draw_fn)
+    uint8_t  skip_store_color; // 1 = MTLStoreActionDontCare (skip per-tile RB_RESOLVE store)
+    uint8_t  skip_load_color;  // 1 = MTLLoadActionDontCare
     uint64_t ts_iova;
     uint32_t ts_seq;
 } a650_gmem_pass_desc_t;
@@ -235,6 +239,31 @@ int pipa_hm_cmd_render_pass_auto(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc
                                  uint32_t draw_count, int has_depth_stencil, int enable_blend,
                                  const a650_lrz_desc_t *lrz, const a650_vsc_binning_desc_t *vsc,
                                  a650_gmem_grid_t *grid_out, a650_render_mode_t *mode_out);
+
+
+// Step 7: IB2 Reuse (CP_INDIRECT_BUFFER 0x3f), Dirty-Bit State Cache, and WFI-Free Color Flush:
+typedef struct a650_state_cache {
+    uint32_t valid_mask;       // bit0=vp, bit1=scissor, bit2=blend0, bit3=depth
+    float    vp[6];
+    uint32_t scissor[4];
+    int      blend0_premul;
+    int      depth_test;
+    int      depth_write;
+    uint32_t emitted_writes;
+    uint32_t skipped_writes;
+} a650_state_cache_t;
+
+void a650_state_cache_reset(a650_state_cache_t *sc);
+int  pipa_hm_cmd_set_viewport_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                     float x, float y, float w, float h, float znear, float zfar);
+int  pipa_hm_cmd_set_scissor_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                    uint32_t min_x, uint32_t min_y, uint32_t max_x, uint32_t max_y);
+int  pipa_hm_cmd_set_blend_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                  uint32_t mrt_index, int enable_premul_alpha);
+int  pipa_hm_cmd_set_depth_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                  int depth_test, int depth_write);
+int  pipa_hm_cmd_call_ib2(pipa_hm_cmdbuf_t *cb, uint64_t ib2_iova, uint32_t ib2_dwords);
+int  pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq);
 
 #ifdef __cplusplus
 }

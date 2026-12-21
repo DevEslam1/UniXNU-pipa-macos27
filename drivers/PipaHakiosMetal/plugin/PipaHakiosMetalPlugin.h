@@ -53,6 +53,10 @@ NS_ASSUME_NONNULL_BEGIN
                                                                       error:(NSError * _Nullable * _Nullable)error;
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                                       error:(NSError * _Nullable * _Nullable)error;
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler;
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                          completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler;
 
 // macOS 27.3 MTL4 protocol selectors (required by WindowServer on MacOSX27.0.sdk):
 - (nullable id)newMTL4CommandQueue;

@@ -502,7 +502,9 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     PipaMTLTexture *_fragTex0;
     PipaMTLSamplerState *_fragSamp0;
     BOOL _hasClear;
+    BOOL _skipStoreColor;
     uint32_t _clearRgba[4];
+    a650_state_cache_t _stateCache;
     MTLViewport _viewport;
     BOOL _hasViewport;
     MTLScissorRect _scissor;
@@ -519,6 +521,8 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
         if ([tex isKindOfClass:[PipaMTLTexture class]]) {
             _colorTex = (PipaMTLTexture *)tex;
         }
+        a650_state_cache_reset(&_stateCache);
+        _skipStoreColor = (desc.colorAttachments[0].storeAction == MTLStoreActionDontCare);
         if (desc.colorAttachments[0].loadAction == MTLLoadActionClear) {
             _hasClear = YES;
             MTLClearColor cc = desc.colorAttachments[0].clearColor;
@@ -589,16 +593,16 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
 }
 - (int)emitTileDraws:(pipa_hm_cmdbuf_t *)cb {
     if (_hasViewport) {
-        (void)pipa_hm_cmd_set_viewport(cb, (float)_viewport.originX, (float)_viewport.originY,
-                                       (float)_viewport.width, (float)_viewport.height,
-                                       (float)_viewport.znear, (float)_viewport.zfar);
+        (void)pipa_hm_cmd_set_viewport_cached(cb, &_stateCache, (float)_viewport.originX, (float)_viewport.originY,
+                                              (float)_viewport.width, (float)_viewport.height,
+                                              (float)_viewport.znear, (float)_viewport.zfar);
     }
     if (_hasScissor) {
-        (void)pipa_hm_cmd_set_scissor(cb, (uint32_t)_scissor.x, (uint32_t)_scissor.y,
-                                      (uint32_t)(_scissor.x + _scissor.width - 1),
-                                      (uint32_t)(_scissor.y + _scissor.height - 1));
+        (void)pipa_hm_cmd_set_scissor_cached(cb, &_stateCache, (uint32_t)_scissor.x, (uint32_t)_scissor.y,
+                                             (uint32_t)(_scissor.x + _scissor.width - 1),
+                                             (uint32_t)(_scissor.y + _scissor.height - 1));
     }
-    (void)pipa_hm_cmd_set_blend_state(cb, 0u, _pso ? (_pso.blendEnabled ? 1 : 0) : 0);
+    (void)pipa_hm_cmd_set_blend_cached(cb, &_stateCache, 0u, _pso ? (_pso.blendEnabled ? 1 : 0) : 0);
     for (uint32_t i = 0; i < _drawCount; ++i) {
         pipa_recorded_draw_t *d = &_draws[i];
         int rc = d->is_indexed
@@ -625,8 +629,26 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     pdesc.height       = (uint32_t)_colorTex.height;
     pdesc.cpp          = cpp;
     pdesc.color_format = mtl_pixel_format_to_a6xx(_colorTex.pixelFormat);
-    pdesc.clear_color  = _hasClear ? 1u : 0u;
+    pdesc.clear_color      = _hasClear ? 1u : 0u;
+    pdesc.skip_store_color = _skipStoreColor ? 1u : 0u;
     memcpy(pdesc.clear_rgba, _clearRgba, sizeof(_clearRgba));
+
+    // Pre-record draw stream once into a sub-allocated IB2 when multi-tile (tx*ty > 1):
+    if (_drawCount > 0u && (tx * ty) > 1u && _cmdBuf.pipaDevice.subAlloc) {
+        pipa_hm_cmdbuf_t tmpIb2;
+        pipa_hm_cmd_begin(&tmpIb2, _cmdBuf.pipaDevice.hmDevice, 1);
+        a650_state_cache_reset(&_stateCache);
+        if ([self emitTileDraws:&tmpIb2] == 0 && tmpIb2.pm4.count > 0u) {
+            a650_suballoc_slice_t ib2Slice;
+            size_t ib2Bytes = (size_t)tmpIb2.pm4.count * 4u;
+            if (a650_suballoc_alloc(_cmdBuf.pipaDevice.subAlloc, ib2Bytes, 16u, &ib2Slice) == 0) {
+                memcpy(ib2Slice.cpu_ptr, tmpIb2.words, ib2Bytes);
+                (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &ib2Slice.bo, 0);
+                pdesc.ib2_iova   = ib2Slice.gpu_iova;
+                pdesc.ib2_dwords = tmpIb2.pm4.count;
+            }
+        }
+    }
     if (_pso) {
         pdesc.vs_iova     = _pso.vsBo.iova;
         pdesc.vs_instrlen = _pso.vsInstrlen;
@@ -811,6 +833,7 @@ typedef struct {
     pipa_hm_cmdbuf_t _batchCb;
     BOOL _batchHasWork;
     dispatch_queue_t _completionQueue;
+    dispatch_queue_t _psoCompileQueue;
 }
 
 - (pipa_hm_device_t *)hmDevice { return &_hmDev; }
@@ -834,6 +857,9 @@ typedef struct {
         const char *xr10Env = getenv("PIPA_METAL_XR10");
         _xr10Enabled = (xr10Env && xr10Env[0] == '1') ? YES : NO;
         _completionQueue = dispatch_queue_create("com.pipa.hakios.metal.completion", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t psoAttr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+        _psoCompileQueue = dispatch_queue_create("com.pipa.hakios.metal.pso", psoAttr);
     }
     return self;
 }
@@ -974,6 +1000,24 @@ typedef struct {
                                                                       error:(NSError **)error {
     if (![computeFunction isKindOfClass:[PipaMTLFunction class]]) return nil;
     return [[PipaMTLComputePipelineState alloc] initWithDevice:self function:(PipaMTLFunction *)computeFunction error:error];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                           completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(_psoCompileQueue, ^{
+        NSError *err = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+        completionHandler(pso, err);
+    });
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                          completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(_psoCompileQueue, ^{
+        NSError *err = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:&err];
+        completionHandler(pso, err);
+    });
 }
 
 // macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)

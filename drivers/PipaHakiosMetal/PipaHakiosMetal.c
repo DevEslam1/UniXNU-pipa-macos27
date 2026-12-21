@@ -721,33 +721,38 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
                 hm_emit_pkt7_seq(&cb->pm4, A650_CP_BLIT, &blit_op, 1u);
             }
 
-            if (desc->tile_draw_fn) {
+            if (desc->ib2_iova != 0ULL && desc->ib2_dwords > 0u) {
+                rc = pipa_hm_cmd_call_ib2(cb, desc->ib2_iova, desc->ib2_dwords);
+                if (rc != 0) return rc;
+            } else if (desc->tile_draw_fn) {
                 rc = desc->tile_draw_fn(cb, tx, ty, desc->tile_draw_ctx);
                 if (rc != 0) return rc;
             }
 
             a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_END_OF_DRAWS);
-            a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RESOLVE);
+            if (!desc->skip_store_color) {
+                a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RESOLVE);
 
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_1, tl);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_2, br);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_3,
-                              ((grid.tile_w >> 5) & 0x3Fu) | (((grid.tile_h >> 4) & 0x7Fu) << 8));
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_WINDOW_OFFSET, tl);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO, 0u);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE, 0u);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_INFO, sys_buf_info);
-            a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_BASE, pixel_iova);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_PITCH, lay.pitch >> 6);
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_ARRAY_PITCH, sys_array_pitch >> 6);
-            if (desc->ubwc) {
-                a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_BASE, desc->color_bo->iova);
-                uint32_t fp = ((lay.ubwc_flag_pitch >> 6) & 0x7FFu)
-                            | (((lay.ubwc_flag_size >> 7) & 0x3FFFFu) << 11);
-                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_PITCH, fp);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_1, tl);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_2, br);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_CNTL_3,
+                                  ((grid.tile_w >> 5) & 0x3Fu) | (((grid.tile_h >> 4) & 0x7Fu) << 8));
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_WINDOW_OFFSET, tl);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_INFO, 0u);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE, 0u);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_INFO, sys_buf_info);
+                a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_BASE, pixel_iova);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_BUFFER_PITCH, lay.pitch >> 6);
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_ARRAY_PITCH, sys_array_pitch >> 6);
+                if (desc->ubwc) {
+                    a650_pm4_emit_reg64(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_BASE, desc->color_bo->iova);
+                    uint32_t fp = ((lay.ubwc_flag_pitch >> 6) & 0x7FFu)
+                                | (((lay.ubwc_flag_size >> 7) & 0x3FFFFu) << 11);
+                    a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_SYS_FLAG_PITCH, fp);
+                }
+                a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_OPERATION, 0u /* BLIT_EVENT_STORE */ | (0xFu << 4));
+                hm_emit_pkt7_seq(&cb->pm4, A650_CP_BLIT, &blit_op, 1u);
             }
-            a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RESOLVE_OPERATION, 0u /* BLIT_EVENT_STORE */ | (0xFu << 4));
-            hm_emit_pkt7_seq(&cb->pm4, A650_CP_BLIT, &blit_op, 1u);
 
             if (cb->pm4.overflow) return -12;
         }
@@ -959,7 +964,10 @@ int pipa_hm_cmd_render_pass_sysmem(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_de
     a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_BR, br);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_WINDOW_OFFSET, tl);
 
-    if (desc->tile_draw_fn) {
+    if (desc->ib2_iova != 0ULL && desc->ib2_dwords > 0u) {
+        rc = pipa_hm_cmd_call_ib2(cb, desc->ib2_iova, desc->ib2_dwords);
+        if (rc != 0) return rc;
+    } else if (desc->tile_draw_fn) {
         rc = desc->tile_draw_fn(cb, 0u, 0u, desc->tile_draw_ctx);
         if (rc != 0) return rc;
     }
@@ -994,4 +1002,100 @@ int pipa_hm_cmd_render_pass_auto(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc
         if (rc != 0) return rc;
     }
     return pipa_hm_cmd_render_pass_gmem_ex(cb, desc, grid_out);
+}
+
+// ---- Step 7: IB2 Reuse, Dirty-Bit State Cache, and WFI-Free Color Flush ----
+void a650_state_cache_reset(a650_state_cache_t *sc) {
+    if (!sc) return;
+    memset(sc, 0, sizeof(*sc));
+}
+
+int pipa_hm_cmd_set_viewport_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                    float x, float y, float w, float h, float znear, float zfar) {
+    if (sc && (sc->valid_mask & 1u) &&
+        sc->vp[0] == x && sc->vp[1] == y && sc->vp[2] == w &&
+        sc->vp[3] == h && sc->vp[4] == znear && sc->vp[5] == zfar) {
+        sc->skipped_writes++;
+        return 0;
+    }
+    int rc = pipa_hm_cmd_set_viewport(cb, x, y, w, h, znear, zfar);
+    if (rc == 0 && sc) {
+        sc->vp[0] = x; sc->vp[1] = y; sc->vp[2] = w;
+        sc->vp[3] = h; sc->vp[4] = znear; sc->vp[5] = zfar;
+        sc->valid_mask |= 1u;
+        sc->emitted_writes++;
+    }
+    return rc;
+}
+
+int pipa_hm_cmd_set_scissor_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                   uint32_t min_x, uint32_t min_y, uint32_t max_x, uint32_t max_y) {
+    if (sc && (sc->valid_mask & 2u) &&
+        sc->scissor[0] == min_x && sc->scissor[1] == min_y &&
+        sc->scissor[2] == max_x && sc->scissor[3] == max_y) {
+        sc->skipped_writes++;
+        return 0;
+    }
+    int rc = pipa_hm_cmd_set_scissor(cb, min_x, min_y, max_x, max_y);
+    if (rc == 0 && sc) {
+        sc->scissor[0] = min_x; sc->scissor[1] = min_y;
+        sc->scissor[2] = max_x; sc->scissor[3] = max_y;
+        sc->valid_mask |= 2u;
+        sc->emitted_writes++;
+    }
+    return rc;
+}
+
+int pipa_hm_cmd_set_blend_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                 uint32_t mrt_index, int enable_premul_alpha) {
+    int norm = enable_premul_alpha ? 1 : 0;
+    if (sc && mrt_index == 0u && (sc->valid_mask & 4u) && sc->blend0_premul == norm) {
+        sc->skipped_writes++;
+        return 0;
+    }
+    int rc = pipa_hm_cmd_set_blend_state(cb, mrt_index, norm);
+    if (rc == 0 && sc && mrt_index == 0u) {
+        sc->blend0_premul = norm;
+        sc->valid_mask |= 4u;
+        sc->emitted_writes++;
+    }
+    return rc;
+}
+
+int pipa_hm_cmd_set_depth_cached(pipa_hm_cmdbuf_t *cb, a650_state_cache_t *sc,
+                                 int depth_test, int depth_write) {
+    int dt = depth_test ? 1 : 0, dw = depth_write ? 1 : 0;
+    if (sc && (sc->valid_mask & 8u) && sc->depth_test == dt && sc->depth_write == dw) {
+        sc->skipped_writes++;
+        return 0;
+    }
+    int rc = pipa_hm_cmd_set_depth_stencil(cb, dt, dw);
+    if (rc == 0 && sc) {
+        sc->depth_test = dt;
+        sc->depth_write = dw;
+        sc->valid_mask |= 8u;
+        sc->emitted_writes++;
+    }
+    return rc;
+}
+
+int pipa_hm_cmd_call_ib2(pipa_hm_cmdbuf_t *cb, uint64_t ib2_iova, uint32_t ib2_dwords) {
+    if (!cb || ib2_iova == 0ULL || ib2_dwords == 0u || ib2_dwords > A650_PM4_MAX_IB_WORDS) {
+        return -22;
+    }
+    if ((ib2_iova & 3ULL) != 0ULL) return -22;  // 4-byte aligned PM4 stream required
+    uint32_t payload[3] = {
+        (uint32_t)(ib2_iova & 0xFFFFFFFFULL),
+        (uint32_t)(ib2_iova >> 32),
+        ib2_dwords & A650_PM4_MAX_IB_WORDS,
+    };
+    return hm_emit_pkt7_seq(&cb->pm4, A650_CP_INDIRECT_BUFFER, payload, 3u);
+}
+
+int pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq) {
+    if (!cb) return -22;
+    // WFI-free fine-grained color CCU flush (avoids full pipeline stall between independent passes).
+    if (cb->pm4.count + 5u > cb->pm4.cap) return -12;
+    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
+    return cb->pm4.overflow ? -12 : 0;
 }

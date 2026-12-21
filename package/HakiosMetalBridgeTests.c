@@ -525,5 +525,22 @@ int main(void) {
     test_iova_reclaim_and_userptr_overlap();
     test_dispatch_0x79_0x7a_quota_and_deferred_retire();
     puts("PASS: pipa hakios-metal kernel bridge (opt-in gating, a650 params, 0x79/0x7a/0x7d/0x7e/0x7f dispatch, VA quota, t970-bo-safe deferred retire)");
+
+    // Per-process SMMU TTBR0 & CP_SMMU_TABLE_UPDATE (0x53) tests:
+    hmb_pt_manager_t ptm;
+    hmb_pt_mgr_init(&ptm);
+    uint32_t asid1 = 0u, asid2 = 0u;
+    CHECK(hmb_pt_create(&ptm, 1001u, 0x88000000ULL, &asid1) == 0 && asid1 == 1u);
+    CHECK(hmb_pt_create(&ptm, 1002u, 0x89000000ULL, &asid2) == 0 && asid2 == 2u);
+    CHECK(hmb_pt_create(&ptm, 1003u, 0x89000080ULL, &asid2) == -22);  // Misaligned TTBR0 rejected
+    uint32_t sw_words[8];
+    uint32_t sw_n = 0u;
+    CHECK(hmb_pt_emit_switch_pm4(&ptm, asid1, sw_words, 8u, &sw_n) == 0 && sw_n == 7u);
+    CHECK(((sw_words[2] >> 16) & 0x7Fu) == HMB_CP_SMMU_TABLE_UPDATE);
+    CHECK(sw_words[3] == 0x88000000u && (sw_words[4] >> 16) == asid1 && sw_words[5] == 1001u);
+    // Same-ASID switch is a 0-word no-op:
+    CHECK(hmb_pt_emit_switch_pm4(&ptm, asid1, sw_words, 8u, &sw_n) == 0 && sw_n == 0u);
+    CHECK(ptm.switches_emitted == 1u && ptm.switches_skipped == 1u);
+    CHECK(hmb_pt_destroy(&ptm, asid1) == 0 && ptm.active_asid == 0u);
     return 0;
 }

@@ -459,6 +459,49 @@ int main(void) {
     lrz_d.lrz_iova = 0x22000040ULL;
     CHECK(pipa_hm_cmd_set_lrz(&opt_cb, &lrz_d) == -22);
 
+
+    // Step 7: Dirty-Bit State Cache, IB2 per-tile reuse, DontCare store skip, and WFI-free flush
+    a650_state_cache_t sc;
+    a650_state_cache_reset(&sc);
+    pipa_hm_cmdbuf_t ib2_cb;
+    pipa_hm_cmd_begin(&ib2_cb, &gfx_dev, 1);
+    CHECK(pipa_hm_cmd_set_viewport_cached(&ib2_cb, &sc, 0.0f, 0.0f, 1800.0f, 2880.0f, 0.0f, 1.0f) == 0);
+    CHECK(pipa_hm_cmd_set_viewport_cached(&ib2_cb, &sc, 0.0f, 0.0f, 1800.0f, 2880.0f, 0.0f, 1.0f) == 0);
+    CHECK(pipa_hm_cmd_set_scissor_cached(&ib2_cb, &sc, 0u, 0u, 1799u, 2879u) == 0);
+    CHECK(pipa_hm_cmd_set_scissor_cached(&ib2_cb, &sc, 0u, 0u, 1799u, 2879u) == 0);
+    CHECK(pipa_hm_cmd_set_blend_cached(&ib2_cb, &sc, 0u, 1) == 0);
+    CHECK(pipa_hm_cmd_set_blend_cached(&ib2_cb, &sc, 0u, 1) == 0);
+    CHECK(pipa_hm_cmd_set_depth_cached(&ib2_cb, &sc, 1, 0) == 0);
+    CHECK(pipa_hm_cmd_set_depth_cached(&ib2_cb, &sc, 1, 0) == 0);
+    CHECK(sc.emitted_writes == 4u && sc.skipped_writes == 4u);
+
+    // IB2 reuse + MTLStoreActionDontCare (skip_store_color = 1) drastically shrinks PM4 size:
+    pipa_hm_cmdbuf_t gmem_store_cb, gmem_dontcare_cb;
+    pipa_hm_cmd_begin(&gmem_store_cb, &gfx_dev, 1);
+    pipa_hm_cmd_begin(&gmem_dontcare_cb, &gfx_dev, 1);
+    a650_gmem_pass_desc_t ib2_desc;
+    memset(&ib2_desc, 0, sizeof(ib2_desc));
+    ib2_desc.color_bo     = &rt_bo;
+    ib2_desc.width        = 512u;
+    ib2_desc.height       = 512u;
+    ib2_desc.cpp          = 4u;
+    ib2_desc.color_format = 0x36u;
+    ib2_desc.ubwc         = 1u;
+    ib2_desc.clear_color  = 1u;
+    ib2_desc.ib2_iova     = 0x29000000ULL;
+    ib2_desc.ib2_dwords   = 32u;
+    ib2_desc.ts_iova      = 0x26000000ULL;
+    ib2_desc.ts_seq       = 200u;
+    CHECK(pipa_hm_cmd_render_pass_gmem_ex(&gmem_store_cb, &ib2_desc, NULL) == 0);
+    ib2_desc.skip_store_color = 1u;
+    CHECK(pipa_hm_cmd_render_pass_gmem_ex(&gmem_dontcare_cb, &ib2_desc, NULL) == 0);
+    CHECK(gmem_dontcare_cb.pm4.count < gmem_store_cb.pm4.count);
+    CHECK(pipa_hm_cmd_flush_color_only(&gmem_dontcare_cb, 0x26000000ULL, 205u) == 0);
+    pipa_hm_pm4_stats_t dc_st;
+    CHECK(pipa_hm_validate_pm4(gmem_dontcare_cb.words, gmem_dontcare_cb.pm4.count, &dc_st) == 0);
+    CHECK(dc_st.gen4_lpac_violations == 0u && dc_st.timestamp_bit_violations == 0u);
+    CHECK(pipa_hm_cmd_call_ib2(&gmem_dontcare_cb, 0x29000002ULL, 4u) == -22);  // Misaligned IB2 rejected
+
     puts("PASS: PipaHakiosMetal (a6xx.xml TEX_CONST_0..10 UBWC4, RB_MRT_BLEND_CONTROL, u16/u32 draw, multi-tile GMEM+RB_RESOLVE, 0x79/0x7a/0x7d/0x7e/0x7f)");
     return 0;
 }

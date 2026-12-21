@@ -222,6 +222,12 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                     *out_uses_tex = true;
                 } else if (cname.find("air.get_thread_position_in_grid") != std::string::npos) {
                     vmap[&inst] = nir_load_global_invocation_id(&b, 32);
+                } else if (cname.find("air.wg.barrier") != std::string::npos ||
+                           cname.find("threadgroup_barrier") != std::string::npos) {
+                    nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                                .memory_scope = SCOPE_WORKGROUP,
+                                .memory_semantics = NIR_MEMORY_ACQ_REL,
+                                .memory_modes = nir_var_mem_shared);
                 } else if (cname.find("air.fma") != std::string::npos && call->arg_size() >= 3u) {
                     nir_def *a0 = get_val(call->getArgOperand(0));
                     nir_def *a1 = get_val(call->getArgOperand(1));
@@ -263,6 +269,75 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                     comps[c] = (c == lane) ? elt : (vec ? nir_channel(&b, vec, c) : nir_imm_float(&b, 0.0f));
                 }
                 vmap[&inst] = nir_vec(&b, comps, 4);
+            } else if (const auto *fcmp = llvm::dyn_cast<llvm::FCmpInst>(&inst)) {
+                nir_def *lhs = get_val(fcmp->getOperand(0));
+                nir_def *rhs = get_val(fcmp->getOperand(1));
+                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                switch (fcmp->getPredicate()) {
+                    case llvm::CmpInst::FCMP_OEQ: case llvm::CmpInst::FCMP_UEQ: vmap[&inst] = nir_feq(&b, lhs, rhs); break;
+                    case llvm::CmpInst::FCMP_ONE: case llvm::CmpInst::FCMP_UNE: vmap[&inst] = nir_fneu(&b, lhs, rhs); break;
+                    case llvm::CmpInst::FCMP_OLT: case llvm::CmpInst::FCMP_ULT: vmap[&inst] = nir_flt(&b, lhs, rhs); break;
+                    case llvm::CmpInst::FCMP_OLE: case llvm::CmpInst::FCMP_ULE: vmap[&inst] = nir_fge(&b, rhs, lhs); break;
+                    case llvm::CmpInst::FCMP_OGT: case llvm::CmpInst::FCMP_UGT: vmap[&inst] = nir_flt(&b, rhs, lhs); break;
+                    case llvm::CmpInst::FCMP_OGE: case llvm::CmpInst::FCMP_UGE: vmap[&inst] = nir_fge(&b, lhs, rhs); break;
+                    default: ralloc_free(b.shader); return -ENOSYS;
+                }
+            } else if (const auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+                nir_def *lhs = get_val(icmp->getOperand(0));
+                nir_def *rhs = get_val(icmp->getOperand(1));
+                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                switch (icmp->getPredicate()) {
+                    case llvm::CmpInst::ICMP_EQ:  vmap[&inst] = nir_ieq(&b, lhs, rhs); break;
+                    case llvm::CmpInst::ICMP_NE:  vmap[&inst] = nir_ine(&b, lhs, rhs); break;
+                    case llvm::CmpInst::ICMP_SLT: vmap[&inst] = nir_ilt(&b, lhs, rhs); break;
+                    case llvm::CmpInst::ICMP_SGE: vmap[&inst] = nir_ige(&b, lhs, rhs); break;
+                    case llvm::CmpInst::ICMP_ULT: vmap[&inst] = nir_ult(&b, lhs, rhs); break;
+                    case llvm::CmpInst::ICMP_UGE: vmap[&inst] = nir_uge(&b, lhs, rhs); break;
+                    default: ralloc_free(b.shader); return -ENOSYS;
+                }
+            } else if (const auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+                nir_def *cond = get_val(sel->getCondition());
+                nir_def *tv   = get_val(sel->getTrueValue());
+                nir_def *fv   = get_val(sel->getFalseValue());
+                if (!cond || !tv || !fv) { ralloc_free(b.shader); return -ENOSYS; }
+                vmap[&inst] = nir_bcsel(&b, cond, tv, fv);
+            } else if (opc == llvm::Instruction::FPTrunc) {
+                nir_def *src = get_val(inst.getOperand(0));
+                if (!src) { ralloc_free(b.shader); return -ENOSYS; }
+                vmap[&inst] = nir_f2f16(&b, src);
+            } else if (opc == llvm::Instruction::FPExt) {
+                nir_def *src = get_val(inst.getOperand(0));
+                if (!src) { ralloc_free(b.shader); return -ENOSYS; }
+                vmap[&inst] = nir_f2f32(&b, src);
+            } else if (const auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                unsigned as = ld->getPointerAddressSpace();
+                nir_def *off = nir_imm_int(&b, 0);
+                if (as == 3u) {
+                    // Metal threadgroup shared memory (addrspace 3)
+                    vmap[&inst] = nir_load_shared(&b, 1, 32, off);
+                } else if (as == 2u) {
+                    // Metal constant/UBO buffer (addrspace 2)
+                    vmap[&inst] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                } else if (as == 1u) {
+                    // Metal device/SSBO buffer (addrspace 1)
+                    vmap[&inst] = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                } else {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
+            } else if (const auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                unsigned as = st->getPointerAddressSpace();
+                nir_def *val = get_val(st->getValueOperand());
+                if (!val) { ralloc_free(b.shader); return -ENOSYS; }
+                nir_def *off = nir_imm_int(&b, 0);
+                if (as == 3u) {
+                    nir_store_shared(&b, val, off, .write_mask = 0x1u);
+                } else if (as == 1u) {
+                    nir_store_ssbo(&b, val, nir_imm_int(&b, 0), off, .write_mask = 0xFu);
+                } else {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
             } else {
                 // Any unhandled LLVM/AIR instruction returns -ENOSYS cleanly.
                 ralloc_free(b.shader);
