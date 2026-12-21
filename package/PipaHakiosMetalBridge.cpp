@@ -166,9 +166,44 @@ int kernPinUserptr(void *vctx, uint64_t user_addr, uint64_t size, uint32_t flags
     return 0;
 }
 
-int kernLookupIoSurface(void *, uint32_t, hmb_surface_desc_t *) {
-    // Wired to IOSurfaceRoot lookup when full IOSurfaceRoot/MiniIOSurface registry is attached;
-    // returns -ENOENT until an IOSurface ID is published in the active kernel registry.
+// Weak-imported hook allowing a board/display module (e.g. LegacyDisplayProbe / IOSurfaceRoot bridge)
+// to resolve an IOSurfaceID into physical backing + geometry without hard-linking private IOSurface headers.
+extern "C" int pipa_iosurface_lookup_by_id(uint32_t surface_id,
+                                           uint64_t *phys_out,
+                                           uint64_t *size_out,
+                                           uint32_t *width_out,
+                                           uint32_t *height_out,
+                                           uint32_t *pitch_out,
+                                           uint32_t *fourcc_out,
+                                           void **backing_out) __attribute__((weak_import));
+
+int kernLookupIoSurface(void *, uint32_t surface_id, hmb_surface_desc_t *desc_out) {
+    if (!desc_out || surface_id == 0u || surface_id == 0xffffffffu) return -22;
+    if (&pipa_iosurface_lookup_by_id != nullptr) {
+        uint64_t phys = 0u, sz = 0u;
+        uint32_t w = 0u, h = 0u, pitch = 0u, fourcc = 0u;
+        void *backing = nullptr;
+        const int rc = pipa_iosurface_lookup_by_id(
+            surface_id, &phys, &sz, &w, &h, &pitch, &fourcc, &backing);
+        if (rc == 0 && phys != 0u && sz != 0u && w != 0u && h != 0u && pitch >= w * 4u) {
+            desc_out->surface_id = surface_id;
+            desc_out->phys_addr = phys;
+            desc_out->size = sz;
+            desc_out->width = w;
+            desc_out->height = h;
+            desc_out->pitch = pitch;
+            desc_out->fourcc = fourcc ? fourcc : 0x42475241u; /* 'BGRA' */
+            desc_out->backing = backing;
+            return 0;
+        }
+        return (rc != 0) ? rc : -2;
+    }
+    // Check whether IOSurfaceRoot is published; if not yet attached, return -ENOENT so userland
+    // cleanly falls back to userptr (selector 0x7d) on the IOSurface base address.
+    OSDictionary *matching = IOService::nameMatching("IOSurfaceRoot");
+    IOService *root = matching ? IOService::waitForMatchingService(matching, 0) : nullptr;
+    if (matching) matching->release();
+    if (root) root->release();
     return -2;
 }
 

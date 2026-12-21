@@ -151,7 +151,11 @@ A650GmuStatus A650GmuLoadAndStartHfi(A650GmuDevice *d, const A650GmuConfig *c, A
      * fault), then a6xx_gmu_rpmh_init for the a650 and a6xx_rpmh_stop. */
     r->phase = 2;
     d->boot_attempted = 1;
-    if (core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
+    /* maakiopus/linux-pipa-patches 0220: GMU_GMU2HOST_INTR_MASK resets to 0 when GMU power
+     * domain was off. Mask all HFI bits (~0u) BEFORE booting GMU so HFI replies do not
+     * spuriously fire the IRQ line while polls wait for MSGQ / OOB acks. */
+    if (core_write(d, GMU_GMU2HOST_INTR_MASK, ~0u, r) ||
+        core_write(d, GMU_AO_HOST_INTERRUPT_CLR, ~0u, r) || core_write(d, GMU_AO_HOST_INTERRUPT_MASK, ~AO_FATAL, r) ||
         core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, r) || d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
     status = check_faults(d, r);
     if (status != A650GmuSuccess) goto failed;
@@ -513,4 +517,23 @@ AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes,
     if (AdrenoHfiStartupValidate(&c) != AdrenoHfiStartupSuccess) return AdrenoHfiStartupInvalid;
     *out = c;
     return AdrenoHfiStartupSuccess;
+}
+
+/* maakiopus/linux-pipa-patches 0218: HFI IRQ handler MUST clear only CM3_FATAL so polled
+ * MSGQ and OOB_GPU_SET_ACK bits in GMU_GMU2HOST_INTR_INFO are never lost. */
+A650GmuStatus A650GmuClearCm3FaultOnly(A650GmuDevice *d, uint32_t *fault_status_out)
+{
+    A650GmuResult io = {0};
+    uint32_t raw = 0u;
+    if (fault_status_out) *fault_status_out = 0u;
+    if (!d) return A650GmuInvalidArgument;
+    if (core_read(d, GMU_GMU2HOST_INTR_INFO, &raw, &io)) return A650GmuIoError;
+    uint32_t cm3_only = raw & CM3_FATAL;
+    if (cm3_only) {
+        if (core_write(d, GMU_GMU2HOST_INTR_CLR, cm3_only, &io) || d->io.barrier(d->io.cookie)) {
+            return A650GmuIoError;
+        }
+    }
+    if (fault_status_out) *fault_status_out = cm3_only;
+    return cm3_only ? A650GmuFault : A650GmuSuccess;
 }

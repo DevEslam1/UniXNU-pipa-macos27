@@ -9,6 +9,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <time.h>
+
+// Boot-arg scope gating modeled after HakiOS `metal=1|2|3`:
+//   pipa-metal-scope=1 : only probe/Terminal processes get the Direct Metal device
+//   pipa-metal-scope=2 : every process EXCEPT WindowServer
+//   pipa-metal-scope=3 : every process (default)
+static BOOL pipa_metal_scope_allows_current_process(void) {
+    char bootargs[1024] = {0};
+    size_t len = sizeof(bootargs) - 1;
+    int scope = 3;
+    if (sysctlbyname("kern.bootargs", bootargs, &len, NULL, 0) == 0 && len > 0) {
+        const char *p = strstr(bootargs, "pipa-metal-scope=");
+        if (p) {
+            scope = atoi(p + 17);
+        }
+    }
+    if (scope >= 3) return YES;
+    const char *prog = getprogname();
+    if (!prog) return (scope >= 2);
+    if (scope == 2) {
+        return (strcmp(prog, "WindowServer") != 0);
+    }
+    if (scope == 1) {
+        return (strstr(prog, "Terminal") != NULL ||
+                strstr(prog, "metal") != NULL ||
+                strstr(prog, "probe") != NULL);
+    }
+    return NO;
+}
+
 
 // Shared label/setLabel + safe logging forwarder for every plugin object so WindowServer/SkyLight
 // never throws NSInvalidArgumentException on optional private Metal/IOGPU selectors.
@@ -422,6 +453,81 @@ PIPA_LABEL_AND_FORWARD()
     if (_iosurface) { CFRelease(_iosurface); _iosurface = NULL; }
     if (_cpuBacking) { free(_cpuBacking); _cpuBacking = NULL; }
 }
+
+// --- Direct Metal v6: Texture views, swizzle, IOSurface plane, slice replace/getBytes ---
+- (nullable id<MTLTexture>)parentTexture { return nil; }
+- (NSUInteger)parentRelativeLevel { return 0; }
+- (NSUInteger)parentRelativeSlice { return 0; }
+- (NSUInteger)iosurfacePlane { return 0; }
+- (MTLTextureSwizzleChannels)swizzle {
+    return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                         MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+}
+- (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:MTLTextureType2D
+                                        levels:NSMakeRange(0, 1)
+                                        slices:NSMakeRange(0, 1)];
+}
+- (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                             textureType:(MTLTextureType)textureType
+                                                  levels:(NSRange)levelRange
+                                                  slices:(NSRange)sliceRange {
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:textureType
+                                        levels:levelRange
+                                        slices:sliceRange
+                                       swizzle:self.swizzle];
+}
+- (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                             textureType:(MTLTextureType)textureType
+                                                  levels:(NSRange)levelRange
+                                                  slices:(NSRange)sliceRange
+                                                 swizzle:(MTLTextureSwizzleChannels)swizzle {
+    (void)textureType; (void)levelRange; (void)sliceRange; (void)swizzle;
+    if (!_device) return nil;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                 width:_width
+                                                                                height:_height
+                                                                             mipmapped:NO];
+    if (_iosurface) {
+        return [[PipaMTLTexture alloc] initWithDevice:_device descriptor:d iosurface:_iosurface plane:0];
+    }
+    PipaMTLTexture *view = [[PipaMTLTexture alloc] initWithDevice:_device descriptor:d];
+    if (view && _cpuBacking && view->_cpuBacking) {
+        size_t copyBytes = (size_t)_bo.row_bytes * (size_t)_height;
+        size_t dstBytes = (size_t)view->_bo.row_bytes * (size_t)view->_height;
+        memcpy(view->_cpuBacking, _cpuBacking, copyBytes < dstBytes ? copyBytes : dstBytes);
+    }
+    return view;
+}
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+                slice:(NSUInteger)slice
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+        bytesPerImage:(NSUInteger)bytesPerImage {
+    (void)slice; (void)bytesPerImage;
+    [self replaceRegion:region mipmapLevel:level withBytes:pixelBytes bytesPerRow:bytesPerRow];
+}
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+   bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level
+           slice:(NSUInteger)slice {
+    (void)bytesPerImage; (void)level; (void)slice;
+    if (!pixelBytes || !_cpuBacking) return;
+    uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
+    const uint8_t *src = (const uint8_t *)_cpuBacking;
+    uint8_t *dst = (uint8_t *)pixelBytes;
+    NSUInteger rowBytesCopy = region.size.width * cpp;
+    for (NSUInteger y = 0; y < region.size.height && (region.origin.y + y) < _height; ++y) {
+        const uint8_t *srow = src + (region.origin.y + y) * _bo.row_bytes + region.origin.x * cpp;
+        uint8_t *drow = dst + y * bytesPerRow;
+        memcpy(drow, srow, rowBytesCopy);
+    }
+}
 @end
 
 // ============================================================================
@@ -518,9 +624,37 @@ PIPA_LABEL_AND_FORWARD()
     }
     return self;
 }
+- (NSArray<NSString *> *)functionNames {
+    if (_info.entry_name[0]) {
+        return @[[NSString stringWithUTF8String:_info.entry_name]];
+    }
+    return @[];
+}
 - (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
-    (void)functionName;
-    return [[PipaMTLFunction alloc] initWithDevice:_device data:_data info:_info];
+    a650_metallib_info_t infoCopy = _info;
+    if (functionName && functionName.length > 0) {
+        strlcpy(infoCopy.entry_name, functionName.UTF8String, sizeof(infoCopy.entry_name));
+    }
+    return [[PipaMTLFunction alloc] initWithDevice:_device data:_data info:infoCopy];
+}
+- (nullable id<MTLFunction>)newFunctionWithName:(NSString *)functionName
+                                 constantValues:(MTLFunctionConstantValues *)constantValues
+                                          error:(NSError * _Nullable * _Nullable)error {
+    (void)constantValues;
+    if (error) *error = nil;
+    return [self newFunctionWithName:functionName];
+}
+- (void)newFunctionWithName:(NSString *)functionName
+             constantValues:(MTLFunctionConstantValues *)constantValues
+          completionHandler:(void (^)(id<MTLFunction> _Nullable function, NSError * _Nullable error))completionHandler {
+    NSError *err = nil;
+    id<MTLFunction> fn = [self newFunctionWithName:functionName constantValues:constantValues error:&err];
+    if (completionHandler) completionHandler(fn, err);
+}
+- (nullable id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                                                error:(NSError * _Nullable * _Nullable)error {
+    if (error) *error = nil;
+    return [self newFunctionWithName:(descriptor ? descriptor.name : nil)];
 }
 - (id<MTLDevice>)device { return _device; }
 PIPA_LABEL_AND_FORWARD()
@@ -794,6 +928,133 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
                                        _drawCount, 0, blendOn,
                                        NULL, NULL, NULL, NULL);
 }
+
+// --- Direct Metal v6.1: Inline bytes, batch bindings, state setters, hazard/fence/barrier ---
+- (NSMutableArray *)_pipaTransientBuffers {
+    static char kTransientKey;
+    NSMutableArray *arr = objc_getAssociatedObject(self, &kTransientKey);
+    if (!arr) {
+        arr = [NSMutableArray array];
+        objc_setAssociatedObject(self, &kTransientKey, arr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return arr;
+}
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) return;
+    id<MTLBuffer> buf = [_cmdBuf.pipaDevice newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+    if (buf) {
+        [[self _pipaTransientBuffers] addObject:buf];
+        [self setVertexBuffer:buf offset:0 atIndex:index];
+    }
+}
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) return;
+    id<MTLBuffer> buf = [_cmdBuf.pipaDevice newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+    if (buf) {
+        [[self _pipaTransientBuffers] addObject:buf];
+        [self setFragmentBuffer:buf offset:0 atIndex:index];
+    }
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> _Nullable * _Nonnull)buffers
+                 offsets:(const NSUInteger *)offsets
+               withRange:(NSRange)range {
+    if (!buffers || !offsets) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+- (void)setFragmentBuffers:(const id<MTLBuffer> _Nullable * _Nonnull)buffers
+                   offsets:(const NSUInteger *)offsets
+                 withRange:(NSRange)range {
+    if (!buffers || !offsets) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    (void)texture; (void)index;
+}
+- (void)setVertexTextures:(const id<MTLTexture> _Nullable * _Nonnull)textures withRange:(NSRange)range {
+    if (!textures) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexTexture:textures[i] atIndex:range.location + i];
+    }
+}
+- (void)setFragmentTextures:(const id<MTLTexture> _Nullable * _Nonnull)textures withRange:(NSRange)range {
+    if (!textures) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentTexture:textures[i] atIndex:range.location + i];
+    }
+}
+- (void)setVertexSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    (void)sampler; (void)index;
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> _Nullable * _Nonnull)samplers withRange:(NSRange)range {
+    if (!samplers) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexSamplerState:samplers[i] atIndex:range.location + i];
+    }
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> _Nullable * _Nonnull)samplers withRange:(NSRange)range {
+    if (!samplers) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
+    }
+}
+- (void)setDepthStencilState:(nullable id<MTLDepthStencilState>)depthStencilState { (void)depthStencilState; }
+- (void)setCullMode:(MTLCullMode)cullMode { (void)cullMode; }
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding { (void)frontFacingWinding; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { (void)fillMode; }
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
+    (void)red; (void)green; (void)blue; (void)alpha;
+}
+- (void)setStencilReferenceValue:(uint32_t)referenceValue { (void)referenceValue; }
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    (void)depthBias; (void)slopeScale; (void)clamp;
+}
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
+    if (viewports && count > 0) [self setViewport:viewports[0]];
+}
+- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
+    if (scissorRects && count > 0) [self setScissorRect:scissorRects[0]];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    a650_hazard_tracker_t *ht = _cmdBuf.pipaDevice.hazardTracker;
+    if (!ht || !resource) return;
+    uint32_t h = 0u;
+    if ([resource isKindOfClass:[PipaMTLBuffer class]]) h = ((PipaMTLBuffer *)resource).bo.handle;
+    else if ([resource isKindOfClass:[PipaMTLTexture class]]) h = ((PipaMTLTexture *)resource).bo.handle;
+    if (h) {
+        uint32_t access = ((usage & MTLResourceUsageWrite) ? A650_HAZARD_WRITE : 0u) |
+                          ((usage & (MTLResourceUsageRead | MTLResourceUsageSample)) ? A650_HAZARD_READ : 0u);
+        uint32_t wf = 0u;
+        (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+    }
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useResource:resource usage:usage];
+}
+- (void)useResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    if (!resources) return;
+    for (NSUInteger i = 0; i < count; ++i) [self useResource:resources[i] usage:usage];
+}
+- (void)useResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+    (void)stages;
+    [self useResources:resources count:count usage:usage];
+}
+- (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
+- (void)useHeaps:(const id<MTLHeap> _Nonnull * _Nonnull)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)useHeaps:(const id<MTLHeap> _Nonnull * _Nonnull)heaps count:(NSUInteger)count stages:(MTLRenderStages)stages { (void)heaps; (void)count; (void)stages; }
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    (void)scope; (void)after; (void)before;
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    (void)resources; (void)count; (void)after; (void)before;
+}
 PIPA_LABEL_AND_FORWARD()
 @end
 
@@ -820,6 +1081,95 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     (void)pipa_hm_cmd_blit_copy(_cmdBuf.hmCmdBuf, &dbo, destinationOffset, &sbo, sourceOffset, (uint32_t)size);
 }
 - (void)endEncoding {}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (![sourceTexture isKindOfClass:[PipaMTLTexture class]] ||
+        ![destinationTexture isKindOfClass:[PipaMTLTexture class]]) return;
+    PipaMTLTexture *src = (PipaMTLTexture *)sourceTexture;
+    PipaMTLTexture *dst = (PipaMTLTexture *)destinationTexture;
+    uint32_t cpp = mtl_pixel_format_cpp(src.pixelFormat);
+    NSUInteger rowBytes = sourceSize.width * cpp;
+    if (rowBytes == 0 || sourceSize.height == 0) return;
+    void *tmp = malloc(rowBytes * sourceSize.height);
+    if (!tmp) return;
+    [src getBytes:tmp bytesPerRow:rowBytes bytesPerImage:0
+       fromRegion:MTLRegionMake2D(sourceOrigin.x, sourceOrigin.y, sourceSize.width, sourceSize.height)
+      mipmapLevel:sourceLevel slice:sourceSlice];
+    [dst replaceRegion:MTLRegionMake2D(destinationOrigin.x, destinationOrigin.y, sourceSize.width, sourceSize.height)
+           mipmapLevel:destinationLevel slice:destinationSlice
+             withBytes:tmp bytesPerRow:rowBytes bytesPerImage:0];
+    free(tmp);
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
+    if (!sourceTexture || !destinationTexture) return;
+    NSUInteger w = sourceTexture.width < destinationTexture.width ? sourceTexture.width : destinationTexture.width;
+    NSUInteger h = sourceTexture.height < destinationTexture.height ? sourceTexture.height : destinationTexture.height;
+    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (![sourceBuffer isKindOfClass:[PipaMTLBuffer class]] ||
+        ![destinationTexture isKindOfClass:[PipaMTLTexture class]]) return;
+    PipaMTLBuffer *src = (PipaMTLBuffer *)sourceBuffer;
+    if (!src.contents || sourceOffset >= src.length) return;
+    [(PipaMTLTexture *)destinationTexture
+        replaceRegion:MTLRegionMake2D(destinationOrigin.x, destinationOrigin.y, sourceSize.width, sourceSize.height)
+          mipmapLevel:destinationLevel slice:destinationSlice
+            withBytes:(const uint8_t *)src.contents + sourceOffset
+          bytesPerRow:sourceBytesPerRow bytesPerImage:sourceBytesPerImage];
+}
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id<MTLBuffer>)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    if (![sourceTexture isKindOfClass:[PipaMTLTexture class]] ||
+        ![destinationBuffer isKindOfClass:[PipaMTLBuffer class]]) return;
+    PipaMTLBuffer *dst = (PipaMTLBuffer *)destinationBuffer;
+    if (!dst.contents || destinationOffset >= dst.length) return;
+    [(PipaMTLTexture *)sourceTexture
+             getBytes:(uint8_t *)dst.contents + destinationOffset
+          bytesPerRow:destinationBytesPerRow bytesPerImage:destinationBytesPerImage
+           fromRegion:MTLRegionMake2D(sourceOrigin.x, sourceOrigin.y, sourceSize.width, sourceSize.height)
+          mipmapLevel:sourceLevel slice:sourceSlice];
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+    if (![buffer isKindOfClass:[PipaMTLBuffer class]]) return;
+    PipaMTLBuffer *b = (PipaMTLBuffer *)buffer;
+    if (!b.contents || range.location >= b.length) return;
+    NSUInteger len = range.length;
+    if (range.location + len > b.length) len = b.length - range.location;
+    memset((uint8_t *)b.contents + range.location, value, len);
+}
+- (void)synchronizeResource:(id<MTLResource>)resource { (void)resource; }
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)level;
+}
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture { (void)texture; }
+- (void)updateFence:(id<MTLFence>)fence { (void)fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 PIPA_LABEL_AND_FORWARD()
 @end
 
@@ -851,6 +1201,90 @@ PIPA_LABEL_AND_FORWARD()
     (void)pipa_hm_cmd_dispatch_compute(_cmdBuf.hmCmdBuf, &sbo, &d);
 }
 - (void)endEncoding {}
+
+- (NSMutableArray *)_pipaTransientBuffers {
+    static char kCompTransientKey;
+    NSMutableArray *arr = objc_getAssociatedObject(self, &kCompTransientKey);
+    if (!arr) {
+        arr = [NSMutableArray array];
+        objc_setAssociatedObject(self, &kCompTransientKey, arr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return arr;
+}
+- (void)setBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    (void)offset; (void)index;
+    if ([buffer isKindOfClass:[PipaMTLBuffer class]] && _cmdBuf.pipaDevice.hazardTracker) {
+        uint32_t wf = 0u;
+        (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
+                                   ((PipaMTLBuffer *)buffer).bo.handle,
+                                   A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+    }
+}
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset; (void)index; }
+- (void)setBuffers:(const id<MTLBuffer> _Nullable * _Nonnull)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    if (!buffers || !offsets) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (!bytes || length == 0) return;
+    id<MTLBuffer> buf = [_cmdBuf.pipaDevice newBufferWithBytes:bytes length:length options:MTLResourceStorageModeShared];
+    if (buf) {
+        [[self _pipaTransientBuffers] addObject:buf];
+        [self setBuffer:buf offset:0 atIndex:index];
+    }
+}
+- (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    (void)index;
+    if ([texture isKindOfClass:[PipaMTLTexture class]] && _cmdBuf.pipaDevice.hazardTracker) {
+        uint32_t wf = 0u;
+        (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
+                                   ((PipaMTLTexture *)texture).bo.handle,
+                                   A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+    }
+}
+- (void)setTextures:(const id<MTLTexture> _Nullable * _Nonnull)textures withRange:(NSRange)range {
+    if (!textures) return;
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setTexture:textures[i] atIndex:range.location + i];
+    }
+}
+- (void)setSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { (void)sampler; (void)index; }
+- (void)setSamplerStates:(const id<MTLSamplerState> _Nullable * _Nonnull)samplers withRange:(NSRange)range { (void)samplers; (void)range; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { (void)length; (void)index; }
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)tg {
+    NSUInteger tw = tg.width ? tg.width : 1;
+    NSUInteger th = tg.height ? tg.height : 1;
+    NSUInteger td = tg.depth ? tg.depth : 1;
+    MTLSize groups = MTLSizeMake((threadsPerGrid.width + tw - 1) / tw,
+                                 (threadsPerGrid.height + th - 1) / th,
+                                 (threadsPerGrid.depth + td - 1) / td);
+    [self dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(tw, th, td)];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+    a650_hazard_tracker_t *ht = _cmdBuf.pipaDevice.hazardTracker;
+    if (!ht || !resource) return;
+    uint32_t h = 0u;
+    if ([resource isKindOfClass:[PipaMTLBuffer class]]) h = ((PipaMTLBuffer *)resource).bo.handle;
+    else if ([resource isKindOfClass:[PipaMTLTexture class]]) h = ((PipaMTLTexture *)resource).bo.handle;
+    if (h) {
+        uint32_t access = ((usage & MTLResourceUsageWrite) ? A650_HAZARD_WRITE : 0u) |
+                          ((usage & (MTLResourceUsageRead | MTLResourceUsageSample)) ? A650_HAZARD_READ : 0u);
+        uint32_t wf = 0u;
+        (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+    }
+}
+- (void)useResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
+    if (!resources) return;
+    for (NSUInteger i = 0; i < count; ++i) [self useResource:resources[i] usage:usage];
+}
+- (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
+- (void)useHeaps:(const id<MTLHeap> _Nonnull * _Nonnull)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)updateFence:(id<MTLFence>)fence { (void)fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count { (void)resources; (void)count; }
 PIPA_LABEL_AND_FORWARD()
 @end
 
@@ -860,7 +1294,16 @@ PIPA_LABEL_AND_FORWARD()
     pipa_hm_cmdbuf_t _cb;
     uint32_t _fence;
     PipaMTLTexture *_presentTex;
+    id<MTLDrawable> _presentDrawable;
     NSMutableArray<MTLCommandBufferHandler> *_handlers;
+    NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
+    NSMutableArray<void (^)(void)> *_signalBlocks;
+    MTLCommandBufferStatus _status;
+    NSError *_error;
+    CFTimeInterval _kernelStartTime;
+    CFTimeInterval _kernelEndTime;
+    CFTimeInterval _gpuStartTime;
+    CFTimeInterval _gpuEndTime;
 }
 @synthesize pipaDevice = _device;
 - (pipa_hm_cmdbuf_t *)hmCmdBuf { return &_cb; }
@@ -870,6 +1313,9 @@ PIPA_LABEL_AND_FORWARD()
         _queue = queue;
         _device = device;
         _handlers = [NSMutableArray array];
+        _scheduledHandlers = [NSMutableArray array];
+        _signalBlocks = [NSMutableArray array];
+        _status = MTLCommandBufferStatusNotEnqueued;
         pipa_hm_cmd_begin(&_cb, device.hmDevice, 1);
     }
     return self;
@@ -886,15 +1332,76 @@ PIPA_LABEL_AND_FORWARD()
 - (void)presentIOSurfaceTexture:(PipaMTLTexture *)texture {
     _presentTex = texture;
 }
+- (MTLCommandBufferStatus)status { return _status; }
+- (nullable NSError *)error { return _error; }
+- (CFTimeInterval)kernelStartTime { return _kernelStartTime; }
+- (CFTimeInterval)kernelEndTime { return _kernelEndTime; }
+- (CFTimeInterval)GPUStartTime { return _gpuStartTime; }
+- (CFTimeInterval)GPUEndTime { return _gpuEndTime; }
+- (void)enqueue {
+    if (_status == MTLCommandBufferStatusNotEnqueued) _status = MTLCommandBufferStatusEnqueued;
+}
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+    if (block) [_scheduledHandlers addObject:[block copy]];
+}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
     if (block) [_handlers addObject:[block copy]];
 }
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if ([event isKindOfClass:[PipaMTLSharedEvent class]]) {
+        PipaMTLSharedEvent *se = (PipaMTLSharedEvent *)event;
+        [_signalBlocks addObject:^{
+            se.signaledValue = value;
+        }];
+    }
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    if ([event isKindOfClass:[PipaMTLSharedEvent class]]) {
+        [(PipaMTLSharedEvent *)event waitUntilSignaledValue:value timeoutMS:500];
+    }
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {
+    _presentDrawable = drawable;
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    (void)presentationTime;
+    _presentDrawable = drawable;
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    (void)duration;
+    _presentDrawable = drawable;
+}
+- (nullable id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    (void)dispatchType;
+    return [self computeCommandEncoder];
+}
+- (nullable id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
+    return [[PipaMTLParallelRenderCommandEncoder alloc] initWithCommandBuffer:self descriptor:renderPassDescriptor];
+}
+- (void)waitUntilScheduled {
+    if (_status < MTLCommandBufferStatusScheduled) _status = MTLCommandBufferStatusScheduled;
+}
 - (void)commit {
+    _status = MTLCommandBufferStatusCommitted;
+    _kernelStartTime = CFAbsoluteTimeGetCurrent();
+    NSArray<MTLCommandBufferHandler> *pendingScheduled = [_scheduledHandlers copy];
+    [_scheduledHandlers removeAllObjects];
     NSArray<MTLCommandBufferHandler> *pendingHandlers = [_handlers copy];
     [_handlers removeAllObjects];
+    NSArray<void (^)(void)> *pendingSignals = [_signalBlocks copy];
+    [_signalBlocks removeAllObjects];
     PipaMTLTexture *presentTex = _presentTex;
     _presentTex = nil;
-    BOOL needsImmediateFlush = (presentTex != nil || pendingHandlers.count > 0);
+    id<MTLDrawable> presentDrawable = _presentDrawable;
+    _presentDrawable = nil;
+    BOOL needsImmediateFlush = (presentTex != nil || presentDrawable != nil ||
+                                pendingHandlers.count > 0 || pendingSignals.count > 0);
+
+    if (presentTex && _device.hazardTracker) {
+        uint32_t wf = 0u;
+        (void)a650_hazard_track_bo(_device.hazardTracker, presentTex.bo.handle,
+                                   A650_HAZARD_SCANOUT, 0u, &wf);
+    }
 
     if (_cb.pm4.count > 0u) {
         (void)[_device submitAsyncPM4:&_cb immediate:needsImmediateFlush fenceOut:&_fence];
@@ -902,22 +1409,49 @@ PIPA_LABEL_AND_FORWARD()
         _fence = [_device flushPendingBatch];
     }
 
+    if (_fence && _device.hazardTracker) {
+        a650_hazard_submit_fence(_device.hazardTracker, _fence, _cb.bo_count,
+                                 (uint64_t)(_kernelStartTime * 1e9), presentTex ? 1u : 0u);
+    }
+
+    _kernelEndTime = CFAbsoluteTimeGetCurrent();
+    _status = MTLCommandBufferStatusScheduled;
+    for (MTLCommandBufferHandler sh in pendingScheduled) {
+        sh(self);
+    }
+
     uint32_t waitFence = _fence;
     PipaMTLDevice *dev = _device;
     if (needsImmediateFlush) {
         dispatch_async(dev.completionQueue, ^{
+            self->_gpuStartTime = CFAbsoluteTimeGetCurrent();
             if (waitFence) {
-                (void)pipa_hm_wait_fence(dev.hmDevice, waitFence, 2000000000ULL);
+                int wrc = pipa_hm_wait_fence(dev.hmDevice, waitFence, 2000000000ULL);
+                if (wrc != 0 && dev.hazardTracker) {
+                    (void)a650_hazard_note_timeout(dev.hazardTracker, waitFence);
+                } else if (dev.hazardTracker) {
+                    (void)a650_hazard_retire_fence(dev.hazardTracker, waitFence);
+                }
                 if (dev.subAlloc) (void)a650_suballoc_retire_fence(dev.subAlloc, waitFence);
             }
             if (presentTex) {
                 pipa_hm_bo_t pbo = presentTex.bo;
                 (void)pipa_hm_present_iosurface(dev.hmDevice, &pbo);  // Selector 0x7f
             }
+            if (presentDrawable) {
+                [presentDrawable present];
+            }
+            for (void (^sig)(void) in pendingSignals) {
+                sig();
+            }
+            self->_gpuEndTime = CFAbsoluteTimeGetCurrent();
+            self->_status = MTLCommandBufferStatusCompleted;
             for (MTLCommandBufferHandler h in pendingHandlers) {
                 h(self);
             }
         });
+    } else {
+        _status = MTLCommandBufferStatusCompleted;
     }
 }
 - (void)waitUntilCompleted {
@@ -930,6 +1464,12 @@ PIPA_LABEL_AND_FORWARD()
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
 - (void)setResponsibleTaskIDs:(const uint32_t *)ids count:(NSUInteger)count { (void)ids; (void)count; }
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+- (NSUInteger)errorOptions { return 0; }
+- (void)setErrorOptions:(NSUInteger)options { (void)options; }
+- (BOOL)retainedReferences { return YES; }
+- (void)setRetainedReferences:(BOOL)retained { (void)retained; }
 - (NSMutableDictionary *)userDictionary {
     static char kUserDictKey;
     @synchronized (self) {
@@ -975,6 +1515,313 @@ static NSData *pipa_unwrap_fat_metallib(NSData *data) {
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
+@end
+
+
+// --- Direct Metal v6: macOS 27.3 Synchronization & Resource Objects ---
+@implementation PipaMTLEvent {
+    __weak PipaMTLDevice *_device;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device {
+    if ((self = [super init])) { _device = device; }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLSharedEvent {
+    uint64_t _signaledValue;
+    NSCondition *_cond;
+    NSMutableArray<NSDictionary *> *_listeners;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device {
+    if ((self = [super initWithDevice:device])) {
+        _cond = [[NSCondition alloc] init];
+        _listeners = [NSMutableArray array];
+    }
+    return self;
+}
+- (uint64_t)signaledValue {
+    [_cond lock];
+    uint64_t v = _signaledValue;
+    [_cond unlock];
+    return v;
+}
+- (void)setSignaledValue:(uint64_t)signaledValue {
+    NSMutableArray<NSDictionary *> *toFire = [NSMutableArray array];
+    [_cond lock];
+    if (signaledValue > _signaledValue) {
+        _signaledValue = signaledValue;
+    }
+    NSMutableIndexSet *removeIdx = [NSMutableIndexSet indexSet];
+    [_listeners enumerateObjectsUsingBlock:^(NSDictionary *entry, NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        if ([entry[@"value"] unsignedLongLongValue] <= _signaledValue) {
+            [toFire addObject:entry];
+            [removeIdx addIndex:idx];
+        }
+    }];
+    [_listeners removeObjectsAtIndexes:removeIdx];
+    [_cond broadcast];
+    [_cond unlock];
+    for (NSDictionary *entry in toFire) {
+        MTLSharedEventNotificationBlock blk = entry[@"block"];
+        dispatch_queue_t q = entry[@"queue"];
+        uint64_t v = [entry[@"value"] unsignedLongLongValue];
+        if (blk) {
+            dispatch_async(q ? q : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                blk(self, v);
+            });
+        }
+    }
+}
+- (void)notifyListener:(MTLSharedEventListener *)listener
+               atValue:(uint64_t)value
+                 block:(MTLSharedEventNotificationBlock)block {
+    if (!block) return;
+    dispatch_queue_t q = listener ? listener.dispatchQueue : nil;
+    [_cond lock];
+    if (_signaledValue >= value) {
+        uint64_t cur = _signaledValue;
+        [_cond unlock];
+        dispatch_async(q ? q : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            block(self, cur);
+        });
+        return;
+    }
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"value"] = @(value);
+    entry[@"block"] = [block copy];
+    if (q) entry[@"queue"] = q;
+    [_listeners addObject:entry];
+    [_cond unlock];
+}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
+    [_cond lock];
+    while (_signaledValue < value) {
+        if (![_cond waitUntilDate:deadline]) break;
+    }
+    BOOL ok = (_signaledValue >= value);
+    [_cond unlock];
+    return ok;
+}
+- (nullable MTLSharedEventHandle *)newSharedEventHandle { return nil; }
+@end
+
+@implementation PipaMTLFence {
+    __weak PipaMTLDevice *_device;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device {
+    if ((self = [super init])) { _device = device; }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLHeap {
+    __weak PipaMTLDevice *_device;
+    NSUInteger _size;
+    NSUInteger _usedSize;
+    MTLStorageMode _storageMode;
+    MTLCPUCacheMode _cpuCacheMode;
+    MTLHazardTrackingMode _hazardTrackingMode;
+    MTLHeapType _type;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLHeapDescriptor *)desc {
+    if ((self = [super init])) {
+        _device = device;
+        _size = desc ? desc.size : (4u * 1024u * 1024u);
+        _storageMode = desc ? desc.storageMode : MTLStorageModeShared;
+        _cpuCacheMode = desc ? desc.cpuCacheMode : MTLCPUCacheModeDefaultCache;
+        _hazardTrackingMode = desc ? desc.hazardTrackingMode : MTLHazardTrackingModeTracked;
+        _type = desc ? desc.type : MTLHeapTypeAutomatic;
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSUInteger)size { return _size; }
+- (NSUInteger)usedSize { return _usedSize; }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (MTLHeapType)type { return _type; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
+    if (alignment == 0) alignment = 64;
+    NSUInteger rem = (_size > _usedSize) ? (_size - _usedSize) : 0;
+    return rem & ~(alignment - 1u);
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
+    return (state == MTLPurgeableStateKeepCurrent) ? MTLPurgeableStateNonVolatile : state;
+}
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    id<MTLBuffer> buf = [_device newBufferWithLength:length options:options];
+    if (buf) _usedSize += ((length + 63u) & ~(NSUInteger)63u);
+    return buf;
+}
+- (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset {
+    (void)offset;
+    return [self newBufferWithLength:length options:options];
+}
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+    if (tex && desc) _usedSize += (desc.width * desc.height * 4u);
+    return tex;
+}
+- (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
+    (void)offset;
+    return [self newTextureWithDescriptor:desc];
+}
+- (NSUInteger)protectionOptions { return 0; }
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLBinaryArchive {
+    __weak PipaMTLDevice *_device;
+    NSURL *_url;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLBinaryArchiveDescriptor *)desc {
+    if ((self = [super init])) {
+        _device = device;
+        _url = desc ? desc.url : nil;
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return YES;
+}
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return YES;
+}
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor; if (error) *error = nil; return YES;
+}
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    (void)url; if (error) *error = nil; return YES;
+}
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLResidencySet {
+    __weak PipaMTLDevice *_device;
+    NSMutableSet *_allocations;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(nullable id)desc {
+    (void)desc;
+    if ((self = [super init])) {
+        _device = device;
+        _allocations = [NSMutableSet set];
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (void)addAllocation:(id)allocation { if (allocation) { @synchronized (self) { [_allocations addObject:allocation]; } } }
+- (void)addAllocations:(const id _Nonnull * _Nonnull)allocations count:(NSUInteger)count {
+    if (!allocations) return;
+    @synchronized (self) {
+        for (NSUInteger i = 0; i < count; ++i) {
+            if (allocations[i]) [_allocations addObject:allocations[i]];
+        }
+    }
+}
+- (void)removeAllocation:(id)allocation { if (allocation) { @synchronized (self) { [_allocations removeObject:allocation]; } } }
+- (void)removeAllAllocations { @synchronized (self) { [_allocations removeAllObjects]; } }
+- (void)commit {}
+- (void)requestResidency {}
+- (void)endResidency {}
+- (NSUInteger)allocationCount { @synchronized (self) { return _allocations.count; } }
+- (uint64_t)allocatedSize { return (uint64_t)self.allocationCount * 4096ULL; }
+- (NSArray *)allAllocations { @synchronized (self) { return _allocations.allObjects; } }
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLArgumentEncoder {
+    __weak PipaMTLDevice *_device;
+    PipaMTLBuffer *_argBuf;
+    NSUInteger _argOffset;
+    NSUInteger _encodedLength;
+}
+- (instancetype)initWithDevice:(PipaMTLDevice *)device arguments:(nullable NSArray *)arguments {
+    if ((self = [super init])) {
+        _device = device;
+        NSUInteger count = arguments ? arguments.count : 16;
+        _encodedLength = (count < 16 ? 16 : count) * 64u;
+    }
+    return self;
+}
+- (id<MTLDevice>)device { return _device; }
+- (NSUInteger)encodedLength { return _encodedLength; }
+- (NSUInteger)alignment { return 64; }
+- (void)setArgumentBuffer:(nullable id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset {
+    _argBuf = [argumentBuffer isKindOfClass:[PipaMTLBuffer class]] ? (PipaMTLBuffer *)argumentBuffer : nil;
+    _argOffset = offset;
+}
+- (void)setBuffer:(nullable id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (!_argBuf || !_argBuf.contents) return;
+    uint64_t addr = ([buffer isKindOfClass:[PipaMTLBuffer class]])
+                        ? (((PipaMTLBuffer *)buffer).gpuAddress + offset)
+                        : 0ULL;
+    size_t pos = _argOffset + index * 16u;
+    if (pos + sizeof(uint64_t) <= _argBuf.length) {
+        memcpy((uint8_t *)_argBuf.contents + pos, &addr, sizeof(uint64_t));
+    }
+}
+- (void)setTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (!_argBuf || !_argBuf.contents) return;
+    uint64_t addr = ([texture isKindOfClass:[PipaMTLTexture class]])
+                        ? ((PipaMTLTexture *)texture).descGpuAddress
+                        : 0ULL;
+    size_t pos = _argOffset + index * 16u;
+    if (pos + sizeof(uint64_t) <= _argBuf.length) {
+        memcpy((uint8_t *)_argBuf.contents + pos, &addr, sizeof(uint64_t));
+    }
+}
+- (void)setSamplerState:(nullable id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (!_argBuf || !_argBuf.contents) return;
+    uint64_t addr = ([sampler isKindOfClass:[PipaMTLSamplerState class]])
+                        ? ((PipaMTLSamplerState *)sampler).gpuAddress
+                        : 0ULL;
+    size_t pos = _argOffset + index * 16u;
+    if (pos + sizeof(uint64_t) <= _argBuf.length) {
+        memcpy((uint8_t *)_argBuf.contents + pos, &addr, sizeof(uint64_t));
+    }
+}
+- (void *)constantDataAtIndex:(NSUInteger)index {
+    if (!_argBuf || !_argBuf.contents) return NULL;
+    size_t pos = _argOffset + index * 16u;
+    return (pos < _argBuf.length) ? ((uint8_t *)_argBuf.contents + pos) : NULL;
+}
+PIPA_LABEL_AND_FORWARD()
+@end
+
+@implementation PipaMTLParallelRenderCommandEncoder {
+    PipaMTLCommandBuffer *_cmdBuf;
+    MTLRenderPassDescriptor *_desc;
+}
+- (instancetype)initWithCommandBuffer:(PipaMTLCommandBuffer *)cmdBuf
+                           descriptor:(MTLRenderPassDescriptor *)desc {
+    if ((self = [super init])) {
+        _cmdBuf = cmdBuf;
+        _desc = desc;
+    }
+    return self;
+}
+- (nullable id<MTLRenderCommandEncoder>)renderCommandEncoder {
+    return [[PipaMTLRenderCommandEncoder alloc] initWithCommandBuffer:_cmdBuf descriptor:_desc];
+}
+- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
+    (void)storeAction; (void)colorAttachmentIndex;
+}
+- (void)setDepthStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)setStencilStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+- (void)endEncoding {}
+- (id<MTLDevice>)device { return _cmdBuf.device; }
 PIPA_LABEL_AND_FORWARD()
 @end
 
@@ -1070,6 +1917,7 @@ typedef struct {
     pipa_hm_device_t _hmDev;
     a650_scache_t _scache;
     a650_suballoc_t _subAlloc;
+    a650_hazard_tracker_t _hazardTracker;
     BOOL _xr10Enabled;
     pipa_ib_ring_slot_t _ibRing[PIPA_IB_RING_SLOTS];
     uint32_t _ibRingCursor;
@@ -1088,6 +1936,7 @@ typedef struct {
 - (pipa_hm_device_t *)hmDevice { return &_hmDev; }
 - (a650_scache_t *)shaderCache { return &_scache; }
 - (a650_suballoc_t *)subAlloc { return &_subAlloc; }
+- (a650_hazard_tracker_t *)hazardTracker { return &_hazardTracker; }
 - (BOOL)xr10Enabled { return _xr10Enabled; }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
@@ -1125,6 +1974,14 @@ typedef struct {
         }
         fprintf(stderr, "PipaMTLDevice: open OK\n");
         fflush(stderr);
+        if (!pipa_metal_scope_allows_current_process()) {
+            fprintf(stderr, "PipaMTLDevice: gated off by pipa-metal-scope for %s\n", getprogname() ?: "?");
+            fflush(stderr);
+            pipa_hm_device_close(&_hmDev);
+            IOServiceClose(_conn); _conn = 0;
+            return nil;
+        }
+        a650_hazard_init(&_hazardTracker);
         int scRc = a650_scache_init(&_scache, NULL);
         int saRc = a650_suballoc_init(&_subAlloc, &_hmDev, A650_SUBALLOC_DEFAULT_SLAB_SZ, A650_SUBALLOC_MAX_SLABS);
         pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
@@ -1317,6 +2174,82 @@ typedef struct {
         completionHandler(pso, err);
     });
 }
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                                    options:(MTLPipelineOption)options
+                                                                 reflection:(MTLAutoreleasedRenderPipelineReflection * _Nullable)reflection
+                                                                      error:(NSError * _Nullable * _Nullable)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                     options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(_psoCompileQueue, ^{
+        NSError *err = nil;
+        MTLAutoreleasedRenderPipelineReflection refl = nil;
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        completionHandler(pso, refl, err);
+    });
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                                    options:(MTLPipelineOption)options
+                                                                 reflection:(MTLAutoreleasedComputePipelineReflection * _Nullable)reflection
+                                                                      error:(NSError * _Nullable * _Nullable)error {
+    (void)options;
+    if (reflection) *reflection = nil;
+    return [self newComputePipelineStateWithFunction:computeFunction error:error];
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                    options:(MTLPipelineOption)options
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(_psoCompileQueue, ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction
+                                                                            options:options
+                                                                         reflection:&refl
+                                                                              error:&err];
+        completionHandler(pso, refl, err);
+    });
+}
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                                                      options:(MTLPipelineOption)options
+                                                                   reflection:(MTLAutoreleasedComputePipelineReflection * _Nullable)reflection
+                                                                        error:(NSError * _Nullable * _Nullable)error {
+    if (!descriptor || !descriptor.computeFunction) return nil;
+    return [self newComputePipelineStateWithFunction:descriptor.computeFunction
+                                             options:options
+                                          reflection:reflection
+                                               error:error];
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    dispatch_async(_psoCompileQueue, ^{
+        NSError *err = nil;
+        MTLAutoreleasedComputePipelineReflection refl = nil;
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+                                                                              options:options
+                                                                           reflection:&refl
+                                                                                error:&err];
+        completionHandler(pso, refl, err);
+    });
+}
+- (void)newLibraryWithSource:(NSString *)source
+                     options:(nullable MTLCompileOptions *)options
+           completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    if (!completionHandler) return;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+    completionHandler(lib, err);
+}
 
 // ============================================================================
 // Standard MTLDevice / MTLDeviceSPI Surface Required by SkyLight & QuartzCore
@@ -1441,25 +2374,36 @@ typedef struct {
     if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newDepthStencilState -> OK\n"); fflush(stderr); }
     return [[PipaMTLDepthStencilState alloc] initWithDevice:self];
 }
-- (nullable id)newHeapWithDescriptor:(id)descriptor {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newHeap -> nil\n"); fflush(stderr); }
-    (void)descriptor; return nil;
+- (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
+    (void)maxCommandBufferCount;
+    return [self newCommandQueue];
 }
-- (nullable id)newEvent {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newEvent -> nil\n"); fflush(stderr); }
-    return nil;
+- (nullable id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
+    return [[PipaMTLHeap alloc] initWithDevice:self descriptor:descriptor];
 }
-- (nullable id)newSharedEvent {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newSharedEvent -> nil\n"); fflush(stderr); }
-    return nil;
+- (nullable id<MTLEvent>)newEvent {
+    return [[PipaMTLEvent alloc] initWithDevice:self];
 }
-- (nullable id)newFence {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newFence -> nil\n"); fflush(stderr); }
-    return nil;
+- (nullable id<MTLSharedEvent>)newSharedEvent {
+    return [[PipaMTLSharedEvent alloc] initWithDevice:self];
 }
-- (nullable id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error {
-    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newBinaryArchive -> nil\n"); fflush(stderr); }
-    (void)descriptor; if (error) *error = nil; return nil;
+- (nullable id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle {
+    (void)sharedEventHandle;
+    return [[PipaMTLSharedEvent alloc] initWithDevice:self];
+}
+- (nullable id<MTLFence>)newFence {
+    return [[PipaMTLFence alloc] initWithDevice:self];
+}
+- (nullable id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error {
+    if (error) *error = nil;
+    return [[PipaMTLBinaryArchive alloc] initWithDevice:self descriptor:descriptor];
+}
+- (nullable id)newResidencySetWithDescriptor:(id)descriptor error:(NSError **)error {
+    if (error) *error = nil;
+    return [[PipaMTLResidencySet alloc] initWithDevice:self descriptor:descriptor];
+}
+- (nullable id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+    return [[PipaMTLArgumentEncoder alloc] initWithDevice:self arguments:arguments];
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     (void)options;

@@ -94,7 +94,8 @@ for csrc in \
   "$ROOT/drivers/PipaHakiosMetal/PipaHakiosMetal.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650AirCompiler.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650ShaderCache.c" \
-  "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c"; do
+  "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650HazardTracker.c"; do
   obj="$OBJ_DIR/$(basename "$csrc").o"
   clang "${C_FLAGS[@]}" -c "$csrc" -o "$obj"
   OBJS+=("$obj")

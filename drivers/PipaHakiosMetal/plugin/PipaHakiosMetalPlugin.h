@@ -211,4 +211,54 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)endEncoding;
 @end
 
+
+@interface PipaMTLEvent : NSObject <MTLEvent>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device;
+@end
+
+@interface PipaMTLSharedEvent : PipaMTLEvent <MTLSharedEvent>
+@property (atomic, readwrite) uint64_t signaledValue;
+- (instancetype)initWithDevice:(PipaMTLDevice *)device;
+- (void)notifyListener:(MTLSharedEventListener *)listener
+               atValue:(uint64_t)value
+                 block:(MTLSharedEventNotificationBlock)block;
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds;
+- (nullable MTLSharedEventHandle *)newSharedEventHandle;
+@end
+
+@interface PipaMTLFence : NSObject <MTLFence>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device;
+@end
+
+@interface PipaMTLHeap : NSObject <MTLHeap>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLHeapDescriptor *)desc;
+@end
+
+@interface PipaMTLBinaryArchive : NSObject <MTLBinaryArchive>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLBinaryArchiveDescriptor *)desc;
+@end
+
+@interface PipaMTLResidencySet : NSObject
+- (instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(nullable id)desc;
+- (void)addAllocation:(id)allocation;
+- (void)addAllocations:(const id _Nonnull * _Nonnull)allocations count:(NSUInteger)count;
+- (void)removeAllocation:(id)allocation;
+- (void)removeAllAllocations;
+- (void)commit;
+- (void)requestResidency;
+- (void)endResidency;
+@property (nonatomic, readonly) NSUInteger allocationCount;
+@property (nonatomic, readonly) uint64_t allocatedSize;
+@property (nonatomic, readonly) NSArray *allAllocations;
+@end
+
+@interface PipaMTLArgumentEncoder : NSObject <MTLArgumentEncoder>
+- (instancetype)initWithDevice:(PipaMTLDevice *)device arguments:(nullable NSArray *)arguments;
+@end
+
+@interface PipaMTLParallelRenderCommandEncoder : NSObject <MTLParallelRenderCommandEncoder>
+- (instancetype)initWithCommandBuffer:(PipaMTLCommandBuffer *)cmdBuf
+                           descriptor:(MTLRenderPassDescriptor *)desc;
+@end
+
 NS_ASSUME_NONNULL_END

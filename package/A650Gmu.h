@@ -112,6 +112,8 @@ unsigned A650GmuDcvsStep(A650GmuDcvs *, uint32_t busy_permille, int boosted, int
  * Linux's constants (they agree for MC0, SH0 and ACV; CN0 is 0x50074 on this tablet, where Linux writes 0x500a4). */
 AdrenoHfiStartupStatus A650GmuBuildStartup(const uint8_t *gfx, size_t gfx_bytes, const uint8_t *mx, size_t mx_bytes,
     const uint8_t *cx, size_t cx_bytes, uint32_t mc0, uint32_t sh0, uint32_t acv, uint32_t cn0, AdrenoHfiStartupConfig *out);
+/* Clear only CM3_FATAL in GMU_GMU2HOST_INTR_CLR (pipa_patches 0218: preserves polled MSGQ/OOB acks). */
+A650GmuStatus A650GmuClearCm3FaultOnly(A650GmuDevice *, uint32_t *fault_status_out);
 #ifdef __cplusplus
 }
 #endif
