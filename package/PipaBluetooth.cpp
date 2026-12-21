@@ -652,10 +652,10 @@ void btConfigureSmmuAndIrq(void) {
     if (mapRegion(0x15000000ULL, 0x20000ULL, smmu)) {
         struct smmu_io io = {
             .ctx = reinterpret_cast<void *>(smmu.va),
-            .read32 = [](void *c, uint32_t off) -> uint32_t {
+            .rd = [](void *c, unsigned off) -> uint32_t {
                 return *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(c) + off);
             },
-            .write32 = [](void *c, uint32_t off, uint32_t v) {
+            .wr = [](void *c, unsigned off, uint32_t v) {
                 *reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(c) + off) = v;
                 __asm__ volatile("dsb sy" ::: "memory");
             },
