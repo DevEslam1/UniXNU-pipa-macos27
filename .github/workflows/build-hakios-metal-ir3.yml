@@ -36,6 +36,8 @@ jobs:
           [binaries]
           c = ['clang', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
           cpp = ['clang++', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
+          objc = ['clang', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
+          objcpp = ['clang++', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
           ar = 'ar'
           strip = 'strip'
 
