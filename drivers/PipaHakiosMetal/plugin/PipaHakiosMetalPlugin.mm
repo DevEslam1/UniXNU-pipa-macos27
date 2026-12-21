@@ -1224,7 +1224,6 @@ typedef struct {
 - (BOOL)isSlotted { return NO; }
 - (BOOL)supportsResourceDetachBacking { return NO; }
 - (BOOL)supportsVertexAmplification { return NO; }
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 - (NSUInteger)gpuCoreCount { return 8; }
 - (uint64_t)workingSetSize { return 3ULL << 30; }
 - (NSUInteger)amplificationCount:(NSUInteger)count { (void)count; return 1; }
