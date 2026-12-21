@@ -281,14 +281,17 @@ bool PipaHakiosMetalService::start(IOService *provider) {
 
 IOReturn PipaHakiosMetalService::newUserClient(task_t owningTask, void *securityID, UInt32 type,
                                                OSDictionary *properties, IOUserClient **handler) {
+    IOLog("PipaHakiosMetalBridge: newUserClient type=%u\n", (unsigned)type);
     PipaHakiosMetalUserClient *uc = OSTypeAlloc(PipaHakiosMetalUserClient);
     if (!uc) return kIOReturnNoMemory;
     if (!uc->initWithTask(owningTask, securityID, type, properties) ||
         !uc->attach(this) || !uc->start(this)) {
+        IOLog("PipaHakiosMetalBridge: newUserClient init/attach/start failed\n");
         uc->release();
         return kIOReturnError;
     }
     *handler = uc;
+    IOLog("PipaHakiosMetalBridge: newUserClient OK\n");
     return kIOReturnSuccess;
 }
 

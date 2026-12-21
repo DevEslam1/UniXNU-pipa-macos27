@@ -4,6 +4,7 @@
 // Wires Format-v3 disk shader cache (0x79), GMEM planner (0x7a), userptr (0x7d), IOSurface (0x7e),
 // and zero-copy DPU scanout present (0x7f). Never submits mock IR3 binaries to real silicon.
 #import "PipaHakiosMetalPlugin.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -843,11 +844,14 @@ typedef struct {
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
     if ((self = [super init])) {
+        fprintf(stderr, "PipaMTLDevice: initWithAcceleratorPort(%u) enter\n", (unsigned)acceleratorPort);
         // Always prefer the dedicated HakiosGPU IOService (PipaHakiosMetalBridge.cpp) so
         // selector 0x09 / 0x40..0x4b / 0x79..0x7f never go to AGXAccelerator (0xe00002c7).
         io_service_t hakiosSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
         io_service_t targetPort = hakiosSvc ? hakiosSvc : acceleratorPort;
         kern_return_t kr = targetPort ? IOServiceOpen(targetPort, mach_task_self(), 0, &_conn) : kIOReturnNoDevice;
+        fprintf(stderr, "PipaMTLDevice: hakiosSvc=%u target=%u kr=0x%x conn=%u\n",
+                (unsigned)hakiosSvc, (unsigned)targetPort, (unsigned)kr, (unsigned)_conn);
         if (hakiosSvc) IOObjectRelease(hakiosSvc);
         if (kr != KERN_SUCCESS || !_conn) {
             if (acceleratorPort && acceleratorPort != targetPort) {
@@ -856,9 +860,12 @@ typedef struct {
             if (kr != KERN_SUCCESS || !_conn) return nil;
         }
         pipa_hm_transport_t tr = { (void *)(uintptr_t)_conn, iokit_hm_transport_call };
-        if (pipa_hm_device_open(&_hmDev, &tr) != 0) {
+        int openRc = pipa_hm_device_open(&_hmDev, &tr);
+        if (openRc != 0) {
+            fprintf(stderr, "PipaMTLDevice: pipa_hm_device_open failed rc=%d\n", openRc);
             IOServiceClose(_conn); _conn = 0; return nil;
         }
+        fprintf(stderr, "PipaMTLDevice: open OK\n");
         (void)a650_scache_init(&_scache, NULL);
         (void)a650_suballoc_init(&_subAlloc, &_hmDev, A650_SUBALLOC_DEFAULT_SLAB_SZ, A650_SUBALLOC_MAX_SLABS);
         pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
