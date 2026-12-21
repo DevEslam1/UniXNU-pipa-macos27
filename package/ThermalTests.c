@@ -384,8 +384,52 @@ int main(void) {
         CHECK(thm_telemetry_is_dirty(&cache, 52400, 51500, THM_TIER_NOMINAL, tk, ak, 0u) == 0);
         CHECK(thm_telemetry_is_dirty(&cache, 53100, 51500, THM_TIER_NOMINAL, tk, ak, 0u) == 1);
         CHECK(thm_telemetry_is_dirty(&cache, 53100, 51500, THM_TIER_NOMINAL, tk, ak, 4u) == 1);
+        // L3 EPSS LUT validation:
+        CHECK(thm_epss_l3_lut_is_valid(&l3_lut, 1u) == 1);
+        CHECK(thm_epss_l3_lut_is_valid(&l3_lut, 0u) == 0);  // disabled
+        struct thm_epss_lut bad_l3 = l3_lut;
+        bad_l3.max_khz = 2500000u;
+        CHECK(thm_epss_l3_lut_is_valid(&bad_l3, 1u) == 0);  // out of SM8250 L3 range
+        bad_l3 = l3_lut;
+        bad_l3.freq_khz[2] = 300000u;
+        CHECK(thm_epss_l3_lut_is_valid(&bad_l3, 1u) == 0);  // non-monotonic
+
+        // Utilization-driven DVFS (instant burst-up, 3-poll idle-drop to floor OPP):
+        struct thm_util_gov_state ust;
+        memset(&ust, 0, sizeof(ust));
+        struct thm_governor_state ugov;
+        memset(&ugov, 0, sizeof(ugov));
+        for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+            ugov.target_row[d] = luts[d].count - 1u;
+            ugov.target_khz[d] = luts[d].max_khz;
+        }
+        // Only Prime (bit 7) active; Silver & Gold idle for 2 polls -> hold Turbo
+        thm_util_governor_step(&ust, &ugov, luts, THM_UTIL_MASK_PRIME);
+        thm_util_governor_step(&ust, &ugov, luts, THM_UTIL_MASK_PRIME);
+        CHECK(ugov.target_khz[0] == luts[0].max_khz && ugov.target_khz[1] == luts[1].max_khz && ugov.target_khz[2] == luts[2].max_khz);
+        // 3rd consecutive idle poll drops Silver & Gold to efficient floor, keeps Prime at 3187 MHz:
+        thm_util_governor_step(&ust, &ugov, luts, THM_UTIL_MASK_PRIME);
+        CHECK(ugov.target_khz[0] <= THM_UTIL_FLOOR_SILVER_KHZ && ust.idle_dropped[0] == 1u);
+        CHECK(ugov.target_khz[1] <= THM_UTIL_FLOOR_GOLD_KHZ   && ust.idle_dropped[1] == 1u);
+        CHECK(ugov.target_khz[2] == luts[2].max_khz           && ust.idle_dropped[2] == 0u);
+        // Instant burst-up on Silver+Gold activity:
+        for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+            ugov.target_row[d] = luts[d].count - 1u;
+            ugov.target_khz[d] = luts[d].max_khz;
+        }
+        thm_util_governor_step(&ust, &ugov, luts, 0xFFu);
+        CHECK(ust.idle_streak[0] == 0u && ust.idle_streak[1] == 0u && ugov.target_khz[0] == luts[0].max_khz);
+
+        // RPMh BCM DDR (MC0) bandwidth vote encoder:
+        uint32_t ib_full = thm_ddr_target_ib_kbps(2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_NOMINAL);
+        uint32_t ib_crit = thm_ddr_target_ib_kbps(2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_CRITICAL);
+        CHECK(ib_full == THM_SM8250_DDR_MAX_IB_KBPS && ib_crit == 4800000u);
+        uint32_t bcm_cmd = thm_rpmh_bcm_encode_vote(0u, ib_full, 16u, 1000u);
+        CHECK((bcm_cmd & THM_BCM_VALID_BIT) != 0u && (bcm_cmd & THM_BCM_COMMIT_BIT) != 0u);
+        CHECK(((bcm_cmd >> 14) & THM_BCM_VCD_MAX_VAL) == 2750u);  // 2750 MHz LPDDR5
+        CHECK((thm_rpmh_bcm_encode_vote(0u, 0u, 16u, 1000u) & THM_BCM_VALID_BIT) == 0u);
     }
 
-    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, balanced + turbo E-first shed + kIOPMOverTemp)");
+    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + kIOPMOverTemp)");
     return 0;
 }

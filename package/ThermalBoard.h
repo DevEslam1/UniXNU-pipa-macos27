@@ -688,4 +688,105 @@ static inline unsigned thm_epss_l3_step_hyst(struct thm_l3_gov_state *st,
     return st->cur_row;
 }
 
+// Strict validation for SM8250 L3 EPSS (0x18590000) LUT before enabling MMIO PERF_STATE writes:
+// requires enabled bit, 2..40 rows, 300..1900 MHz plausible bounds, and monotonic non-decreasing OPPs.
+static inline int thm_epss_l3_lut_is_valid(const struct thm_epss_lut *l3_lut, uint32_t enable_reg) {
+    if (!l3_lut || (enable_reg & 1u) == 0u) return 0;
+    if (l3_lut->count < 2u || l3_lut->count > THM_EPSS_LUT_MAX_ROWS) return 0;
+    if (l3_lut->min_khz < 300000u || l3_lut->max_khz > 1900000u) return 0;
+    if (l3_lut->max_khz <= l3_lut->min_khz) return 0;
+    for (unsigned i = 1u; i < l3_lut->count; ++i) {
+        if (l3_lut->freq_khz[i] < l3_lut->freq_khz[i - 1u]) return 0;
+    }
+    return 1;
+}
+
+// Utilization-driven DVFS overlay (instant burst-up, 3-poll idle-drop to efficient floor OPP)
+// to preserve thermal headroom for Prime (3.187 GHz) under sustained fanless workloads.
+// Domain CPU bitmasks on SM8250: d0 Silver = bits [0..3], d1 Gold = bits [4..6], d2 Prime = bit 7.
+#define THM_UTIL_IDLE_DROP_SAMPLES 3u
+#define THM_UTIL_MASK_SILVER       0x0Fu
+#define THM_UTIL_MASK_GOLD         0x70u
+#define THM_UTIL_MASK_PRIME        0x80u
+#define THM_UTIL_FLOOR_SILVER_KHZ  691200u
+#define THM_UTIL_FLOOR_GOLD_KHZ    825600u
+#define THM_UTIL_FLOOR_PRIME_KHZ   844800u
+
+struct thm_util_gov_state {
+    uint8_t idle_streak[THM_EPSS_DOMAINS];
+    uint8_t idle_dropped[THM_EPSS_DOMAINS];
+};
+
+static inline void thm_util_governor_step(struct thm_util_gov_state *ust,
+                                          struct thm_governor_state *gov,
+                                          const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                          uint32_t active_cpu_mask) {
+    if (!ust || !gov || !luts) return;
+    static const uint32_t kDomMask[THM_EPSS_DOMAINS] = {
+        THM_UTIL_MASK_SILVER, THM_UTIL_MASK_GOLD, THM_UTIL_MASK_PRIME
+    };
+    static const uint32_t kIdleFloorKhz[THM_EPSS_DOMAINS] = {
+        THM_UTIL_FLOOR_SILVER_KHZ, THM_UTIL_FLOOR_GOLD_KHZ, THM_UTIL_FLOOR_PRIME_KHZ
+    };
+    for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+        if (luts[d].count == 0u) continue;
+        if ((active_cpu_mask & kDomMask[d]) != 0u) {
+            // Instant burst-up: any active core in domain immediately uses full thermal target.
+            ust->idle_streak[d] = 0u;
+            ust->idle_dropped[d] = 0u;
+            continue;
+        }
+        if (ust->idle_streak[d] < THM_UTIL_IDLE_DROP_SAMPLES) {
+            ust->idle_streak[d]++;
+        }
+        if (ust->idle_streak[d] >= THM_UTIL_IDLE_DROP_SAMPLES) {
+            uint32_t cap = kIdleFloorKhz[d];
+            if (gov->target_khz[d] > cap) {
+                unsigned row = thm_epss_row_for_cap(&luts[d], cap);
+                gov->target_row[d] = row;
+                gov->target_khz[d] = luts[d].freq_khz[row];
+                ust->idle_dropped[d] = 1u;
+            }
+        }
+    }
+}
+
+// SM8250 RPMh Bus Clock Manager (BCM) TCS vote encoder for LPDDR5 (MC0) & System Hub (SHUB).
+// Encoding matches mainline Linux drivers/interconnect/qcom/bcm-voter.c:
+//   bits [13:0]  = x (average bandwidth floor, saturated to 0x3fff)
+//   bits [27:14] = y (peak/instantaneous bandwidth floor, saturated to 0x3fff)
+//   bit  29      = COMMIT (1)
+//   bit  31      = VALID  (1 when x != 0 || y != 0)
+#define THM_BCM_VCD_MAX_VAL   0x3fffu
+#define THM_BCM_COMMIT_BIT    (1u << 29)
+#define THM_BCM_VALID_BIT     (1u << 31)
+#define THM_SM8250_DDR_MAX_IB_KBPS 44000000u  // 2750 MHz * 16 B/cycle (dual-ch LPDDR5)
+
+static inline uint32_t thm_rpmh_bcm_encode_vote(uint32_t ab_kbps, uint32_t ib_kbps,
+                                                uint32_t bus_width_bytes, uint32_t unit_khz) {
+    if (bus_width_bytes == 0u || unit_khz == 0u) return 0u;
+    uint64_t denom = (uint64_t)bus_width_bytes * (uint64_t)unit_khz;
+    uint64_t x = (ab_kbps > 0u) ? (((uint64_t)ab_kbps + denom - 1ULL) / denom) : 0ULL;
+    uint64_t y = (ib_kbps > 0u) ? (((uint64_t)ib_kbps + denom - 1ULL) / denom) : 0ULL;
+    if (x > THM_BCM_VCD_MAX_VAL) x = THM_BCM_VCD_MAX_VAL;
+    if (y > THM_BCM_VCD_MAX_VAL) y = THM_BCM_VCD_MAX_VAL;
+    uint32_t cmd = ((uint32_t)x) | (((uint32_t)y) << 14) | THM_BCM_COMMIT_BIT;
+    if (x != 0ULL || y != 0ULL) cmd |= THM_BCM_VALID_BIT;
+    return cmd;
+}
+
+static inline uint32_t thm_ddr_target_ib_kbps(uint32_t d1_khz, uint32_t d1_max_khz,
+                                              uint32_t d2_khz, uint32_t d2_max_khz,
+                                              enum thm_tier tier) {
+    if (tier == THM_TIER_CRITICAL) return 4800000u;  // 300 MHz safe floor
+    unsigned p1 = (d1_max_khz > 0u) ? (unsigned)(((uint64_t)d1_khz * 100u) / d1_max_khz) : 100u;
+    unsigned p2 = (d2_max_khz > 0u) ? (unsigned)(((uint64_t)d2_khz * 100u) / d2_max_khz) : 100u;
+    unsigned pct = (p2 > p1) ? p2 : p1;
+    if (tier == THM_TIER_SEVERE && pct > 60u) pct = 60u;
+    else if (tier == THM_TIER_HOT && pct > 80u) pct = 80u;
+    if (pct < 20u) pct = 20u;
+    if (pct > 100u) pct = 100u;
+    return (uint32_t)(((uint64_t)THM_SM8250_DDR_MAX_IB_KBPS * pct) / 100u);
+}
+
 #endif  // PIPA_THERMAL_BOARD_H

@@ -18,7 +18,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 index 3f42af8..be5e393 100644
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -1643,7 +1643,57 @@ Lfleh_synchronous_sp1_skip_panic_lockdown:
+@@ -1643,7 +1643,60 @@ Lfleh_synchronous_sp1_skip_panic_lockdown:
  	cbz		x9, 0f
  	PUSH_FRAME
  	bl		EXT(sleh_synchronous_sp1)
@@ -26,11 +26,14 @@ index 3f42af8..be5e393 100644
 +	POP_FRAME_WITHOUT_LR
 +	msr		DAIFSet, #DAIFSC_ALL
 +	msr		SPSel, #1
++	mov		x9, x0
 +	mov		x0, x21
 +	ldr		x1, [x0, SS64_PC]
 +	ldr		w2, [x0, SS64_CPSR]
 +	msr		ELR_EL1, x1
 +	msr		SPSR_EL1, x2
++	cmp		x9, #1
++	b.eq		Lfleh_sp1_swpac_gpr_only
 +	ldr		w3, [x0, NS64_FPSR]
 +	ldr		w4, [x0, NS64_FPCR]
 +	msr		FPSR, x3
@@ -51,6 +54,7 @@ index 3f42af8..be5e393 100644
 +	ldp		q26, q27, [x0, NS64_Q26]
 +	ldp		q28, q29, [x0, NS64_Q28]
 +	ldp		q30, q31, [x0, NS64_Q30]
++Lfleh_sp1_swpac_gpr_only:
 +	ldp		x2, x3, [x0, SS64_X2]
 +	ldp		x4, x5, [x0, SS64_X4]
 +	ldp		x6, x7, [x0, SS64_X6]
@@ -85,14 +89,14 @@ index 0554aa8..76147d8 100644
  void panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss) __abortlike;
  
 +#if defined(HAS_SW_PAC) && HAS_SW_PAC
-+void sleh_synchronous_sp1(arm_context_t *, uint64_t, vm_offset_t);
++int sleh_synchronous_sp1(arm_context_t *, uint64_t, vm_offset_t);
 +#else
  void sleh_synchronous_sp1(arm_context_t *, uint64_t, vm_offset_t) __abortlike;
 +#endif /* HAS_SW_PAC */
  void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
  
  
-@@ -665,12 +669,95 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
+@@ -665,12 +669,102 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
  	    state->pc, state->cpsr, state->esr, state->far);
  }
  
@@ -106,15 +110,15 @@ index 0554aa8..76147d8 100644
 +	uint32_t active;
 +} __attribute__((aligned(128))) swpac_el1_guard[MAX_CPUS];
 +
-+static bool
++static int
 +swpac_try_handle_synchronous(arm_context_t *context, uint64_t esr, bool is_el1, bool is_sp1)
 +{
 +	if (&pipa_swpac_handle_sleh_ctx == NULL && &pipa_swpac_handle_sleh == NULL) {
-+		return false;
++		return 0;
 +	}
 +	esr_exception_class_t ec = ESR_EC(esr);
 +	if (ec != ESR_EC_UNCATEGORIZED && ec != ESR_EC_PAC_FAIL) {
-+		return false;
++		return 0;
 +	}
 +	arm_saved_state_t *state = &context->ss;
 +	void *ss64 = (void *)saved_state64(state);
@@ -127,11 +131,11 @@ index 0554aa8..76147d8 100644
 +	} else {
 +		unsigned int cpu = (unsigned int)cpu_number();
 +		if (cpu >= MAX_CPUS) {
-+			return false;
++			return 0;
 +		}
 +		if (os_atomic_xchg(&swpac_el1_guard[cpu].active, 1U, acquire) != 0U) {
 +			/* Non-reentrant EL1 guard: nested fault falls through to kernel panic. */
-+			return false;
++			return 0;
 +		}
 +		handled = (&pipa_swpac_handle_sleh_ctx != NULL)
 +		    ? pipa_swpac_handle_sleh_ctx(ss64, ns64, esr, 1)
@@ -167,11 +171,15 @@ index 0554aa8..76147d8 100644
 +#else
 +	(void)is_sp1;
 +#endif /* defined(HAS_APPLE_PAC) */
-+	return handled != 0;
++	return handled;
 +}
 +#endif /* HAS_SW_PAC */
 +
++#if defined(HAS_SW_PAC) && HAS_SW_PAC
++int
++#else
  void
++#endif /* HAS_SW_PAC */
  sleh_synchronous_sp1(arm_context_t *context, uint64_t esr, vm_offset_t far __unused)
  {
  	esr_exception_class_t  class = ESR_EC(esr);
@@ -179,16 +187,18 @@ index 0554aa8..76147d8 100644
  
 +#if defined(HAS_SW_PAC) && HAS_SW_PAC
 +	if (__improbable((class == ESR_EC_UNCATEGORIZED || class == ESR_EC_PAC_FAIL) &&
-+	    is_saved_state64(state) &&
-+	    swpac_try_handle_synchronous(context, esr, true, true))) {
-+		return;
++	    is_saved_state64(state))) {
++		int swpac_rc = swpac_try_handle_synchronous(context, esr, true, true);
++		if (swpac_rc != 0) {
++			return swpac_rc;
++		}
 +	}
 +#endif /* HAS_SW_PAC */
 +
  	switch (class) {
  	case ESR_EC_UNCATEGORIZED:
  	{
-@@ -804,6 +891,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -804,6 +898,14 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  #endif
  	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
  

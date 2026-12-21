@@ -22,28 +22,31 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 30cf966..9618850 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -636,6 +636,9 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
+@@ -636,6 +636,10 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
  
  #endif /* CONFIG_SCHED_EDGE */
  
++volatile uint32_t pipa_cpu_active_mask = 0xFFu;
 +extern void sheng_sched_clear_prime_cpu_role(processor_t processor);
 +extern void sheng_sched_update_prime_cpu_role(processor_t processor, thread_t thread);
 +
  /* Must be called with processor as current_processor() */
  void
  processor_state_update_idle(processor_t processor)
-@@ -660,6 +663,7 @@ processor_state_update_idle(processor_t processor)
+@@ -660,6 +664,8 @@ processor_state_update_idle(processor_t processor)
  	atomic_bit_clear(&processor->processor_set->cpu_running_cluster_shared_rsrc_thread[CLUSTER_SHARED_RSRC_TYPE_NATIVE_FIRST], processor->cpu_id, memory_order_relaxed);
  	sched_edge_stir_the_pot_clear_registry_entry();
  #endif /* CONFIG_SCHED_EDGE */
++	if ((unsigned)processor->cpu_id < 8u) os_atomic_andnot(&pipa_cpu_active_mask, (1u << processor->cpu_id), relaxed);
 +	sheng_sched_clear_prime_cpu_role(processor);
  	SCHED(update_pset_load_average)(processor->processor_set, 0);
  }
  
-@@ -693,6 +697,7 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
+@@ -693,6 +699,8 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
  #endif /* CONFIG_SCHED_SMT */
  	processor->current_is_bound = thread->bound_processor != PROCESSOR_NULL;
  	processor->current_is_eagerpreempt = thread_is_eager_preempt(thread);
++	if ((unsigned)processor->cpu_id < 8u) os_atomic_or(&pipa_cpu_active_mask, (1u << processor->cpu_id), relaxed);
 +	sheng_sched_update_prime_cpu_role(processor, thread);
  	if (pset_lock_held) {
  		/* Only update the pset load average when the pset lock is held */

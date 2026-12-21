@@ -39,6 +39,7 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void pipa_thermal_static_init(void) __asm__("__GLOBAL__sub_I_PipaThermal.cpp");
 
 extern volatile int32_t native_battery_temp_mc __attribute__((weak_import));
+extern volatile uint32_t pipa_cpu_active_mask __attribute__((weak_import));
 
 char native_thermal_row[160];
 volatile int32_t native_thermal_stats[16];
@@ -49,9 +50,12 @@ namespace {
 struct thm_overtemp_state gOvertemp;
 struct thm_telemetry_cache gTelCache;
 struct thm_l3_gov_state gL3Gov;
+struct thm_util_gov_state gUtilGov;
 struct thm_epss_lut gL3Lut;
 volatile uint32_t *gEpssL3 = nullptr;
-unsigned gL3WriteEn = 0u;
+int gL3Valid = 0;
+int gL3WriteEnabled = 1;
+int gUtilDvfsEnabled = 1;
 }
 
 class PipaThermalService : public IOService {
@@ -93,6 +97,9 @@ void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
     setU32("PrimeActualMHz", static_cast<int64_t>(gov.actual_khz[2] / 1000u));
     setU32("EFirstShed", static_cast<int64_t>(gov.e_first_shed));
     setU32("OverTempActive", static_cast<int64_t>(gOvertemp.active));
+    if (gL3Valid && gL3Lut.count > 0u && gL3Gov.cur_row < gL3Lut.count) {
+        setU32("L3TargetMHz", static_cast<int64_t>(gL3Lut.freq_khz[gL3Gov.cur_row] / 1000u));
+    }
 }
 
 namespace {
@@ -158,7 +165,6 @@ bool mapHardware() {
         gEpss[d] = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(kEpssPhys[d], THM_EPSS_DOMAIN_SIZE)));
     }
     gEpssL3 = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_EPSS_L3_BASE, THM_EPSS_DOMAIN_SIZE)));
-    PE_parse_boot_argn("pipa-epss-l3", &gL3WriteEn, sizeof(gL3WriteEn));
     return gTsens0Tm != nullptr && gTsens1Tm != nullptr && gEpss[0] != nullptr && gEpss[1] != nullptr && gEpss[2] != nullptr;
 }
 
@@ -184,9 +190,11 @@ void readEpssLuts() {
             rawVolt[i] = gEpssL3[(THM_EPSS_REG_VOLT_LUT + i * THM_EPSS_LUT_ROW_SIZE) / 4u];
         }
         thm_epss_parse_lut(rawFreq, rawVolt, THM_EPSS_LUT_MAX_ROWS, &gL3Lut);
-        IOLog("PipaThermal: EPSS L3 enable=%u rows=%u range=%u..%u MHz (write=%u)\n",
-              gEpssL3[THM_EPSS_REG_ENABLE / 4u] & 1u, gL3Lut.count,
-              gL3Lut.min_khz / 1000u, gL3Lut.max_khz / 1000u, gL3WriteEn);
+        uint32_t l3En = gEpssL3[THM_EPSS_REG_ENABLE / 4u];
+        gL3Valid = thm_epss_l3_lut_is_valid(&gL3Lut, l3En);
+        IOLog("PipaThermal: EPSS L3 enable=%u valid=%d rows=%u range=%u..%u MHz (write=%d)\n",
+              l3En & 1u, gL3Valid, gL3Lut.count,
+              gL3Lut.min_khz / 1000u, gL3Lut.max_khz / 1000u, gL3WriteEnabled);
     }
 }
 
@@ -228,11 +236,11 @@ void applyEpssTargets(const struct thm_governor_state &gov) {
             dsbBarrier();
         }
     }
-    // Demand-proportional L3 EPSS (0x18590000) scaling with step hysteresis (opt-in: pipa-epss-l3=1).
-    if (gL3WriteEn && gEpssL3 && gL3Lut.count > 0u) {
+    // Demand-proportional L3 EPSS (0x18590000) scaling with step hysteresis (pipa-l3-epss=<0|1>, default 1).
+    if (gEpssL3 && gL3Valid && gL3WriteEnabled && gL3Lut.count > 0u) {
         unsigned l3Row = thm_epss_l3_step_hyst(&gL3Gov, &gL3Lut,
-                                               gov.actual_khz[1], gLuts[1].max_khz,
-                                               gov.actual_khz[2], gLuts[2].max_khz,
+                                               gov.target_khz[1], gLuts[1].max_khz,
+                                               gov.target_khz[2], gLuts[2].max_khz,
                                                gov.tier);
         if (l3Row >= gL3Lut.count) l3Row = gL3Lut.count - 1u;
         uint32_t curL3 = gEpssL3[THM_EPSS_REG_PERF_STATE / 4u];
@@ -266,6 +274,12 @@ void thermalThread(void *, wait_result_t) {
         }
 
         thm_governor_step_profile(&gGov, &snap, gLuts, domState, gProfile);
+        if (gUtilDvfsEnabled) {
+            uint32_t activeMask = (&pipa_cpu_active_mask != nullptr)
+                ? __atomic_load_n(&pipa_cpu_active_mask, __ATOMIC_RELAXED)
+                : 0xFFu;
+            thm_util_governor_step(&gUtilGov, &gGov, gLuts, activeMask);
+        }
         applyEpssTargets(gGov);
 
         native_thermal_stats[0] = static_cast<int32_t>(gGov.tier);
@@ -330,12 +344,18 @@ extern "C" void pipa_thermal_probe(void) {
 
     unsigned modeArg = 1u;
     unsigned perfArg = 0u;
-    unsigned globalPerf = 0u;
+    unsigned globalPerf = 1u;
     unsigned eshedArg = 1u;
+    unsigned l3EpssArg = 1u;
+    unsigned utilDvfsArg = 1u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
     int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;
     PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof(globalPerf));
     PE_parse_boot_argn("cpufreq-e-shed", &eshedArg, sizeof(eshedArg));
+    PE_parse_boot_argn("pipa-l3-epss", &l3EpssArg, sizeof(l3EpssArg));
+    PE_parse_boot_argn("pipa-util-dvfs", &utilDvfsArg, sizeof(utilDvfsArg));
+    gL3WriteEnabled = (l3EpssArg != 0u) ? 1 : 0;
+    gUtilDvfsEnabled = (utilDvfsArg != 0u) ? 1 : 0;
 
     thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
     if (gMode == 0u || gMode > 2u) return;
