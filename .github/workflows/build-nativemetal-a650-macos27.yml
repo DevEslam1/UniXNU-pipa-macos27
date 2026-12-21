@@ -84,6 +84,32 @@ jobs:
           git -C NativeMetal apply "$PWD/pipa/patches/nativemetal/0001-a650-pipa-support.patch"
           git -C NativeMetal status --short
 
+      - name: Add MacOSX15.5.sdk compat shims for macOS 26+ Metal types in NativeAdrenoMetalV2.mm
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm")
+          s = p.read_text()
+          shim = '''#if !defined(MAC_OS_VERSION_26_0) || (MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_26_0)
+          #ifndef PIPA_MTL26_COMPAT_SHIM
+          #define PIPA_MTL26_COMPAT_SHIM 1
+          typedef NS_ENUM(NSInteger, MTLBufferSparseTier) { MTLBufferSparseTierNone = 0 };
+          typedef NS_ENUM(NSInteger, MTLTextureSparseTier) { MTLTextureSparseTierNone = 0 };
+          @interface MTLFunctionReflection : NSObject
+          @end
+          #endif
+          #endif
+          '''
+          needle = "@interface NMV2FunctionReflection : MTLFunctionReflection"
+          if needle in s:
+              s = s.replace(needle, shim + "\n" + needle, 1)
+          else:
+              s = shim + "\n" + s
+          p.write_text(s)
+          print("Patched MacOSX15.5.sdk compat shim into", p)
+          PY
+
       - name: Run NativeMetal offline schema, C++20 ASan/UBSan, and Rust checks
         run: |
           set -euo pipefail
