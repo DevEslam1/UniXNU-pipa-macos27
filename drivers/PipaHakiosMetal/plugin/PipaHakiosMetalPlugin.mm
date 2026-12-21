@@ -910,8 +910,9 @@ typedef struct {
             IOServiceClose(_conn); _conn = 0; return nil;
         }
         fprintf(stderr, "PipaMTLDevice: open OK\n");
-        (void)a650_scache_init(&_scache, NULL);
-        (void)a650_suballoc_init(&_subAlloc, &_hmDev, A650_SUBALLOC_DEFAULT_SLAB_SZ, A650_SUBALLOC_MAX_SLABS);
+        fflush(stderr);
+        int scRc = a650_scache_init(&_scache, NULL);
+        int saRc = a650_suballoc_init(&_subAlloc, &_hmDev, A650_SUBALLOC_DEFAULT_SLAB_SZ, A650_SUBALLOC_MAX_SLABS);
         pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
         _batchHasWork = NO;
         const char *xr10Env = getenv("PIPA_METAL_XR10");
@@ -920,6 +921,8 @@ typedef struct {
         dispatch_queue_attr_t psoAttr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
         _psoCompileQueue = dispatch_queue_create("com.pipa.hakios.metal.pso", psoAttr);
+        fprintf(stderr, "PipaMTLDevice: init done sc=%d sa=%d self=%p\n", scRc, saRc, (__bridge void *)self);
+        fflush(stderr);
     }
     return self;
 }
@@ -1030,22 +1033,27 @@ typedef struct {
 - (BOOL)supportsExtendedXR10Formats { return _xr10Enabled; }
 
 - (nullable id<MTLCommandQueue>)newCommandQueue {
+    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newCommandQueue\n"); fflush(stderr); }
     return [[PipaMTLCommandQueue alloc] initWithDevice:self];
 }
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     (void)options;
+    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newBufferWithLength(%lu)\n", (unsigned long)length); fflush(stderr); }
     return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:NULL];
 }
 - (nullable id<MTLBuffer>)newBufferWithBytes:(const void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options {
     (void)options;
+    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newBufferWithBytes(%lu)\n", (unsigned long)length); fflush(stderr); }
     return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:pointer];
 }
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newTextureWithDescriptor\n"); fflush(stderr); }
     return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor];
 }
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                           iosurface:(IOSurfaceRef)iosurface
                                               plane:(NSUInteger)plane {
+    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newTextureWithIOSurface\n"); fflush(stderr); }
     return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
@@ -1171,25 +1179,48 @@ typedef struct {
     (void)deallocator;
     return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:pointer];
 }
-- (nullable id<MTLLibrary>)newDefaultLibrary { return nil; }
+- (nullable id<MTLLibrary>)newDefaultLibrary {
+    fprintf(stderr, "PipaMTLDevice: newDefaultLibrary -> nil\n"); fflush(stderr);
+    return nil;
+}
 - (nullable id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    fprintf(stderr, "PipaMTLDevice: newDefaultLibraryWithBundle -> nil\n"); fflush(stderr);
     (void)bundle; if (error) *error = nil; return nil;
 }
 - (nullable id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    fprintf(stderr, "PipaMTLDevice: newLibraryWithURL -> nil\n"); fflush(stderr);
     (void)url; if (error) *error = nil; return nil;
 }
 - (nullable id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+    fprintf(stderr, "PipaMTLDevice: newLibraryWithFile -> nil\n"); fflush(stderr);
     (void)filepath; if (error) *error = nil; return nil;
 }
 - (nullable id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error {
+    fprintf(stderr, "PipaMTLDevice: newLibraryWithSource -> nil\n"); fflush(stderr);
     (void)source; (void)options; if (error) *error = nil; return nil;
 }
-- (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
-- (nullable id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
-- (nullable id)newEvent { return nil; }
-- (nullable id)newSharedEvent { return nil; }
-- (nullable id)newFence { return nil; }
+- (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newDepthStencilState -> nil\n"); fflush(stderr); }
+    (void)descriptor; return nil;
+}
+- (nullable id)newHeapWithDescriptor:(id)descriptor {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newHeap -> nil\n"); fflush(stderr); }
+    (void)descriptor; return nil;
+}
+- (nullable id)newEvent {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newEvent -> nil\n"); fflush(stderr); }
+    return nil;
+}
+- (nullable id)newSharedEvent {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newSharedEvent -> nil\n"); fflush(stderr); }
+    return nil;
+}
+- (nullable id)newFence {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newFence -> nil\n"); fflush(stderr); }
+    return nil;
+}
 - (nullable id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newBinaryArchive -> nil\n"); fflush(stderr); }
     (void)descriptor; if (error) *error = nil; return nil;
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
@@ -1295,7 +1326,10 @@ typedef struct {
 }
 
 // macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)
-- (nullable id)newMTL4CommandQueue { return [self newCommandQueue]; }
+- (nullable id)newMTL4CommandQueue {
+    fprintf(stderr, "PipaMTLDevice: newMTL4CommandQueue\n"); fflush(stderr);
+    return [self newCommandQueue];
+}
 - (nullable id)newMTL4ArchiveWithURL:(NSURL *)url error:(NSError **)error {
     (void)url; if (error) *error = nil; return nil;
 }
