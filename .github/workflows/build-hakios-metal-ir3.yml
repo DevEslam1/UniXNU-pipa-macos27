@@ -61,6 +61,7 @@ jobs:
             -Dgles1=disabled \
             -Dgles2=disabled \
             -Dllvm=disabled \
+            -Dshader-cache=disabled \
             -Dtools=freedreno
           ninja -C "${{ runner.temp }}/mesa-build" \
             src/freedreno/ir3/libfreedreno_ir3.a \
