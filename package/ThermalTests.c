@@ -432,6 +432,7 @@ int main(void) {
         uint32_t ib_crit = thm_ddr_target_ib_kbps(2419200u, 2419200u, 3187200u, 3187200u, THM_TIER_CRITICAL);
         CHECK(ib_full == THM_SM8250_DDR_MAX_IB_KBPS && ib_crit == 4800000u);
         uint32_t bcm_cmd = thm_rpmh_bcm_encode_vote(0u, ib_full, 16u, 1000u);
+        CHECK(THM_BCM_VALID_BIT == (1u << 29) && THM_BCM_COMMIT_BIT == (1u << 30));
         CHECK((bcm_cmd & THM_BCM_VALID_BIT) != 0u && (bcm_cmd & THM_BCM_COMMIT_BIT) != 0u);
         CHECK(((bcm_cmd >> 14) & THM_BCM_VCD_MAX_VAL) == 2750u);  // 2750 MHz LPDDR5
         CHECK((thm_rpmh_bcm_encode_vote(0u, 0u, 16u, 1000u) & THM_BCM_VALID_BIT) == 0u);

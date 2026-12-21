@@ -17,6 +17,7 @@
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <kern/thread.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
@@ -441,6 +442,33 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
     return errToIOReturn(rc);
 }
 
+static void hakiosMetalStartThread(void *, wait_result_t) {
+    IOLog("PipaHakiosMetalBridge: startThread enter\n");
+    int rc = loadBridgeClasses();
+    if (rc != 0) {
+        native_hakios_metal_error = rc;
+        IOLog("PipaHakiosMetalBridge: loadBridgeClasses failed rc=%d\n", rc);
+        return;
+    }
+    PipaHakiosMetalService *svc = OSTypeAlloc(PipaHakiosMetalService);
+    IOService *platform = IOService::getPlatform();
+    if (!svc || !platform || !svc->init() || !svc->attach(platform) || !svc->start(platform)) {
+        if (svc) svc->release();
+        native_hakios_metal_error = -2;
+        IOLog("PipaHakiosMetalBridge: service init/attach/start failed\n");
+        return;
+    }
+    svc->setName("HakiosGPU");
+    svc->registerService();
+    gService = svc;
+    gHakiosMetalActive = 1;
+    native_hakios_metal_stats[0] = 1u;
+    snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
+             "hakios-metal: active (pipa-metal=hakios a650 0x%08x disp=%u)",
+             HMB_A650_CHIP_ID, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
+    IOLog("PipaHakiosMetalBridge: registered HakiosGPU service (pipa-metal=hakios)\n");
+}
+
 extern "C" void pipa_hakios_metal_probe(void) {
     static int probed = 0;
     if (probed) return;
@@ -456,26 +484,14 @@ extern "C" void pipa_hakios_metal_probe(void) {
         return;
     }
 
-    if (loadBridgeClasses() != 0) {
-        native_hakios_metal_error = -1;
-        return;
+    IOLog("PipaHakiosMetalBridge: scheduling async start thread (pipa-metal=hakios)\n");
+    thread_t thread = nullptr;
+    if (kernel_thread_start(hakiosMetalStartThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    } else {
+        native_hakios_metal_error = -3;
+        IOLog("PipaHakiosMetalBridge: failed to start async thread\n");
     }
-    PipaHakiosMetalService *svc = OSTypeAlloc(PipaHakiosMetalService);
-    IOService *platform = IOService::getPlatform();
-    if (!svc || !platform || !svc->init() || !svc->attach(platform) || !svc->start(platform)) {
-        if (svc) svc->release();
-        native_hakios_metal_error = -2;
-        return;
-    }
-    svc->setName("HakiosGPU");
-    svc->registerService();
-    gService = svc;
-    gHakiosMetalActive = 1;
-    native_hakios_metal_stats[0] = 1u;
-    snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),
-             "hakios-metal: active (pipa-metal=hakios a650 0x%08x disp=%u)",
-             HMB_A650_CHIP_ID, (&pipa_display_present_phys != nullptr) ? 1u : 0u);
-    IOLog("PipaHakiosMetalBridge: registered HakiosGPU service (opt-in pipa-metal=hakios)\n");
 }
 
 extern "C" int pipa_hakios_metal_active(void) {

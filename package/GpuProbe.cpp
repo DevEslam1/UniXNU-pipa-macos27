@@ -660,8 +660,8 @@ void hwInit() {
     gUcheGmem16M = gmem16m != 0;
     for (uint32_t reg = 0x3C03; reg <= 0x3C06; ++reg) gw(reg, 0x00071620);   // GBIF_QSB_SIDE0..3 (a650 family)
     // SM8250 LLCC System Cache (3 MiB LLCC_GPU SCID=11 + 512 KiB LLCC_GPUHTW SCID=12, Linux a6xx_llc_activate).
-    // Default on (zero extra boot args); pass pipa-gpu-llcc=0 to leave GBIF_SCACHE_CNTL0/1 unprogrammed.
-    unsigned llccOn = 1;
+    // Opt-in via pipa-gpu-llcc=1 until LLCC slice activation is verified on silicon.
+    unsigned llccOn = 0;
     PE_parse_boot_argn("pipa-gpu-llcc", &llccOn, sizeof llccOn);
     if (llccOn) {
         gpb_llcc_config llcc;

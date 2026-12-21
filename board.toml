@@ -322,7 +322,7 @@ kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
-  "use_contiguous_hint=0",
+  "use_contiguous_hint=1",
   "vc-text=1",
   "apfs-boot-shim=1",
   "acm_fastsim=1",
@@ -385,7 +385,7 @@ confirm_args = ["data-reset=1"]
 sleep-disabled = 1
 vmm-present = 1
 # Without /defaults/kern.maxvnodes, XNU falls back to 1024 vnodes and hits vnode-limit jetsam kills (Test 4z6).
-"kern.maxvnodes" = 32768
+"kern.maxvnodes" = 49152
 
 [os_overrides."macos-27.3-26C5035r".adt.product.u32]
 # Xiaomi Pad 6 has an unoccluded rectangular 1800x2880 panel:

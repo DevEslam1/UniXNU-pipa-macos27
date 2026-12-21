@@ -368,7 +368,8 @@ static void pipa_install_swap_tune_plist(proc_t p, uint64_t scratch) {
   "/usr/sbin/sysctl -w vm.compressor_mode=4 &gt;/dev/null 2&gt;&amp;1 || true;"
   "su=$(/usr/sbin/sysctl -n vm.swapusage 2&gt;/dev/null);"
   "cm=$(/usr/sbin/sysctl -n vm.compressor_mode 2&gt;/dev/null);"
-  "/usr/sbin/sysctl -w kern.pipa_klog=\"SWAP mode=$cm $su\" &gt;/dev/null 2&gt;&amp;1 || true"
+  "vn=$(/usr/sbin/sysctl -n kern.maxvnodes 2&gt;/dev/null);"
+  "/usr/sbin/sysctl -w kern.pipa_klog=\"SWAP mode=$cm vnodes=$vn $su\" &gt;/dev/null 2&gt;&amp;1 || true"
   "</string></array><key>RunAtLoad</key><true/></dict></plist>\n";
  int32_t result = 0;
  int fd = -1;

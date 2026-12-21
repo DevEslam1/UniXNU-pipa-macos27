@@ -346,7 +346,7 @@ extern "C" void pipa_thermal_probe(void) {
     unsigned perfArg = 0u;
     unsigned globalPerf = 1u;
     unsigned eshedArg = 1u;
-    unsigned l3EpssArg = 1u;
+    unsigned l3EpssArg = 0u;
     unsigned utilDvfsArg = 1u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
     int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;

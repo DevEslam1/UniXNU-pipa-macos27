@@ -786,11 +786,11 @@ static inline void thm_util_governor_step(struct thm_util_gov_state *ust,
 // Encoding matches mainline Linux drivers/interconnect/qcom/bcm-voter.c:
 //   bits [13:0]  = x (average bandwidth floor, saturated to 0x3fff)
 //   bits [27:14] = y (peak/instantaneous bandwidth floor, saturated to 0x3fff)
-//   bit  29      = COMMIT (1)
-//   bit  31      = VALID  (1 when x != 0 || y != 0)
+//   bit  29      = VALID  (1 when x != 0 || y != 0; matches GpuProbe.cpp & Linux BCM_TCS_CMD_VALID_MASK)
+//   bit  30      = COMMIT (1; matches GpuProbe.cpp & Linux BCM_TCS_CMD_COMMIT_MASK)
 #define THM_BCM_VCD_MAX_VAL   0x3fffu
-#define THM_BCM_COMMIT_BIT    (1u << 29)
-#define THM_BCM_VALID_BIT     (1u << 31)
+#define THM_BCM_VALID_BIT     (1u << 29)
+#define THM_BCM_COMMIT_BIT    (1u << 30)
 #define THM_SM8250_DDR_MAX_IB_KBPS 44000000u  // 2750 MHz * 16 B/cycle (dual-ch LPDDR5)
 
 static inline uint32_t thm_rpmh_bcm_encode_vote(uint32_t ab_kbps, uint32_t ib_kbps,
