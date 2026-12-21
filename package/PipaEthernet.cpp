@@ -235,6 +235,7 @@ public:
     IOWorkLoop *getWorkLoop() const override;
     bool start(IOService *provider) override;
     void free() override;
+    UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
     UInt32 outputPacket(__mbuf *m, void *param) override;
     const OSString *newVendorString() const override;
     const OSString *newModelString() const override;
@@ -336,10 +337,13 @@ UInt32 PipaEthernetController::outputPacket(__mbuf *m, void *param) {
     if (!m) return 0; // kIOReturnOutputSuccess
     if (&pipa_wifi_tx_active && &pipa_wifi_tx_mbuf && pipa_wifi_tx_active()) {
         // Ownership transfers to PipaAth11kWifi worker on rc == 0 (released via mbuf_freem after DMA copy).
-        if (pipa_wifi_tx_mbuf(m) == 0) return 0;
+        int rc = pipa_wifi_tx_mbuf(m);
+        if (rc == 0) return 0;
+        freePacket(m, 0);
+        return static_cast<UInt32>(rc < 0 ? -rc : ENOBUFS);
     }
     freePacket(m, 0);
-    return 0; // kIOReturnOutputSuccess
+    return ENOBUFS;
 }
 
 const OSString *PipaEthernetController::newVendorString() const {

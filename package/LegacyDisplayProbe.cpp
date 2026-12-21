@@ -653,8 +653,11 @@ void native_legacy_display_late_probe(void) {
     pipa_rtcpower_probe();
     pipa_swpac_patcher_init();
     pipa_swpac_probe();
+    boot_progress_stage("probe: pre-storage");
     pipa_source_storage_probe();
+    boot_progress_stage("probe: post-storage");
     pipa_hakios_metal_probe();
+    boot_progress_stage("probe: post-hakios");
     pipa_camera_probe();
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     {
@@ -663,6 +666,7 @@ void native_legacy_display_late_probe(void) {
         if (eth) pipa_ethernet_probe();
     }
 #endif
+    boot_progress_stage("probe: post-eth");
     native_wifi_probe();
     pipa_backlight_probe();
     pipa_bt_probe();

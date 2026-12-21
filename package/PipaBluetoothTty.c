@@ -27,7 +27,7 @@
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 #endif
 extern kern_return_t thread_terminate(thread_t);
-#define BT_TTY_FIFO 8192u
+#define BT_TTY_FIFO 16384u
 #define BT_TTY_NAME "cu.BLTH"
 /* The ioctls of a 64-bit client (sys/ttycom.h, sys/filio.h, IOKit/serial/ioss.h). */
 #define BT_TIOCGETA   0x40487413u

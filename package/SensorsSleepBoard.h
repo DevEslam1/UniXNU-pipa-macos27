@@ -396,7 +396,7 @@ static inline int sleep_parse_rpmh_stat(const uint8_t *rec, size_t len, struct s
 #define SENS_QMI_HDR_LEN                7u   // flags(1) + txn(2) + msg_id(2) + msg_len(2)
 
 #define SENS_IPCC_PROTOCOL_MPROC        0u
-#define SENS_IPCC_CLIENT_SLPI           3u
+#define SENS_IPCC_CLIENT_SLPI           4u   // qcom-ipcc.h: 3 = LPASS (ADSP), 4 = SLPI (SSC)
 #define SENS_IPCC_SEND_DATA_OFF         0x000Cu
 
 enum sens_orient {
@@ -510,9 +510,10 @@ static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct 
 }
 
 
-// Adaptive Hall GPIO polling cadence: 50 ms during active debounce transition, 250 ms at steady state
-// (cuts idle kernel-thread wakeups by 5x from 20 Hz -> 4 Hz without affecting 3-sample debounce accuracy).
-#define SENS_HALL_POLL_ACTIVE_MS 50u
+// Adaptive Hall GPIO polling cadence: 5 ms active (3 samples * 5 ms = 15 ms, matching Linux pipa
+// patch 0052-dts-pipa-add-hall-sensor.patch debounce-interval = <15>), 250 ms at steady state.
+#define SENS_HALL_DEBOUNCE_MS    15u
+#define SENS_HALL_POLL_ACTIVE_MS 5u
 #define SENS_HALL_POLL_IDLE_MS   250u
 
 static inline unsigned sens_hall_poll_interval_ms(unsigned lid_count, unsigned folio_count) {

@@ -177,6 +177,7 @@ void post_link(bool up) {
 }
 
 void post_link_down(bool involuntary, int reason) {
+  memset(&gAir, 0, sizeof gAir);
   post_link(false);
   link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
@@ -219,6 +220,7 @@ int drain_disconnect() {
 }
 void visible_status(nw_wifi_status &st) {
   nw_wifi_status_get(&st);
+  if (gLinkSuppressed && st.state < NW_STA_AUTH) gLinkSuppressed = false;
   if (!gPower || gLinkSuppressed) {
     st.state = NW_STA_IDLE; st.ssid_len = 0; memset(st.ssid, 0, sizeof st.ssid);
     memset(st.bssid, 0, sizeof st.bssid); st.freq_mhz = 0; st.signal_dbm = 0;

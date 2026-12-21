@@ -157,7 +157,7 @@ int main(void) {
     uint8_t qmiBuf[32] = {0};
     size_t qmiLen = sens_qmi_pack_req(7u, pbReq, pbReqLen, qmiBuf, sizeof(qmiBuf));
     CHECK(qmiLen == SENS_QMI_HDR_LEN + 3u + pbReqLen);
-    CHECK(sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, 0u) == (3u << 16));
+    CHECK(sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, 0u) == (4u << 16));
 
     // Craft a QMI indication containing accel (0, 1000, 0 mg -> Portrait) and ALS (320 lux)
     uint8_t ind[32] = {
@@ -180,10 +180,11 @@ int main(void) {
     CHECK(sens_orient_from_accel(100, 100, 980) == SENS_ORIENT_UNKNOWN);
 
 
-    // Adaptive Hall polling backoff: 250 ms steady vs 50 ms active debounce
+    // Adaptive Hall polling backoff: 250 ms steady vs 5 ms active (3 * 5 ms = 15 ms Linux 0052 debounce)
     CHECK(sens_hall_poll_interval_ms(0u, 0u) == SENS_HALL_POLL_IDLE_MS);
     CHECK(sens_hall_poll_interval_ms(1u, 0u) == SENS_HALL_POLL_ACTIVE_MS);
     CHECK(sens_hall_poll_interval_ms(0u, 2u) == SENS_HALL_POLL_ACTIVE_MS);
+    CHECK(SENS_HALL_DEBOUNCE_SAMPLES * SENS_HALL_POLL_ACTIVE_MS == SENS_HALL_DEBOUNCE_MS);
 
 
     // Dirty-gated telemetry caches for PipaSensors & PipaSleep

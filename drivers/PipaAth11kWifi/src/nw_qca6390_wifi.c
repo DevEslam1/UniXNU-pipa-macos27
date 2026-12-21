@@ -128,7 +128,7 @@ int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
     nw_board = b;
     if (&ath11k_debug_mask) ath11k_debug_mask = 0;
 
-    nw_wifi_buffer_pool_configure(1024u * 1024u);
+    nw_wifi_buffer_pool_configure(4u * 1024u * 1024u);
     lx_root_init();
     nw_qrtr_init();
 

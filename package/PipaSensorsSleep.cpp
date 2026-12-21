@@ -199,6 +199,9 @@ bool PipaSensors::start(IOService *provider) {
     setProperty("SLPIFirmware", "qcom/sm8250/xiaomi/pipa/slpi.mbn");
     setProperty("SLPIPasId", static_cast<uint64_t>(SENS_SLPI_PAS_ID), 32);
     setProperty("QMISensorServiceID", static_cast<uint64_t>(SENS_QMI_SNS_CLIENT_SVC), 32);
+    setProperty("HallDebounceMs", static_cast<uint64_t>(SENS_HALL_DEBOUNCE_MS), 32);
+    setProperty("HallWakeSourceGpio", static_cast<uint64_t>(SENS_GPIO_HALL_LID), 32);
+    setProperty("HallPollingMode", "adaptive-5ms-active-250ms-idle");
     publishTelemetry();
     registerService();
     return true;

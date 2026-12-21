@@ -446,9 +446,10 @@ extern "C" void pipa_pen_handle_touch_frame(const uint8_t *touch_data, size_t le
 
     if (st.format_id == NVT_PEN_FORMAT_ACTIVE && st.in_range) {
         nvt_hid_stylus_report rep;
-        // pipa.dts sets novatek,stylus-resol-double: stylus coordinates are 2x finger abs_x_max/abs_y_max.
-        uint32_t sxMax = abs_x_max ? (abs_x_max * 2u) : NVT_PEN_MAX_X_DOUBLE;
-        uint32_t syMax = abs_y_max ? (abs_y_max * 2u) : NVT_PEN_MAX_Y_DOUBLE;
+        // Use 1:1 native bounds matching PipaMacHidInput.cpp native_pen_frame() (Linux patch 0016
+        // switched wgp_stylus from *2-1 to *10-1; scaling on macOS traps the stylus in top-left quadrant).
+        uint32_t sxMax = abs_x_max ? abs_x_max : (NVT_PEN_MAX_X_DOUBLE / 2u);
+        uint32_t syMax = abs_y_max ? abs_y_max : (NVT_PEN_MAX_Y_DOUBLE / 2u);
         nvt_stylus_to_hid(&st, sxMax, syMax, &rep);
         hid->dispatchStylus(rep);
         gPen.stylusWasInRange = true;

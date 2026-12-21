@@ -87,6 +87,11 @@ int pci_alloc_irq_vectors(struct pci_dev *d, unsigned int min, unsigned int max,
 }
 
 void pci_free_irq_vectors(struct pci_dev *d) {
+    if (d && d->msi_enabled && nw_board && d->msi_cap) {
+        u32 ctrl = 0;
+        if (!nw_board->cfg_read((int)(d->msi_cap + 2u), 2, &ctrl))
+            nw_board->cfg_write((int)(d->msi_cap + 2u), 2, ctrl & ~1u);
+    }
     d->nvec = 0;
     d->msi_enabled = 0;
 }
@@ -119,10 +124,14 @@ int pci_register_driver(struct pci_driver *drv) {
         g_dev.subsystem_device = (u16)(sub >> 16);
     }
 
-    // Clamp Max Read Request Size to 128 bytes (matching Ath12kWifi/src/nw_pci.c:61) for stable SM8250 AXI DMA bursts.
+    // Honor board MRRS setting (default 512 B = 0x2000 for PCIe Gen3 throughput; 128 B = 0x0000, 256 B = 0x1000).
     u32 ctl = 0, after = 0;
     if (!nw_board->cfg_read((int)0x80000008u, 2, &ctl)) {
-        nw_board->cfg_write((int)0x80000008u, 2, ctl & ~0x7000u);
+        u32 mrrs = (nw_board->pci_mrrs == 128u) ? 0x0000u
+                 : (nw_board->pci_mrrs == 256u) ? 0x1000u
+                 : (nw_board->pci_mrrs == 1024u) ? 0x3000u
+                 : 0x2000u;
+        nw_board->cfg_write((int)0x80000008u, 2, (ctl & ~0x7000u) | mrrs);
         nw_board->cfg_read((int)0x80000008u, 2, &after);
         lx_log(6, "qca6390 pci: devctl %04x -> %04x", ctl, after);
     }
