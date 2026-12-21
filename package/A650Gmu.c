@@ -526,7 +526,7 @@ A650GmuStatus A650GmuClearCm3FaultOnly(A650GmuDevice *d, uint32_t *fault_status_
     A650GmuResult io = {0};
     uint32_t raw = 0u;
     if (fault_status_out) *fault_status_out = 0u;
-    if (!d) return A650GmuInvalidArgument;
+    if (!d) return A650GmuArgument;
     if (core_read(d, GMU_GMU2HOST_INTR_INFO, &raw, &io)) return A650GmuIoError;
     uint32_t cm3_only = raw & CM3_FATAL;
     if (cm3_only) {
