@@ -14,10 +14,21 @@
 // never throws NSInvalidArgumentException on optional private Metal/IOGPU selectors.
 static NSMethodSignature *pipa_stub_sig(SEL aSelector) {
     static volatile int sLogCount = 0;
+    static const char *sSeen[32];
     const char *name = sel_getName(aSelector);
-    if (__atomic_fetch_add(&sLogCount, 1, __ATOMIC_RELAXED) < 48 && name) {
-        fprintf(stderr, "PipaMTL: UNKNOWN SEL %s\n", name);
-        fflush(stderr);
+    if (name) {
+        BOOL seen = NO;
+        for (int i = 0; i < 32 && sSeen[i]; ++i) {
+            if (strcmp(sSeen[i], name) == 0) { seen = YES; break; }
+        }
+        if (!seen) {
+            int idx = __atomic_fetch_add(&sLogCount, 1, __ATOMIC_RELAXED);
+            if (idx < 32) {
+                sSeen[idx] = name;
+                fprintf(stderr, "PipaMTL: UNKNOWN SEL %s\n", name);
+                fflush(stderr);
+            }
+        }
     }
     size_t colons = 0;
     if (name) {
@@ -214,6 +225,16 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (id<MTLDevice>)device { return _device; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (void)makeAliasable {}
+- (NSUInteger)protectionOptions { return 0; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (NSUInteger)allocatedSize { return _length; }
+- (BOOL)isAliasable { return NO; }
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
@@ -367,6 +388,28 @@ PIPA_LABEL_AND_FORWARD()
 - (id<MTLDevice>)device { return _device; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (void)makeAliasable {}
+- (NSUInteger)protectionOptions { return 0; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_bo.size; }
+- (BOOL)isAliasable { return NO; }
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
+- (MTLTextureType)textureType { return MTLTextureType2D; }
+- (NSUInteger)mipmapLevelCount { return 1; }
+- (NSUInteger)sampleCount { return 1; }
+- (NSUInteger)arrayLength { return 1; }
+- (NSUInteger)depth { return 1; }
+- (MTLTextureUsage)usage { return MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; }
+- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isShareable { return YES; }
+- (id<MTLResource>)rootResource { return nil; }
+- (id<MTLTexture>)parentTexture { return nil; }
+- (id<MTLBuffer>)buffer { return nil; }
+- (MTLTextureSwizzleChannels)swizzle { return MTLTextureSwizzleChannelsDefault; }
 PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
