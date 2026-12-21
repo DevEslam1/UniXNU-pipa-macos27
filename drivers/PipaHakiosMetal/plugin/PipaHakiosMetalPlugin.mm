@@ -2369,10 +2369,6 @@ typedef struct {
     if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newDepthStencilState -> OK\n"); fflush(stderr); }
     return [[PipaMTLDepthStencilState alloc] initWithDevice:self];
 }
-- (nullable id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
-    (void)maxCommandBufferCount;
-    return [self newCommandQueue];
-}
 - (nullable id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     return [[PipaMTLHeap alloc] initWithDevice:self descriptor:descriptor];
 }

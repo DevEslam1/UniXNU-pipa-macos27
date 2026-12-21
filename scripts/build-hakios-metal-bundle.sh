@@ -58,6 +58,7 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
     -I"$LLVM_INC"
   )
   EXTRA_SRCS+=("$ROOT/drivers/PipaHakiosMetal/air_to_nir_ir3_bridge.cpp")
+  EXTRA_SRCS+=("$ROOT/drivers/PipaHakiosMetal/A650AirSpecialize.cpp")
   EXTRA_LDFLAGS+=(
     "$MESA_BUILD_DIR/src/freedreno/ir3/libfreedreno_ir3.a"
     "$MESA_BUILD_DIR/src/freedreno/common/libfreedreno_common.a"
@@ -95,7 +96,8 @@ for csrc in \
   "$ROOT/drivers/PipaHakiosMetal/A650AirCompiler.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650ShaderCache.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c" \
-  "$ROOT/drivers/PipaHakiosMetal/A650HazardTracker.c"; do
+  "$ROOT/drivers/PipaHakiosMetal/A650HazardTracker.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650FunctionConstants.c"; do
   obj="$OBJ_DIR/$(basename "$csrc").o"
   clang "${C_FLAGS[@]}" -c "$csrc" -o "$obj"
   OBJS+=("$obj")
