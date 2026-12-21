@@ -22,7 +22,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install meson ninja llvm@19 python@3 glslang
+          brew install meson ninja llvm@19 python@3 glslang bison flex
           /opt/homebrew/bin/python3 -m pip install --user --break-system-packages mako pyyaml packaging || python3 -m pip install --user --break-system-packages mako pyyaml packaging
 
       - name: Build Mesa static libfreedreno_ir3 + libnir + libmesa_util (arm64e)
@@ -30,6 +30,7 @@ jobs:
           MESA_REF: ${{ inputs.mesa_ref || 'mesa-25.0.0' }}
         run: |
           set -euo pipefail
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "${{ runner.temp }}/mesa-src"
           SDK="$(xcrun --sdk macosx --show-sdk-path)"
           cat > "${{ runner.temp }}/cross-arm64e.ini" << EOF
