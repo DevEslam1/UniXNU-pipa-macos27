@@ -92,11 +92,51 @@ index 54bd9d0..22db01c 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 2fb8e6a..f96d29e 100644
+index b62dcef..d6727ed 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -2447,26 +2447,43 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
-         if (st != NM_EMIT_OK) return st;
+@@ -2443,32 +2443,82 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         RB_BIN_FOVEAT(A7XX, .dword = 0u),
+         RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
+     };
+-    for (const auto &r : static_pkt4) {
+-        st = emit_reg32(r);
+-        if (st != NM_EMIT_OK) return st;
++    if (!is_a650()) {
++        for (const auto &r : static_pkt4) {
++            st = emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
++    } else {
++        // Adreno 650 (a6xx_gen3, SM8250-AC): emit only A6XX-valid registers to avoid
++        // CP_PROTECT ACCESS_VIOLATION on A7XX-only regs (e.g. SP_HLSQ_DBG_ECO_CNTL 0xae6c).
++        const struct fd_reg_pair static_pkt4_a650[] = {
++            RB_CCU_CNTL(
++                A6XX,
++                .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
++                .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
++            ),
++            UCHE_CACHE_WAYS(A6XX, .dword = 0x00040004u),
++            A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
++            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000724u),
++            A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = 0x10001400u),
++            A6XX_SP_DBG_ECO_CNTL(.dword = 0x01000000u),
++            PC_MODE_CNTL(A6XX, .dword = 0x0000001fu),
++            PC_DBG_ECO_CNTL(A6XX, .dword = 0x00100000u),
++            A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
++            A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
++            GRAS_DBG_ECO_CNTL(A6XX, .dword = 0x00000880u),
++            A6XX_RB_DBG_ECO_CNTL(.dword = 0x00000000u),
++            A6XX_RB_RBP_CNTL(.dword = 0u),
++            VPC_DBG_ECO_CNTL(A6XX, .dword = 0x02000000u),
++            VPC_LB_MODE_CNTL(A6XX, .dword = 0u),
++            PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE(A6XX, .dword = 0u),
++            GRAS_SC_SCREEN_SCISSOR_CNTL(A6XX, .dword = 0u),
++        };
++        for (const auto &r : static_pkt4_a650) {
++            st = emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
      }
  
 -    const uint32_t uche_0e10_to_0e12[3] = {
@@ -153,13 +193,77 @@ index 2fb8e6a..f96d29e 100644
 +        if (st != NM_EMIT_OK) return st;
 +    }
  
++    if (!is_a650()) {
      const uint32_t bicubic_weights[5] = {
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0x00000000u).value),
+         static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 1, .dword = 0x3fe05ff4u).value),
+@@ -2478,6 +2528,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     };
+     st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
+     if (st != NM_EMIT_OK) return st;
++    }
+ 
+     // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
+     //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
+@@ -2552,14 +2603,47 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
+         GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
+     };
+-    for (const auto &r : static_ctx) {
+-        st = emit_reg32(r);
++    if (!is_a650()) {
++        for (const auto &r : static_ctx) {
++            st = emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
++        const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<A7XX>({.qword = 0u});
++        const uint32_t qbuf_zero[2] = {0u, 0u};
++        st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
+         if (st != NM_EMIT_OK) return st;
++    } else {
++        const struct fd_reg_pair static_ctx_a650[] = {
++            SP_GFX_USIZE(A6XX, .dword = 0u),
++            A6XX_SP_UNKNOWN_A9A8(.dword = 0u),
++            A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
++            A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true),
++            A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
++            GRAS_MODE_CNTL(A6XX, .dword = 0u),
++            GRAS_SU_CONSERVATIVE_RAS_CNTL(A6XX, .dword = 0u),
++            GRAS_SU_VS_SIV_CNTL(A6XX, .dword = 0u),
++            GRAS_CL_VS_CLIP_CULL_DISTANCE(A6XX, .dword = 0u),
++            VPC_REPLACE_MODE_CNTL(A6XX, .dword = 0u),
++            VPC_ROTATION_CNTL(A6XX, .dword = 0u),
++            VPC_SO_OVERRIDE(A6XX, .dword = 0u),
++            VPC_SO_CNTL(A6XX, .dword = 0u),
++            VPC_SO_MAPPING_WPTR(A6XX, .dword = 0u),
++            VPC_RAST_STREAM_CNTL(A6XX, .dword = 0u),
++            PC_CNTL(A6XX, .dword = 0u),
++            PC_DS_PARAM(A6XX, .dword = 0u),
++            PC_PS_CNTL(A6XX, .dword = 0u),
++            PC_DGEN_SO_CNTL(A6XX, .dword = 0u),
++            PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(A6XX, .dword = 0u),
++            A6XX_RB_PS_OUTPUT_CNTL(.dword = 0u),
++            A6XX_SP_PS_CNTL_0(.dword = 0u),
++            A6XX_RB_DEPTH_BOUND_MIN(.dword = 0u),
++            A6XX_RB_DEPTH_BOUND_MAX(.dword = 0u),
++        };
++        for (const auto &r : static_ctx_a650) {
++            st = emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
+     }
+-    const auto qbuf_base = __GRAS_QUALITY_BUFFER_BASE<A7XX>({.qword = 0u});
+-    const uint32_t qbuf_zero[2] = {0u, 0u};
+-    st = emit_pkt4(qbuf_base.reg, qbuf_zero, 2);
+-    if (st != NM_EMIT_OK) return st;
+     // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
+     for (uint32_t i = 0; i < 32u; ++i) {
+         st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 784955e..54a1a46 100644
+index f9f1edb..4b21103 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -960,7 +960,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -986,7 +986,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
      }
  
      pub fn owned_is_coherent(&self) -> bool {
@@ -169,7 +273,7 @@ index 784955e..54a1a46 100644
      }
  
      fn is_compositor_exe_name(name: &str) -> bool {
-@@ -991,6 +992,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -1017,6 +1018,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
  
      pub fn import_rw_coherent_supported(&self) -> bool {
          self.owned_is_coherent()
@@ -205,10 +309,10 @@ index a5be5f6..e379ee1 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index e4cdc07..7ed36b6 100644
+index 662199a..47ef928 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -10963,7 +10963,10 @@ fn batch_commit_impl(
+@@ -11061,7 +11061,10 @@ fn batch_commit_impl(
                      }
                  });
                  let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
