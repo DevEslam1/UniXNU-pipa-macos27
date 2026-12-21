@@ -92,7 +92,7 @@ if not _have_full_inputs:
     src_hashes={}
     for name in ('PipaWifiPcie','PipaAirport','PipaBacklight','PipaBluetooth','PipaAudio','PipaAdsp','PipaApr','PipaSound','PipaWcd9380',
                  'PipaSensorsSleep','PipaVenus','PipaSwPacPatcher','PipaSwPac','PipaCamera',
-                 'PipaHakiosMetalBridge','PipaRtcPower','PipaRng'):
+                 'PipaRtcPower','PipaRng'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';_cxx(src,o);objs.append(o)
         src_hashes[str(src.relative_to(ROOT))]=sha(src)
@@ -104,7 +104,7 @@ if not _have_full_inputs:
         objs.append(_pen_o)
         src_hashes[str(_pen_src.relative_to(ROOT))]=sha(_pen_src)
     for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
-                 'PipaDisplay','PipaDisplayPort'):
+                 'PipaDisplay','PipaDisplayPort','PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
         _cxx(src,o)

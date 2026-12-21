@@ -450,9 +450,9 @@ static void hakiosMetalStartThread(void *, wait_result_t) {
     IOSleep(2000u);
     IOLog("PipaHakiosMetalBridge: startThread enter\n");
     int rc = loadBridgeClasses();
+    IOLog("PipaHakiosMetalBridge: loadBridgeClasses rc=%d\n", rc);
     if (rc != 0) {
         native_hakios_metal_error = rc;
-        IOLog("PipaHakiosMetalBridge: loadBridgeClasses failed rc=%d\n", rc);
         return;
     }
     PipaHakiosMetalService *svc = OSTypeAlloc(PipaHakiosMetalService);
