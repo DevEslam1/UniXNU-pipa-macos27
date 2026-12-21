@@ -271,6 +271,14 @@ void PipaHakiosMetalService::publishProperties() {
     setU32("DisplayPresentHook", (&pipa_display_present_phys != nullptr) ? 1u : 0u);
     OSString *backend = OSString::withCString("hakios");
     if (backend) { setProperty("PipaMetalBackend", backend); backend->release(); }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    setProperty("NativeSandboxGrantProcess",
+        "WindowServer,loginwindow,Dock,Finder,ControlCenter,NotificationCenter,Setup Assistant,"
+        "SystemUIServer,SystemSettings,WallpaperAgent,Spotlight,Terminal,Safari,TextEdit,"
+        "SecurityAgent,iconservicesagent,corebrightnessd,talagent,MTLCompilerService");
+#else
+    setProperty("NativeSandboxGrantProcess", "backboardd,iconservicesagent,Preferences");
+#endif
 }
 
 bool PipaHakiosMetalService::start(IOService *provider) {
@@ -436,6 +444,12 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
     }
     if (!fClosing && fState) publishTelemetry();
     IOLockUnlock(fLock);
+
+    static volatile uint32_t extLogCount = 0u;
+    uint32_t idx = __atomic_fetch_add(&extLogCount, 1u, __ATOMIC_RELAXED);
+    if (idx < 16u || rc != 0) {
+        IOLog("PipaHakiosMetalBridge: ext[%u] sel=0x%x sz=%zu rc=%d\n", idx, selector, sz, rc);
+    }
 
     if (rc == 0 && args->structureOutput) {
         size_t outSz = args->structureOutputSize;
