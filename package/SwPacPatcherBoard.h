@@ -483,6 +483,80 @@ static inline int swpac_patcher_apply(int enabled, uint64_t va, uint32_t orig_in
     return SWPAC_PATCH_OK;
 }
 
+static inline int swpac_patcher_is_batch_safe_kind(uint32_t kind) {
+    switch (kind) {
+    case SWPAC_RW_RET:
+    case SWPAC_RW_BR:
+    case SWPAC_RW_BLR:
+    case SWPAC_RW_NOP_PAC:
+    case SWPAC_RW_NOP_AUT:
+    case SWPAC_RW_NOP_XPAC:
+    case SWPAC_RW_LDAR_LRCPC:
+    case SWPAC_RW_NOP_PSTATE_IMM:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// EL0 page-batch Tier-2 patcher: patches the faulting instruction at `va`, then linearly scans
+// the same already-validated 4 KiB physical page for unambiguous sibling PAC/LRCPC/PSTATE
+// instructions, coalescing D/I-cache maintenance to once per dirty 64-byte cache line.
+static inline int swpac_patcher_apply_page_batch(int enabled, uint64_t va, uint32_t orig_insn,
+                                                 int is_el1, int canonical_mode,
+                                                 const swpac_patcher_ops_t *ops,
+                                                 swpac_patcher_stats_t *st) {
+    int rc = swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, ops, st);
+    if (rc != SWPAC_PATCH_OK || is_el1) {
+        return rc;
+    }
+
+    uint64_t pa = 0ULL;
+    if (ops->va_to_pa(ops->ctx, va, 0, &pa) != SWPAC_PATCH_OK || (pa & 0xfffULL) != (va & 0xfffULL)) {
+        return SWPAC_PATCH_OK;
+    }
+    uint64_t va_page = va & ~0xfffULL;
+    uint64_t pa_page = pa & ~0xfffULL;
+    uint32_t *page_alias = ops->pa_to_alias(ops->ctx, pa_page);
+    if (!page_alias || (((uintptr_t)page_alias) & 3u) != 0u) {
+        return SWPAC_PATCH_OK;
+    }
+
+    uint32_t fault_idx = (uint32_t)((va & 0xfffULL) >> 2);
+    uint64_t dirty_lines = 0ULL;
+
+    for (uint32_t idx = 0u; idx < 1024u; ++idx) {
+        if (idx == fault_idx) continue;
+        uint32_t word = page_alias[idx];
+        swpac_rewrite_plan_t plan;
+        if (swpac_compute_rewrite(word, 1, &plan) != SWPAC_PATCH_OK) continue;
+        if (!swpac_patcher_is_batch_safe_kind(plan.kind)) continue;
+
+        uint32_t expected = word;
+        if (ops->cas_u32(ops->ctx, &page_alias[idx], &expected, plan.new_insn)) {
+            dirty_lines |= (1ULL << (idx >> 4));  // 16 words (64 bytes) per cache line
+            if (st) {
+                st->patched_total++;
+                st->patched_el0++;
+                st->patched_batch++;
+                swpac_record_kind(st, plan.kind);
+            }
+        }
+    }
+
+    // Coalesced PoU D/I-cache sync: at most one sync call per dirty 64-byte cache line.
+    uint64_t alias_page_va = (uint64_t)(uintptr_t)page_alias;
+    for (uint32_t line = 0u; line < 64u; ++line) {
+        if (dirty_lines & (1ULL << line)) {
+            uint64_t off = (uint64_t)line * 64ULL;
+            ops->sync_icache(ops->ctx, alias_page_va + off, va_page + off);
+        }
+    }
+    return SWPAC_PATCH_OK;
+}
+
+ 
+
 #ifdef __cplusplus
 }
 #endif
