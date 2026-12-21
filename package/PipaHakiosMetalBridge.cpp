@@ -190,8 +190,11 @@ int kernLookupIoSurface(void *, uint32_t surface_id, hmb_surface_desc_t *desc_ou
             desc_out->size = sz;
             desc_out->width = w;
             desc_out->height = h;
+            desc_out->offset = 0u;
+            desc_out->row_bytes = pitch;
             desc_out->pixel_format = fourcc ? fourcc : 0x42475241u; /* 'BGRA' */
-            (void)backing; (void)fourcc;
+            desc_out->planes = 1u;
+            desc_out->backing_token = backing;
             return 0;
         }
         return (rc != 0) ? rc : -2;
