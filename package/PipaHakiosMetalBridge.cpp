@@ -32,7 +32,7 @@ extern "C" {
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 int snprintf(char *, unsigned long, const char *, ...);
-int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+int PE_parse_boot_arg_str(const char *arg_string, char *arg_ptr, int strlen);
 #ifndef copyin
 int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 #endif
@@ -476,7 +476,7 @@ extern "C" void pipa_hakios_metal_probe(void) {
 
     char metalArg[32];
     memset(metalArg, 0, sizeof(metalArg));
-    int hasArg = PE_parse_boot_argn("pipa-metal", metalArg, sizeof(metalArg)) != 0;
+    int hasArg = PE_parse_boot_arg_str("pipa-metal", metalArg, sizeof(metalArg)) != 0;
     enum hmb_metal_backend backend = hmb_resolve_backend(hasArg ? metalArg : nullptr);
     if (backend != HMB_BACKEND_HAKIOS) {
         snprintf(native_hakios_metal_row, sizeof(native_hakios_metal_row),

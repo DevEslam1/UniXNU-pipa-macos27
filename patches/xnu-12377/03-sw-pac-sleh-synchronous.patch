@@ -32,7 +32,7 @@ index 3f42af8..be5e393 100644
 +	ldr		w2, [x0, SS64_CPSR]
 +	msr		ELR_EL1, x1
 +	msr		SPSR_EL1, x2
-+	cmp		x9, #1
++	cmp		x9, #2
 +	b.eq		Lfleh_sp1_swpac_gpr_only
 +	ldr		w3, [x0, NS64_FPSR]
 +	ldr		w4, [x0, NS64_FPCR]
