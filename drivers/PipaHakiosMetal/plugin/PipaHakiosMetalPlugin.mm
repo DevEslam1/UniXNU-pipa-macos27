@@ -855,6 +855,36 @@ typedef struct {
 } pipa_ib_ring_slot_t;
 
 @implementation PipaMTLDeviceLoader
++ (void)load {
+    // MTLAddDevice asserts conformsToProtocol:@protocol(MTLDeviceSPI) (abort() if missing).
+    // Match ArcturusEngineCA.m & IOGPUMetalDeviceShim.h by adopting private/public protocols at load time.
+    static const char *const kConformances[][2] = {
+        {"PipaMTLDevice", "MTLDevice"},
+        {"PipaMTLDevice", "MTLDeviceSPI"},
+        {"PipaMTLBuffer", "MTLBuffer"},
+        {"PipaMTLTexture", "MTLTexture"},
+        {"PipaMTLLibrary", "MTLLibrary"},
+        {"PipaMTLFunction", "MTLFunction"},
+        {"PipaMTLComputePipelineState", "MTLComputePipelineState"},
+        {"PipaMTLRenderPipelineState", "MTLRenderPipelineState"},
+        {"PipaMTLSamplerState", "MTLSamplerState"},
+        {"PipaMTLCommandQueue", "MTLCommandQueue"},
+        {"PipaMTLCommandBuffer", "MTLCommandBuffer"},
+        {"PipaMTLRenderCommandEncoder", "MTLRenderCommandEncoder"},
+        {"PipaMTLBlitCommandEncoder", "MTLBlitCommandEncoder"},
+        {"PipaMTLComputeCommandEncoder", "MTLComputeCommandEncoder"},
+    };
+    for (size_t i = 0; i < sizeof(kConformances) / sizeof(kConformances[0]); ++i) {
+        Class cls = objc_getClass(kConformances[i][0]);
+        Protocol *proto = objc_getProtocol(kConformances[i][1]);
+        if (cls && proto && !class_conformsToProtocol(cls, proto)) {
+            class_addProtocol(cls, proto);
+        }
+    }
+    fprintf(stderr, "PipaMTLDeviceLoader: +load MTLDeviceSPI=%d\n",
+            class_conformsToProtocol(objc_getClass("PipaMTLDevice"), objc_getProtocol("MTLDeviceSPI")) ? 1 : 0);
+    fflush(stderr);
+}
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
     // Keep loader instance alive so -[IOGPUMetalDevice dealloc] never tears down uninitialized state.
     static NSMutableArray *sKept;
