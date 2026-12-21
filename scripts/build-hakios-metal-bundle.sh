@@ -42,9 +42,12 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
     -I"$MESA_SRC_DIR/src"
     -I"$MESA_SRC_DIR/src/compiler/nir"
     -I"$MESA_BUILD_DIR/src"
+    -I"$MESA_BUILD_DIR/src/compiler"
     -I"$MESA_BUILD_DIR/src/util/format"
     -I"$MESA_BUILD_DIR/src/compiler/nir"
+    -I"$MESA_BUILD_DIR/src/freedreno/common"
     -I"$MESA_BUILD_DIR/src/freedreno/ir3"
+    -I"$MESA_BUILD_DIR/src/freedreno/isa"
     -I"$LLVM_INC"
   )
   EXTRA_SRCS+=("$ROOT/drivers/PipaHakiosMetal/air_to_nir_ir3_bridge.cpp")
