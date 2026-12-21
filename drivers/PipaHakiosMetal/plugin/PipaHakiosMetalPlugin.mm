@@ -853,7 +853,10 @@ typedef struct {
         fprintf(stderr, "PipaMTLDevice: initWithAcceleratorPort(%u) enter\n", (unsigned)acceleratorPort);
         // Always prefer the dedicated HakiosGPU IOService (PipaHakiosMetalBridge.cpp) so
         // selector 0x09 / 0x40..0x4b / 0x79..0x7f never go to AGXAccelerator (0xe00002c7).
-        io_service_t hakiosSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+        io_service_t hakiosSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("HakiosGPU"));
+        if (!hakiosSvc) {
+            hakiosSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PipaHakiosMetalService"));
+        }
         io_service_t targetPort = hakiosSvc ? hakiosSvc : acceleratorPort;
         kern_return_t kr = targetPort ? IOServiceOpen(targetPort, mach_task_self(), 0, &_conn) : kIOReturnNoDevice;
         fprintf(stderr, "PipaMTLDevice: hakiosSvc=%u target=%u kr=0x%x conn=%u\n",
@@ -887,7 +890,10 @@ typedef struct {
 }
 
 - (nullable instancetype)initWithHakiosService {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("HakiosGPU"));
+    if (!svc) {
+        svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PipaHakiosMetalService"));
+    }
     if (!svc) return nil;
     id obj = [self initWithAcceleratorPort:svc];
     IOObjectRelease(svc);
