@@ -455,14 +455,9 @@ PIPA_LABEL_AND_FORWARD()
 }
 
 // --- Direct Metal v6: Texture views, swizzle, IOSurface plane, slice replace/getBytes ---
-- (nullable id<MTLTexture>)parentTexture { return nil; }
 - (NSUInteger)parentRelativeLevel { return 0; }
 - (NSUInteger)parentRelativeSlice { return 0; }
 - (NSUInteger)iosurfacePlane { return 0; }
-- (MTLTextureSwizzleChannels)swizzle {
-    return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
-                                         MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
-}
 - (nullable id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:MTLTextureType2D

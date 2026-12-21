@@ -11,6 +11,7 @@
 #include "../A650AirCompiler.h"
 #include "../A650ShaderCache.h"
 #include "../A650SubAlloc.h"
+#include "../A650HazardTracker.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -49,6 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) pipa_hm_device_t *hmDevice;
 @property (nonatomic, readonly) a650_scache_t *shaderCache;
 @property (nonatomic, readonly) a650_suballoc_t *subAlloc;
+@property (nonatomic, readonly) a650_hazard_tracker_t *hazardTracker;
 @property (nonatomic, readonly) BOOL xr10Enabled;
 
 // Standard Metal.framework plugin entrypoint invoked by Metal when loading MetalPluginClassName:
