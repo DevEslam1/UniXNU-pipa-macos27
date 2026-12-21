@@ -12,22 +12,23 @@
 
 // Shared label/setLabel + safe logging forwarder for every plugin object so WindowServer/SkyLight
 // never throws NSInvalidArgumentException on optional private Metal/IOGPU selectors.
-static NSMethodSignature *pipa_stub_sig(SEL aSelector) {
+static NSMethodSignature *pipa_stub_sig(id self, SEL aSelector) {
     static volatile int sLogCount = 0;
-    static const char *sSeen[32];
+    static char sSeen[32][96];
+    const char *cls = self ? class_getName(object_getClass(self)) : "?";
     const char *name = sel_getName(aSelector);
-    if (name) {
-        BOOL seen = NO;
-        for (int i = 0; i < 32 && sSeen[i]; ++i) {
-            if (strcmp(sSeen[i], name) == 0) { seen = YES; break; }
-        }
-        if (!seen) {
-            int idx = __atomic_fetch_add(&sLogCount, 1, __ATOMIC_RELAXED);
-            if (idx < 32) {
-                sSeen[idx] = name;
-                fprintf(stderr, "PipaMTL: UNKNOWN SEL %s\n", name);
-                fflush(stderr);
-            }
+    char key[96];
+    snprintf(key, sizeof(key), "%s.%s", cls ? cls : "?", name ? name : "?");
+    BOOL seen = NO;
+    for (int i = 0; i < 32 && sSeen[i][0]; ++i) {
+        if (strcmp(sSeen[i], key) == 0) { seen = YES; break; }
+    }
+    if (!seen) {
+        int idx = __atomic_fetch_add(&sLogCount, 1, __ATOMIC_RELAXED);
+        if (idx < 32) {
+            strlcpy(sSeen[idx], key, sizeof(sSeen[idx]));
+            fprintf(stderr, "PipaMTL: UNKNOWN %s\n", key);
+            fflush(stderr);
         }
     }
     size_t colons = 0;
@@ -58,7 +59,7 @@ static char kPipaLabelKey;
 }                                                                                                \
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {                               \
     NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];                       \
-    return sig ? sig : pipa_stub_sig(aSelector);                                                 \
+    return sig ? sig : pipa_stub_sig(self, aSelector);                                           \
 }                                                                                                \
 - (void)forwardInvocation:(NSInvocation *)invocation {                                           \
     uint64_t zero = 0;                                                                           \
@@ -1260,8 +1261,17 @@ typedef struct {
     return [[PipaMTLBuffer alloc] initWithDevice:self length:length bytes:pointer];
 }
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    static int c = 0; if (++c <= 4) { fprintf(stderr, "PipaMTLDevice: newTextureWithDescriptor\n"); fflush(stderr); }
-    return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor];
+    id<MTLTexture> tex = [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor];
+    static int c = 0;
+    if (++c <= 4) {
+        fprintf(stderr, "PipaMTLDevice: newTextureWithDescriptor %lux%lu fmt=%lu -> %p\n",
+                (unsigned long)(descriptor ? descriptor.width : 0),
+                (unsigned long)(descriptor ? descriptor.height : 0),
+                (unsigned long)(descriptor ? descriptor.pixelFormat : 0),
+                (__bridge void *)tex);
+        fflush(stderr);
+    }
+    return tex;
 }
 - (nullable id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                           iosurface:(IOSurfaceRef)iosurface
@@ -1270,18 +1280,22 @@ typedef struct {
     return [[PipaMTLTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 - (nullable id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newSamplerState\n"); fflush(stderr); }
     return [[PipaMTLSamplerState alloc] initWithDevice:self descriptor:descriptor];
 }
 - (nullable id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newLibraryWithData\n"); fflush(stderr); }
     NSData *nsData = (NSData *)data;
     return [[PipaMTLLibrary alloc] initWithDevice:self data:nsData error:error];
 }
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                                       error:(NSError **)error {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newRenderPipelineState\n"); fflush(stderr); }
     return [[PipaMTLRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                                       error:(NSError **)error {
+    static int c = 0; if (++c <= 2) { fprintf(stderr, "PipaMTLDevice: newComputePipelineState\n"); fflush(stderr); }
     if (![computeFunction isKindOfClass:[PipaMTLFunction class]]) return nil;
     return [[PipaMTLComputePipelineState alloc] initWithDevice:self function:(PipaMTLFunction *)computeFunction error:error];
 }
@@ -1538,29 +1552,7 @@ typedef struct {
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
     NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];
     if (sig) return sig;
-    static volatile int logCount = 0;
-    int n = __atomic_fetch_add(&logCount, 1, __ATOMIC_RELAXED);
-    const char *name = sel_getName(aSelector);
-    if (n < 32 && name) {
-        fprintf(stderr, "PipaMTLDevice: UNKNOWN SEL %s\n", name);
-    }
-    // Count ':' to build a matching ObjC method signature returning pointer-sized 0/NO/nil.
-    size_t colons = 0;
-    if (name) {
-        for (const char *p = name; *p; ++p) {
-            if (*p == ':') colons++;
-        }
-    }
-    char types[64];
-    size_t len = 0;
-    types[len++] = 'Q';
-    types[len++] = '@';
-    types[len++] = ':';
-    for (size_t i = 0; i < colons && len < sizeof(types) - 2; ++i) {
-        types[len++] = 'Q';
-    }
-    types[len] = '\0';
-    return [NSMethodSignature signatureWithObjCTypes:types];
+    return pipa_stub_sig(self, aSelector);
 }
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
