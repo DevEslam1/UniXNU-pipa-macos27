@@ -10,6 +10,52 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Shared label/setLabel + safe logging forwarder for every plugin object so WindowServer/SkyLight
+// never throws NSInvalidArgumentException on optional private Metal/IOGPU selectors.
+static NSMethodSignature *pipa_stub_sig(SEL aSelector) {
+    static volatile int sLogCount = 0;
+    const char *name = sel_getName(aSelector);
+    if (__atomic_fetch_add(&sLogCount, 1, __ATOMIC_RELAXED) < 48 && name) {
+        fprintf(stderr, "PipaMTL: UNKNOWN SEL %s\n", name);
+        fflush(stderr);
+    }
+    size_t colons = 0;
+    if (name) {
+        for (const char *p = name; *p; ++p) {
+            if (*p == ':') colons++;
+        }
+    }
+    char types[64];
+    size_t len = 0;
+    types[len++] = 'Q';
+    types[len++] = '@';
+    types[len++] = ':';
+    for (size_t i = 0; i < colons && len < sizeof(types) - 2; ++i) {
+        types[len++] = 'Q';
+    }
+    types[len] = '\0';
+    return [NSMethodSignature signatureWithObjCTypes:types];
+}
+
+static char kPipaLabelKey;
+#define PIPA_LABEL_AND_FORWARD()                                                                 \
+- (NSString *)label {                                                                            \
+    return objc_getAssociatedObject(self, &kPipaLabelKey);                                       \
+}                                                                                                \
+- (void)setLabel:(NSString *)label {                                                             \
+    objc_setAssociatedObject(self, &kPipaLabelKey, [label copy], OBJC_ASSOCIATION_COPY_NONATOMIC);\
+}                                                                                                \
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {                               \
+    NSMethodSignature *sig = [super methodSignatureForSelector:aSelector];                       \
+    return sig ? sig : pipa_stub_sig(aSelector);                                                 \
+}                                                                                                \
+- (void)forwardInvocation:(NSInvocation *)invocation {                                           \
+    uint64_t zero = 0;                                                                           \
+    if (invocation.methodSignature.methodReturnLength >= sizeof(zero)) {                         \
+        [invocation setReturnValue:&zero];                                                       \
+    }                                                                                            \
+}
+
 static int iokit_hm_transport_call(void *ctx, uint32_t selector, void *io_buf, size_t io_size) {
     io_connect_t conn = (io_connect_t)(uintptr_t)ctx;
     if (!conn || !io_buf || io_size == 0) return -22;
@@ -168,6 +214,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (id<MTLDevice>)device { return _device; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (void)makeAliasable {}
+PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
@@ -294,6 +341,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (id<MTLDevice>)device { return _device; }
 - (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (void)makeAliasable {}
+PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (!_descSubAllocated) {
@@ -345,6 +393,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (!_subAllocated) {
@@ -376,6 +425,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     return MTLFunctionTypeFragment;
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
 @end
 
 @implementation PipaMTLLibrary {
@@ -403,6 +453,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     return [[PipaMTLFunction alloc] initWithDevice:_device data:_data info:_info];
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
 @end
 
 @implementation PipaMTLRenderPipelineState {
@@ -448,6 +499,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (dev && _vsBo.handle) pipa_hm_bo_close(dev.hmDevice, &_vsBo);
@@ -480,6 +532,7 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     return self;
 }
 - (id<MTLDevice>)device { return _device; }
+PIPA_LABEL_AND_FORWARD()
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
     if (dev && _csBo.handle) pipa_hm_bo_close(dev.hmDevice, &_csBo);
@@ -671,6 +724,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
                                        _drawCount, 0, blendOn,
                                        NULL, NULL, NULL, NULL);
 }
+PIPA_LABEL_AND_FORWARD()
 @end
 
 static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty, void *ctx) {
@@ -696,6 +750,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     (void)pipa_hm_cmd_blit_copy(_cmdBuf.hmCmdBuf, &dbo, destinationOffset, &sbo, sourceOffset, (uint32_t)size);
 }
 - (void)endEncoding {}
+PIPA_LABEL_AND_FORWARD()
 @end
 
 @implementation PipaMTLComputeCommandEncoder {
@@ -726,6 +781,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     (void)pipa_hm_cmd_dispatch_compute(_cmdBuf.hmCmdBuf, &sbo, &d);
 }
 - (void)endEncoding {}
+PIPA_LABEL_AND_FORWARD()
 @end
 
 @implementation PipaMTLCommandBuffer {
@@ -815,6 +871,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
         return d;
     }
 }
+PIPA_LABEL_AND_FORWARD()
 @end
 
 @implementation PipaMTLCommandQueue {
@@ -841,6 +898,7 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
 - (BOOL)_setGPUPriority:(NSUInteger)prio backgroundPriority:(NSUInteger)bg {
     _gpuPriority = prio; _bgGpuPriority = bg; return YES;
 }
+PIPA_LABEL_AND_FORWARD()
 @end
 
 // ============================================================================
