@@ -854,6 +854,20 @@ typedef struct {
     uint32_t     lastFence;
 } pipa_ib_ring_slot_t;
 
+@implementation PipaMTLDeviceLoader
+- (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
+    // Keep loader instance alive so -[IOGPUMetalDevice dealloc] never tears down uninitialized state.
+    static NSMutableArray *sKept;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{ sKept = [NSMutableArray array]; });
+    @synchronized (sKept) { [sKept addObject:self]; }
+    fprintf(stderr, "PipaMTLDeviceLoader: initWithAcceleratorPort(%u) -> PipaMTLDevice (_MTLDevice)\n",
+            (unsigned)acceleratorPort);
+    fflush(stderr);
+    return (id)[[PipaMTLDevice alloc] initWithAcceleratorPort:acceleratorPort];
+}
+@end
+
 @implementation PipaMTLDevice {
     io_connect_t _conn;
     pipa_hm_device_t _hmDev;

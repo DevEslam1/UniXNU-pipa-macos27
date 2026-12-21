@@ -31,7 +31,7 @@
     <key>LSMinimumSystemVersion</key>
     <string>27.0</string>
     <key>NSPrincipalClass</key>
-    <string>PipaMTLDevice</string>
+    <string>PipaMTLDeviceLoader</string>
     <key>IOKitPersonalities</key>
     <dict>
         <key>HakiosGPU</key>
@@ -41,7 +41,7 @@
             <key>IOProviderClass</key>
             <string>IOService</string>
             <key>MetalPluginClassName</key>
-            <string>PipaMTLDevice</string>
+            <string>PipaMTLDeviceLoader</string>
             <key>MetalPluginName</key>
             <string>NativeAdrenoMetal</string>
         </dict>
