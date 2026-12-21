@@ -1,0 +1,156 @@
+name: Build macOS 27.3 Direct Metal Addon (NativeMetal A650)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "Upstream UniXNU branch or commit"
+        required: false
+        default: "main"
+      nativemetal_ref:
+        description: "Upstream UniXNU/NativeMetal branch or commit"
+        required: false
+        default: "main"
+      tag:
+        description: "Artifact tag suffix"
+        required: false
+        default: "pipa-nativemetal-a650-macos27"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-nativemetal-a650-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  # SM8250 lacks TGran16; keep 4 KiB pages everywhere.
+  UNIXNU_PAGE_SIZE: "4096"
+  UNIXNU_GPU_BACKEND: "native"
+  GPU_BACKEND: "native"
+
+jobs:
+  build-nativemetal-a650:
+    name: Build NativeAdrenoMetalV2 (Adreno 650, macOS 27.3 arm64e, 4K)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout UniXNU-pipa-macos27
+        uses: actions/checkout@v4
+        with:
+          path: pipa
+
+      - name: Checkout UniXNU/NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ inputs.nativemetal_ref }}
+          path: NativeMetal
+
+      - name: Checkout upstream UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Install build dependencies (cmake, ninja, meson, llvm, rust)
+        run: |
+          set -euo pipefail
+          brew install cmake ninja meson pkg-config bison flex llvm python@3.13
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            rustup show active-toolchain || true
+          else
+            rustup toolchain install stable --profile minimal --component rust-src
+          fi
+          echo "NATIVE_METAL_DIR=$PWD/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$PWD/NativeMetal" >> "$GITHUB_ENV"
+
+      - name: Apply Adreno 650 (pipa, chip_id 0x06050002) patch to NativeMetal
+        run: |
+          set -euo pipefail
+          git -C NativeMetal apply --check "$PWD/pipa/patches/nativemetal/0001-a650-pipa-support.patch"
+          git -C NativeMetal apply "$PWD/pipa/patches/nativemetal/0001-a650-pipa-support.patch"
+          git -C NativeMetal status --short
+
+      - name: Run NativeMetal offline schema, C++20 ASan/UBSan, and Rust checks
+        run: |
+          set -euo pipefail
+          cd NativeMetal
+          python3 tools/verify_schemas.py
+          python3 tools/run_cpp_tests.py
+          cargo test --workspace
+
+      - name: Build NativeAdrenoMetalV2 bundle (arm64e, 4K pages) & pack gpu-addon-macos27.bin
+        env:
+          UNIXNU_OUT: ${{ github.workspace }}/out/pipa
+        run: |
+          set -euo pipefail
+          TREE="$PWD/UniXNU"
+          mkdir -p "$UNIXNU_OUT/gpu-metal" "$UNIXNU_OUT/logs"
+          cd "$TREE"
+
+          # Prefer NativeMetal's direct plugin builder (zero metal2vulkan / Turnip).
+          if [ -f "scripts/build-native-metal-plugin.py" ]; then
+            python3 scripts/build-native-metal-plugin.py \
+              --target macos27 \
+              --pagesize 4096 \
+              2>&1 | tee "$UNIXNU_OUT/logs/native-metal-plugin.log"
+            PLUGIN_DIR="$TREE/build/native-metal-plugin-macos27"
+            [ -d "$PLUGIN_DIR" ] || PLUGIN_DIR="$TREE/build/native-metal-plugin27"
+          else
+            python3 scripts/build-adreno-metal-plugin.py \
+              --target macos27 \
+              --backend native \
+              --no-replay \
+              --pagesize 4096 \
+              2>&1 | tee "$UNIXNU_OUT/logs/native-metal-plugin.log"
+            PLUGIN_DIR="$TREE/build/native-metal-plugin-macos27"
+            [ -d "$PLUGIN_DIR" ] || PLUGIN_DIR="$TREE/build/adreno-metal-plugin-macos27"
+          fi
+
+          # Sign bundle with 4 KiB pagesize for SM8250.
+          BUNDLE=$(find "$PLUGIN_DIR" -maxdepth 2 -name "*.bundle" | head -n 1)
+          if [ -n "$BUNDLE" ]; then
+            codesign --force --sign - --pagesize 4096 "$BUNDLE"
+          fi
+
+          ADRENO_PLUGIN_DIR="$PLUGIN_DIR" \
+            python3 scripts/make-gpu-addon.py \
+              --prefix GPUBundles \
+              --publish \
+              --no-daemon \
+              "$UNIXNU_OUT/gpu-metal/gpu-addon-macos27.bin" \
+              2>&1 | tee "$UNIXNU_OUT/logs/gpu-addon.log"
+
+          if [ -f "$PLUGIN_DIR/trust.json" ]; then
+            cp "$PLUGIN_DIR/trust.json" "$UNIXNU_OUT/gpu-metal/trust.json"
+          fi
+
+      - name: Stage checksums and upload artifacts
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/nativemetal-a650-artifacts"
+          mkdir -p "$STAGE"
+          cp -R out/pipa/gpu-metal/* "$STAGE/" 2>/dev/null || true
+          cp -R out/pipa/logs/* "$STAGE/" 2>/dev/null || true
+          (cd "$STAGE" && shasum -a 256 * > SHA256SUMS.txt 2>/dev/null || true)
+          ls -lh "$STAGE"
+
+      - name: Upload NativeMetal A650 GPU Addon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.tag }}
+          path: nativemetal-a650-artifacts/
+          retention-days: 30

@@ -308,8 +308,9 @@ A650GmuStatus A650GmuColdStart(A650GmuDevice *d, const A650GmuConfig *c, const A
     if (status != A650GmuSuccess) return status;
     r->protocol_status = AdrenoHfiStartupRun(&d->startup, &d->hfi, config, &services, &r->protocol);
     if (r->protocol_status == AdrenoHfiStartupSuccess) {
-        /* a6xx_gmu_resume after a6xx_hfi_start: clear GMU2HOST and unmask only the CM3 fault. */
-        if (core_write(d, GMU_GMU2HOST_INTR_CLR, ~0u, &r->load) || core_write(d, GMU_GMU2HOST_INTR_MASK, ~CM3_FATAL, &r->load) ||
+        /* Ported from maakiopus/linux-pipa-patches 0218-drm-msm-a6xx-hfi-irq-clears-only-the-cm3-fault:
+         * Clear only CM3_FATAL in GMU2HOST_INTR_CLR so polled HFI MSGQ / OOB ack bits are never dropped. */
+        if (core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &r->load) || core_write(d, GMU_GMU2HOST_INTR_MASK, ~CM3_FATAL, &r->load) ||
             d->io.barrier(d->io.cookie)) {status = A650GmuIoError; goto failed;}
         return A650GmuSuccess;
     }
@@ -352,8 +353,13 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (r->vote_status != AdrenoHfiSuccess) return r->vote_status == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
     if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A650GmuIoError;
     A650GmuStatus status = A650GmuTimeout;
+    /* Bounded fault-safe OOB wait (<= 2000 ms ceiling per linux-pipa-patches 0219): abort immediately on CM3_FATAL. */
     for (r->oob_polls = 1; r->oob_polls <= 100; ++r->oob_polls) {
         if (core_read(d, GMU_GMU2HOST_INTR_INFO, &r->oob_info, &io)) return A650GmuIoError;
+        if (r->oob_info & CM3_FATAL) {
+            (void)core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &io);
+            return A650GmuFault;
+        }
         if (r->oob_info & (1u << OOB_GPU_SET_ACK)) {status = A650GmuSuccess; break;}
         if (d->services.wait_us(d->services.cookie, 100)) return A650GmuClockError;
     }
