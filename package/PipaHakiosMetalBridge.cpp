@@ -168,14 +168,16 @@ int kernPinUserptr(void *vctx, uint64_t user_addr, uint64_t size, uint32_t flags
 
 // Weak-imported hook allowing a board/display module (e.g. LegacyDisplayProbe / IOSurfaceRoot bridge)
 // to resolve an IOSurfaceID into physical backing + geometry without hard-linking private IOSurface headers.
-extern "C" int pipa_iosurface_lookup_by_id(uint32_t surface_id,
-                                           uint64_t *phys_out,
-                                           uint64_t *size_out,
-                                           uint32_t *width_out,
-                                           uint32_t *height_out,
-                                           uint32_t *pitch_out,
-                                           uint32_t *fourcc_out,
-                                           void **backing_out) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int pipa_iosurface_lookup_by_id(uint32_t,
+                                                                   uint64_t *,
+                                                                   uint64_t *,
+                                                                   uint32_t *,
+                                                                   uint32_t *,
+                                                                   uint32_t *,
+                                                                   uint32_t *,
+                                                                   void **) {
+    return -2;
+}
 
 int kernLookupIoSurface(void *, uint32_t surface_id, hmb_surface_desc_t *desc_out) {
     if (!desc_out || surface_id == 0u || surface_id == 0xffffffffu) return -22;
