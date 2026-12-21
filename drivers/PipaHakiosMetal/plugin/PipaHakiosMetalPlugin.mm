@@ -835,6 +835,11 @@ typedef struct {
     BOOL _batchHasWork;
     dispatch_queue_t _completionQueue;
     dispatch_queue_t _psoCompileQueue;
+    io_service_t _acceleratorPort;
+    id _deviceWrapper;
+    id _acceleratorService;
+    unsigned long _gpuPriority;
+    unsigned long _bgGpuPriority;
 }
 
 - (pipa_hm_device_t *)hmDevice { return &_hmDev; }
@@ -844,6 +849,7 @@ typedef struct {
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
     if ((self = [super init])) {
+        _acceleratorPort = acceleratorPort;
         fprintf(stderr, "PipaMTLDevice: initWithAcceleratorPort(%u) enter\n", (unsigned)acceleratorPort);
         // Always prefer the dedicated HakiosGPU IOService (PipaHakiosMetalBridge.cpp) so
         // selector 0x09 / 0x40..0x4b / 0x79..0x7f never go to AGXAccelerator (0xe00002c7).
@@ -1162,6 +1168,29 @@ typedef struct {
 - (NSString *)productName { return @"Qualcomm Adreno 650"; }
 - (NSString *)familyName { return @"Adreno 6xx"; }
 - (NSString *)vendorName { return @"Qualcomm"; }
+
+// IOGPUMetalDevice ABI methods expected by Metal.framework / SkyLight on macOS 27.3:
+- (io_service_t)acceleratorPort { return _acceleratorPort; }
+- (id)deviceWrapper { return _deviceWrapper; }
+- (void)setDeviceWrapper:(id)wrapper { _deviceWrapper = wrapper; }
+- (void)setAcceleratorService:(id)svc { _acceleratorService = svc; }
+- (BOOL)isBuiltIn { return YES; }
+- (NSUInteger)gpuCoreCount { return 6; }
+- (uint64_t)workingSetSize { return 3ULL << 30; }
+- (NSUInteger)amplificationCount:(NSUInteger)count { (void)count; return 1; }
+- (NSUInteger)commandBufferArgumentsSize { return 0; }
+- (unsigned long)getGPUPriority { return _gpuPriority; }
+- (void)setGPUPriority:(unsigned long)prio { _gpuPriority = prio; }
+- (unsigned long)getBackgroundGPUPriority { return _bgGpuPriority; }
+- (void)setBothGPUPriorities:(unsigned long)prio backgroundPriority:(unsigned long)bg {
+    _gpuPriority = prio;
+    _bgGpuPriority = bg;
+}
+- (void)setGPUPriorityOffset:(unsigned long)prio backgroundOffset:(unsigned long)bg {
+    (void)prio; (void)bg;
+}
+- (uint64_t)bitCodeHash { return 0x06050002ULL; }
+- (NSDictionary *)userDictionary { return @{}; }
 
 // macOS 27.3 MTL4* protocol entrypoints (single-CP-thread Adreno 650 compatible)
 - (nullable id)newMTL4CommandQueue { return [self newCommandQueue]; }

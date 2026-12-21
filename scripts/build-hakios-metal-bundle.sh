@@ -115,6 +115,7 @@ clang++ -arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -bundle -fobjc-a
   "${OBJS[@]}" \
   "${EXTRA_LDFLAGS[@]}" \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
+  -F"$SDK/System/Library/PrivateFrameworks" -framework IOGPU \
   -o "$BIN"
 
 # Enforce macOS 27.3 dyld invariant: LC_SYMTAB.stroff % 8 == 0

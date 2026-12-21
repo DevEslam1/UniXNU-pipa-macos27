@@ -28,7 +28,12 @@ NS_ASSUME_NONNULL_BEGIN
 @class PipaMTLBlitCommandEncoder;
 @class PipaMTLComputeCommandEncoder;
 
-@interface PipaMTLDevice : NSObject <MTLDevice>
+// macOS 27.3 Metal.framework requires GPU plugins to subclass IOGPUMetalDevice (from private IOGPU.framework).
+@interface IOGPUMetalDevice : NSObject
+- (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort;
+@end
+
+@interface PipaMTLDevice : IOGPUMetalDevice <MTLDevice>
 @property (nonatomic, readonly) pipa_hm_device_t *hmDevice;
 @property (nonatomic, readonly) a650_scache_t *shaderCache;
 @property (nonatomic, readonly) a650_suballoc_t *subAlloc;
