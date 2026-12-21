@@ -42,17 +42,17 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64e \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/llvm-arm64e-install" \
+            -DLLVM_OPTIMIZED_TABLEGEN=ON \
+            -DCROSS_TOOLCHAIN_FLAGS_NATIVE="-DCMAKE_OSX_ARCHITECTURES=arm64;-DCMAKE_BUILD_TYPE=Release" \
             -DLLVM_TARGETS_TO_BUILD="" \
             -DLLVM_BUILD_LLVM_DYLIB=OFF \
             -DLLVM_LINK_LLVM_DYLIB=OFF \
             -DLLVM_INCLUDE_TESTS=OFF \
             -DLLVM_INCLUDE_EXAMPLES=OFF \
             -DLLVM_INCLUDE_BENCHMARKS=OFF \
-            -DLLVM_ENABLE_TERMINFO=OFF \
             -DLLVM_ENABLE_ZLIB=OFF \
             -DLLVM_ENABLE_ZSTD=OFF \
             -DLLVM_ENABLE_LIBXML2=OFF \
-            -DLLVM_ENABLE_CURSES=OFF \
             -DLLVM_ENABLE_RTTI=OFF \
             -DLLVM_ENABLE_EH=OFF \
             -DLLVM_DISTRIBUTION_COMPONENTS="llvm-headers;llvm-config;LLVMAsmParser;LLVMBitReader;LLVMCore;LLVMIRReader;LLVMSupport;LLVMDemangle;LLVMBitstreamReader;LLVMRemarks;LLVMBinaryFormat;LLVMTargetParser"
@@ -127,7 +127,29 @@ jobs:
           MESA_BUILD_DIR: ${{ runner.temp }}/mesa-build
         run: |
           set -euo pipefail
-          export LLVM_CONFIG="${{ runner.temp }}/llvm-arm64e-install/bin/llvm-config"
+          # Wrap llvm-config so running it on macOS never hits SIGKILL on unsigned arm64e binaries
+          cat > "${{ runner.temp }}/llvm-config-arm64e.sh" << 'WRAP'
+          #!/usr/bin/env bash
+          PREFIX="__PREFIX__"
+          case "$*" in
+            *--includedir*) echo "$PREFIX/include" ;;
+            *--libdir*) echo "$PREFIX/lib" ;;
+            *--libs*)
+              echo -n "-L$PREFIX/lib "
+              for lib in LLVMBitReader LLVMIRReader LLVMAsmParser LLVMCore LLVMBitstreamReader LLVMRemarks LLVMBinaryFormat LLVMTargetParser LLVMSupport LLVMDemangle; do
+                if [ -f "$PREFIX/lib/lib${lib}.a" ]; then
+                  echo -n "-l${lib} "
+                fi
+              done
+              echo "-lcurses -lm -lpthread"
+              ;;
+            *--ldflags*) echo "-L$PREFIX/lib" ;;
+            *) echo "" ;;
+          esac
+          WRAP
+          sed -i '' "s|__PREFIX__|${{ runner.temp }}/llvm-arm64e-install|g" "${{ runner.temp }}/llvm-config-arm64e.sh"
+          chmod +x "${{ runner.temp }}/llvm-config-arm64e.sh"
+          export LLVM_CONFIG="${{ runner.temp }}/llvm-config-arm64e.sh"
           export MACOSX27_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           mkdir -p out/macos-27.3
           bash scripts/build-hakios-metal-bundle.sh out/macos-27.3/NativeAdrenoMetal-hakios.bundle
