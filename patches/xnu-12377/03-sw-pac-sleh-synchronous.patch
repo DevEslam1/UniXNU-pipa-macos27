@@ -18,7 +18,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 index 3f42af8..be5e393 100644
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -1643,7 +1643,60 @@ Lfleh_synchronous_sp1_skip_panic_lockdown:
+@@ -1643,7 +1643,61 @@ Lfleh_synchronous_sp1_skip_panic_lockdown:
  	cbz		x9, 0f
  	PUSH_FRAME
  	bl		EXT(sleh_synchronous_sp1)
@@ -96,7 +96,7 @@ index 0554aa8..76147d8 100644
  void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
  
  
-@@ -665,12 +669,102 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
+@@ -665,12 +669,101 @@ panic_with_thread_kernel_state(const char *msg, arm_saved_state_t *ss)
  	    state->pc, state->cpsr, state->esr, state->far);
  }
  
