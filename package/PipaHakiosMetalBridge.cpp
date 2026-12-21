@@ -186,14 +186,12 @@ int kernLookupIoSurface(void *, uint32_t surface_id, hmb_surface_desc_t *desc_ou
         const int rc = pipa_iosurface_lookup_by_id(
             surface_id, &phys, &sz, &w, &h, &pitch, &fourcc, &backing);
         if (rc == 0 && phys != 0u && sz != 0u && w != 0u && h != 0u && pitch >= w * 4u) {
-            desc_out->surface_id = surface_id;
             desc_out->phys_addr = phys;
             desc_out->size = sz;
             desc_out->width = w;
             desc_out->height = h;
-            desc_out->pitch = pitch;
-            desc_out->fourcc = fourcc ? fourcc : 0x42475241u; /* 'BGRA' */
-            desc_out->backing = backing;
+            desc_out->pixel_format = fourcc ? fourcc : 0x42475241u; /* 'BGRA' */
+            (void)backing; (void)fourcc;
             return 0;
         }
         return (rc != 0) ? rc : -2;
