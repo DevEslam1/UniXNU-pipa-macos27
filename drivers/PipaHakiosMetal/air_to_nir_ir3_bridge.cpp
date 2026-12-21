@@ -65,7 +65,7 @@ struct Ir3CompilerHolder {
         opts.bindless_fb_read_descriptor = -1;
         opts.bindless_fb_read_slot       = -1;
         opts.robust_ubo_access           = true;
-        opts.push_ubo_with_preamble      = false;
+        opts.push_ubo_with_preamble      = true;   // Hoist UBO loads into Adreno 650 SHPS preamble
         opts.disable_cache               = false;
 
         compiler = ir3_compiler_create(nullptr, &dev_id, &dev_info, &opts);
@@ -139,6 +139,9 @@ static int lower_air_function_to_nir(llvm::Function &fn,
         auto it = vmap.find(v);
         if (it != vmap.end()) return it->second;
         if (const auto *cf = llvm::dyn_cast<llvm::ConstantFP>(v)) {
+            if (cf->getType()->isHalfTy()) {
+                return nir_imm_float16(&b, cf->getValueAPF().convertToFloat());
+            }
             return nir_imm_float(&b, cf->getValueAPF().convertToFloat());
         }
         if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
@@ -273,6 +276,9 @@ static int lower_air_function_to_nir(llvm::Function &fn,
     bool progress = false;
     do {
         progress = false;
+        NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+        NIR_PASS(progress, b.shader, nir_opt_cse);
+        NIR_PASS(progress, b.shader, nir_opt_peephole_select, 8, true, true);
         NIR_PASS(progress, b.shader, nir_opt_algebraic);
         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
         NIR_PASS(progress, b.shader, nir_opt_dce);

@@ -184,11 +184,21 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     IOSurfaceRef _iosurface;
     void *_cpuBacking;
     void *_descCpuPtr;
+    uint64_t _descGpuAddress;
+    BOOL _descSubAllocated;
 }
-@synthesize bo = _bo, descBo = _descBo, texDesc = _texDesc, width = _width, height = _height,
-            pixelFormat = _pixelFormat, iosurface = _iosurface;
+@synthesize bo = _bo, descBo = _descBo, descGpuAddress = _descGpuAddress, texDesc = _texDesc,
+            width = _width, height = _height, pixelFormat = _pixelFormat, iosurface = _iosurface;
 
 - (BOOL)uploadDescriptorToGPU:(PipaMTLDevice *)device {
+    a650_suballoc_slice_t sl;
+    if (device.subAlloc && a650_suballoc_alloc(device.subAlloc, sizeof(_texDesc), 64u, &sl) == 0) {
+        memcpy(sl.cpu_ptr, &_texDesc, sizeof(_texDesc));
+        _descBo = sl.bo;
+        _descGpuAddress = sl.gpu_iova;
+        _descSubAllocated = YES;
+        return YES;
+    }
     if (posix_memalign(&_descCpuPtr, 4096u, 4096u) != 0 || !_descCpuPtr) return NO;
     memset(_descCpuPtr, 0, 4096u);
     memcpy(_descCpuPtr, &_texDesc, sizeof(_texDesc));
@@ -197,6 +207,8 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
         _descCpuPtr = NULL;
         return NO;
     }
+    _descGpuAddress = _descBo.iova;
+    _descSubAllocated = NO;
     return YES;
 }
 
@@ -277,8 +289,10 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (id<MTLDevice>)device { return _device; }
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
-    if (dev && _descBo.handle) pipa_hm_bo_close(dev.hmDevice, &_descBo);
-    if (_descCpuPtr) { free(_descCpuPtr); _descCpuPtr = NULL; }
+    if (!_descSubAllocated) {
+        if (dev && _descBo.handle) pipa_hm_bo_close(dev.hmDevice, &_descBo);
+        if (_descCpuPtr) { free(_descCpuPtr); _descCpuPtr = NULL; }
+    }
     if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
     if (_iosurface) { CFRelease(_iosurface); _iosurface = NULL; }
     if (_cpuBacking) { free(_cpuBacking); _cpuBacking = NULL; }
@@ -293,8 +307,10 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     a650_samp_desc_t _sampDesc;
     pipa_hm_bo_t _bo;
     void *_cpuPtr;
+    uint64_t _gpuAddress;
+    BOOL _subAllocated;
 }
-@synthesize sampDesc = _sampDesc, bo = _bo;
+@synthesize sampDesc = _sampDesc, bo = _bo, gpuAddress = _gpuAddress;
 - (nullable instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLSamplerDescriptor *)desc {
     if (!device) return nil;
     if ((self = [super init])) {
@@ -302,11 +318,21 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
         int lin = (!desc || desc.minFilter == MTLSamplerMinMagFilterLinear) ? 1 : 0;
         int clamp = (!desc || desc.sAddressMode == MTLSamplerAddressModeClampToEdge) ? 1 : 0;
         a650_encode_tex_samp(&_sampDesc, lin, clamp);
-        if (posix_memalign(&_cpuPtr, 4096u, 4096u) != 0 || !_cpuPtr) return nil;
-        memset(_cpuPtr, 0, 4096u);
-        memcpy(_cpuPtr, &_sampDesc, sizeof(_sampDesc));
-        if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_cpuPtr, 4096u, 1u, &_bo) != 0) {
-            free(_cpuPtr); _cpuPtr = NULL; return nil;
+        a650_suballoc_slice_t sl;
+        if (device.subAlloc && a650_suballoc_alloc(device.subAlloc, sizeof(_sampDesc), 16u, &sl) == 0) {
+            memcpy(sl.cpu_ptr, &_sampDesc, sizeof(_sampDesc));
+            _bo = sl.bo;
+            _gpuAddress = sl.gpu_iova;
+            _subAllocated = YES;
+        } else {
+            if (posix_memalign(&_cpuPtr, 4096u, 4096u) != 0 || !_cpuPtr) return nil;
+            memset(_cpuPtr, 0, 4096u);
+            memcpy(_cpuPtr, &_sampDesc, sizeof(_sampDesc));
+            if (pipa_hm_bo_import_userptr(device.hmDevice, (uint64_t)(uintptr_t)_cpuPtr, 4096u, 1u, &_bo) != 0) {
+                free(_cpuPtr); _cpuPtr = NULL; return nil;
+            }
+            _gpuAddress = _bo.iova;
+            _subAllocated = NO;
         }
     }
     return self;
@@ -314,8 +340,10 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
 - (id<MTLDevice>)device { return _device; }
 - (void)dealloc {
     PipaMTLDevice *dev = _device;
-    if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
-    if (_cpuPtr) { free(_cpuPtr); _cpuPtr = NULL; }
+    if (!_subAllocated) {
+        if (dev && _bo.handle) pipa_hm_bo_close(dev.hmDevice, &_bo);
+        if (_cpuPtr) { free(_cpuPtr); _cpuPtr = NULL; }
+    }
 }
 @end
 
@@ -605,11 +633,14 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
         pdesc.fs_iova     = _pso.fsBo.iova;
         pdesc.fs_instrlen = _pso.fsInstrlen;
     }
-    if (_fragTex0)  pdesc.fs_tex_iova  = _fragTex0.descBo.iova;
-    if (_fragSamp0) pdesc.fs_samp_iova = _fragSamp0.bo.iova;
+    if (_fragTex0)  pdesc.fs_tex_iova  = _fragTex0.descGpuAddress;
+    if (_fragSamp0) pdesc.fs_samp_iova = _fragSamp0.gpuAddress;
     pdesc.tile_draw_fn  = replay_recorded_draws;
     pdesc.tile_draw_ctx = (__bridge void *)self;
-    (void)pipa_hm_cmd_render_pass_gmem_ex(_cmdBuf.hmCmdBuf, &pdesc, NULL);
+    int blendOn = (_pso && _pso.blendEnabled) ? 1 : 0;
+    (void)pipa_hm_cmd_render_pass_auto(_cmdBuf.hmCmdBuf, &pdesc,
+                                       _drawCount, 0, blendOn,
+                                       NULL, NULL, NULL, NULL);
 }
 @end
 
@@ -704,20 +735,25 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     if (block) [_handlers addObject:[block copy]];
 }
 - (void)commit {
-    if (_cb.pm4.count > 0u) {
-        (void)[_device submitAsyncPM4:&_cb fenceOut:&_fence];
-    }
     NSArray<MTLCommandBufferHandler> *pendingHandlers = [_handlers copy];
     [_handlers removeAllObjects];
     PipaMTLTexture *presentTex = _presentTex;
     _presentTex = nil;
+    BOOL needsImmediateFlush = (presentTex != nil || pendingHandlers.count > 0);
+
+    if (_cb.pm4.count > 0u) {
+        (void)[_device submitAsyncPM4:&_cb immediate:needsImmediateFlush fenceOut:&_fence];
+    } else if (needsImmediateFlush) {
+        _fence = [_device flushPendingBatch];
+    }
+
     uint32_t waitFence = _fence;
     PipaMTLDevice *dev = _device;
-
-    if (presentTex || pendingHandlers.count > 0) {
+    if (needsImmediateFlush) {
         dispatch_async(dev.completionQueue, ^{
             if (waitFence) {
                 (void)pipa_hm_wait_fence(dev.hmDevice, waitFence, 2000000000ULL);
+                if (dev.subAlloc) (void)a650_suballoc_retire_fence(dev.subAlloc, waitFence);
             }
             if (presentTex) {
                 pipa_hm_bo_t pbo = presentTex.bo;
@@ -730,7 +766,11 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
     }
 }
 - (void)waitUntilCompleted {
-    if (_fence) (void)pipa_hm_wait_fence(_device.hmDevice, _fence, 2000000000ULL);
+    if (!_fence) _fence = [_device flushPendingBatch];
+    if (_fence) {
+        (void)pipa_hm_wait_fence(_device.hmDevice, _fence, 2000000000ULL);
+        if (_device.subAlloc) (void)a650_suballoc_retire_fence(_device.subAlloc, _fence);
+    }
 }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -764,14 +804,18 @@ typedef struct {
     io_connect_t _conn;
     pipa_hm_device_t _hmDev;
     a650_scache_t _scache;
+    a650_suballoc_t _subAlloc;
     BOOL _xr10Enabled;
     pipa_ib_ring_slot_t _ibRing[PIPA_IB_RING_SLOTS];
     uint32_t _ibRingCursor;
+    pipa_hm_cmdbuf_t _batchCb;
+    BOOL _batchHasWork;
     dispatch_queue_t _completionQueue;
 }
 
 - (pipa_hm_device_t *)hmDevice { return &_hmDev; }
 - (a650_scache_t *)shaderCache { return &_scache; }
+- (a650_suballoc_t *)subAlloc { return &_subAlloc; }
 - (BOOL)xr10Enabled { return _xr10Enabled; }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
@@ -784,6 +828,9 @@ typedef struct {
             IOServiceClose(_conn); _conn = 0; return nil;
         }
         (void)a650_scache_init(&_scache, NULL);
+        (void)a650_suballoc_init(&_subAlloc, &_hmDev, A650_SUBALLOC_DEFAULT_SLAB_SZ, A650_SUBALLOC_MAX_SLABS);
+        pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
+        _batchHasWork = NO;
         const char *xr10Env = getenv("PIPA_METAL_XR10");
         _xr10Enabled = (xr10Env && xr10Env[0] == '1') ? YES : NO;
         _completionQueue = dispatch_queue_create("com.pipa.hakios.metal.completion", DISPATCH_QUEUE_SERIAL);
@@ -801,37 +848,81 @@ typedef struct {
 
 - (dispatch_queue_t)completionQueue { return _completionQueue; }
 
-- (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb fenceOut:(uint32_t *)fenceOut {
+- (BOOL)_submitLockedPM4:(pipa_hm_cmdbuf_t *)cb fenceOut:(uint32_t *)fenceOut {
     if (!cb || cb->pm4.count == 0u) return NO;
     size_t need = ((size_t)cb->pm4.count * 4u + 4095u) & ~(size_t)4095u;
+    pipa_ib_ring_slot_t *slot = &_ibRing[_ibRingCursor % PIPA_IB_RING_SLOTS];
+    _ibRingCursor++;
+    if (slot->lastFence != 0u) {
+        (void)pipa_hm_wait_fence(&_hmDev, slot->lastFence, 2000000000ULL);
+        (void)a650_suballoc_retire_fence(&_subAlloc, slot->lastFence);
+        slot->lastFence = 0u;
+    }
+    if (slot->capBytes < need) {
+        if (slot->bo.handle) pipa_hm_bo_close(&_hmDev, &slot->bo);
+        if (slot->cpuPtr) { free(slot->cpuPtr); slot->cpuPtr = NULL; }
+        slot->capBytes = 0;
+        size_t allocSz = need < (64u * 1024u) ? (64u * 1024u) : need;
+        if (posix_memalign(&slot->cpuPtr, 4096u, allocSz) != 0 || !slot->cpuPtr) return NO;
+        if (pipa_hm_bo_import_userptr(&_hmDev, (uint64_t)(uintptr_t)slot->cpuPtr, allocSz, 1u, &slot->bo) != 0) {
+            free(slot->cpuPtr); slot->cpuPtr = NULL; return NO;
+        }
+        slot->capBytes = allocSz;
+    }
+    memcpy(slot->cpuPtr, cb->words, (size_t)cb->pm4.count * 4u);
+    uint32_t fence = 0u;
+    if (pipa_hm_cmd_commit(cb, &slot->bo, &fence) != 0) return NO;
+    slot->lastFence = fence;
+    a650_suballoc_mark_fence(&_subAlloc, fence);
+    if (fenceOut) *fenceOut = fence;
+    return YES;
+}
+
+- (uint32_t)flushPendingBatch {
     @synchronized (self) {
-        pipa_ib_ring_slot_t *slot = &_ibRing[_ibRingCursor % PIPA_IB_RING_SLOTS];
-        _ibRingCursor++;
-        if (slot->lastFence != 0u) {
-            (void)pipa_hm_wait_fence(&_hmDev, slot->lastFence, 2000000000ULL);
-            slot->lastFence = 0u;
-        }
-        if (slot->capBytes < need) {
-            if (slot->bo.handle) pipa_hm_bo_close(&_hmDev, &slot->bo);
-            if (slot->cpuPtr) { free(slot->cpuPtr); slot->cpuPtr = NULL; }
-            slot->capBytes = 0;
-            size_t allocSz = need < (64u * 1024u) ? (64u * 1024u) : need;
-            if (posix_memalign(&slot->cpuPtr, 4096u, allocSz) != 0 || !slot->cpuPtr) return NO;
-            if (pipa_hm_bo_import_userptr(&_hmDev, (uint64_t)(uintptr_t)slot->cpuPtr, allocSz, 1u, &slot->bo) != 0) {
-                free(slot->cpuPtr); slot->cpuPtr = NULL; return NO;
-            }
-            slot->capBytes = allocSz;
-        }
-        memcpy(slot->cpuPtr, cb->words, (size_t)cb->pm4.count * 4u);
+        if (!_batchHasWork || _batchCb.pm4.count == 0u) return 0u;
         uint32_t fence = 0u;
-        if (pipa_hm_cmd_commit(cb, &slot->bo, &fence) != 0) return NO;
-        slot->lastFence = fence;
-        if (fenceOut) *fenceOut = fence;
-        return YES;
+        (void)[self _submitLockedPM4:&_batchCb fenceOut:&fence];
+        pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
+        _batchHasWork = NO;
+        return fence;
     }
 }
 
+- (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb immediate:(BOOL)immediate fenceOut:(uint32_t *)fenceOut {
+    if (!cb || cb->pm4.count == 0u) return NO;
+    @synchronized (self) {
+        // Coalesce back-to-back non-blocking commits into _batchCb to minimize SW-PAC IOKit hops.
+        BOOL fitsBatch = (!immediate)
+            && (_batchCb.pm4.count + cb->pm4.count <= (PIPA_HM_MAX_CMD_WORDS * 3u) / 4u)
+            && (_batchCb.bo_count + cb->bo_count <= PIPA_HM_MAX_CMD_BOS);
+        if (fitsBatch) {
+            memcpy(_batchCb.words + _batchCb.pm4.count, cb->words, (size_t)cb->pm4.count * 4u);
+            _batchCb.pm4.count += cb->pm4.count;
+            for (uint32_t i = 0u; i < cb->bo_count; ++i) {
+                pipa_hm_bo_t tmp = { .handle = cb->bo_handles[i] };
+                (void)pipa_hm_cmd_use_bo(&_batchCb, &tmp, (cb->bo_flags[i] & 2u) ? 1 : 0);
+            }
+            _batchHasWork = YES;
+            if (fenceOut) *fenceOut = 0u;
+            return YES;
+        }
+        // Flush any queued batch first to preserve strict command ordering.
+        if (_batchHasWork && _batchCb.pm4.count > 0u) {
+            (void)[self _submitLockedPM4:&_batchCb fenceOut:NULL];
+            pipa_hm_cmd_begin(&_batchCb, &_hmDev, 1);
+            _batchHasWork = NO;
+        }
+        return [self _submitLockedPM4:cb fenceOut:fenceOut];
+    }
+}
+
+- (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb fenceOut:(uint32_t *)fenceOut {
+    return [self submitAsyncPM4:cb immediate:YES fenceOut:fenceOut];
+}
+
 - (void)dealloc {
+    (void)[self flushPendingBatch];
     for (uint32_t i = 0u; i < PIPA_IB_RING_SLOTS; ++i) {
         if (_ibRing[i].lastFence) {
             (void)pipa_hm_wait_fence(&_hmDev, _ibRing[i].lastFence, 2000000000ULL);
@@ -839,6 +930,7 @@ typedef struct {
         if (_ibRing[i].bo.handle) pipa_hm_bo_close(&_hmDev, &_ibRing[i].bo);
         if (_ibRing[i].cpuPtr) { free(_ibRing[i].cpuPtr); _ibRing[i].cpuPtr = NULL; }
     }
+    a650_suballoc_destroy(&_subAlloc);
     pipa_hm_device_close(&_hmDev);
     if (_conn) { IOServiceClose(_conn); _conn = 0; }
 }

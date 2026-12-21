@@ -10,6 +10,7 @@
 #include "../PipaHakiosMetal.h"
 #include "../A650AirCompiler.h"
 #include "../A650ShaderCache.h"
+#include "../A650SubAlloc.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -30,6 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PipaMTLDevice : NSObject <MTLDevice>
 @property (nonatomic, readonly) pipa_hm_device_t *hmDevice;
 @property (nonatomic, readonly) a650_scache_t *shaderCache;
+@property (nonatomic, readonly) a650_suballoc_t *subAlloc;
 @property (nonatomic, readonly) BOOL xr10Enabled;
 
 // Standard Metal.framework plugin entrypoint invoked by Metal when loading MetalPluginClassName:
@@ -60,6 +62,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)supportsExtendedXR10Formats;
 // Async IB ring slot acquisition (8 reusable userptr IB BOs; waits only on slot wraparound):
 - (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb fenceOut:(uint32_t *)fenceOut;
+- (BOOL)submitAsyncPM4:(pipa_hm_cmdbuf_t *)cb immediate:(BOOL)immediate fenceOut:(uint32_t *)fenceOut;
+- (uint32_t)flushPendingBatch;
 - (dispatch_queue_t)completionQueue;
 
 @end
@@ -75,6 +79,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PipaMTLTexture : NSObject <MTLTexture>
 @property (nonatomic, readonly) pipa_hm_bo_t bo;
 @property (nonatomic, readonly) pipa_hm_bo_t descBo;
+@property (nonatomic, readonly) uint64_t descGpuAddress;
 @property (nonatomic, readonly) a650_tex_desc_t texDesc;
 @property (nonatomic, readonly) NSUInteger width;
 @property (nonatomic, readonly) NSUInteger height;
@@ -94,6 +99,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PipaMTLSamplerState : NSObject <MTLSamplerState>
 @property (nonatomic, readonly) a650_samp_desc_t sampDesc;
 @property (nonatomic, readonly) pipa_hm_bo_t bo;
+@property (nonatomic, readonly) uint64_t gpuAddress;
 - (nullable instancetype)initWithDevice:(PipaMTLDevice *)device descriptor:(MTLSamplerDescriptor *)desc;
 @end
 

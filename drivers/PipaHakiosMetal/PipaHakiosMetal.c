@@ -771,3 +771,227 @@ int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32
     a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
     return cb->pm4.overflow ? -12 : 0;
 }
+
+// ---- Step 6: LRZ, VSC HW Binning, and GMEM-vs-Sysmem Heuristic (verified a6xx.xml) ----
+#define A6XX_VSC_BIN_SIZE                       0x0c02u
+#define A6XX_VSC_SIZE_BASE                      0x0c03u
+#define A6XX_VSC_PIPE_CONFIG_REG(i)             (0x0c10u + (i))
+#define A6XX_VSC_PIPE_DATA_PRIM_BASE            0x0c30u
+#define A6XX_VSC_PIPE_DATA_PRIM_STRIDE          0x0c32u
+#define A6XX_VSC_PIPE_DATA_PRIM_LENGTH          0x0c33u
+#define A6XX_VSC_PIPE_DATA_DRAW_BASE            0x0c34u
+#define A6XX_VSC_PIPE_DATA_DRAW_STRIDE          0x0c36u
+#define A6XX_VSC_PIPE_DATA_DRAW_LENGTH          0x0c37u
+
+#define A6XX_GRAS_LRZ_CNTL                      0x8100u
+#define A6XX_GRAS_LRZ_BUFFER_BASE               0x8103u
+#define A6XX_GRAS_LRZ_BUFFER_PITCH              0x8105u
+#define A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE    0x8106u
+#define A6XX_RB_RENDER_CNTL                     0x8801u
+#define A6XX_RB_LRZ_CNTL                        0x8898u
+
+// CP_SET_MARKER render modes (a6xx.xml a6xx_render_mode):
+#define A650_RM6_DIRECT_RENDER                  0x1u
+#define A650_RM6_BIN_VISIBILITY                 0x2u
+
+int a650_lrz_calc_layout(uint32_t width, uint32_t height, uint32_t *pitch_out, uint32_t *size_out) {
+    if (width == 0u || height == 0u || !pitch_out || !size_out) return -22;
+    // Adreno 650 LRZ: 8x8 pixel tiles, 2 bytes per LRZ block, 64-byte aligned pitch, 256-byte size align.
+    uint32_t lrz_w = (width + 7u) / 8u;
+    uint32_t lrz_h = (height + 7u) / 8u;
+    uint32_t pitch = ((lrz_w * 2u) + 63u) & ~63u;
+    uint32_t size  = ((pitch * lrz_h) + 255u) & ~255u;
+    *pitch_out = pitch;
+    *size_out  = size;
+    return 0;
+}
+
+int pipa_hm_cmd_set_lrz(pipa_hm_cmdbuf_t *cb, const a650_lrz_desc_t *lrz) {
+    if (!cb) return -22;
+    hm_ensure_batch_init(cb);
+    if (!lrz || !lrz->enable || lrz->lrz_iova == 0ULL) {
+        a650_pm4_emit_reg(&cb->pm4, A6XX_GRAS_LRZ_CNTL, 0u);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_RB_LRZ_CNTL, 0u);
+        return cb->pm4.overflow ? -12 : 0;
+    }
+    if ((lrz->lrz_iova & 0xFFULL) != 0ULL || (lrz->pitch_bytes & 63u) != 0u || lrz->pitch_bytes == 0u) {
+        return -22;  // a6xx.xml: GRAS_LRZ_BUFFER_BASE align="256", PITCH shr="6"
+    }
+    if (lrz->fc_enable && (lrz->fc_iova == 0ULL || (lrz->fc_iova & 0x3FULL) != 0ULL)) {
+        return -22;  // a6xx.xml: GRAS_LRZ_FAST_CLEAR_BUFFER_BASE align="64"
+    }
+
+    uint32_t cntl = 1u;  // ENABLE (pos 0)
+    if (lrz->lrz_write)            cntl |= (1u << 1);
+    if (lrz->greater)              cntl |= (1u << 2);
+    if (lrz->fc_enable)            cntl |= (1u << 3);
+    if (lrz->z_write_enable)       cntl |= (1u << 4);
+    cntl |= (lrz->greater ? 2u : 1u) << 6;  // DIR (bits 7:6): 1=LESS, 2=GREATER
+    if (lrz->dir_write)            cntl |= (1u << 8);
+    if (lrz->disable_on_wrong_dir) cntl |= (1u << 9);
+
+    a650_pm4_emit_reg(&cb->pm4, A6XX_GRAS_LRZ_CNTL, cntl);
+    a650_pm4_emit_reg64(&cb->pm4, A6XX_GRAS_LRZ_BUFFER_BASE, lrz->lrz_iova);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_GRAS_LRZ_BUFFER_PITCH, (lrz->pitch_bytes >> 6) & 0xFFu);
+    if (lrz->fc_enable) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, lrz->fc_iova);
+    }
+    a650_pm4_emit_reg(&cb->pm4, A6XX_RB_LRZ_CNTL, 1u);
+    return cb->pm4.overflow ? -12 : 0;
+}
+
+int pipa_hm_cmd_emit_vsc_binning(pipa_hm_cmdbuf_t *cb, const a650_gmem_grid_t *grid,
+                                 const a650_vsc_binning_desc_t *vsc) {
+    if (!cb || !grid || !vsc) return -22;
+    if (vsc->pipe_count == 0u || vsc->pipe_count > 32u) return -22;
+    if (vsc->size_base_iova == 0ULL || vsc->prim_base_iova == 0ULL || vsc->draw_base_iova == 0ULL) return -22;
+    if (vsc->prim_stride <= 64u || vsc->draw_stride <= 64u) return -22;
+
+    hm_ensure_batch_init(cb);
+    a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_VISIBILITY);
+
+    // CP_SET_VISIBILITY_OVERRIDE(0): enable HW visibility stream evaluation.
+    uint32_t vis_override = 0u;
+    hm_emit_pkt7_seq(&cb->pm4, A650_CP_SET_VISIBILITY_OVERRIDE, &vis_override, 1u);
+
+    // VSC_BIN_SIZE: BINW = tile_w >> 5 (bits 7:0), BINH = tile_h >> 4 (bits 16:8).
+    uint32_t vsc_bin_size = ((grid->tile_w >> 5) & 0xFFu) | (((grid->tile_h >> 4) & 0x1FFu) << 8);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_BIN_SIZE, vsc_bin_size);
+    a650_pm4_emit_reg64(&cb->pm4, A6XX_VSC_SIZE_BASE, vsc->size_base_iova);
+
+    // Partition tile grid rows across active VSC pipes (up to 32 pipes).
+    uint32_t rows_per_pipe = (grid->tiles_y + vsc->pipe_count - 1u) / vsc->pipe_count;
+    if (rows_per_pipe == 0u) rows_per_pipe = 1u;
+    for (uint32_t p = 0u; p < vsc->pipe_count; ++p) {
+        uint32_t y0 = p * rows_per_pipe;
+        uint32_t h  = 0u;
+        if (y0 < grid->tiles_y) {
+            h = grid->tiles_y - y0;
+            if (h > rows_per_pipe) h = rows_per_pipe;
+        }
+        uint32_t w = (h > 0u) ? grid->tiles_x : 0u;
+        if (w > 63u) w = 63u;
+        if (h > 63u) h = 63u;
+        uint32_t cfg = (0u & 0x3FFu)
+                     | ((y0 & 0x3FFu) << 10)
+                     | ((w  & 0x3Fu)  << 20)
+                     | ((h  & 0x3Fu)  << 26);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_PIPE_CONFIG_REG(p), cfg);
+    }
+
+    // Per a6xx.xml: LIMIT is set to STRIDE - 64 to leave overflow headroom.
+    a650_pm4_emit_reg64(&cb->pm4, A6XX_VSC_PIPE_DATA_PRIM_BASE, vsc->prim_base_iova);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_PIPE_DATA_PRIM_STRIDE, vsc->prim_stride);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_PIPE_DATA_PRIM_LENGTH, vsc->prim_stride - 64u);
+
+    a650_pm4_emit_reg64(&cb->pm4, A6XX_VSC_PIPE_DATA_DRAW_BASE, vsc->draw_base_iova);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_PIPE_DATA_DRAW_STRIDE, vsc->draw_stride);
+    a650_pm4_emit_reg(&cb->pm4, A6XX_VSC_PIPE_DATA_DRAW_LENGTH, vsc->draw_stride - 64u);
+
+    return cb->pm4.overflow ? -12 : 0;
+}
+
+a650_render_mode_t a650_choose_render_mode(uint32_t draw_count, int has_depth_stencil,
+                                           int enable_blend, int clear_color, int enable_lrz) {
+    // Bypass GMEM (direct sysmem) for single-draw 2D blit/post-process passes with no clear,
+    // no blending, and no depth/LRZ, avoiding unnecessary GMEM tile load/store traffic.
+    if (draw_count <= 1u && !has_depth_stencil && !enable_blend && !clear_color && !enable_lrz) {
+        return A650_RENDER_SYSMEM;
+    }
+    return A650_RENDER_GMEM;
+}
+
+int pipa_hm_cmd_render_pass_sysmem(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc) {
+    if (!cb || !desc || !desc->color_bo || desc->width == 0u || desc->height == 0u) return -22;
+
+    a650_surface_layout_t lay;
+    int rc = desc->ubwc
+        ? a650_layout_ubwc_2d(desc->width, desc->height, desc->cpp, &lay)
+        : a650_layout_linear_2d(desc->width, desc->height, desc->cpp, desc->color_bo->row_bytes, &lay);
+    if (rc != 0) return rc;
+
+    cb->gmem_mode = 0;
+    hm_ensure_batch_init(cb);
+    rc = pipa_hm_cmd_use_bo(cb, desc->color_bo, 1);
+    if (rc != 0) return rc;
+
+    a650_pm4_emit_marker(&cb->pm4, A650_RM6_DIRECT_RENDER);
+    uint32_t vis_override = 1u;  // Direct sysmem ignores VSC visibility stream
+    hm_emit_pkt7_seq(&cb->pm4, A650_CP_SET_VISIBILITY_OVERRIDE, &vis_override, 1u);
+
+    if (desc->vs_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_VS_BASE, desc->vs_iova);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_SP_VS_INSTR_SIZE, desc->vs_instrlen);
+    }
+    if (desc->fs_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_BASE, desc->fs_iova);
+        a650_pm4_emit_reg(&cb->pm4, A6XX_SP_PS_INSTR_SIZE, desc->fs_instrlen);
+    }
+    if (desc->fs_tex_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_TEXMEMOBJ_BASE, desc->fs_tex_iova);
+    }
+    if (desc->fs_samp_iova != 0ULL) {
+        a650_pm4_emit_reg64(&cb->pm4, A6XX_SP_PS_SAMPLER_BASE, desc->fs_samp_iova);
+    }
+
+    uint32_t tile_mode = desc->ubwc ? 3u : 0u;
+    uint32_t mrt_buf_info = (desc->color_format & 0xFFu) | ((tile_mode & 3u) << 8);
+    uint64_t pixel_iova = desc->color_bo->iova + lay.pixel_offset;
+    uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
+
+    a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RENDER_CNTL, desc->ubwc ? (1u << 16) : 0u);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), lay.pitch >> 6);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), sys_array_pitch >> 6);
+    a650_pm4_emit_reg64(&cb->pm4, A650_REG_RB_MRT_BASE(0u), pixel_iova);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BASE_GMEM(0u), 0u);
+    if (desc->ubwc) {
+        a650_pm4_emit_reg64(&cb->pm4, A650_REG_RB_MRT_FLAG_ADDR(0u), desc->color_bo->iova);
+        uint32_t fp = ((lay.ubwc_flag_pitch >> 6) & 0x7FFu)
+                    | (((lay.ubwc_flag_size >> 7) & 0x3FFFFu) << 11);
+        a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_FLAG_PITCH(0u), fp);
+    }
+
+    uint32_t tl = 0u;
+    uint32_t br = ((desc->width - 1u) & 0x3FFFu) | (((desc->height - 1u) & 0x3FFFu) << 16);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_TL, tl);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_GRAS_SC_WIN_SCISSOR_BR, br);
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_WINDOW_OFFSET, tl);
+
+    if (desc->tile_draw_fn) {
+        rc = desc->tile_draw_fn(cb, 0u, 0u, desc->tile_draw_ctx);
+        if (rc != 0) return rc;
+    }
+
+    return pipa_hm_cmd_flush_a6xx_caches(cb, desc->ts_iova, desc->ts_seq);
+}
+
+int pipa_hm_cmd_render_pass_auto(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc,
+                                 uint32_t draw_count, int has_depth_stencil, int enable_blend,
+                                 const a650_lrz_desc_t *lrz, const a650_vsc_binning_desc_t *vsc,
+                                 a650_gmem_grid_t *grid_out, a650_render_mode_t *mode_out) {
+    if (!cb || !desc) return -22;
+    int lrz_active = (lrz && lrz->enable && lrz->lrz_iova != 0ULL) ? 1 : 0;
+    a650_render_mode_t mode = a650_choose_render_mode(
+        draw_count, has_depth_stencil, enable_blend, desc->clear_color ? 1 : 0, lrz_active);
+    if (mode_out) *mode_out = mode;
+
+    if (mode == A650_RENDER_SYSMEM) {
+        if (grid_out) memset(grid_out, 0, sizeof(*grid_out));
+        return pipa_hm_cmd_render_pass_sysmem(cb, desc);
+    }
+
+    if (lrz) {
+        int rc = pipa_hm_cmd_set_lrz(cb, lrz);
+        if (rc != 0) return rc;
+    }
+    if (vsc) {
+        a650_gmem_grid_t g;
+        int rc = a650_compute_tile_grid(desc->width, desc->height, desc->cpp, 0u, &g);
+        if (rc != 0) return rc;
+        rc = pipa_hm_cmd_emit_vsc_binning(cb, &g, vsc);
+        if (rc != 0) return rc;
+    }
+    return pipa_hm_cmd_render_pass_gmem_ex(cb, desc, grid_out);
+}

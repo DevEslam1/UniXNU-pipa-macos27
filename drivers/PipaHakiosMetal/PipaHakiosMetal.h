@@ -189,6 +189,53 @@ int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32
 int pipa_hm_validate_shader_cache_v3_full(pipa_hm_device_t *dev, const void *hdr_buf,
                                           const void *payload, size_t payload_len);
 
+
+// Step 6: Adreno 650 (a6xx_gen3) Hardware Performance Paths (verified against Mesa a6xx.xml):
+//   - LRZ (Low-Resolution Z-Buffer): GRAS_LRZ_CNTL (0x8100), GRAS_LRZ_BUFFER_BASE (0x8103),
+//     GRAS_LRZ_BUFFER_PITCH (0x8105), GRAS_LRZ_FAST_CLEAR_BUFFER_BASE (0x8106), RB_LRZ_CNTL (0x8898).
+//   - HW Binning (VSC Visibility Stream): VSC_BIN_SIZE (0x0c02), VSC_SIZE_BASE (0x0c03),
+//     VSC_PIPE_CONFIG[0..31] (0x0c10..0x0c2f), VSC_PIPE_DATA_PRIM/DRAW_BASE/STRIDE/LENGTH (0x0c30..0x0c37).
+//   - GMEM vs Direct Sysmem heuristic (`a650_choose_render_mode`) + `pipa_hm_cmd_render_pass_sysmem`.
+typedef enum a650_render_mode {
+    A650_RENDER_GMEM   = 0,
+    A650_RENDER_SYSMEM = 1,
+} a650_render_mode_t;
+
+typedef struct a650_lrz_desc {
+    uint64_t lrz_iova;         // 256-byte aligned LRZ buffer IOVA (0 = disable LRZ)
+    uint64_t fc_iova;          // Optional 64-byte aligned LRZ fast-clear buffer IOVA
+    uint32_t pitch_bytes;      // 64-byte aligned LRZ pitch
+    uint8_t  enable;           // GRAS_LRZ_CNTL.ENABLE & RB_LRZ_CNTL.ENABLE
+    uint8_t  lrz_write;        // GRAS_LRZ_CNTL.LRZ_WRITE
+    uint8_t  greater;          // 0 = LESS/LEQUAL, 1 = GREATER/GEQUAL
+    uint8_t  fc_enable;        // GRAS_LRZ_CNTL.FC_ENABLE (requires fc_iova != 0)
+    uint8_t  z_write_enable;   // GRAS_LRZ_CNTL.Z_WRITE_ENABLE
+    uint8_t  dir_write;        // GRAS_LRZ_CNTL.DIR_WRITE
+    uint8_t  disable_on_wrong_dir;
+} a650_lrz_desc_t;
+
+typedef struct a650_vsc_binning_desc {
+    uint64_t size_base_iova;   // VSC_SIZE_BASE (32 * 4 bytes = 128B per pipe size writeback)
+    uint64_t prim_base_iova;   // VSC_PIPE_DATA_PRIM_BASE
+    uint32_t prim_stride;      // Bytes per pipe (LIMIT = stride - 64 per a6xx.xml)
+    uint64_t draw_base_iova;   // VSC_PIPE_DATA_DRAW_BASE
+    uint32_t draw_stride;      // Bytes per pipe (LIMIT = stride - 64 per a6xx.xml)
+    uint32_t pipe_count;       // 1..32 VSC pipes
+} a650_vsc_binning_desc_t;
+
+int a650_lrz_calc_layout(uint32_t width, uint32_t height, uint32_t *pitch_out, uint32_t *size_out);
+int pipa_hm_cmd_set_lrz(pipa_hm_cmdbuf_t *cb, const a650_lrz_desc_t *lrz);
+int pipa_hm_cmd_emit_vsc_binning(pipa_hm_cmdbuf_t *cb, const a650_gmem_grid_t *grid,
+                                 const a650_vsc_binning_desc_t *vsc);
+
+a650_render_mode_t a650_choose_render_mode(uint32_t draw_count, int has_depth_stencil,
+                                           int enable_blend, int clear_color, int enable_lrz);
+int pipa_hm_cmd_render_pass_sysmem(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc);
+int pipa_hm_cmd_render_pass_auto(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_desc_t *desc,
+                                 uint32_t draw_count, int has_depth_stencil, int enable_blend,
+                                 const a650_lrz_desc_t *lrz, const a650_vsc_binning_desc_t *vsc,
+                                 a650_gmem_grid_t *grid_out, a650_render_mode_t *mode_out);
+
 #ifdef __cplusplus
 }
 #endif

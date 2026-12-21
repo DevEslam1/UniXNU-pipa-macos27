@@ -75,6 +75,11 @@ pass=$((pass + 1))
 "$TMP_BIN/PipaHakiosMetalTests"
 pass=$((pass + 1))
 
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -Ipackage -Idrivers/PipaHakiosMetal \
+  drivers/PipaHakiosMetal/A650SubAlloc.c drivers/PipaHakiosMetal/PipaHakiosMetal.c \
+  drivers/PipaHakiosMetal/A650SubAllocTests.c -o "$TMP_BIN/A650SubAllocTests"
+"$TMP_BIN/A650SubAllocTests"
+pass=$((pass + 1))
 echo "=== Python board & post-process tests ==="
 python3 scripts/check-pipa.py --board-only
 [ -f scripts/test-patch-xhci-single-ir.py ] && python3 scripts/test-patch-xhci-single-ir.py

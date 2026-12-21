@@ -63,6 +63,7 @@ clang++ -arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -std=c++17 -O2 -
   "$ROOT/drivers/PipaHakiosMetal/PipaHakiosMetal.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650AirCompiler.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650ShaderCache.c" \
+  "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c" \
   "${EXTRA_SRCS[@]}" \
   "${EXTRA_LDFLAGS[@]}" \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit \

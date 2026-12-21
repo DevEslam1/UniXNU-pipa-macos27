@@ -8,14 +8,14 @@
 #include <string.h>
 #define CHECK(c) do{if(!(c)){printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#c);exit(1);}}while(0)
 
-static uint32_t win[GPB_WINDOWS][0x9000 / 4];
+static uint32_t win[GPB_WINDOWS][0x10000 / 4];
 static unsigned writes, cx_writes;
 static int rcg_stuck;                    // the GMU RCG's root never turns on
-static int rd(void *c, unsigned w, uint32_t off, uint32_t *out) {(void)c; if (w >= GPB_WINDOWS || off >= 0x9000) return 1; *out = win[w][off / 4]; return 0;}
+static int rd(void *c, unsigned w, uint32_t off, uint32_t *out) {(void)c; if (w >= GPB_WINDOWS || off >= 0x10000) return 1; *out = win[w][off / 4]; return 0;}
 static void branch(unsigned w, uint32_t off, uint32_t v) {win[w][off / 4] = (v & GPB_CBCR_ENABLE) ? (v & ~GPB_CBCR_CLK_OFF) : (v | GPB_CBCR_CLK_OFF);}
 static int wr(void *c, unsigned w, uint32_t off, uint32_t v) {
     (void)c;
-    if (w >= GPB_WINDOWS || off >= 0x9000) return 1;
+    if (w >= GPB_WINDOWS || off >= 0x10000) return 1;
     ++writes;
     if (w == GPB_WIN_GPUCC && off == GPB_CC_CX_GDSCR) {
         ++cx_writes;
@@ -145,5 +145,37 @@ int main(void) {
     CHECK(s0 == 0 && s1 == 1 && sp.high_water == 2u);
     gpb_spare_pool_release(&sp, s0);
     CHECK(gpb_spare_pool_acquire(&sp) == 0);
+
+    // GMU DCVS (7 OPPs 305..670 MHz), DDR BW voting, and thermal clamping:
+    struct gpb_dcvs_state dcvs;
+    struct gpb_hfi_perf_vote vote;
+    gpb_dcvs_init(&dcvs);
+    CHECK(dcvs.cur_opp == 0u && dcvs.opp_hz[0] == 305000000u && dcvs.opp_hz[6] == 670000000u);
+    gpb_dcvs_update(&dcvs, 75u, 52000, 0, &vote);
+    CHECK(vote.perf_index == 1u && vote.target_hz == 400000000u && vote.bw_index == 2u);
+    gpb_dcvs_update(&dcvs, 92u, 60000, 0, &vote);
+    CHECK(vote.perf_index == 6u && vote.target_hz == 670000000u && vote.bw_index == 7u && !dcvs.thermal_clamped);
+    // Thermal warn (>=80C) caps to OPP 5 (587 MHz); crit (>=85C) caps to OPP 3 (490 MHz):
+    gpb_dcvs_update(&dcvs, 95u, 81000, 1, &vote);
+    CHECK(vote.perf_index == 5u && vote.target_hz == 587000000u && dcvs.thermal_clamped == 1u);
+    gpb_dcvs_update(&dcvs, 95u, 86000, 1, &vote);
+    CHECK(vote.perf_index == 3u && vote.target_hz == 490000000u && dcvs.thermal_clamped == 1u);
+    // Low load steps down cleanly:
+    gpb_dcvs_update(&dcvs, 10u, 50000, 0, &vote);
+    CHECK(vote.perf_index == 2u && vote.target_hz == 441000000u && !dcvs.thermal_clamped);
+
+    // SM8250 LLCC (LLCC_GPU=11, LLCC_GPUHTW=12) GBIF programming (refused when GX off, programmed when GX on):
+    struct gpb_llcc_config llcc;
+    gpb_llcc_a650_default(&llcc);
+    CHECK(llcc.gpu_scid == 11u && llcc.gpuhtw_scid == 12u);
+    CHECK((llcc.scache_cntl1 & 0x1Fu) == 11u && ((llcc.scache_cntl1 >> 25) & 0x1Fu) == 11u);
+    reset_model();
+    gpb_run(&io, 3, all, &r);
+    CHECK(gpb_llcc_program_gbif(&io, &r, &llcc) == 1);  // GX is off -> safe skip
+    r.gx_gdscr |= GPB_GDSC_PWR_ON;
+    CHECK(gpb_llcc_program_gbif(&io, &r, &llcc) == 0);
+    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL1 / 4] == llcc.scache_cntl1);
+    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL0 / 4] == llcc.scache_cntl0);
+    puts("PASS: pipa GPU DCVS (305..670 MHz + thermal clamp) & SM8250 LLCC (SCID 11/12)");
     return 0;
 }

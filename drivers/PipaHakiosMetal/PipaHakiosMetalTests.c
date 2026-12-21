@@ -398,6 +398,67 @@ int main(void) {
     pipa_hm_pm4_stats_t gfx_st;
     CHECK(pipa_hm_validate_pm4(gfx_cb.words, gfx_cb.pm4.count, &gfx_st) == 0);
     CHECK(gfx_st.gen4_lpac_violations == 0u && gfx_st.timestamp_bit_violations == 0u);
+
+    // Step 6: LRZ layout + PM4, VSC HW binning PM4, and GMEM vs Sysmem heuristic
+    uint32_t lrz_pitch = 0u, lrz_size = 0u;
+    CHECK(a650_lrz_calc_layout(1800u, 2880u, &lrz_pitch, &lrz_size) == 0);
+    CHECK((lrz_pitch % 64u) == 0u && lrz_pitch >= 450u && (lrz_size % 256u) == 0u && lrz_size > 0u);
+
+    // Heuristic: single-draw 2D blit (no clear/blend/depth/LRZ) -> SYSMEM; otherwise -> GMEM
+    CHECK(a650_choose_render_mode(1u, 0, 0, 0, 0) == A650_RENDER_SYSMEM);
+    CHECK(a650_choose_render_mode(2u, 0, 0, 0, 0) == A650_RENDER_GMEM);
+    CHECK(a650_choose_render_mode(1u, 1, 0, 0, 0) == A650_RENDER_GMEM);
+    CHECK(a650_choose_render_mode(1u, 0, 1, 0, 0) == A650_RENDER_GMEM);
+    CHECK(a650_choose_render_mode(1u, 0, 0, 1, 0) == A650_RENDER_GMEM);
+    CHECK(a650_choose_render_mode(1u, 0, 0, 0, 1) == A650_RENDER_GMEM);
+
+    // Direct sysmem render pass via auto dispatcher:
+    pipa_hm_cmdbuf_t sys_cb;
+    pipa_hm_cmd_begin(&sys_cb, &gfx_dev, 0);
+    a650_gmem_pass_desc_t sys_desc;
+    memset(&sys_desc, 0, sizeof(sys_desc));
+    sys_desc.color_bo     = &rt_bo;
+    sys_desc.width        = 1800u;
+    sys_desc.height       = 2880u;
+    sys_desc.cpp          = 4u;
+    sys_desc.color_format = 0x36u;
+    sys_desc.ubwc         = 1u;
+    sys_desc.clear_color  = 0u;
+    sys_desc.ts_iova      = 0x20001000ULL;
+    sys_desc.ts_seq       = 77u;
+    a650_gmem_grid_t sys_grid;
+    a650_render_mode_t chosen_mode = A650_RENDER_GMEM;
+    CHECK(pipa_hm_cmd_render_pass_auto(&sys_cb, &sys_desc, 1u, 0, 0, NULL, NULL,
+                                       &sys_grid, &chosen_mode) == 0);
+    CHECK(chosen_mode == A650_RENDER_SYSMEM && sys_cb.gmem_mode == 0);
+    pipa_hm_pm4_stats_t sys_st;
+    CHECK(pipa_hm_validate_pm4(sys_cb.words, sys_cb.pm4.count, &sys_st) == 0);
+    CHECK(sys_st.gen4_lpac_violations == 0u && sys_st.timestamp_bit_violations == 0u);
+
+    // GMEM pass with LRZ + VSC HW Binning via auto dispatcher:
+    pipa_hm_cmdbuf_t opt_cb;
+    pipa_hm_cmd_begin(&opt_cb, &gfx_dev, 1);
+    a650_lrz_desc_t lrz_d = {
+        .lrz_iova = 0x22000000ULL, .fc_iova = 0x22040000ULL, .pitch_bytes = lrz_pitch,
+        .enable = 1u, .lrz_write = 1u, .greater = 0u, .fc_enable = 1u,
+        .z_write_enable = 1u, .dir_write = 1u, .disable_on_wrong_dir = 1u,
+    };
+    a650_vsc_binning_desc_t vsc_d = {
+        .size_base_iova = 0x22050000ULL, .prim_base_iova = 0x22060000ULL, .prim_stride = 4096u,
+        .draw_base_iova = 0x22080000ULL, .draw_stride = 2048u, .pipe_count = 8u,
+    };
+    a650_gmem_grid_t opt_grid;
+    sys_desc.clear_color = 1u;
+    CHECK(pipa_hm_cmd_render_pass_auto(&opt_cb, &sys_desc, 4u, 1, 0, &lrz_d, &vsc_d,
+                                       &opt_grid, &chosen_mode) == 0);
+    CHECK(chosen_mode == A650_RENDER_GMEM && opt_grid.tiles_x >= 1u && opt_grid.tiles_y >= 1u);
+    pipa_hm_pm4_stats_t opt_st;
+    CHECK(pipa_hm_validate_pm4(opt_cb.words, opt_cb.pm4.count, &opt_st) == 0);
+    CHECK(opt_st.gen4_lpac_violations == 0u && opt_st.timestamp_bit_violations == 0u);
+    // Reject misaligned LRZ IOVA (must be 256-byte aligned per a6xx.xml):
+    lrz_d.lrz_iova = 0x22000040ULL;
+    CHECK(pipa_hm_cmd_set_lrz(&opt_cb, &lrz_d) == -22);
+
     puts("PASS: PipaHakiosMetal (a6xx.xml TEX_CONST_0..10 UBWC4, RB_MRT_BLEND_CONTROL, u16/u32 draw, multi-tile GMEM+RB_RESOLVE, 0x79/0x7a/0x7d/0x7e/0x7f)");
     return 0;
 }

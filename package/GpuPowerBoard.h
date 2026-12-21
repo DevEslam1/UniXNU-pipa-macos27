@@ -459,4 +459,129 @@ static inline void gpb_spare_pool_release(struct gpb_spare_buf_pool *pool, int s
     pool->in_use_mask &= ~(1u << (uint32_t)slot);
 }
 
+
+// ---- Adreno 650 (SM8250-AC) GMU DCVS (7 OPPs 305..670 MHz) & LLCC System Cache (3 MiB) ----
+// Verified against Linux v6.6 sm8250.dtsi, a6xx_gmu.c, a6xx_gpu.c, a6xx.xml, and llcc-qcom.c:
+//   - 7 SM8250-AC Adreno 650 OPPs: 305, 400, 441, 490, 525, 587, 670 MHz (hard cap = 670 MHz).
+//   - SM8250 LLCC slices: LLCC_GPU (scid=11, 3072 KiB), LLCC_GPUHTW (scid=12, 512 KiB).
+//   - a6xx.xml GBIF_SCACHE_CNTL0 = 0x3c01, GBIF_SCACHE_CNTL1 = 0x3c02 (byte offsets * 4).
+#define GPB_A650_OPP_COUNT              7u
+#define GPB_A650_MAX_BW_INDEX           7u
+#define GPB_A650_THERMAL_WARN_MC        80000   // 80 C: step down 1 OPP
+#define GPB_A650_THERMAL_CRIT_MC        85000   // 85 C: cap at OPP index 3 (490 MHz)
+
+#define GPB_SM8250_LLCC_SCID_GPU        11u     // 3072 KiB System Cache slice for Adreno 650
+#define GPB_SM8250_LLCC_SCID_GPUHTW     12u     // 512 KiB System Cache slice for SMMU HTW
+#define GPB_A6XX_GBIF_SCACHE_CNTL0      (0x3c01u * 4u)
+#define GPB_A6XX_GBIF_SCACHE_CNTL1      (0x3c02u * 4u)
+#define GPB_A6XX_UCHE_CACHE_WAYS        (0x0e17u * 4u)
+#define GPB_A6XX_RB_NC_MODE_CNTL        (0x8e08u * 4u)
+#define GPB_A6XX_SP_NC_MODE_CNTL        (0xae02u * 4u)
+#define GPB_A6XX_TPL1_NC_MODE_CNTL      (0xb604u * 4u)
+
+// HFI_H2F_MSG_GX_BW_PERF_VOTE payload (a6xx_hfi.h): perf_index (0..6) + bw_index (0..7).
+struct gpb_dcvs_state {
+    uint32_t opp_hz[GPB_A650_OPP_COUNT];
+    uint32_t cur_opp;          // 0..6 (0=305 MHz, 6=670 MHz)
+    uint32_t cur_bw_index;     // 0..7 DDR interconnect vote level
+    uint32_t busy_pct;         // 0..100
+    int32_t  gpu_temp_mc;      // millidegrees C (e.g. 55000 = 55.0 C)
+    uint32_t up_threshold;     // default 65%
+    uint32_t down_threshold;   // default 25%
+    uint8_t  thermal_clamped;
+};
+
+struct gpb_hfi_perf_vote {
+    uint32_t perf_index;       // 0..6 (GMU GX OPP table index)
+    uint32_t bw_index;         // 0..7 (DDR interconnect vote index)
+    uint32_t target_hz;
+};
+
+static inline void gpb_dcvs_init(struct gpb_dcvs_state *st) {
+    if (!st) return;
+    static const uint32_t k_sm8250_opps[GPB_A650_OPP_COUNT] = {
+        305000000u, 400000000u, 441000000u, 490000000u,
+        525000000u, 587000000u, 670000000u
+    };
+    for (unsigned i = 0; i < GPB_A650_OPP_COUNT; ++i) st->opp_hz[i] = k_sm8250_opps[i];
+    st->cur_opp = 0u;
+    st->cur_bw_index = 1u;
+    st->busy_pct = 0u;
+    st->gpu_temp_mc = 40000;
+    st->up_threshold = 65u;
+    st->down_threshold = 25u;
+    st->thermal_clamped = 0u;
+}
+
+static inline uint32_t gpb_dcvs_select_bw_index(uint32_t opp_idx, uint32_t busy_pct) {
+    // Map GPU OPP + load to SM8250 LPDDR5 BW vote (1..7) so 1800x2880@120Hz never starves.
+    uint32_t bw = opp_idx + 1u;
+    if (busy_pct >= 80u && bw < GPB_A650_MAX_BW_INDEX) bw++;
+    if (bw > GPB_A650_MAX_BW_INDEX) bw = GPB_A650_MAX_BW_INDEX;
+    return bw;
+}
+
+static inline void gpb_dcvs_update(struct gpb_dcvs_state *st, uint32_t busy_pct,
+                                   int32_t gpu_temp_mc, int boost_hint,
+                                   struct gpb_hfi_perf_vote *vote_out) {
+    if (!st) return;
+    if (busy_pct > 100u) busy_pct = 100u;
+    st->busy_pct = busy_pct;
+    st->gpu_temp_mc = gpu_temp_mc;
+
+    uint32_t next_opp = st->cur_opp;
+    if (boost_hint || busy_pct >= 90u) {
+        next_opp = GPB_A650_OPP_COUNT - 1u;  // Immediate ramp to 670 MHz for burst / 120Hz frame
+    } else if (busy_pct >= st->up_threshold) {
+        if (next_opp + 1u < GPB_A650_OPP_COUNT) next_opp++;
+    } else if (busy_pct <= st->down_threshold) {
+        if (next_opp > 0u) next_opp--;
+    }
+
+    // Thermal headroom clamp (preserves E-core-first budget, prevents runaway heat).
+    st->thermal_clamped = 0u;
+    if (gpu_temp_mc >= GPB_A650_THERMAL_CRIT_MC) {
+        if (next_opp > 3u) { next_opp = 3u; st->thermal_clamped = 1u; }
+    } else if (gpu_temp_mc >= GPB_A650_THERMAL_WARN_MC) {
+        if (next_opp > 5u) { next_opp = 5u; st->thermal_clamped = 1u; }
+    }
+
+    st->cur_opp = next_opp;
+    st->cur_bw_index = gpb_dcvs_select_bw_index(next_opp, busy_pct);
+    if (vote_out) {
+        vote_out->perf_index = st->cur_opp;
+        vote_out->bw_index   = st->cur_bw_index;
+        vote_out->target_hz  = st->opp_hz[st->cur_opp];
+    }
+}
+
+struct gpb_llcc_config {
+    uint32_t gpu_scid;         // 11 (SM8250 LLCC_GPU)
+    uint32_t gpuhtw_scid;      // 12 (SM8250 LLCC_GPUHTW)
+    uint32_t scache_cntl0;     // GBIF_SCACHE_CNTL0
+    uint32_t scache_cntl1;     // GBIF_SCACHE_CNTL1 (replicated 5-bit SCID across 6 GBIF clients)
+};
+
+static inline void gpb_llcc_a650_default(struct gpb_llcc_config *cfg) {
+    if (!cfg) return;
+    uint32_t s = GPB_SM8250_LLCC_SCID_GPU & 0x1Fu;
+    cfg->gpu_scid     = GPB_SM8250_LLCC_SCID_GPU;
+    cfg->gpuhtw_scid  = GPB_SM8250_LLCC_SCID_GPUHTW;
+    // Linux a6xx_llc_activate(): enable read/write system-cache allocation in GBIF_SCACHE_CNTL0.
+    cfg->scache_cntl0 = (1u << 8) | (1u << 10);
+    // Replicate 5-bit GPU SCID across GBIF client slots 0..5 (bits [29:0]).
+    cfg->scache_cntl1 = s | (s << 5) | (s << 10) | (s << 15) | (s << 20) | (s << 25);
+}
+
+// Program GBIF System Cache (LLCC) registers when GX power domain is active.
+// Returns 0 on success, 1 if prerequisites (CX+GX) are not met, -1 on MMIO error.
+static inline int gpb_llcc_program_gbif(const struct gpb_io *io, struct gpb_result *r,
+                                        const struct gpb_llcc_config *cfg) {
+    if (!io || !r || !cfg) return -1;
+    if (r->cc != GPB_DONE || !gpb_gdsc_on(r->cx_gdscr) || !gpb_gdsc_on(r->gx_gdscr)) return 1;
+    if (io->write32(io->cookie, GPB_WIN_GPU, GPB_A6XX_GBIF_SCACHE_CNTL1, cfg->scache_cntl1)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPU, GPB_A6XX_GBIF_SCACHE_CNTL0, cfg->scache_cntl0)) return -1;
+    return 0;
+}
+
 #endif
