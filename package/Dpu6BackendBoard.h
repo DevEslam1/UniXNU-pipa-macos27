@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure C11, host-testable, zero-SError SM8250 (DPU v6.0, `pipa`) scanout backend specification.
+//
+// Supplies exact verified hardware constants, Apps SMMU CB4 32-bit identity/black/slot-window
+// page-table builder & validator, strict UBWC 4.0 surface validation, 10-bit XR10 (`b3a8`)
+// validation + INTF_PANEL_FORMAT selector, and a mandatory clock-guard gate (`clocks_safe &&
+// mdss_mapped`) that refuses every DPU register write when unguarded.
+//
+// Matches:
+//   - package/DisplayBoard.h (SDE 6.0 offsets, INTF1/2, boot FB, Phase A+B clock guard)
+//   - package/FlipProbe.cpp  (DRAM banks, black-buffer ranges, SID 0x820 / mask 0x402 / CB4)
+//   - docs/NATIVE-METAL-A650-ROADMAP.md (A650 UBWC 4.0: hbb=16, swizzle=6, macrotile=1)
+//   - ../unixnu-deps/UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h (ABI v1 caps & UBWC rules)
+#ifndef PIPA_DPU6_BACKEND_BOARD_H
+#define PIPA_DPU6_BACKEND_BOARD_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// 1. SM8250 DPU v6.0 Hardware Constants (NOT SM8550 DPU 9.x!)
+// ============================================================================
+#define DPU6_MDSS_BASE              0x0ae00000ULL
+#define DPU6_DPU_BASE               0x0ae01000ULL
+#define DPU6_DPU_SIZE               0x0008f000ULL
+
+#define DPU6_HW_VERSION_OFF         0x00000u
+#define DPU6_HW_VERSION_EXPECTED    0x60000000u  // SDE 6.0 (vs SM8550 DPU 9.2 = 0x90020000)
+
+#define DPU6_CTL0_OFF               0x01000u     // SM8250 (vs SM8550 = 0x15000)
+#define DPU6_CTL1_OFF               0x01200u
+#define DPU6_CTL_FLUSH_REL          0x00018u
+#define DPU6_CTL0_FLUSH             (DPU6_CTL0_OFF + DPU6_CTL_FLUSH_REL)  // 0x01018
+#define DPU6_CTL_FLUSH_VIG0         (1u << 0)
+#define DPU6_CTL_FLUSH_VIG1         (1u << 1)
+#define DPU6_CTL_FLUSH_DUAL_VIG     (DPU6_CTL_FLUSH_VIG0 | DPU6_CTL_FLUSH_VIG1)
+
+#define DPU6_VIG0_OFF               0x04000u
+#define DPU6_VIG1_OFF               0x06000u
+#define DPU6_SSPP_SRC_SIZE          0x000u
+#define DPU6_SSPP_SRC_XY            0x008u
+#define DPU6_SSPP_SRC0_ADDR         0x014u
+#define DPU6_SSPP_SRC_YSTRIDE0      0x024u
+#define DPU6_SSPP_SRC_FORMAT        0x030u
+#define DPU6_SSPP_ADDR_ALIGN        16u
+#define DPU6_SSPP_MAX_STRIDE        0xffffu
+
+#define DPU6_INTF0_OFF              0x6a000u     // DP0
+#define DPU6_INTF1_OFF              0x6a800u     // DSI0
+#define DPU6_INTF2_OFF              0x6b000u     // DSI1
+#define DPU6_INTF_PANEL_FORMAT_REL  0x00090u
+
+// Default UEFI GOP continuous-splash framebuffer on Xiaomi Pad 6 (`pipa`)
+#define DPU6_PANEL_WIDTH            1800u
+#define DPU6_PANEL_HEIGHT           2880u
+#define DPU6_BOOT_FB_PA             0x9c000000u  // (vs SM8550 = 0xb8000000)
+#define DPU6_BOOT_FB_STRIDE         7200u        // 1800 * 4 = 0x1c20 (vs SM8550 = 0x2fa0)
+
+// INTF_PANEL_FORMAT encodings (dpu_hw_intf.c L219):
+//   bits[1:0]=R_BPC, bits[3:2]=G_BPC, bits[5:4]=B_BPC (3=8bpc, 1=10bpc), bits[13:8]=0x21 (RGB888)
+#define DPU6_INTF_FMT_RGB888_8BPC   0x0000213fu  // BPC8=3 | (3<<2) | (3<<4) | (0x21<<8)
+#define DPU6_INTF_FMT_RGB101010_10BPC 0x00002115u // BPC10=1 | (1<<2) | (1<<4) | (0x21<<8)
+
+// Pixel format FourCCs
+#define DPU6_FMT_BGRA8              0x42475241u  // 'BGRA'
+#define DPU6_FMT_BGRA8_COMP         0x26424741u  // '&BGA'
+#define DPU6_FMT_L10R               0x6c313072u  // 'l10r'
+#define DPU6_FMT_XR10               0x62336138u  // 'b3a8' (BGR10XR, 32-bit packed)
+#define DPU6_FMT_RGBA16F            0x52476841u  // 'RGhA'
+
+// Backend capability bits (matching NativeDpuBackend.h enum CapBits)
+#define DPU6_CAP_MULTI_LAYER        (1ULL << 0)
+#define DPU6_CAP_10BIT_L10R         (1ULL << 4)
+#define DPU6_CAP_UBWC_DIRECT        (1ULL << 6)
+#define DPU6_CAP_UBWC_COMPANION     (1ULL << 7)
+#define DPU6_CAP_FAST_FLIP          (1ULL << 8)
+#define DPU6_CAP_SMMU_LEAF_AUDIT    (1ULL << 9)
+#define DPU6_CAP_DYNAMIC_REFRESH    (1ULL << 10)
+#define DPU6_BACKEND_CAPS_UBWC4     (DPU6_CAP_UBWC_DIRECT | DPU6_CAP_UBWC_COMPANION | DPU6_CAP_FAST_FLIP)
+
+// ============================================================================
+// 2. Apps SMMU CB4 Configuration & 32-bit Identity/Black/Slot-Window Map
+// ============================================================================
+#define DPU6_SMMU_BASE              0x15000000ULL
+#define DPU6_SMMU_SIZE              0x00100000ULL
+#define DPU6_SMMU_SID_UNSEC         0x0820u      // sm8250.dtsi L4701 (vs SM8550 = 0x1c00)
+#define DPU6_SMMU_SID_MASK          0x0402u      // Shared mask — SMR/S2CR must stay read-only!
+#define DPU6_SMMU_SID_SEC           0x0840u
+#define DPU6_SMMU_CB_INDEX          4u           // Context bank 4 (vs SM8550 = 3)
+#define DPU6_SMMU_ASID              0x3fu
+
+// Mandatory CB4 fault/walk attributes (prevents interconnect stall/hang on stray fetch)
+#define DPU6_SMMU_STALL_ON_FAULT    0u
+#define DPU6_SMMU_CONTINUE_AFTER_FAULT 1u
+#define DPU6_SMMU_COHERENT_WALK     1u
+#define DPU6_SMMU_TCR2_SEP          7u           // Sign-extension / 32-bit split matching NativeUfs
+
+// 32-bit input address space partitioned into 2048 x 2 MiB blocks (1 L1 table + 4 L2 tables)
+#define DPU6_SMMU_BLOCK_BYTES       0x00200000ULL  // 2 MiB
+#define DPU6_SMMU_BLOCKS_PER_L2     512u
+#define DPU6_SMMU_L2_TABLES         4u
+#define DPU6_SMMU_TOTAL_BLOCKS      (DPU6_SMMU_L2_TABLES * DPU6_SMMU_BLOCKS_PER_L2) // 2048
+#define DPU6_SMMU_PAGE_BYTES        4096ULL
+#define DPU6_SMMU_OA_MASK_4K        0x0000fffffffff000ULL
+#define DPU6_SMMU_OA_MASK_2M        0x0000ffffffe00000ULL
+
+// DRAM & reserved VA ranges on Xiaomi Pad 6 (FlipProbe.cpp L104-119)
+#define DPU6_VA_LOW_BLACK_LO        0x00000000ULL
+#define DPU6_VA_LOW_BLACK_HI        0x80000000ULL  // No DRAM below 0x80000000 -> black buffer
+#define DPU6_VA_BANK1_LO            0x80000000ULL
+#define DPU6_VA_BANK1_HI            0xb7700000ULL  // DRAM bank 1 (incl. 0x9c000000 boot FB) -> identity
+#define DPU6_VA_GAP_BLACK_LO        0xb7700000ULL
+#define DPU6_VA_GAP_BLACK_HI        0xc0000000ULL  // Inter-bank gap -> black buffer
+#define DPU6_VA_SLOT_WINDOW_LO      0xc0000000ULL
+#define DPU6_VA_SLOT_WINDOW_HI      0xd0000000ULL  // 256 MiB L3 4 KiB slot window for surface IOVAs
+#define DPU6_VA_BANK2_LO            0xd0000000ULL
+#define DPU6_VA_BANK2_HI            0x100000000ULL // DRAM bank 2 low -> identity
+
+// Level-2 2 MiB block attributes: PXN|UXN (54:53), nG (11), AF (10), SH=IS (9:8=3), AP[1]=1 (6), block (01)
+#define DPU6_SMMU_BLK_ATTRS         ((3ULL << 53) | (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6))
+#define DPU6_SMMU_DESC_TABLE        3ULL
+#define DPU6_SMMU_DESC_BLOCK        1ULL
+
+typedef enum dpu6_va_class {
+    DPU6_VA_CLASS_BLACK_LOW = 0,
+    DPU6_VA_CLASS_IDENTITY_BANK1,
+    DPU6_VA_CLASS_BLACK_GAP,
+    DPU6_VA_CLASS_SLOT_WINDOW,
+    DPU6_VA_CLASS_IDENTITY_BANK2,
+} dpu6_va_class_t;
+
+typedef struct dpu6_smmu_cb_cfg {
+    uint16_t sid;
+    uint16_t sid_mask;
+    uint8_t  cb_index;
+    uint8_t  asid;
+    uint8_t  stall_on_fault;
+    uint8_t  continue_after_fault;
+    uint8_t  coherent_walk;
+    uint8_t  tcr2_sep;
+} dpu6_smmu_cb_cfg_t;
+
+static inline dpu6_smmu_cb_cfg_t dpu6_default_cb4_cfg(void) {
+    dpu6_smmu_cb_cfg_t c;
+    c.sid = DPU6_SMMU_SID_UNSEC;
+    c.sid_mask = DPU6_SMMU_SID_MASK;
+    c.cb_index = DPU6_SMMU_CB_INDEX;
+    c.asid = DPU6_SMMU_ASID;
+    c.stall_on_fault = DPU6_SMMU_STALL_ON_FAULT;
+    c.continue_after_fault = DPU6_SMMU_CONTINUE_AFTER_FAULT;
+    c.coherent_walk = DPU6_SMMU_COHERENT_WALK;
+    c.tcr2_sep = DPU6_SMMU_TCR2_SEP;
+    return c;
+}
+
+static inline int dpu6_smmu_cb_cfg_safe(const dpu6_smmu_cb_cfg_t *c) {
+    if (!c) return 0;
+    if (c->sid != DPU6_SMMU_SID_UNSEC || c->sid_mask != DPU6_SMMU_SID_MASK) return 0;
+    if (c->cb_index != DPU6_SMMU_CB_INDEX) return 0;
+    if (c->stall_on_fault != 0u) return 0;
+    if (c->continue_after_fault != 1u) return 0;
+    if (c->coherent_walk != 1u) return 0;
+    if (c->tcr2_sep != DPU6_SMMU_TCR2_SEP) return 0;
+    return 1;
+}
+
+static inline dpu6_va_class_t dpu6_smmu_classify_block(uint64_t base) {
+    uint64_t end = base + DPU6_SMMU_BLOCK_BYTES;
+    if (base >= DPU6_VA_BANK1_LO && end <= DPU6_VA_BANK1_HI) {
+        return DPU6_VA_CLASS_IDENTITY_BANK1;
+    }
+    if (base >= DPU6_VA_BANK2_LO && end <= DPU6_VA_BANK2_HI) {
+        return DPU6_VA_CLASS_IDENTITY_BANK2;
+    }
+    if (base >= DPU6_VA_SLOT_WINDOW_LO && end <= DPU6_VA_SLOT_WINDOW_HI) {
+        return DPU6_VA_CLASS_SLOT_WINDOW;
+    }
+    if (base < DPU6_VA_LOW_BLACK_HI) {
+        return DPU6_VA_CLASS_BLACK_LOW;
+    }
+    return DPU6_VA_CLASS_BLACK_GAP;
+}
+
+// Build 1 L1 table (4 entries) + 4 L2 tables (512 entries each = 2048 2 MiB blocks).
+// `l2_phys[g]` holds the 4 KiB-aligned PA of L2 table g; `slot_l2_block_pa` is the
+// initial 2 MiB-aligned PA (typically black buffer) placed in the slot window until L3 tables
+// are wired per slot. Returns 0 on success, -22 (-EINVAL) on bad alignment/args.
+static inline int dpu6_smmu_build_32bit_map(uint64_t l1[4],
+                                            uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2],
+                                            const uint64_t l2_phys[DPU6_SMMU_L2_TABLES],
+                                            uint64_t black_2m_pa,
+                                            uint64_t slot_2m_pa) {
+    if (!l1 || !l2 || !l2_phys) return -22;
+    if (black_2m_pa == 0ULL || (black_2m_pa & (DPU6_SMMU_BLOCK_BYTES - 1ULL)) != 0ULL) return -22;
+    if (slot_2m_pa == 0ULL || (slot_2m_pa & (DPU6_SMMU_BLOCK_BYTES - 1ULL)) != 0ULL) return -22;
+
+    for (uint32_t g = 0u; g < DPU6_SMMU_L2_TABLES; ++g) {
+        if (l2_phys[g] == 0ULL || (l2_phys[g] & (DPU6_SMMU_PAGE_BYTES - 1ULL)) != 0ULL) return -22;
+        l1[g] = (l2_phys[g] & DPU6_SMMU_OA_MASK_4K) | DPU6_SMMU_DESC_TABLE;
+        for (uint32_t i = 0u; i < DPU6_SMMU_BLOCKS_PER_L2; ++i) {
+            uint64_t va = ((uint64_t)g << 30) | ((uint64_t)i << 21);
+            dpu6_va_class_t cls = dpu6_smmu_classify_block(va);
+            uint64_t oa = black_2m_pa;
+            if (cls == DPU6_VA_CLASS_IDENTITY_BANK1 || cls == DPU6_VA_CLASS_IDENTITY_BANK2) {
+                oa = va;
+            } else if (cls == DPU6_VA_CLASS_SLOT_WINDOW) {
+                oa = slot_2m_pa;
+            }
+            l2[g][i] = (oa & DPU6_SMMU_OA_MASK_2M) | DPU6_SMMU_BLK_ATTRS | DPU6_SMMU_DESC_BLOCK;
+        }
+    }
+    return 0;
+}
+
+// Independently walk & verify all 2048 2 MiB descriptors. Returns 0 when 100% valid,
+// otherwise the count of mismatched/invalid descriptors.
+static inline uint32_t dpu6_smmu_validate_32bit_map(
+    const uint64_t l1[4],
+    const uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2],
+    const uint64_t l2_phys[DPU6_SMMU_L2_TABLES],
+    uint64_t black_2m_pa,
+    uint64_t slot_2m_pa) {
+    if (!l1 || !l2 || !l2_phys) return DPU6_SMMU_TOTAL_BLOCKS;
+    uint32_t bad = 0u;
+    for (uint32_t g = 0u; g < DPU6_SMMU_L2_TABLES; ++g) {
+        if ((l1[g] & 3ULL) != DPU6_SMMU_DESC_TABLE ||
+            (l1[g] & DPU6_SMMU_OA_MASK_4K) != (l2_phys[g] & DPU6_SMMU_OA_MASK_4K)) {
+            bad += DPU6_SMMU_BLOCKS_PER_L2;
+            continue;
+        }
+        for (uint32_t i = 0u; i < DPU6_SMMU_BLOCKS_PER_L2; ++i) {
+            uint64_t va = ((uint64_t)g << 30) | ((uint64_t)i << 21);
+            dpu6_va_class_t cls = dpu6_smmu_classify_block(va);
+            uint64_t want = black_2m_pa;
+            if (cls == DPU6_VA_CLASS_IDENTITY_BANK1 || cls == DPU6_VA_CLASS_IDENTITY_BANK2) {
+                want = va;
+            } else if (cls == DPU6_VA_CLASS_SLOT_WINDOW) {
+                want = slot_2m_pa;
+            }
+            uint64_t desc = l2[g][i];
+            if ((desc & 3ULL) != DPU6_SMMU_DESC_BLOCK ||
+                (desc & DPU6_SMMU_OA_MASK_2M) != (want & DPU6_SMMU_OA_MASK_2M) ||
+                (desc & DPU6_SMMU_BLK_ATTRS) != DPU6_SMMU_BLK_ATTRS) {
+                bad++;
+            }
+        }
+    }
+    return bad;
+}
+
+// Translate a 32-bit VA through the validated 2 MiB block map (returns 0 on invalid descriptor).
+static inline uint64_t dpu6_smmu_translate_32bit(
+    const uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2],
+    uint32_t va) {
+    uint32_t g = (va >> 30) & 3u;
+    uint32_t i = (va >> 21) & 0x1ffu;
+    uint64_t desc = l2[g][i];
+    if ((desc & 3ULL) != DPU6_SMMU_DESC_BLOCK) return 0ULL;
+    return (desc & DPU6_SMMU_OA_MASK_2M) | (uint64_t)(va & (uint32_t)(DPU6_SMMU_BLOCK_BYTES - 1ULL));
+}
+
+// ============================================================================
+// 3. Strict UBWC 4.0 Surface Validation (Adreno 650 / SM8250)
+// ============================================================================
+#define DPU6_UBWC_VERSION           4u
+#define DPU6_UBWC_HIGHEST_BANK_BIT  16u
+#define DPU6_UBWC_SWIZZLE           6u
+#define DPU6_UBWC_MACROTILE_MODE    1u
+#define DPU6_UBWC_MAX_TOTAL_BYTES   (64u << 20)  // 64 MiB
+#define DPU6_UBWC_PIXEL_OFF_ALIGN   4096u
+#define DPU6_UBWC_PIXEL_PITCH_ALIGN 256u
+#define DPU6_UBWC_FLAG_PITCH_ALIGN  64u
+
+typedef struct dpu6_ubwc_info {
+    uint8_t  active;
+    uint8_t  ubwc_version;
+    uint8_t  highest_bank_bit;
+    uint8_t  ubwc_swizzle;
+    uint8_t  macrotile_mode;
+    uint32_t pixel_offset;
+    uint32_t pixel_pitch;
+    uint32_t flag_pitch;
+    uint32_t total_bytes;
+} dpu6_ubwc_info_t;
+
+// Mirrors NativeLegacyDisplay::validUbwcCoverage() AND enforces A650 UBWC 4.0 geometry params.
+static inline int dpu6_ubwc4_validate(const dpu6_ubwc_info_t *u, uint32_t w, uint32_t h) {
+    if (!u || !u->active || w == 0u || h == 0u) return 0;
+    if (u->ubwc_version != DPU6_UBWC_VERSION) return 0;
+    if (u->highest_bank_bit != DPU6_UBWC_HIGHEST_BANK_BIT) return 0;
+    if (u->ubwc_swizzle != DPU6_UBWC_SWIZZLE) return 0;
+    if (u->macrotile_mode != DPU6_UBWC_MACROTILE_MODE) return 0;
+    if (u->total_bytes > DPU6_UBWC_MAX_TOTAL_BYTES) return 0;
+    if (u->pixel_offset < DPU6_UBWC_PIXEL_OFF_ALIGN || u->pixel_offset >= u->total_bytes) return 0;
+    if ((u->pixel_offset & (DPU6_UBWC_PIXEL_OFF_ALIGN - 1u)) != 0u) return 0;
+    if (u->pixel_pitch == 0u || u->pixel_pitch > DPU6_SSPP_MAX_STRIDE) return 0;
+    if ((u->pixel_pitch & (DPU6_UBWC_PIXEL_PITCH_ALIGN - 1u)) != 0u) return 0;
+    if (u->flag_pitch == 0u || u->flag_pitch > DPU6_SSPP_MAX_STRIDE) return 0;
+    if ((u->flag_pitch & (DPU6_UBWC_FLAG_PITCH_ALIGN - 1u)) != 0u) return 0;
+    if (w > u->pixel_pitch / 4u) return 0;
+    if (h > (u->total_bytes - u->pixel_offset) / u->pixel_pitch) return 0;
+    if ((w + 15u) / 16u > u->flag_pitch) return 0;
+    if ((h + 3u) / 4u > u->pixel_offset / u->flag_pitch) return 0;
+    return 1;
+}
+
+// ============================================================================
+// 4. 10-bit XR10 (`b3a8`) Validation & INTF_PANEL_FORMAT Selector
+// ============================================================================
+static inline int dpu6_is_xr10_format(uint32_t fourcc) {
+    return (fourcc == DPU6_FMT_XR10) ? 1 : 0;
+}
+
+static inline int dpu6_validate_xr10_surface(uint32_t fourcc, uint32_t planes,
+                                             uint32_t width, uint32_t height,
+                                             uint32_t stride, uint64_t bytes) {
+    if (!dpu6_is_xr10_format(fourcc)) return 0;
+    if (planes > 1u) return 0;  // Single-plane packed BGR10XR scanout only
+    if (width == 0u || width > DPU6_PANEL_WIDTH || (width & 1u) != 0u) return 0;
+    if (height == 0u || height > DPU6_PANEL_HEIGHT) return 0;
+    if (stride < width * 4u || (stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) != 0u ||
+        stride > DPU6_SSPP_MAX_STRIDE) return 0;
+    uint64_t needed = (uint64_t)stride * (uint64_t)(height - 1u) + (uint64_t)width * 4ULL;
+    if (bytes < needed) return 0;
+    return 1;
+}
+
+static inline uint32_t dpu6_select_intf_panel_format(int ten_bit) {
+    return ten_bit ? DPU6_INTF_FMT_RGB101010_10BPC : DPU6_INTF_FMT_RGB888_8BPC;
+}
+
+// ============================================================================
+// 5. Zero-SError Clock-Guarded Write Helpers
+// ============================================================================
+typedef struct dpu6_guard_state {
+    uint8_t  clocks_safe;
+    uint8_t  mdss_mapped;
+    uint32_t writes_allowed;
+    uint32_t writes_blocked;
+} dpu6_guard_state_t;
+
+typedef struct dpu6_mmio_ops {
+    void (*wr32)(void *ctx, uint32_t off, uint32_t val);
+    void *ctx;
+} dpu6_mmio_ops_t;
+
+static inline int dpu6_guard_ready(const dpu6_guard_state_t *g) {
+    return (g && g->clocks_safe && g->mdss_mapped) ? 1 : 0;
+}
+
+static inline int dpu6_guarded_wr32(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops,
+                                    uint32_t off, uint32_t val) {
+    if (!dpu6_guard_ready(g) || !ops || !ops->wr32) {
+        if (g) g->writes_blocked++;
+        return -13;  // -EACCES: clock gate closed or MDSS unmapped
+    }
+    if ((uint64_t)off + 4ULL > DPU6_DPU_SIZE) {
+        g->writes_blocked++;
+        return -22;  // -EINVAL: out-of-range DPU offset
+    }
+    ops->wr32(ops->ctx, off, val);
+    g->writes_allowed++;
+    return 0;
+}
+
+// Linear dual-pipe scanout flip (VIG0/VIG1 + CTL0_FLUSH=0x3 at 0x01018).
+// Refuses UBWC surfaces on the linear path and refuses unguarded writes.
+static inline int dpu6_present_linear(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops,
+                                      uint64_t iova, uint32_t width, uint32_t height,
+                                      uint32_t stride, int is_ubwc) {
+    if (!dpu6_guard_ready(g)) {
+        if (g) g->writes_blocked++;
+        return -13;
+    }
+    if (is_ubwc) return -22;  // Never scan out UBWC on linear register path
+    if (iova == 0ULL || (iova & (DPU6_SSPP_ADDR_ALIGN - 1ULL)) != 0ULL) return -22;
+    if (iova > 0xffffffffULL) return -75;  // -EOVERFLOW (> 32-bit SRC0_ADDR)
+    if (width == 0u || width > DPU6_PANEL_WIDTH || (width & 1u) != 0u) return -22;
+    if (height == 0u || height > DPU6_PANEL_HEIGHT) return -22;
+    if (stride < width * 4u || (stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) != 0u ||
+        stride > DPU6_SSPP_MAX_STRIDE) return -22;
+
+    uint32_t addr32 = (uint32_t)iova;
+    int rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SRC0_ADDR, addr32);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC0_ADDR, addr32);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
+    return rc;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // PIPA_DPU6_BACKEND_BOARD_H

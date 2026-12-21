@@ -372,6 +372,8 @@ kernel_args = [
   "sheng-disable-watchdogd=1",
   "wdt=-1",
   "ci-mps=0",
+  "ramoops-quiet=0",
+  "phase1-obs=1",
 ]
 # Note: 0x5de1134 text_fixups removed — NOPing it forces WindowServer onto unsupported 'b3a8'/RGB10A82PXR10 instead of RGhA + fb-half=2 GPU scanout.
 
