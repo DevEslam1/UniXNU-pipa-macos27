@@ -648,8 +648,13 @@ void btGeniSpiHandler(void *) {
 }
 
 void btConfigureSmmuAndIrq(void) {
+    unsigned useIrq = 0u;
+    PE_parse_boot_argn("pipa-bt-irq", &useIrq, sizeof useIrq);
+    if (!useIrq) {
+        return;
+    }
     Region smmu;
-    if (mapRegion(0x15000000ULL, 0x20000ULL, smmu)) {
+    if (mapRegion(0x15000000ULL, 0xca000ULL, smmu)) {
         struct smmu_io io = {
             .ctx = reinterpret_cast<void *>(smmu.va),
             .rd = [](void *c, unsigned off) -> uint32_t {
@@ -661,12 +666,10 @@ void btConfigureSmmuAndIrq(void) {
             },
         };
         struct smmu_plan plan = smmu_plan_bypass(&io, BT_QUP_SMMU_SID, 0x80000000ULL, 0x80000000ULL);
-        const char *err = smmu_configure_bypass(&io, &plan, BT_QUP_SMMU_SID);
+        const char *err = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, BT_QUP_SMMU_SID);
         gBt.smmuBypassed = (err == nullptr);
     }
-    unsigned useIrq = 1u;
-    PE_parse_boot_argn("pipa-bt-irq", &useIrq, sizeof useIrq);
-    if (useIrq && &armcpu_spi_attach != nullptr && gBt.se.va) {
+    if (&armcpu_spi_attach != nullptr && gBt.se.va) {
         uint32_t rb = 0;
         uint64_t router = 0;
         IOReturn rc = armcpu_spi_attach(BT_SE_INTID, false, btGeniSpiHandler, nullptr, &rb, &router);
