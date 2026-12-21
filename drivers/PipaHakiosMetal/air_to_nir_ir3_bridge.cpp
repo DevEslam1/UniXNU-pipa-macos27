@@ -29,14 +29,13 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MemoryBuffer.h>
 
-extern "C" {
+// Mesa headers manage their own extern "C" guards and include C++ atomic helpers via no_extern_c.h.
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
 #include "freedreno/ir3/ir3_shader.h"
 #include "util/ralloc.h"
-}
 
 namespace {
 
