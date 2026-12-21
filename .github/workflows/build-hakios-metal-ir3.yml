@@ -55,7 +55,7 @@ jobs:
             -DLLVM_ENABLE_CURSES=OFF \
             -DLLVM_ENABLE_RTTI=OFF \
             -DLLVM_ENABLE_EH=OFF \
-            -DLLVM_DISTRIBUTION_COMPONENTS="llvm-headers;llvm-config;LLVMBitReader;LLVMCore;LLVMIRReader;LLVMSupport;LLVMDemangle;LLVMBitstreamReader;LLVMRemarks;LLVMBinaryFormat;LLVMTargetParser"
+            -DLLVM_DISTRIBUTION_COMPONENTS="llvm-headers;llvm-config;LLVMAsmParser;LLVMBitReader;LLVMCore;LLVMIRReader;LLVMSupport;LLVMDemangle;LLVMBitstreamReader;LLVMRemarks;LLVMBinaryFormat;LLVMTargetParser"
           ninja -C "${{ runner.temp }}/llvm-build" install-distribution
 
       - name: Build Mesa static libfreedreno_ir3 + libnir + libmesa_util (arm64e)
