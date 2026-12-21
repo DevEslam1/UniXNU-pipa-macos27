@@ -22,7 +22,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install meson ninja llvm@19 python@3
+          brew install meson ninja llvm@19 python@3 glslang
           python3 -m pip install --user --break-system-packages mako pyyaml || python3 -m pip install --user mako pyyaml
 
       - name: Build Mesa static libfreedreno_ir3 + libnir + libmesa_util (arm64e)
