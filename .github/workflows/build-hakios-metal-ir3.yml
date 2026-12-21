@@ -32,7 +32,21 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "${{ runner.temp }}/mesa-src"
           SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          cat > "${{ runner.temp }}/cross-arm64e.ini" << EOF
+          [binaries]
+          c = ['clang', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
+          cpp = ['clang++', '-arch', 'arm64e', '-isysroot', '${SDK}', '-mmacosx-version-min=15.0']
+          ar = 'ar'
+          strip = 'strip'
+
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
           meson setup "${{ runner.temp }}/mesa-build" "${{ runner.temp }}/mesa-src" \
+            --cross-file "${{ runner.temp }}/cross-arm64e.ini" \
             -Dbuildtype=release \
             -Ddefault_library=static \
             -Dplatforms= \
@@ -44,9 +58,7 @@ jobs:
             -Dgles1=disabled \
             -Dgles2=disabled \
             -Dllvm=disabled \
-            -Dtools=freedreno \
-            -Dc_args="-arch arm64e -isysroot ${SDK} -mmacosx-version-min=15.0" \
-            -Dcpp_args="-arch arm64e -isysroot ${SDK} -mmacosx-version-min=15.0"
+            -Dtools=freedreno
           ninja -C "${{ runner.temp }}/mesa-build" \
             src/freedreno/ir3/libfreedreno_ir3.a \
             src/freedreno/common/libfreedreno_common.a \

@@ -57,7 +57,6 @@ volatile int pipa_sleep_error;
 
 namespace {
 
-constexpr unsigned kHallPollMs = 50u;
 
 struct Region {
     OSSharedPtr<IOMemoryMap> keep;
