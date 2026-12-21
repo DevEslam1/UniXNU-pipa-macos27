@@ -22,8 +22,41 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install meson ninja llvm@19 python@3 glslang bison flex
+          brew install meson ninja cmake python@3 glslang bison flex
           /opt/homebrew/bin/python3 -m pip install --user --break-system-packages mako pyyaml packaging || python3 -m pip install --user --break-system-packages mako pyyaml packaging
+
+      - name: Cache minimal static LLVM 19 (arm64e)
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-arm64e-install
+          key: llvm-19.1.7-arm64e-minimal-v1
+
+      - name: Build minimal static LLVM 19 (arm64e)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch llvmorg-19.1.7 https://github.com/llvm/llvm-project.git "${{ runner.temp }}/llvm-src"
+          cmake -S "${{ runner.temp }}/llvm-src/llvm" -B "${{ runner.temp }}/llvm-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/llvm-arm64e-install" \
+            -DLLVM_TARGETS_TO_BUILD="" \
+            -DLLVM_BUILD_LLVM_DYLIB=OFF \
+            -DLLVM_LINK_LLVM_DYLIB=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_CURSES=OFF \
+            -DLLVM_ENABLE_RTTI=OFF \
+            -DLLVM_ENABLE_EH=OFF \
+            -DLLVM_DISTRIBUTION_COMPONENTS="llvm-headers;llvm-config;LLVMBitReader;LLVMCore;LLVMIRReader;LLVMSupport;LLVMDemangle;LLVMBitstreamReader;LLVMRemarks;LLVMBinaryFormat;LLVMTargetParser"
+          ninja -C "${{ runner.temp }}/llvm-build" install-distribution
 
       - name: Build Mesa static libfreedreno_ir3 + libnir + libmesa_util (arm64e)
         env:
@@ -75,7 +108,17 @@ jobs:
             src/freedreno/common/libfreedreno_common.a \
             src/compiler/nir/libnir.a \
             src/compiler/libcompiler.a \
+            src/util/libmesa_util.a \
+            src/util/blake3/libblake3.a \
+            src/c11/impl/libmesa_util_c11.a \
+            src/compiler/isaspec/libisaspec.a || \
+          ninja -C "${{ runner.temp }}/mesa-build" \
+            src/freedreno/ir3/libfreedreno_ir3.a \
+            src/freedreno/common/libfreedreno_common.a \
+            src/compiler/nir/libnir.a \
+            src/compiler/libcompiler.a \
             src/util/libmesa_util.a
+          find "${{ runner.temp }}/mesa-build" -name '*.a' | sort
 
       - name: Build PipaHakiosMetal NativeAdrenoMetal.bundle (ENABLE_MESA_IR3=1)
         env:
@@ -84,7 +127,7 @@ jobs:
           MESA_BUILD_DIR: ${{ runner.temp }}/mesa-build
         run: |
           set -euo pipefail
-          export LLVM_CONFIG="$(brew --prefix llvm@19)/bin/llvm-config"
+          export LLVM_CONFIG="${{ runner.temp }}/llvm-arm64e-install/bin/llvm-config"
           export MACOSX27_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           mkdir -p out/macos-27.3
           bash scripts/build-hakios-metal-bundle.sh out/macos-27.3/NativeAdrenoMetal-hakios.bundle

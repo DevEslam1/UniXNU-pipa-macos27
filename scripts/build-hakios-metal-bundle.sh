@@ -36,6 +36,7 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
 
   EXTRA_CFLAGS+=(
     -DPIPA_HAVE_MESA_IR3=1
+    -DNDEBUG
     -DHAVE_PTHREAD=1
     -DHAVE_STRUCT_TIMESPEC=1
     -I"$MESA_SRC_DIR/include"
@@ -63,21 +64,55 @@ if [ "$ENABLE_MESA_IR3" = "1" ]; then
     "$MESA_BUILD_DIR/src/compiler/nir/libnir.a"
     "$MESA_BUILD_DIR/src/compiler/libcompiler.a"
     "$MESA_BUILD_DIR/src/util/libmesa_util.a"
-    "${LLVM_LIBS[@]}"
   )
+  for opt_lib in \
+    "$MESA_BUILD_DIR/src/freedreno/isa/libir3encode.a" \
+    "$MESA_BUILD_DIR/src/freedreno/isa/libir3decode.a" \
+    "$MESA_BUILD_DIR/src/compiler/isaspec/libisaspec.a" \
+    "$MESA_BUILD_DIR/src/util/blake3/libblake3.a" \
+    "$MESA_BUILD_DIR/src/util/libmesa_util_blake3.a" \
+    "$MESA_BUILD_DIR/src/c11/impl/libmesa_util_c11.a"; do
+    if [ -f "$opt_lib" ]; then
+      EXTRA_LDFLAGS+=("$opt_lib")
+    fi
+  done
+  EXTRA_LDFLAGS+=("${LLVM_LIBS[@]}")
   echo "INFO: ENABLE_MESA_IR3=1 (linking libfreedreno_ir3 + libnir + LLVM)"
 fi
 
-clang++ -arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -std=c++17 -O2 -Wall -Wextra \
-  -bundle -fobjc-arc \
-  -I"$ROOT/drivers/PipaHakiosMetal" \
-  "${EXTRA_CFLAGS[@]}" \
-  "$ROOT/drivers/PipaHakiosMetal/plugin/PipaHakiosMetalPlugin.mm" \
+OBJ_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pipa-hakios-metal.XXXXXX")"
+trap 'rm -rf "$OBJ_DIR"' EXIT
+
+C_FLAGS=(-arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -std=c11 -O2 -Wall -Wextra -I"$ROOT/drivers/PipaHakiosMetal")
+CXX_FLAGS=(-arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -std=c++17 -O2 -Wall -Wextra -I"$ROOT/drivers/PipaHakiosMetal")
+if [ "$ENABLE_MESA_IR3" = "1" ]; then
+  C_FLAGS+=(-DPIPA_HAVE_MESA_IR3=1)
+fi
+
+OBJS=()
+for csrc in \
   "$ROOT/drivers/PipaHakiosMetal/PipaHakiosMetal.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650AirCompiler.c" \
   "$ROOT/drivers/PipaHakiosMetal/A650ShaderCache.c" \
-  "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c" \
-  "${EXTRA_SRCS[@]}" \
+  "$ROOT/drivers/PipaHakiosMetal/A650SubAlloc.c"; do
+  obj="$OBJ_DIR/$(basename "$csrc").o"
+  clang "${C_FLAGS[@]}" -c "$csrc" -o "$obj"
+  OBJS+=("$obj")
+done
+
+plugin_obj="$OBJ_DIR/PipaHakiosMetalPlugin.mm.o"
+clang++ "${CXX_FLAGS[@]}" -fobjc-arc "${EXTRA_CFLAGS[@]}" \
+  -c "$ROOT/drivers/PipaHakiosMetal/plugin/PipaHakiosMetalPlugin.mm" -o "$plugin_obj"
+OBJS+=("$plugin_obj")
+
+for xsrc in "${EXTRA_SRCS[@]}"; do
+  xobj="$OBJ_DIR/$(basename "$xsrc").o"
+  clang++ "${CXX_FLAGS[@]}" "${EXTRA_CFLAGS[@]}" -c "$xsrc" -o "$xobj"
+  OBJS+=("$xobj")
+done
+
+clang++ -arch arm64e -isysroot "$SDK" -mmacosx-version-min=27.0 -bundle -fobjc-arc \
+  "${OBJS[@]}" \
   "${EXTRA_LDFLAGS[@]}" \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
   -o "$BIN"
