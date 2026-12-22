@@ -263,6 +263,104 @@ static inline uint64_t dpu6_smmu_translate_32bit(
     return (desc & DPU6_SMMU_OA_MASK_2M) | (uint64_t)(va & (uint32_t)(DPU6_SMMU_BLOCK_BYTES - 1ULL));
 }
 
+// 4-slot L3 4 KiB surface mapping window inside [0xc0000000, 0xd0000000) (256 MiB):
+//   - 4 slots x 64 MiB stride (slot s starts at 0xc0000000 + s * 0x04000000)
+//   - Each slot maps up to 8192 x 4 KiB pages (32 MiB = 16 L3 tables x 512 entries),
+//     matching GopFramebuffer NativeLegacyDisplay's 8192-page directPages limit.
+//   - Tail L3 entries [count..8191] point to black_4k_pa and the upper 32 MiB of each
+//     64 MiB slot stride remains 2 MiB black block descriptors, so stray fetches never fault.
+#define DPU6_SLOT_COUNT             4u
+#define DPU6_SLOT_STRIDE_BYTES      0x04000000ULL  // 64 MiB stride per slot
+#define DPU6_SLOT_L3_TABLES         16u            // 16 x 2 MiB = 32 MiB mapped per slot
+#define DPU6_SLOT_L3_ENTRIES        512u           // 512 x 4 KiB per L3 table
+#define DPU6_SLOT_MAX_PAGES         (DPU6_SLOT_L3_TABLES * DPU6_SLOT_L3_ENTRIES) // 8192
+#define DPU6_SMMU_L2_SLOT_GIGABYTE  3u             // 0xc0000000..0xffffffff sits in L2[3]
+#define DPU6_SMMU_L2_SLOT_STRIDE    32u            // 64 MiB / 2 MiB blocks per slot stride
+#define DPU6_SMMU_DESC_PAGE         3ULL           // Level-3 4 KiB page descriptor (bits[1:0]=11)
+#define DPU6_SMMU_PAGE_ATTRS        DPU6_SMMU_BLK_ATTRS
+#define DPU6_SMMU_OA_LIMIT          (1ULL << 36)   // SM8250 apps_smmu 36-bit output address width
+
+// Total 4 KiB pages required for 1 L1 + 4 L2 + (4 * 16) L3 tables = 69 pages (276 KiB).
+static inline uint32_t dpu6_smmu_pool_pages(void) {
+    return 1u + DPU6_SMMU_L2_TABLES + (DPU6_SLOT_COUNT * DPU6_SLOT_L3_TABLES);
+}
+
+// Base 32-bit IOVA for direct-scanout slot `slot` (0..3), or 0 if out of range.
+static inline uint32_t dpu6_smmu_slot_iova(unsigned slot) {
+    if (slot >= DPU6_SLOT_COUNT) return 0u;
+    return (uint32_t)(DPU6_VA_SLOT_WINDOW_LO + (uint64_t)slot * DPU6_SLOT_STRIDE_BYTES);
+}
+
+// Wire the 16 L2 entries for `slot` (0..3) in l2[3][slot*32 .. slot*32+15] to L3 tables.
+// Returns 0 on success, -22 (-EINVAL) on bad slot or unaligned/out-of-range L3 table PAs.
+static inline int dpu6_smmu_wire_slot_l2(
+    uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2],
+    unsigned slot,
+    const uint64_t l3_phys[DPU6_SLOT_L3_TABLES]) {
+    if (!l2 || !l3_phys || slot >= DPU6_SLOT_COUNT) return -22;
+    uint32_t base_idx = slot * DPU6_SMMU_L2_SLOT_STRIDE;
+    for (uint32_t b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) {
+        uint64_t pa = l3_phys[b];
+        if (pa == 0ULL || (pa & (DPU6_SMMU_PAGE_BYTES - 1ULL)) != 0ULL || pa >= DPU6_SMMU_OA_LIMIT) {
+            return -22;
+        }
+        l2[DPU6_SMMU_L2_SLOT_GIGABYTE][base_idx + b] =
+            (pa & DPU6_SMMU_OA_MASK_4K) | DPU6_SMMU_DESC_TABLE;
+    }
+    return 0;
+}
+
+// Populate all 8192 L3 4 KiB page descriptors for one direct-scanout slot.
+// Maps `pages[0..count-1]` and fills tail `[count..8191]` with `black_4k_pa` so any
+// prefetch beyond the surface end reads zeros instead of triggering an SMMU fault.
+// Returns 0 on success, -22 (-EINVAL) if count/alignment/OA bounds are invalid.
+static inline int dpu6_smmu_map_slot_l3(
+    uint64_t l3_pages[DPU6_SLOT_MAX_PAGES],
+    const uint64_t *pages,
+    unsigned count,
+    uint64_t black_4k_pa) {
+    if (!l3_pages || !pages || count == 0u || count > DPU6_SLOT_MAX_PAGES) return -22;
+    if (black_4k_pa == 0ULL || (black_4k_pa & (DPU6_SMMU_PAGE_BYTES - 1ULL)) != 0ULL ||
+        black_4k_pa >= DPU6_SMMU_OA_LIMIT) {
+        return -22;
+    }
+    for (unsigned i = 0u; i < count; ++i) {
+        uint64_t pa = pages[i];
+        if (pa == 0ULL || (pa & (DPU6_SMMU_PAGE_BYTES - 1ULL)) != 0ULL || pa >= DPU6_SMMU_OA_LIMIT) {
+            return -22;
+        }
+    }
+    for (unsigned i = 0u; i < count; ++i) {
+        l3_pages[i] = (pages[i] & DPU6_SMMU_OA_MASK_4K) | DPU6_SMMU_PAGE_ATTRS | DPU6_SMMU_DESC_PAGE;
+    }
+    uint64_t black_desc = (black_4k_pa & DPU6_SMMU_OA_MASK_4K) | DPU6_SMMU_PAGE_ATTRS | DPU6_SMMU_DESC_PAGE;
+    for (unsigned i = count; i < DPU6_SLOT_MAX_PAGES; ++i) {
+        l3_pages[i] = black_desc;
+    }
+    return 0;
+}
+
+// Translate a 32-bit VA inside slot `slot`'s 32 MiB L3 window (returns 0 if out of range/invalid).
+static inline uint64_t dpu6_smmu_translate_slot_4k(
+    const uint64_t l3_pages[DPU6_SLOT_MAX_PAGES],
+    unsigned slot,
+    uint32_t va) {
+    if (!l3_pages || slot >= DPU6_SLOT_COUNT) return 0ULL;
+    uint32_t base = dpu6_smmu_slot_iova(slot);
+    if (va < base) return 0ULL;
+    uint32_t off = va - base;
+    uint32_t page_idx = off >> 12;
+    if (page_idx >= DPU6_SLOT_MAX_PAGES) return 0ULL;
+    uint64_t desc = l3_pages[page_idx];
+    if ((desc & 3ULL) != DPU6_SMMU_DESC_PAGE) return 0ULL;
+    return (desc & DPU6_SMMU_OA_MASK_4K) | (uint64_t)(off & 0xfffu);
+}
+
+// Returns 1 when SM8250 DPU6_CTL0_FLUSH (0x01018) indicates both VIG0 and VIG1 have latched.
+static inline int dpu6_ctl_flush_latched(uint32_t ctl_flush_reg) {
+    return ((ctl_flush_reg & DPU6_CTL_FLUSH_DUAL_VIG) == 0u) ? 1 : 0;
+}
+
 // ============================================================================
 // 3. Strict UBWC 4.0 Surface Validation (Adreno 650 / SM8250)
 // ============================================================================

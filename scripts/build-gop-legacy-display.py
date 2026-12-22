@@ -103,11 +103,27 @@ if not _have_full_inputs:
         _cxx(_pen_src,_pen_o,extra=('-DPIPA_PEN_NO_HID_DEVICE=1',))
         objs.append(_pen_o)
         src_hashes[str(_pen_src.relative_to(ROOT))]=sha(_pen_src)
+    _disp_is_macos27='XNU_TARGET_OS_OSX' in ' '.join(r['arguments'])
+    _disp_gop_candidates=[ROOT/'drivers/GopFramebuffer']
+    if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
+        _disp_gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
+    if os.environ.get('UNIXNU_CORE'):
+        _disp_gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
+    _disp_gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
+    _disp_gop_dir=next((p for p in _disp_gop_candidates if (p/'NativeDpuBackend.h').is_file()),None)
     for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort','PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
         o=fp_dir/f'{name}.o';lo=fp_dir/f'{name}.late.o'
-        _cxx(src,o)
+        _extra=()
+        if name=='PipaDisplay':
+            _extra_list=['-I',str(ROOT/'kits/ArmSmmu4K')]
+            if _disp_is_macos27:
+                _extra_list.append('-DNATIVE_LEGACY_MACOS=1')
+            if _disp_gop_dir:
+                _extra_list+=['-I',str(_disp_gop_dir)]
+            _extra=tuple(_extra_list)
+        _cxx(src,o,extra=_extra)
         run([objcopy,'--remove-section=__DATA,__mod_init_func',
              f'--globalize-symbol=__GLOBAL__sub_I_{name}.cpp',o,lo])
         require(_text_bytes(o)==_text_bytes(lo),f'{name}: text changed during late init staging')
@@ -2083,7 +2099,7 @@ require(code(fc_obj.read_bytes(),macho(fc_obj.read_bytes()))==code(fc_late.read_
 # Native MDSS/DPU + Dual-DSI Display (PipaDisplay.cpp) and USB-C DP Alt Mode (PipaDisplayPort.cpp): late __GLOBAL__sub_I_* staging.
 disp_source=ROOT/'kits/pipa/PipaDisplay.cpp';disp_obj=OUT/'PipaDisplay.o';disp_late=OUT/'PipaDisplay.late.o'
 run([str(disp_source) if str(arg)==str(source) else str(disp_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
-    ['-I',str(ROOT/'kits/pipa')],cwd=r['directory'])
+    ['-I',str(ROOT/'kits/pipa'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'drivers/GopFramebuffer')],cwd=r['directory'])
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_PipaDisplay.cpp',
      disp_obj,disp_late])
 require(code(disp_obj.read_bytes(),macho(disp_obj.read_bytes()))==code(disp_late.read_bytes(),macho(disp_late.read_bytes())),

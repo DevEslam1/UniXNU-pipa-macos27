@@ -46,6 +46,15 @@ void sheng_display_standby_wait_awake(void);
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa);
 bool native_dpu_ubwc_ready(void);
 
+// SM8250 apps_smmu CB4 direct-scanout page mapper and readiness state consumed by GopFramebuffer
+// (NativeLegacyDisplay.cpp weak imports). Bit 31 of `native_ufs_dpu_state` is set only after CB4
+// translation is live AND `NativeDpuBackendOps` for SM8250 DPU v6.0 is registered.
+uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+extern volatile uint32_t native_ufs_dpu_state;
+
+// Bounded wait for DPU v6.0 CB4 + backend registration before NativeLegacyDisplay::startDirect().
+void pipa_display_wait_dpu6_ready(uint32_t timeout_ms);
+
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_display_row[160];
 extern volatile uint32_t native_display_stats[16];

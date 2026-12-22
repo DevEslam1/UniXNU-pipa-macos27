@@ -267,6 +267,10 @@ if ARCH == 'arm64e':
         )
         assert old_store_read in ufs_text, 'build-pipa-ufs: native_ufs_store_read anchor not found in NativeUfs.cpp'
         ufs_text = ufs_text.replace(old_store_read, new_store_read, 1)
+    # SM8250 DPU v6.0 zero-copy scanout (`native_ufs_dpu_map` / `native_ufs_dpu_state`) is owned by
+    # package/PipaDisplay.cpp; rename NativeUfs's copy inside the staged file to avoid duplicate symbols.
+    ufs_text = ufs_text.replace('native_ufs_dpu_state', 'pipa_ufs_legacy_dpu_state')
+    ufs_text = ufs_text.replace('native_ufs_dpu_map', 'pipa_ufs_legacy_dpu_map')
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 

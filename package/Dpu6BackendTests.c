@@ -188,9 +188,91 @@ static void test_clock_guard_and_present(void) {
     CHECK(g.writes_allowed == 5u);
 }
 
+static void test_smmu_cb4_l3_slots_and_latch(void) {
+    CHECK(dpu6_smmu_pool_pages() == 69u);
+    CHECK(dpu6_smmu_slot_iova(0u) == 0xc0000000u);
+    CHECK(dpu6_smmu_slot_iova(1u) == 0xc4000000u);
+    CHECK(dpu6_smmu_slot_iova(2u) == 0xc8000000u);
+    CHECK(dpu6_smmu_slot_iova(3u) == 0xcc000000u);
+    CHECK(dpu6_smmu_slot_iova(4u) == 0u);
+
+    static uint64_t l1[4];
+    static uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2];
+    static uint64_t l3_slots[DPU6_SLOT_COUNT][DPU6_SLOT_MAX_PAGES];
+    const uint64_t l2_phys[4] = { 0x100001000ULL, 0x100002000ULL, 0x100003000ULL, 0x100004000ULL };
+    const uint64_t black_pa = 0x100200000ULL;
+
+    CHECK(dpu6_smmu_build_32bit_map(l1, l2, l2_phys, black_pa, black_pa) == 0);
+
+    // Wire all 4 slots' 16 L3 tables into L2[3]
+    for (unsigned s = 0u; s < DPU6_SLOT_COUNT; ++s) {
+        uint64_t l3_phys[DPU6_SLOT_L3_TABLES];
+        for (unsigned b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) {
+            l3_phys[b] = 0x101000000ULL + ((uint64_t)s * DPU6_SLOT_L3_TABLES + b) * 4096ULL;
+        }
+        CHECK(dpu6_smmu_wire_slot_l2(l2, s, l3_phys) == 0);
+        // First 16 L2 entries of each 64 MiB stride are L3 table descriptors; upper 16 stay 2 MiB black blocks.
+        for (unsigned b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) {
+            uint64_t d = l2[3][s * DPU6_SMMU_L2_SLOT_STRIDE + b];
+            CHECK((d & 3ULL) == DPU6_SMMU_DESC_TABLE);
+            CHECK((d & DPU6_SMMU_OA_MASK_4K) == l3_phys[b]);
+        }
+        for (unsigned b = DPU6_SLOT_L3_TABLES; b < DPU6_SMMU_L2_SLOT_STRIDE; ++b) {
+            uint64_t d = l2[3][s * DPU6_SMMU_L2_SLOT_STRIDE + b];
+            CHECK((d & 3ULL) == DPU6_SMMU_DESC_BLOCK);
+            CHECK((d & DPU6_SMMU_OA_MASK_2M) == black_pa);
+        }
+    }
+
+    // Reject bad slot / unaligned / >= 36-bit OA in wire_slot_l2
+    uint64_t bad_l3[DPU6_SLOT_L3_TABLES];
+    for (unsigned b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) bad_l3[b] = 0x101000000ULL + b * 4096ULL;
+    CHECK(dpu6_smmu_wire_slot_l2(l2, 4u, bad_l3) == -22);
+    bad_l3[3] += 128ULL;
+    CHECK(dpu6_smmu_wire_slot_l2(l2, 0u, bad_l3) == -22);
+    bad_l3[3] = DPU6_SMMU_OA_LIMIT;
+    CHECK(dpu6_smmu_wire_slot_l2(l2, 0u, bad_l3) == -22);
+
+    // Map 5220 pages (~21.38 MB, matching 1800x2880 stride 7424) above 4 GiB into slot 2
+    static uint64_t pages[5220];
+    for (unsigned i = 0u; i < 5220u; ++i) {
+        pages[i] = 0x240000000ULL + (uint64_t)i * 4096ULL;  // > 4 GiB, within 36-bit OA
+    }
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[2], pages, 5220u, black_pa) == 0);
+
+    // Verify mapped pages translate accurately and tail [5220..8191] maps to black_pa
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 0x123u) == 0x240000123ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 5219u * 4096u + 0xabcu) ==
+          0x240000000ULL + 5219ULL * 4096ULL + 0xabcULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 5220u * 4096u + 0x40u) ==
+          black_pa + 0x40ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 8191u * 4096u) == black_pa);
+    // Out-of-slot VA returns 0
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 8192u * 4096u) == 0ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc4000000u) == 0ULL);
+
+    // Reject count=0, count>8192, unaligned page, zero page, >= 36-bit OA page
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], pages, 0u, black_pa) == -22);
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], pages, DPU6_SLOT_MAX_PAGES + 1u, black_pa) == -22);
+    uint64_t bad_pages[2] = { 0x180000000ULL, 0x180001004ULL };
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], bad_pages, 2u, black_pa) == -22);
+    bad_pages[1] = 0ULL;
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], bad_pages, 2u, black_pa) == -22);
+    bad_pages[1] = DPU6_SMMU_OA_LIMIT;
+    CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], bad_pages, 2u, black_pa) == -22);
+
+    // Verify SM8250 DPU6_CTL0_FLUSH (0x01018) latch helper
+    CHECK(dpu6_ctl_flush_latched(0x00000000u) == 1);
+    CHECK(dpu6_ctl_flush_latched(0x00000001u) == 0);  // VIG0 still pending
+    CHECK(dpu6_ctl_flush_latched(0x00000002u) == 0);  // VIG1 still pending
+    CHECK(dpu6_ctl_flush_latched(0x00000003u) == 0);  // Both pending
+    CHECK(dpu6_ctl_flush_latched(0x80000000u) == 1);  // Unrelated bits don't block VIG0|VIG1 latch
+}
+
 int main(void) {
     test_constants();
     test_smmu_cb4_map();
+    test_smmu_cb4_l3_slots_and_latch();
     test_ubwc4_validation();
     test_xr10_and_intf_format();
     test_clock_guard_and_present();

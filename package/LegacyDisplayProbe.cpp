@@ -576,6 +576,7 @@ extern void pipa_keyboard_probe(void);
 extern void pipa_pen_charger_probe(void);
 extern void pipa_venus_probe(void);
 extern void pipa_display_probe(void);
+extern void pipa_display_wait_dpu6_ready(uint32_t timeout_ms);
 extern void pipa_dp_probe(void);
 extern void pipa_swpac_patcher_init(void);
 extern void pipa_swpac_probe(void);
@@ -738,7 +739,11 @@ void native_legacy_display_late_probe(void) {
                 } else {
                     SInt32 score=0;native_legacy_probe_match=(phase!=4 || dtAttached) && display->probe(nub,&score)==display;
                     if(native_legacy_probe_match)attached=display->attach(nub);
-                    if(attached){native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;}
+                    if(attached){
+                        unsigned scanout=0;PE_parse_boot_argn("dpu-scanout",&scanout,sizeof(scanout));
+                        if(scanout>=2u)pipa_display_wait_dpu6_ready(2000u);
+                        native_legacy_stage=5;started=display->start(nub);native_legacy_start_result=started;
+                    }
                     if(started && phase==4) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS

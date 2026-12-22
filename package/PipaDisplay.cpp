@@ -36,6 +36,26 @@ extern "C" {
 #include "Dpu6BackendBoard.h"
 }
 
+#if defined(__has_include)
+#if __has_include("ArmSmmu4KProgram.h")
+#include "ArmSmmu4K.h"
+#include "ArmSmmu4KContext.h"
+#include "ArmSmmu4KProgram.h"
+#define PIPA_DPU6_HAS_SMMU_KIT 1
+#else
+#define PIPA_DPU6_HAS_SMMU_KIT 0
+#endif
+#if __has_include("NativeDpuBackend.h")
+#include "NativeDpuBackend.h"
+#define PIPA_DPU6_HAS_BACKEND_ABI 1
+#else
+#define PIPA_DPU6_HAS_BACKEND_ABI 0
+#endif
+#else
+#define PIPA_DPU6_HAS_SMMU_KIT 0
+#define PIPA_DPU6_HAS_BACKEND_ABI 0
+#endif
+
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 void IOSleep(unsigned milliseconds);
@@ -47,6 +67,7 @@ void pipa_display_static_init(void) __asm__("__GLOBAL__sub_I_PipaDisplay.cpp");
 extern int pipa_backlight_set_power(int on);
 extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                                   uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern uintptr_t native_mdss_smmu_window(void) __attribute__((weak_import));
 
 char native_display_row[160];
 volatile uint32_t native_display_stats[16];
@@ -436,6 +457,9 @@ int loadDisplayClass() {
     return state > 0 ? 0 : state;
 }
 
+volatile uint32_t gDpu6InitDone = 0u;
+void dpu6DirectScanoutInit(void);
+
 void displayWorker(void *, wait_result_t) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
     uint32_t stage = 4u;
@@ -462,6 +486,7 @@ void displayWorker(void *, wait_result_t) {
         !mapRegion(DISP_TLMM_BASE, DISP_TLMM_SIZE, gDisp.tlmm)) {
         gDisp.state.last_error = -12;
         publishStats(gDisp.state);
+        __atomic_store_n(&gDpu6InitDone, 1u, __ATOMIC_RELEASE);
         return;
     }
 
@@ -474,6 +499,13 @@ void displayWorker(void *, wait_result_t) {
         (void)pipa_disp_apply_dfps_handoff(&ops, &gDisp.state, hz);
     }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
+
+    // Bring up SM8250 apps_smmu CB4 direct-scanout bridge + NativeDpuBackendOps BEFORE
+    // the 200 ms refresh-rate sample so NativeLegacyDisplay::startDirect() never races.
+    if (gDisp.state.stage_done >= 4u && gDisp.state.clocks_safe && gDisp.mdss_mapped) {
+        dpu6DirectScanoutInit();
+    }
+    __atomic_store_n(&gDpu6InitDone, 1u, __ATOMIC_RELEASE);
 
     // On stage 4 with live hardware, sample actual INTF1 frame rate over 200 ms without disturbing scanout.
     if (gDisp.state.stage_done >= 4u && gDisp.state.clocks_safe && gDisp.mdss_mapped) {
@@ -781,3 +813,494 @@ extern "C" bool native_dpu_ubwc_ready(void) {
     return (ubwc_arg >= 2u) && gDisp.mdss_mapped && gDisp.state.clocks_safe &&
            (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u);
 }
+
+// ============================================================================
+// SM8250 apps_smmu CB4 Zero-Copy Direct Scanout (`native_ufs_dpu_map` /
+// `native_ufs_dpu_state`) & `NativeDpuBackendOps` (SM8250 DPU v6.0)
+// ============================================================================
+extern "C" volatile uint32_t native_ufs_dpu_state = 0u;
+
+namespace {
+
+constexpr uint32_t kSmmuGfsr = 0x048u;
+constexpr uint32_t kSmmuIrqCtrl = 0x060u;
+constexpr uint32_t kSmmuSmr = 0x800u;
+constexpr uint32_t kSmmuS2cr = 0xc00u;
+constexpr uint32_t kSmmuTlbiAsid = 0x610u;
+constexpr uint32_t kSmmuTlbSync = 0x7f0u;
+constexpr uint32_t kSmmuTlbStatus = 0x7f4u;
+constexpr uint32_t kFirmwareCbar = 0x0001f000u;
+constexpr uint32_t kFirmwareCba2r = 1u;
+constexpr uint32_t kFirmwareSctlr = 0xe0u;
+constexpr uint32_t kSm8550BootIova = 0xb8000000u;
+
+struct Dpu6Buffer {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    uint8_t *virt = nullptr;
+    uint64_t phys = 0;
+    uint64_t bytes = 0;
+};
+
+struct Dpu6SmmuState {
+    IOLock *lock = nullptr;
+    IOMemoryMap *smmuMap = nullptr;
+    uintptr_t smmuBase = 0;
+    Dpu6Buffer tables;       // 69 x 4 KiB pages: 1 L1 + 4 L2 + (4 * 16) L3
+    Dpu6Buffer black;        // 4 MiB allocation containing one 2 MiB-aligned zero buffer
+    uint64_t blackPhys = 0;  // 2 MiB-aligned PA of zeroed black buffer
+    uint64_t l3VirtOff[DPU6_SLOT_COUNT] = {};
+    uint32_t mapCount = 0;
+    bool ready = false;
+    bool backendRegistered = false;
+};
+
+Dpu6SmmuState gDpu6Smmu;
+
+inline uint32_t smmuLoad32(uintptr_t base, uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(base + off);
+}
+
+inline void smmuStore32(uintptr_t base, uint32_t off, uint32_t val) {
+    *reinterpret_cast<volatile uint32_t *>(base + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void cleanToPoc(const void *virt, uint64_t bytes) {
+    const uintptr_t start = reinterpret_cast<uintptr_t>(virt) & ~uintptr_t(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(virt) + static_cast<uintptr_t>(bytes);
+    for (uintptr_t addr = start; addr < end; addr += 64u) {
+        __asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool allocContiguous(Dpu6Buffer &buf, uint64_t bytes, uint64_t limit) {
+    const uint64_t mask = limit - 1ULL;
+    buf.desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, mask);
+    if (!buf.desc) return false;
+    if (buf.desc->prepare() != kIOReturnSuccess) {
+        buf.desc->release();
+        buf.desc = nullptr;
+        return false;
+    }
+    buf.virt = reinterpret_cast<uint8_t *>(buf.desc->getBytesNoCopy());
+    IOByteCount segLen = 0;
+    buf.phys = buf.desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    buf.bytes = bytes;
+    if (!buf.virt || !buf.phys || segLen < bytes || (buf.phys & 0xfffULL) != 0ULL ||
+        buf.phys >= limit || bytes > limit - buf.phys) {
+        buf.desc->complete();
+        buf.desc->release();
+        buf.desc = nullptr;
+        buf.virt = nullptr;
+        buf.phys = 0;
+        buf.bytes = 0;
+        return false;
+    }
+    return true;
+}
+
+void releaseContiguous(Dpu6Buffer &buf) {
+    if (!buf.desc) return;
+    buf.desc->complete();
+    buf.desc->release();
+    buf.desc = nullptr;
+    buf.virt = nullptr;
+    buf.phys = 0;
+    buf.bytes = 0;
+}
+
+void smmuTlbiAsid(uintptr_t base, unsigned asid) {
+    smmuStore32(base, kSmmuTlbiAsid, asid);
+    smmuStore32(base, kSmmuTlbSync, 0xffffffffu);
+    for (unsigned poll = 0u; poll < 1000u; ++poll) {
+        if ((smmuLoad32(base, kSmmuTlbStatus) & 1u) == 0u) break;
+        IODelay(1u);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+#if PIPA_DPU6_HAS_SMMU_KIT
+int dpu6SmmuRead32(void *, size_t off, uint32_t *val) {
+    if (!val || (off & 3u) || off + 4u > DPU6_SMMU_SIZE || !gDpu6Smmu.smmuBase) return -1;
+    *val = smmuLoad32(gDpu6Smmu.smmuBase, static_cast<uint32_t>(off));
+    return 0;
+}
+int dpu6SmmuRead64(void *, size_t off, uint64_t *val) {
+    if (!val || (off & 7u) || off + 8u > DPU6_SMMU_SIZE || !gDpu6Smmu.smmuBase) return -1;
+    *val = *reinterpret_cast<volatile uint64_t *>(gDpu6Smmu.smmuBase + off);
+    return 0;
+}
+int dpu6SmmuWrite32(void *, size_t off, uint32_t val) {
+    if ((off & 3u) || off + 4u > DPU6_SMMU_SIZE || !gDpu6Smmu.smmuBase) return -1;
+    smmuStore32(gDpu6Smmu.smmuBase, static_cast<uint32_t>(off), val);
+    return 0;
+}
+int dpu6SmmuWrite64(void *, size_t off, uint64_t val) {
+    if ((off & 7u) || off + 8u > DPU6_SMMU_SIZE || !gDpu6Smmu.smmuBase) return -1;
+    *reinterpret_cast<volatile uint64_t *>(gDpu6Smmu.smmuBase + off) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+int dpu6SmmuBarrier(void *) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+const ArmSmmu4KIo kDpu6SmmuIo = {
+    nullptr, DPU6_SMMU_SIZE, dpu6SmmuRead32, dpu6SmmuRead64, dpu6SmmuWrite32, dpu6SmmuWrite64, dpu6SmmuBarrier
+};
+#endif
+
+#if PIPA_DPU6_HAS_BACKEND_ABI
+bool dpu6BackendStart(void *, uint32_t width, uint32_t height, uint32_t hz) {
+    (void)hz;
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return false;
+    if (!gDpu6Smmu.ready) return false;
+    if (width != DPU6_PANEL_WIDTH || height != DPU6_PANEL_HEIGHT) {
+        IOLog("PipaDisplay: DPU6 backend start dimension mismatch (%ux%u vs %ux%u)\n",
+              width, height, DPU6_PANEL_WIDTH, DPU6_PANEL_HEIGHT);
+        return false;
+    }
+    IOLog("PipaDisplay: SM8250 DPU v6.0 direct-scanout backend started (%ux%u @ %u Hz)\n",
+          width, height, gDisp.state.active_hz ? gDisp.state.active_hz : 120u);
+    return true;
+}
+
+void dpu6BackendStop(void *) {
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return;
+    dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
+    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu };
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    (void)dpu6_present_linear(&guard, &mmio, DPU6_BOOT_FB_PA, DPU6_PANEL_WIDTH,
+                              DPU6_PANEL_HEIGHT, DPU6_BOOT_FB_STRIDE, 0);
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    IOLog("PipaDisplay: DPU6 backend stopped, restored home GOP FB 0x%x\n", DPU6_BOOT_FB_PA);
+}
+
+bool dpu6BackendCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
+    if (!layers || layerCount != 1u) return false;
+    const auto &l = layers[0];
+    if (!l.active || l.geom.scaled()) return false;
+    if (l.geom.sw != DPU6_PANEL_WIDTH || l.geom.sh != DPU6_PANEL_HEIGHT) return false;
+    if (l.format != native_dpu::kFmtBgra8) return false;
+    if (l.ubwc.active) {
+        if (!native_dpu_ubwc_ready()) return false;
+        dpu6_ubwc_info_t u = {};
+        u.active = 1u;
+        u.ubwc_version = DPU6_UBWC_VERSION;
+        u.highest_bank_bit = DPU6_UBWC_HIGHEST_BANK_BIT;
+        u.ubwc_swizzle = DPU6_UBWC_SWIZZLE;
+        u.macrotile_mode = DPU6_UBWC_MACROTILE_MODE;
+        u.pixel_offset = l.ubwc.pixelOffset;
+        u.pixel_pitch = l.ubwc.pixelPitch;
+        u.flag_pitch = l.ubwc.flagPitch;
+        u.total_bytes = l.ubwc.totalBytes;
+        return dpu6_ubwc4_validate(&u, l.geom.sw, l.geom.sh) == 1;
+    }
+    return l.stride >= l.geom.sw * 4u && l.stride <= DPU6_SSPP_MAX_STRIDE &&
+           (l.stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) == 0u;
+}
+
+bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                        bool fastFlip, uint64_t *outLatchHint) {
+    (void)fastFlip;
+    if (!layers || layerCount != 1u) return false;
+    const auto &l = layers[0];
+    if (!l.active) return false;
+
+    // Remap GopFramebuffer's hardcoded SM8550 boot FB IOVA (0xb8000000) to SM8250's real home FB (0x9c000000).
+    uint64_t iova = l.iova;
+    uint32_t stride = l.stride;
+    if (iova == kSm8550BootIova && !l.ubwc.active) {
+        iova = DPU6_BOOT_FB_PA;
+        stride = DPU6_BOOT_FB_STRIDE;
+    }
+
+    int rc = -22;
+    if (l.ubwc.active) {
+        dpu6_ubwc_info_t u = {};
+        u.active = 1u;
+        u.ubwc_version = DPU6_UBWC_VERSION;
+        u.highest_bank_bit = DPU6_UBWC_HIGHEST_BANK_BIT;
+        u.ubwc_swizzle = DPU6_UBWC_SWIZZLE;
+        u.macrotile_mode = DPU6_UBWC_MACROTILE_MODE;
+        u.pixel_offset = l.ubwc.pixelOffset;
+        u.pixel_pitch = l.ubwc.pixelPitch;
+        u.flag_pitch = l.ubwc.flagPitch;
+        u.total_bytes = l.ubwc.totalBytes;
+        rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, &u);
+    } else {
+        rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
+    }
+    if (rc == 0 && outLatchHint) *outLatchHint = mach_absolute_time();
+    return rc == 0;
+}
+
+bool dpu6BackendBlank(void *, bool blankOn) {
+    return pipa_backlight_set_power(blankOn ? 0 : 1) == 0;
+}
+
+bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) {
+        return true;  // Refuse unguarded 0x0ae01000 read (zero SError)
+    }
+    const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+    const bool latched = dpu6_ctl_flush_latched(flush) != 0;
+    if (latched && outConfirmAbs) *outConfirmAbs = mach_absolute_time();
+    return latched;
+}
+
+bool dpu6BackendSetRefreshRate(void *, uint32_t hz) {
+    return pipa_display_set_refresh_hz(hz) == 0;
+}
+
+uint32_t dpu6BackendGetRefreshRate(void *) {
+    return gDisp.state.active_hz ? gDisp.state.active_hz : 120u;
+}
+
+NativeDpuBackendOps gPipaDpu6Ops = {
+    native_dpu::kBackendAbiVersion,
+    static_cast<uint32_t>(sizeof(NativeDpuBackendOps)),
+    DPU6_CAP_FAST_FLIP | DPU6_CAP_DYNAMIC_REFRESH,
+    "sm8250-dpu6",
+    nullptr,
+    dpu6BackendStart,
+    dpu6BackendStop,
+    dpu6BackendCanScanout,
+    dpu6BackendPresent,
+    dpu6BackendBlank,
+    dpu6BackendPollLatched,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    dpu6BackendSetRefreshRate,
+    dpu6BackendGetRefreshRate,
+    nullptr,
+};
+#endif
+
+void dpu6DirectScanoutInit(void) {
+    unsigned scanout = 0u;
+    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
+    if (scanout < 2u) return;
+
+#if !PIPA_DPU6_HAS_SMMU_KIT || !PIPA_DPU6_HAS_BACKEND_ABI
+    IOLog("PipaDisplay: dpu-scanout=%u requested but SMMU kit or NativeDpuBackend ABI unavailable\n", scanout);
+    return;
+#else
+    if (!&native_dpu_register_backend) {
+        IOLog("PipaDisplay: dpu-scanout=%u skipped (native_dpu_register_backend not linked)\n", scanout);
+        return;
+    }
+
+    const dpu6_smmu_cb_cfg_t cbCfg = dpu6_default_cb4_cfg();
+    if (!dpu6_smmu_cb_cfg_safe(&cbCfg)) return;
+
+    if (!gDpu6Smmu.lock) gDpu6Smmu.lock = IOLockAlloc();
+    if (!gDpu6Smmu.lock) return;
+
+    // 1. Obtain SM8250 apps_smmu (0x15000000, 1 MiB) MMIO window: prefer MdssProbe's mapping if live.
+    uintptr_t smmu = 0;
+    if (&native_mdss_smmu_window) smmu = native_mdss_smmu_window();
+    if (!smmu) {
+        IODeviceMemory *mem = IODeviceMemory::withRange(DPU6_SMMU_BASE, DPU6_SMMU_SIZE);
+        if (mem) {
+            gDpu6Smmu.smmuMap = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+            mem->release();
+        }
+        if (gDpu6Smmu.smmuMap) smmu = gDpu6Smmu.smmuMap->getVirtualAddress();
+    }
+    if (!smmu) {
+        IOLog("PipaDisplay: apps_smmu 0x%llx map failed\n", (unsigned long long)DPU6_SMMU_BASE);
+        return;
+    }
+    gDpu6Smmu.smmuBase = smmu;
+
+    // 2. Verify SMMU geometry and read-only SMR/S2CR routing for SID 0x820 -> CB4 (NEVER write SMR/S2CR).
+    const uint32_t id0 = smmuLoad32(smmu, 0x20u);
+    const uint32_t id1 = smmuLoad32(smmu, 0x24u);
+    unsigned groups = id0 & 0xffu;
+    const unsigned banks = id1 & 0xffu;
+    const unsigned pages = 1u << (((id1 >> 28) & 7u) + 1u);
+    const unsigned stride = (id1 >> 31) ? 0x10000u : 0x1000u;
+    const uint64_t context0 = static_cast<uint64_t>(pages) * stride;
+    if (groups > 128u) groups = 128u;
+    if (!groups || banks <= DPU6_SMMU_CB_INDEX || !pages ||
+        context0 + static_cast<uint64_t>(banks) * stride > DPU6_SMMU_SIZE) {
+        IOLog("PipaDisplay: unsupported apps_smmu geometry (groups=%u banks=%u pages=%u)\n",
+              groups, banks, pages);
+        return;
+    }
+
+    unsigned matches = 0u, smrSlot = 0u;
+    for (unsigned i = 0u; i < groups; ++i) {
+        const uint32_t smr = smmuLoad32(smmu, kSmmuSmr + 4u * i);
+        if ((smr & 0x80000000u) == 0u) continue;
+        const uint32_t mask = (smr >> 16) & 0x7fffu;
+        if (((smr ^ DPU6_SMMU_SID_UNSEC) & 0xffffu) & ~mask) continue;
+        ++matches;
+        smrSlot = i;
+    }
+    const uint32_t s2cr = (matches == 1u) ? smmuLoad32(smmu, kSmmuS2cr + 4u * smrSlot) : 0u;
+    const unsigned s2crType = (s2cr >> 16) & 3u;
+    const unsigned s2crBank = s2cr & 0xffu;
+    if (matches != 1u || s2crType != 0u || s2crBank != DPU6_SMMU_CB_INDEX) {
+        IOLog("PipaDisplay: apps_smmu SID 0x%x routing unexpected (matches=%u type=%u bank=%u)\n",
+              DPU6_SMMU_SID_UNSEC, matches, s2crType, s2crBank);
+        return;
+    }
+
+    // Mask global fault IRQ and clear stale GFSR. If CB4 was left translating, reset to M=0 first.
+    const uint32_t cbOff = static_cast<uint32_t>(context0 + static_cast<uint64_t>(DPU6_SMMU_CB_INDEX) * stride);
+    if (smmuLoad32(smmu, kSmmuIrqCtrl)) smmuStore32(smmu, kSmmuIrqCtrl, 0u);
+    const uint32_t gfsr = smmuLoad32(smmu, kSmmuGfsr);
+    if (gfsr) smmuStore32(smmu, kSmmuGfsr, gfsr);
+    if (smmuLoad32(smmu, cbOff) & 1u) {
+        smmuStore32(smmu, cbOff, 0u);
+        smmuTlbiAsid(smmu, DPU6_SMMU_ASID);
+        smmuStore32(smmu, stride + 0x800u + 4u * DPU6_SMMU_CB_INDEX, kFirmwareCba2r);
+        smmuStore32(smmu, stride + 4u * DPU6_SMMU_CB_INDEX, kFirmwareCbar);
+        smmuStore32(smmu, cbOff, kFirmwareSctlr);
+        smmuTlbiAsid(smmu, DPU6_SMMU_ASID);
+    }
+
+    // 3. Allocate 69-page (276 KiB) page-table pool (1 L1 + 4 L2 + 64 L3) and 2 MiB-aligned black buffer.
+    const uint64_t poolBytes = static_cast<uint64_t>(dpu6_smmu_pool_pages()) * DPU6_SMMU_PAGE_BYTES;
+    if (!allocContiguous(gDpu6Smmu.tables, poolBytes, DPU6_SMMU_OA_LIMIT)) {
+        IOLog("PipaDisplay: failed to allocate %llu-byte SMMU table pool\n", (unsigned long long)poolBytes);
+        return;
+    }
+    if (!allocContiguous(gDpu6Smmu.black, 2ULL * DPU6_SMMU_BLOCK_BYTES, DPU6_SMMU_OA_LIMIT)) {
+        releaseContiguous(gDpu6Smmu.tables);
+        IOLog("PipaDisplay: failed to allocate 4 MiB SMMU black buffer\n");
+        return;
+    }
+    gDpu6Smmu.blackPhys = (gDpu6Smmu.black.phys + DPU6_SMMU_BLOCK_BYTES - 1ULL) & ~(DPU6_SMMU_BLOCK_BYTES - 1ULL);
+    if (gDpu6Smmu.blackPhys + DPU6_SMMU_BLOCK_BYTES > gDpu6Smmu.black.phys + gDpu6Smmu.black.bytes) {
+        releaseContiguous(gDpu6Smmu.black);
+        releaseContiguous(gDpu6Smmu.tables);
+        return;
+    }
+    uint8_t *blackVirt = gDpu6Smmu.black.virt + (gDpu6Smmu.blackPhys - gDpu6Smmu.black.phys);
+    memset(blackVirt, 0, DPU6_SMMU_BLOCK_BYTES);
+    cleanToPoc(blackVirt, DPU6_SMMU_BLOCK_BYTES);
+    memset(gDpu6Smmu.tables.virt, 0, poolBytes);
+
+    // 4. Build and independently verify the 32-bit 2 MiB block map, then wire 4 x 16 L3 slot tables.
+    uint64_t *l1 = reinterpret_cast<uint64_t *>(gDpu6Smmu.tables.virt);
+    uint64_t (*l2)[DPU6_SMMU_BLOCKS_PER_L2] =
+        reinterpret_cast<uint64_t (*)[DPU6_SMMU_BLOCKS_PER_L2]>(gDpu6Smmu.tables.virt + DPU6_SMMU_PAGE_BYTES);
+    uint64_t l2Phys[DPU6_SMMU_L2_TABLES];
+    for (unsigned g = 0u; g < DPU6_SMMU_L2_TABLES; ++g) {
+        l2Phys[g] = gDpu6Smmu.tables.phys + static_cast<uint64_t>(1u + g) * DPU6_SMMU_PAGE_BYTES;
+    }
+    if (dpu6_smmu_build_32bit_map(l1, l2, l2Phys, gDpu6Smmu.blackPhys, gDpu6Smmu.blackPhys) != 0 ||
+        dpu6_smmu_validate_32bit_map(l1, l2, l2Phys, gDpu6Smmu.blackPhys, gDpu6Smmu.blackPhys) != 0u) {
+        IOLog("PipaDisplay: apps_smmu 32-bit block map validation failed\n");
+        releaseContiguous(gDpu6Smmu.black);
+        releaseContiguous(gDpu6Smmu.tables);
+        return;
+    }
+
+    const uint64_t blackLeaf = (gDpu6Smmu.blackPhys & DPU6_SMMU_OA_MASK_4K) |
+                               DPU6_SMMU_PAGE_ATTRS | DPU6_SMMU_DESC_PAGE;
+    for (unsigned s = 0u; s < DPU6_SLOT_COUNT; ++s) {
+        const uint64_t slotPageBase = 1u + DPU6_SMMU_L2_TABLES + s * DPU6_SLOT_L3_TABLES;
+        gDpu6Smmu.l3VirtOff[s] = slotPageBase * DPU6_SMMU_PAGE_BYTES;
+        uint64_t *slotL3 = reinterpret_cast<uint64_t *>(gDpu6Smmu.tables.virt + gDpu6Smmu.l3VirtOff[s]);
+        for (unsigned e = 0u; e < DPU6_SLOT_MAX_PAGES; ++e) slotL3[e] = blackLeaf;
+        uint64_t l3Phys[DPU6_SLOT_L3_TABLES];
+        for (unsigned b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) {
+            l3Phys[b] = gDpu6Smmu.tables.phys + (slotPageBase + b) * DPU6_SMMU_PAGE_BYTES;
+        }
+        if (dpu6_smmu_wire_slot_l2(l2, s, l3Phys) != 0) {
+            IOLog("PipaDisplay: failed to wire L3 tables for slot %u\n", s);
+            releaseContiguous(gDpu6Smmu.black);
+            releaseContiguous(gDpu6Smmu.tables);
+            return;
+        }
+    }
+    cleanToPoc(gDpu6Smmu.tables.virt, poolBytes);
+
+    // 5. Program apps_smmu CB4 via ArmSmmu4KProgramDisabledContext (M=1, ASID 0x3f, coherent walk, no stall).
+    ArmSmmu4KConfig cfg = { 32u, 36u, gDpu6Smmu.tables.phys, DPU6_SMMU_TOTAL_BLOCKS };
+    ArmSmmu4KResult built = {};
+    built.root_physical = gDpu6Smmu.tables.phys;
+    built.mair = 0xff44ULL;
+    built.table_pages = dpu6_smmu_pool_pages();
+    built.leaf_pages = DPU6_SMMU_TOTAL_BLOCKS;
+    built.start_level = 1u;
+    built.upper_region = 0u;
+
+    ArmSmmu4KContextConfig ctx = {};
+    ctx.lower = &cfg;
+    ctx.lower_tables = &built;
+    ctx.asid = DPU6_SMMU_ASID;
+    ctx.coherent_walk = DPU6_SMMU_COHERENT_WALK;
+    ctx.stall_on_fault = DPU6_SMMU_STALL_ON_FAULT;
+    ctx.continue_after_fault = DPU6_SMMU_CONTINUE_AFTER_FAULT;
+
+    ArmSmmu4KProgramResult prog = {};
+    const ArmSmmu4KStatus st = ArmSmmu4KProgramDisabledContext(&kDpu6SmmuIo, DPU6_SMMU_CB_INDEX, &ctx, 1000u, &prog);
+    if (st != ArmSmmu4KSuccess) {
+        IOLog("PipaDisplay: apps_smmu CB4 program failed (status=%u phase=%u)\n", (unsigned)st, prog.phase);
+        return;
+    }
+    smmuTlbiAsid(smmu, DPU6_SMMU_ASID);
+    const uint32_t sctlr = smmuLoad32(smmu, cbOff);
+    if ((sctlr & 1u) == 0u) {
+        IOLog("PipaDisplay: apps_smmu CB4 SCTLR M=0 after enable (0x%08x)\n", sctlr);
+        return;
+    }
+
+    // 6. Register SM8250 DPU v6.0 NativeDpuBackendOps BEFORE publishing native_ufs_dpu_state bit 31
+    //    so NativeLegacyDisplay::startDirect() never falls back to SM8550 kCtlFlush (0x15018).
+    if (native_dpu_ubwc_ready()) {
+        gPipaDpu6Ops.capabilities |= (DPU6_CAP_UBWC_DIRECT | DPU6_CAP_UBWC_COMPANION);
+    }
+    gDpu6Smmu.ready = true;
+    const int regRc = native_dpu_register_backend(&gPipaDpu6Ops);
+    if (regRc != 0) {
+        IOLog("PipaDisplay: native_dpu_register_backend failed (%d)\n", regRc);
+        gDpu6Smmu.ready = false;
+        return;
+    }
+    gDpu6Smmu.backendRegistered = true;
+    __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | 1u, __ATOMIC_RELEASE);
+    IOLog("PipaDisplay: apps_smmu CB4 live (sctlr=0x%08x asid=0x%x slots=%u window=0x%08llx..0x%08llx) + sm8250-dpu6 backend registered\n",
+          sctlr, DPU6_SMMU_ASID, DPU6_SLOT_COUNT,
+          (unsigned long long)DPU6_VA_SLOT_WINDOW_LO, (unsigned long long)DPU6_VA_SLOT_WINDOW_HI);
+#endif
+}
+
+}  // namespace
+
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
+    if (!gDpu6Smmu.ready || !gDpu6Smmu.lock || !gDpu6Smmu.smmuBase || !gDpu6Smmu.tables.virt) return 0u;
+    const uint32_t iova = dpu6_smmu_slot_iova(slot);
+    if (!iova || !pages || count == 0u || count > DPU6_SLOT_MAX_PAGES) return 0u;
+
+    IOLockLock(gDpu6Smmu.lock);
+    uint64_t *slotL3 = reinterpret_cast<uint64_t *>(gDpu6Smmu.tables.virt + gDpu6Smmu.l3VirtOff[slot]);
+    const int rc = dpu6_smmu_map_slot_l3(slotL3, pages, count, gDpu6Smmu.blackPhys);
+    if (rc == 0) {
+        cleanToPoc(slotL3, static_cast<uint64_t>(DPU6_SLOT_L3_TABLES) * DPU6_SMMU_PAGE_BYTES);
+        smmuTlbiAsid(gDpu6Smmu.smmuBase, DPU6_SMMU_ASID);
+        gDpu6Smmu.mapCount = (gDpu6Smmu.mapCount + 1u) & 0x7fffffffu;
+        __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | (gDpu6Smmu.mapCount ? gDpu6Smmu.mapCount : 1u),
+                         __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gDpu6Smmu.lock);
+    return (rc == 0) ? iova : 0u;
+}
+
+extern "C" void pipa_display_wait_dpu6_ready(uint32_t timeout_ms) {
+    if (!gDisp.started) return;
+    for (uint32_t waited = 0u; waited < timeout_ms; waited += 10u) {
+        if (__atomic_load_n(&gDpu6InitDone, __ATOMIC_ACQUIRE) != 0u) return;
+        IOSleep(10u);
+    }
+}
+

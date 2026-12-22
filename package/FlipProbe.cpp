@@ -746,6 +746,12 @@ extern "C" void native_flip_probe(void) {
     // 2 = the P1c gate (the 2 MiB block map), 3 = P1b's red/green flip. The gate and the flip are separate modes so a gate round
     // never carries the flip's 21 MB contiguous searches and the zone_gc they cause. `pf` is the same argument in four fewer
     // characters, for a command line with almost no room left.
+    unsigned scanout = 0;
+    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof scanout);
+    if (scanout >= 2u) {
+        IOLog("FlipProbe: yielding apps_smmu CB4 to PipaDisplay (dpu-scanout=%u)\n", scanout);
+        return;
+    }
     unsigned mode = 0;
     if (!PE_parse_boot_argn("pipa-flip", &mode, sizeof mode)) PE_parse_boot_argn("pf", &mode, sizeof mode);
     if (!mode) return;
