@@ -263,7 +263,7 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..4af41ad 100644
+index ad89251..8a956d0 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,253 @@ public:
@@ -534,7 +534,7 @@ index ad89251..4af41ad 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(2u);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -360,27 +609,60 @@ public:
+@@ -360,27 +609,90 @@ public:
              grow_words_slow(need);
          }
          batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
@@ -595,12 +595,42 @@ index ad89251..4af41ad 100644
 +                    (!write_en && ev == 0x01u)) {
 +                    return NM_EMIT_OK;
 +                }
++                // On A650 (A6XX), 1-dword CACHE_FLUSH (0x06) does NOT flush CCU color/depth to DRAM!
++                // Must emit real 4-dword PC_CCU_FLUSH_COLOR_TS (0x1d) / PC_CCU_FLUSH_DEPTH_TS (0x1c) /
++                // CACHE_FLUSH_TS (0x04) writing to our 4 KiB scratch page + CP_WAIT_MEM_WRITES.
++                if (!write_en && limits_.vsc_bo_va != 0ULL &&
++                    (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u ||
++                     ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au || ev == 0x1Cu || ev == 0x1Du)) {
++                    uint32_t ts_ev = 0x04u; // CACHE_FLUSH_TS
++                    uint64_t ts_va = limits_.vsc_bo_va + 0x20ULL;
++                    if (ev == 0x21u || ev == 0x1Du) {
++                        ts_ev = 0x1Du; // PC_CCU_FLUSH_COLOR_TS
++                        ts_va = limits_.vsc_bo_va + 0x00ULL;
++                    } else if (ev == 0x20u || ev == 0x1Cu) {
++                        ts_ev = 0x1Cu; // PC_CCU_FLUSH_DEPTH_TS
++                        ts_va = limits_.vsc_bo_va + 0x10ULL;
++                    }
++                    break_sds_coalesce();
++                    const NmEmitStatus st = claim_ib1_words(6u);
++                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++                    const size_t need = batch_.words.size() + 6u;
++                    if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
++                    const uint32_t irq = payload[0] & 0x80000000u;
++                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 4u));
++                    batch_.words.push_back(ts_ev | irq);
++                    batch_.words.push_back(static_cast<uint32_t>(ts_va & 0xFFFFFFFFu));
++                    batch_.words.push_back(static_cast<uint32_t>((ts_va >> 32) & 0xFFFFFFFFu));
++                    batch_.words.push_back(0x65000001u);
++                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_WAIT_MEM_WRITES), 0u));
++                    last_pkt_was_wfi_ = false;
++                    return NM_EMIT_OK;
++                }
 +            }
 +        }
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +834,30 @@ public:
+@@ -552,8 +864,30 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -633,7 +663,7 @@ index ad89251..4af41ad 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +988,7 @@ public:
+@@ -684,6 +1018,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -1227,7 +1257,7 @@ index a5be5f6..e379ee1 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..3314d7f 100644
+index 662199a..834ad2e 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -615,15 +615,26 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
@@ -1323,19 +1353,46 @@ index 662199a..3314d7f 100644
          );
          replacement.set_ib_limits(
              DESKTOP_MAX_DWORDS_PER_IB,
-@@ -11061,7 +11082,10 @@ fn batch_commit_impl(
+@@ -11061,16 +11082,22 @@ fn batch_commit_impl(
                      }
                  });
                  let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
 -                let vsc_disabled = if vsc_override >= 0 {
 +                let is_a650 = d.chip_id == native_metal_schema::ADRENO650_CHIP_ID;
++                // On A650 (SYSMEM-only), reuse g.vsc_bo as a 4 KiB scratch page for A6XX 4-dword
++                // PC_CCU_FLUSH_COLOR_TS (0x1d) / PC_CCU_FLUSH_DEPTH_TS (0x1c) / CACHE_FLUSH_TS (0x04).
 +                let vsc_disabled = if is_a650 {
-+                    true
++                    false
 +                } else if vsc_override >= 0 {
                      vsc_override != 0
                  } else {
                      !is_a750
-@@ -11647,9 +11671,10 @@ fn batch_commit_impl(
+                 };
+                 if !vsc_disabled {
+-                    let has_rp = opt_prepared.as_ref().map_or_else(
+-                        || taken_plan.pass_count() > 0,
+-                        |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
+-                    );
++                    let has_rp = is_a650
++                        || opt_prepared.as_ref().map_or_else(
++                            || taken_plan.pass_count() > 0,
++                            |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
++                        );
+                     let need_vsc_alloc = match g.vsc_bo {
+                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
+                             if has_rp {
+@@ -11096,7 +11123,9 @@ fn batch_commit_impl(
+                         // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
+                         // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
+                         const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
+-                        let vsc_bo_bytes_cfg: u64 = if is_a750 {
++                        let vsc_bo_bytes_cfg: u64 = if is_a650 {
++                            4096u64
++                        } else if is_a750 {
+                             (2 * A750_VSC_SLOT_STRIDE) as u64
+                         } else {
+                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
+@@ -11647,9 +11676,10 @@ fn batch_commit_impl(
          #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
          let borrowed_pm4 = {
              static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
