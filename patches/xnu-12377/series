@@ -16,4 +16,3 @@
 12-gpu-addon-verify-recreate.patch
 13-pipa-edge-prime-cpu.patch
 14-macos-addon-daemons.patch
-15-map-native-rodata.patch

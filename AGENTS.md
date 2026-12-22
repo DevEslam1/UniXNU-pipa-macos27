@@ -19,7 +19,7 @@ Concise onboarding guide for any AI agent working in this repository: exact path
 | macOS 27.3 IPSW | `/run/media/eslam/Data/Others/UniversalMac_27.3_26C5035r_Restore.ipsw` |
 | Decompressed kernelcache | `/run/media/eslam/linux/mac/unixnu-out/ipsw/26C5035r/kernelcache.decompressed` |
 | Rootfs / addon assets | `/run/media/eslam/Data/unixnu-macos27-rootfs/` (`data.dbr`, `macos-27.3-with-metal.trustcache`, `macos-27.3-with-metal-wifi.gpuaddon`) |
-| Pinned `GopFramebuffer` worktree | `/tmp/gop_3b1ec23` (`UNIXNU_GOP_FRAMEBUFFER`) |
+| `GopFramebuffer` | deps default `53f49cd5` (stub `native_legacy_relbufinfo_notify_dispatch` in `build-gop-legacy-display.py`; UBWC scanout stays off via `native_dpu_ubwc_ready()==0`) |
 | `IONetworkingFamily-188` headers | `/run/media/eslam/linux/mac/unixnu-pipa-macos27/.cache/IONetworkingFamily-188` (`PIPA_IONETWORKING_FAMILY`) |
 | Cached Wi-Fi/BT firmware (git-ignored) | `.cache/firmware/wifi/ath11k/QCA6390/hw2.0/` & `.cache/firmware/bt/` |
 | Pre-`linux-firmware` backup | `/tmp/pipa-fw-backup-pre-linuxfw/` |
@@ -180,7 +180,7 @@ rpl.unpack((out / "LOG.BIN").read_bytes(), out)
 ### `scripts/` — Build & Post-Processing Tools
 - `check-pipa.py` — Validates `board.toml`, `kernel_args <= 1000` B, and all 19 wired drivers.
 - `build-pipa-ufs.py` — Stages `NativeUfs.cpp` (includes real sequential `native_ufs_store_readv`).
-- `build-pipa-armcpu.py` — Patches `ArmCpu.cpp` (`1e2da72`, 16-slot dynamic `armcpu_spi_ipi_base`: `944..959` on SM8250).
+- `build-pipa-armcpu.py` — Patches `ArmCpu.cpp` (`13a27d44`, 16-slot dynamic `armcpu_spi_ipi_base`: `944..959` on SM8250).
 - `build-pipa-ath11k.py` — Builds `libPipaAth11kWifi.a` against `unixnu-deps/Ath12kWifi`.
 - `build-adreno650.py`, `build-gop-legacy-display.py`, `build-hakios-metal.py`, `build-macos27-metal-addon.py`, `make-gpu-metal.sh` — GPU/Display/Metal build scripts.
 - `rewrite-arm64e-pac.py` (+ `test-rewrite-arm64e-pac.py`) — Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter.
