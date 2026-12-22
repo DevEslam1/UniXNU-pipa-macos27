@@ -376,6 +376,7 @@ kernel_args = [
   "pipa-perf=1",
   "dpu-scanout=2",
   "ca-fb-8bit=1",
+  "sw-pac-cs-relax=1",
 ]
 # 26C5035r QuartzCore 8-bit BGRA scanout fixup (dyld_shared_cache_arm64e.03); paired with
 # supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm to prevent 'b3a8'/XR10 fallback.
