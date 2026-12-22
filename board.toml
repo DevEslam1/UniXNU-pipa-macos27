@@ -378,7 +378,9 @@ kernel_args = [
   "ca-fb-8bit=1",
   "ramoops-quiet=0",
 ]
-# Note: 0x5de1134 text_fixups removed — NOPing it forces WindowServer onto unsupported 'b3a8'/RGB10A82PXR10 instead of RGhA + fb-half=2 GPU scanout.
+# 26C5035r QuartzCore 8-bit BGRA scanout fixup (dyld_shared_cache_arm64e.03); paired with
+# supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm to prevent 'b3a8'/XR10 fallback.
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
 
 [os_overrides."macos-27.3-26C5035r".payload.install]
 title = "Initialize macOS Data and boot"
