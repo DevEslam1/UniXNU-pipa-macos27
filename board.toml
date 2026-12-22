@@ -380,7 +380,7 @@ kernel_args = [
 ]
 # 26C5035r QuartzCore 8-bit BGRA scanout fixup (dyld_shared_cache_arm64e.03); paired with
 # supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm to prevent 'b3a8'/XR10 fallback.
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,13000014"]
 
 [os_overrides."macos-27.3-26C5035r".payload.install]
 title = "Initialize macOS Data and boot"
