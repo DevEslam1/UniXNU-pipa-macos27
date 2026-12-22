@@ -23,6 +23,9 @@ extern "C" {
 extern "C" {
 extern uint64_t gPhysBase;
 extern uint64_t gPhysSize;
+extern uint64_t vm_first_phys __attribute__((weak_import));
+extern uint64_t vm_last_phys  __attribute__((weak_import));
+extern int pmap_valid_page(uint32_t pn) __attribute__((weak_import));
 uintptr_t phystokv(uint64_t pa);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int proc_selfpid(void);
@@ -71,13 +74,30 @@ int xnuVaToPa(void *, uint64_t va, int is_el1, uint64_t *pa_out) {
         __atomic_fetch_add(&gFaultPar, 1u, __ATOMIC_RELAXED);
         return SWPAC_PATCH_ERR_FAULT;
     }
-    int rc = swpac_par_to_pa(par, va, gPhysBase, gPhysSize, pa_out);
+    // Xiaomi Pad 6 (pipa) has discontiguous DRAM banks (Bank 1 + carveout hole + Bank 2).
+    // Validate against XNU's real managed DRAM page table (pmap_valid_page / vm_first_phys..vm_last_phys)
+    // instead of clipping Bank 2 pages against contiguous boot gPhysBase + gPhysSize (which rejected
+    // 177.6M EL0 traps in boot_id=fc789134).
+    int rc = swpac_par_to_pa(par, va, 0ULL, 0ULL, pa_out);
     if (rc != SWPAC_PATCH_OK) {
         __atomic_fetch_add(&gFaultBounds, 1u, __ATOMIC_RELAXED);
         return rc;
     }
+    const uint64_t pa = *pa_out;
+    bool inDram = false;
+    if (&pmap_valid_page != nullptr) {
+        inDram = (pmap_valid_page(static_cast<uint32_t>(pa >> 12)) != 0);
+    } else if (&vm_first_phys != nullptr && &vm_last_phys != nullptr && vm_last_phys > vm_first_phys) {
+        inDram = (pa >= vm_first_phys && (pa + 4ULL) <= vm_last_phys);
+    } else if (gPhysSize != 0ULL) {
+        inDram = (pa >= gPhysBase && (pa + 4ULL) <= gPhysBase + gPhysSize);
+    }
+    if (!inDram) {
+        __atomic_fetch_add(&gFaultBounds, 1u, __ATOMIC_RELAXED);
+        return SWPAC_PATCH_ERR_FAULT;
+    }
     if (!is_el1 && __atomic_load_n(&gCsRelaxEnabled, __ATOMIC_ACQUIRE) == 0u &&
-        &pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(*pa_out)) {
+        &pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(pa)) {
         __atomic_fetch_add(&gFaultCs, 1u, __ATOMIC_RELAXED);
         return SWPAC_PATCH_ERR_FAULT;
     }
@@ -91,7 +111,15 @@ int xnuVaToPa(void *, uint64_t va, int is_el1, uint64_t *pa_out) {
 }
 
 uint32_t *xnuPaToAlias(void *, uint64_t pa) {
-    if (gPhysSize != 0ULL && (pa < gPhysBase || (pa + 4ULL) > gPhysBase + gPhysSize)) {
+    bool inDram = false;
+    if (&pmap_valid_page != nullptr) {
+        inDram = (pmap_valid_page(static_cast<uint32_t>(pa >> 12)) != 0);
+    } else if (&vm_first_phys != nullptr && &vm_last_phys != nullptr && vm_last_phys > vm_first_phys) {
+        inDram = (pa >= vm_first_phys && (pa + 4ULL) <= vm_last_phys);
+    } else if (gPhysSize != 0ULL) {
+        inDram = (pa >= gPhysBase && (pa + 4ULL) <= gPhysBase + gPhysSize);
+    }
+    if (!inDram) {
         __atomic_fetch_add(&gFaultBounds, 1u, __ATOMIC_RELAXED);
         return nullptr;
     }
