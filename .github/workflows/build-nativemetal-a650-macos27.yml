@@ -35,7 +35,7 @@ env:
 jobs:
   build-nativemetal-a650:
     name: Build NativeAdrenoMetalV2 (Adreno 650, macOS 27.3 arm64e, 4K)
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Checkout UniXNU-pipa-macos27
