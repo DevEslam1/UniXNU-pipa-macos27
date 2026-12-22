@@ -1348,11 +1348,14 @@ static void writer(void *argument, int result) {
   (void)argument; (void)result;
   const u64 start = ticks(), limit = ticks_per_second() * restart_after;
   const u32 quiet = ramoops_quiet;
-  const u32 pass_ms = ramoops_pass_ms(quiet);
+  const u32 flush_stride = quiet ? (ramoops_pass_ms(1U) / PASS_MS) : 1U;
+  const u32 pass_ms = PASS_MS;
   const u32 save_passes = ramoops_save_passes(pass_ms);
   for (u32 pass = 1;; ++pass) {
-    messages();
-    panic_text(0);
+    if (!quiet || (pass % flush_stride) == 0U) {
+      messages();
+      panic_text(0);
+    }
     if (!quiet) {
       if (pass % 100 == 0) {display_status(); cpu_status(); touch_status(); gpu_stack_status(); framebuffer_status(); process_status(0); ddr_status(); ufs_status();}
       if (pass == 1000 || pass == 1300 || pass == 2000) process_status(1);   // UI stacks at 100/130/200 s

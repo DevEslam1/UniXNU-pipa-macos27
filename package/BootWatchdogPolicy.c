@@ -542,6 +542,13 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if (cur + add + 1U <= sizeof(jobs_arg)) {
    memcpy(jobs_arg + cur, p2p, add + 1U);
   }
+ } else if (!wifi_arg && !strnstr(jobs_arg, "org.unixnu.wifi.supplicant", sizeof(jobs_arg))) {
+  size_t cur = strlen(jobs_arg);
+  const char *sup = cur ? ",org.unixnu.wifi.supplicant" : "org.unixnu.wifi.supplicant";
+  size_t add = strlen(sup);
+  if (cur + add + 1U <= sizeof(jobs_arg)) {
+   memcpy(jobs_arg + cur, sup, add + 1U);
+  }
  }
 
  unsigned lite_arg = 0u;

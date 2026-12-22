@@ -1441,7 +1441,7 @@ extern "C" void pipa_bt_probe(void) {
     if (started) return;
     started = 1;
 
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+#if defined(XNU_TARGET_OS_OSX) || (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || defined(PIPA_BT_HAVE_MACOS27_SERIAL_ABI)
     uint32_t stage = 4u;
 #else
     uint32_t stage = 0u;
