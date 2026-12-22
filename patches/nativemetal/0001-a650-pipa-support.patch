@@ -263,10 +263,10 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..37fb04e 100644
+index ad89251..4af41ad 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,216 @@ public:
+@@ -332,11 +332,253 @@ public:
          }();
          return sDisabled;
      }
@@ -367,6 +367,43 @@ index ad89251..37fb04e 100644
 +            case 0xaa03u: // SP_PS_OUTPUT_CONST_MASK
 +            case 0xb2d1u: // TPL1_A2D_WINDOW_OFFSET
 +            case 0xb2d2u: // TPL1_A2D_BLT_CNTL
++            case 0x0ce2u: // SP_UNKNOWN_0CE2
++            case 0x0d08u: // VSC_UNKNOWN_0D08
++            case 0x0e10u: // UCHE_UNKNOWN_0E10
++            case 0x80a7u: // GRAS_ROTATION_CNTL
++            case 0x80f4u: // GRAS_VRS_CONFIG
++            case 0x80f5u: // GRAS_QUALITY_BUFFER_INFO
++            case 0x80f6u: // GRAS_QUALITY_BUFFER_DIMENSION
++            case 0x80fau: // GRAS_QUALITY_BUFFER_PITCH
++            case 0x8899u: // RB_LRZ_CNTL2
++            case 0x8c34u: // RB_A2D_DEST_BUFFER_ARRAY_PITCH
++            case 0x8e06u: // RB_CCU_DBG_ECO_CNTL
++            case 0x8e09u: // RB_UNKNOWN_8E09
++            case 0x8e79u: // RB_UNKNOWN_8E79
++            case 0x910bu: // VPC_STEREO_RENDERING_VIEWMASK
++            case 0x9308u: // VPC_ATTR_BUF_GMEM_SIZE
++            case 0x9309u: // VPC_ATTR_BUF_GMEM_BASE
++            case 0x930au: // VPC_UNKNOWN_CNTL
++            case 0x960au: // VPC_FLATSHADE_MODE_CNTL
++            case 0x9885u: // PC_HS_BUFFER_SIZE
++            case 0x9886u: // PC_TF_BUFFER_SIZE
++            case 0x9b09u: // PC_ATTR_BUF_GMEM_SIZE
++            case 0x9e24u: // PC_UNKNOWN_9E24
++            case 0xa600u: // VFD_DBG_ECO_CNTL
++            case 0xa9adu: // SP_VRS_CONFIG
++            case 0xa9c5u: // SP_CS_VGS_CNTL
++            case 0xab01u: // SP_UNKNOWN_AB01
++            case 0xab02u: // SP_HLSQ_MODE_CNTL
++            case 0xab22u: // SP_UNKNOWN_AB22
++            case 0xae06u: // SP_ISDB_CNTL
++            case 0xae08u: // SP_CHICKEN_BITS_1
++            case 0xae09u: // SP_CHICKEN_BITS_2
++            case 0xae0au: // SP_CHICKEN_BITS_3
++            case 0xae6au: // SP_UNKNOWN_AE6A
++            case 0xae6bu: // SP_HLSQ_TIMEOUT_THRESHOLD_DP
++            case 0xae6cu: // SP_HLSQ_DBG_ECO_CNTL
++            case 0xae73u: // SP_HLSQ_DBG_ECO_CNTL_1
++            case 0xb310u: // SP_UNKNOWN_B310
 +                return 0u;
 +            default:
 +                return reg;
@@ -410,10 +447,10 @@ index ad89251..37fb04e 100644
 +            const uint32_t tss = (v >> 9u) & 0x1u;
 +            return low8 | (ts << 9u) | (tss << 10u);
 +        }
-+        case 0xa982u: // SP_PS_INITIAL_TEX_LOAD_CMD[0..3]
-+        case 0xa983u:
-+        case 0xa984u:
-+        case 0xa985u: {
++        case 0xa99fu: // SP_PS_INITIAL_TEX_LOAD_CMD[0..3] (NOT 0xa982..0xa985 which are SP_PS_PC_OFF/SP_PS_BASE!)
++        case 0xa9a0u:
++        case 0xa9a1u:
++        case 0xa9a2u: {
 +            const uint32_t src = v & 0x7Fu;
 +            const uint32_t samp = (v >> 7u) & 0x7u;
 +            const uint32_t tex = (v >> 10u) & 0x7u;
@@ -483,7 +520,7 @@ index ad89251..37fb04e 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,6 +557,13 @@ public:
+@@ -352,6 +594,13 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -497,7 +534,7 @@ index ad89251..37fb04e 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(2u);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -360,27 +572,60 @@ public:
+@@ -360,27 +609,60 @@ public:
              grow_words_slow(need);
          }
          batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
@@ -563,7 +600,7 @@ index ad89251..37fb04e 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +797,27 @@ public:
+@@ -552,8 +834,30 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -574,11 +611,14 @@ index ad89251..37fb04e 100644
 +            const uint32_t irq = payload[0] & 0x80000000u;
 +            const bool write_en = (count >= 4u) && ((payload[0] & (1u << 27)) != 0u);
 +            if (write_en && (ev == 0x01u || ev == 0x31u || ev == 0x32u || ev == 0x33u)) {
-+                ev = 0x04u; // A6XX CACHE_FLUSH_TS
-+            } else if (!write_en && (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u)) {
-+                // A7XX CCU_CLEAN_DEPTH (0x20), CCU_CLEAN_COLOR (0x21), CACHE_CLEAN (0x31),
-+                // CACHE_FLUSH7 (0x32), SUBPASS_FENCE (0x35) -> A6XX CACHE_FLUSH_AND_INV_EVENT (0x16)
-+                ev = 0x16u;
++                ev = 0x04u; // A6XX CACHE_FLUSH_TS (4-dword timestamp write)
++            } else if (!write_en && (ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au ||
++                                     ev == 0x1Cu || ev == 0x1Du || ev == 0x20u || ev == 0x21u ||
++                                     ev == 0x31u || ev == 0x32u || ev == 0x35u)) {
++                // On A6XX, 0x16 is RB_DONE_TS (4-dword write packet!), NOT a 1-dword event.
++                // Map all 1-dword A7XX flush/clean/fence events (and any count<4 *_TS) to
++                // A6XX CACHE_FLUSH (0x06), which is a genuine 1-dword non-TS event.
++                ev = 0x06u;
 +            } else if (!write_en && ev == 0x33u) {
 +                ev = 0x31u; // A7XX CACHE_INVALIDATE7 -> A6XX CACHE_INVALIDATE
 +            }
@@ -593,7 +633,7 @@ index ad89251..37fb04e 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +948,7 @@ public:
+@@ -684,6 +988,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
