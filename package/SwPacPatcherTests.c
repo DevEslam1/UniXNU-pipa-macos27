@@ -387,6 +387,13 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     // FEAT_FCMA + FEAT_FlagM MUST remain strict Tier-3 fallbacks!
     CHECK(swpac_compute_rewrite(0x6e82e420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCADD v0.4s, v1.4s, v2.4s, #90
     CHECK(swpac_compute_rewrite(0x6e82c420u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // FCMLA v0.4s, v1.4s, v2.4s, #0
+    // ARMv8.4 FEAT_LRCPC2 zero-offset LDAPUR* -> LDAR* and STLUR* -> STLR*
+    CHECK(swpac_compute_rewrite(0xd9400041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xc8dffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0x994003e0u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0x88dfffe0u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0xd9000041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0xc89ffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0x19000041u, 1, &p) == SWPAC_PATCH_OK && p.new_insn == 0x089ffc41u && p.kind == SWPAC_RW_LDAR_LRCPC);
+    CHECK(swpac_compute_rewrite(0xd9408041u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
+    CHECK(swpac_compute_rewrite(0xd9008041u, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);
     CHECK(swpac_compute_rewrite(0xd500401fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // CFINV
     CHECK(swpac_compute_rewrite(0x3a00080du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF8 w0
     CHECK(swpac_compute_rewrite(0x3a00480du, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // SETF16 w0

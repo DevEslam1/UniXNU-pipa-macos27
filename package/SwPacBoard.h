@@ -1299,7 +1299,9 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         res->status          = SWPAC_RES_OK;
         return;
     }
-    res->can_tier2_patch = (canonical && swpac_op_patchable(d.op)) ? 1U : 0U;
+    res->can_tier2_patch = (canonical &&
+        (swpac_op_patchable(d.op) ||
+         (d.simm == 0 && (d.op == SWPAC_OP_STLUR || (d.op == SWPAC_OP_LDAPUR && d.key == 1U))))) ? 1U : 0U;
 
     int ok = 1;
     switch (d.op) {

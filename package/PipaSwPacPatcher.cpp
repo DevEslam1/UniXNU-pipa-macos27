@@ -26,6 +26,7 @@ extern uint64_t gPhysSize;
 uintptr_t phystokv(uint64_t pa);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int proc_selfpid(void);
+void proc_selfname(char *buf, int size);
 int pipa_swpac_pa_is_cs_ready(uint64_t pa) __attribute__((weak_import));
 int snprintf(char *, unsigned long, const char *, ...);
 
@@ -140,11 +141,49 @@ inline void mirrorStatsToTelemetry() {
     native_swpac_patcher_stats[17] = gStats.patched_batch;
 }
 
+static inline bool commEq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { ++a; ++b; }
+    return (*a == '\0' && *b == '\0');
+}
+
+// Strict allowlist of long-lived macOS UI/compositor/browser processes whose standalone
+// [0x100000000, 0x180000000) Mach-O pages are safe to trap-once rewrite in RAM without
+// ever touching launchd, xpcproxy, amfid, trustd, or respawned system daemons.
+static bool isSafeStandaloneUiProcess(void) {
+    char comm[20] = {0};
+    proc_selfname(comm, static_cast<int>(sizeof(comm)));
+    switch (comm[0]) {
+    case 'W':
+        return commEq(comm, "WindowServer") || commEq(comm, "WallpaperAgent") || commEq(comm, "WebContent");
+    case 'D':
+        return commEq(comm, "Dock");
+    case 'F':
+        return commEq(comm, "Finder");
+    case 'C':
+        return commEq(comm, "ControlCenter") || commEq(comm, "CoreServicesUIA");
+    case 'S':
+        return commEq(comm, "SystemUIServer") || commEq(comm, "Spotlight") ||
+               commEq(comm, "Safari") || commEq(comm, "System Settings");
+    case 'l':
+        return commEq(comm, "loginwindow");
+    case 'N':
+        return commEq(comm, "NotificationCen");
+    case 'c':
+        return commEq(comm, "com.apple.WebKi");
+    case 'T':
+        return commEq(comm, "Terminal");
+    case 'A':
+        return commEq(comm, "Activity Monito");
+    default:
+        return false;
+    }
+}
+
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "en=%u tot=%u (el0=%u el1=%u b=%u) ret=%u br=%u blr=%u nop=%u ldr=%u ldapr=%u ps=%u ref(m=%u op=%u rng=%u cas=%u flt=%u)",
-             gPatcherEnabled, gStats.patched_total, gStats.patched_el0, gStats.patched_el1,
-             gStats.patched_batch, gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
+             "en=%u tot=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ps=%u ref(m=%u op=%u r=%u c=%u f=%u)",
+             gPatcherEnabled, gStats.patched_total,
+             gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
              gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr, gStats.patched_pstate,
              gStats.refused_mode, gStats.refused_opcode, gStats.refused_range,
              gStats.refused_cas, gStats.refused_fault);
@@ -208,10 +247,16 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     //   sw-pac-standalone=<N>=2+  -> per-trap PID floor (e.g. 160 skips launchd/xpcproxy/amfid while patching WindowServer+)
     uint32_t standaloneCfg = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE);
     int allowStandalone = 0;
-    if (standaloneCfg == 1u) {
-        allowStandalone = 1;
-    } else if (standaloneCfg >= 2u && !is_el1 && va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
-        if (proc_selfpid() >= static_cast<int>(standaloneCfg)) {
+    if (!is_el1 && va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
+        if (standaloneCfg == 1u) {
+            allowStandalone = 1;
+        } else if (standaloneCfg == 0u) {
+            // Default safe mode: allow ONLY verified long-lived UI/compositor processes (WindowServer,
+            // Dock, Finder, ControlCenter, Safari, etc.); strictly excludes launchd/xpcproxy/amfid.
+            if (isSafeStandaloneUiProcess()) {
+                allowStandalone = 1;
+            }
+        } else if (standaloneCfg < 999999u && proc_selfpid() >= static_cast<int>(standaloneCfg)) {
             allowStandalone = 1;
         }
     }

@@ -106,14 +106,13 @@ const char *modeName(enum swpac_mode m) {
 
 void updateRow(void) {
     snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu ps=%llu sha3=%llu va=%llu/%llu/%llu m=%s",
+             "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu va=%llu/%llu/%llu m=%s",
              static_cast<unsigned long long>(pipa_swpac_el0_traps),
-             static_cast<unsigned long long>(pipa_swpac_el1_traps),
              static_cast<unsigned long long>(pipa_swpac_patched),
-             static_cast<unsigned long long>(pipa_swpac_ldraa),
              static_cast<unsigned long long>(pipa_swpac_ldapr),
-             static_cast<unsigned long long>(pipa_swpac_pstate),
-             static_cast<unsigned long long>(pipa_swpac_sha3),
+             static_cast<unsigned long long>(pipa_swpac_fcma),
+             static_cast<unsigned long long>(pipa_swpac_flagm),
+             static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
              static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
              static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
              static_cast<unsigned long long>(pipa_swpac_el0_va_hi),
@@ -369,7 +368,7 @@ static inline bool swpacIsPatchedNativeInsn(uint32_t insn) {
     return (insn == 0xd503201fu || insn == 0xd65f03c0u ||
             (insn & 0xfffffc1fu) == 0xd61f0000u || (insn & 0xfffffc1fu) == 0xd63f0000u ||
             (insn & 0xffc00000u) == 0xf9400000u || (insn & 0xffe00c00u) == 0xf8400000u ||
-            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u ||
+            (insn & 0xffe00c00u) == 0xf8400c00u || (insn & 0x3ffffc00u) == 0x08dffc00u || (insn & 0x3ffffc00u) == 0x089ffc00u ||
             (insn & 0xffffffe0u) == 0xaa1f03e0u);
 }
 
