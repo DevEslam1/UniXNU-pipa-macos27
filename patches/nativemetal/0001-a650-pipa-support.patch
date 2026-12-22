@@ -10,8 +10,20 @@ index 2c63c02..f9fc78e 100644
  #define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: runtime UBO integer-divisor specialization + global_addr_buffer_mask + is_constant_buffer */
  #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
  #define NM_AIR_MAX_UBO_DIV_SPECS    UINT32_C(8)
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 360e292..1c80635 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <limits>
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 716e402..00d0b5b 100644
+index 716e402..036393e 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -265,7 +265,8 @@ extern "C" {
@@ -48,8 +60,210 @@ index 716e402..00d0b5b 100644
      } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
          // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+@@ -317,15 +325,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     }
+     struct ir3_compiler_options opts{};
+     opts.disable_cache = true;
+-    opts.push_ubo_with_preamble = true;
++    opts.push_ubo_with_preamble = (chip_id != NM_AIR_CHIP_ADRENO_650);
+     opts.bindless_fb_read_descriptor = -1;
+     opts.bindless_fb_read_slot = -1;
+-    opts.storage_16bit = ctx->dev_info.props.storage_16bit;
++    opts.storage_16bit = (chip_id != NM_AIR_CHIP_ADRENO_650) && ctx->dev_info.props.storage_16bit;
+     // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
+     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
+     opts.storage_8bit = false;
+     opts.uche_trap_base = 0x0001fffffffff000ull;
+-    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
++    if (chip_id == NM_AIR_CHIP_ADRENO_650) {
++        // Gen6 uses direct ST6_UBO rather than A7xx UBO->uniform preamble promotion.
++        static std::once_flag a650_ir3_dbg_once;
++        std::call_once(a650_ir3_dbg_once, [&] {
++            ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
++            ir3_shader_debug = static_cast<enum ir3_shader_debug>(ir3_shader_debug | IR3_DBG_NOUBOOPT);
++        });
++    }
++    if (!ctx->ir3)
++        ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+     if (!ctx->ir3) {
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index a9f979b..db2cdb2 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -6291,8 +6291,13 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
+                                                     const void *cb_data) {
+     (void)offset_is_const;
+     (void)access;
+-    (void)cb_data;
+     const uint32_t combined = nir_combined_align(align_mul, align_offset);
++    // Gen6 (Adreno 650) has no ISAM.V byte addressing; legalize narrow SSBO loads/stores
++    // to 32-bit aligned dwords matching our Gen6 R32_UINT buffer descriptor.
++    if (cb_data && (intrin == nir_intrinsic_load_ssbo || intrin == nir_intrinsic_store_ssbo)) {
++        const unsigned n = combined >= 4u ? std::clamp<unsigned>(bytes / 4u, 1u, 4u) : 1u;
++        return nir_mem_access_size_align{uint8_t(n), 32u, 4u, nir_mem_access_shift_method_scalar};
++    }
+ 
+     if (bit_size == 16u && combined >= 2u && (bytes & 1u) == 0u) {
+         const uint8_t nc = static_cast<uint8_t>(std::max<uint32_t>(1u, std::min<uint32_t>(bytes / 2u, 4u)));
+@@ -6692,12 +6697,12 @@ bool simplify_known_bits(nir_shader *nir) {
+     return any_progress;
+ }
+ 
+-void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
++void lower_ssbo_sub16_and_unaligned(nir_shader *nir, bool word_loads = false) {
+     nir_lower_mem_access_bit_sizes_options opts{};
+     opts.callback = nm_ssbo_no8bit_size_align;
+     opts.modes = nir_var_mem_ssbo;
+     opts.may_lower_unaligned_stores_to_atomics = true;
+-    opts.cb_data = nullptr;
++    opts.cb_data = word_loads ? &word_loads : nullptr;
+     const bool lowered = nir_lower_mem_access_bit_sizes(nir, &opts);
+     // v339: air_to_nir.cpp's load_tp_u8 ALREADY emits 16-bit load_ssbo with
+     // `(boff & ~1)` and `((boff & 1) << 3)` before reaching here, so
+@@ -6741,7 +6746,7 @@ void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
+     }
+ }
+ 
+-bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &detail) {
++bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &detail, bool word_loads = false) {
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+@@ -6751,6 +6756,10 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
+                     const uint32_t bs = intr->def.bit_size;
+                     const uint32_t bytes = intr->def.num_components * (bs / 8u);
+                     const uint32_t al = nir_intrinsic_align(intr);
++                    if (word_loads && (bs < 32u || (bytes & 3u) != 0u || al < 4u)) {
++                        detail = "Gen6 load_ssbo does not match R32 descriptor width";
++                        return true;
++                    }
+                     if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+                         detail = "internal compiler error: illegal sub-16-bit or align-1 load_ssbo survived lowering (bs=" +
+                                  std::to_string(bs) + ", bytes=" + std::to_string(bytes) +
+@@ -6761,6 +6770,10 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
+                     const uint32_t bs = intr->src[0].ssa->bit_size;
+                     const uint32_t bytes = intr->num_components * (bs / 8u);
+                     const uint32_t al = nir_intrinsic_align(intr);
++                    if (word_loads && (bs < 32u || (bytes & 3u) != 0u || al < 4u)) {
++                        detail = "Gen6 store_ssbo does not match R32 descriptor width";
++                        return true;
++                    }
+                     if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+                         detail = "internal compiler error: illegal sub-16-bit or align-1 store_ssbo survived lowering (bs=" +
+                                  std::to_string(bs) + ", bytes=" + std::to_string(bytes) +
+@@ -11207,10 +11220,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     NmAirReflection ubo_div_refl{};
+     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
+ 
++    // Large QuartzCore/SkyLight fragment shaders on Gen6 (Adreno 650): keep a single
++    // compact variant and avoid aggressive hoisting/cloning that overwhelms Gen6 RA.
++    const bool compact_gen6 = (chip_id == NM_AIR_CHIP_ADRENO_650) &&
++        (entry.stage == AirStage::Fragment) &&
++        exceeds_ir3_spill_matrix_budget(nir, 16ull * 1024 * 1024, "compact", budget_err);
++
+     nir_shader *pre_lsr_unroll_nir =
+-        (!legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
++        (!compact_gen6 && !legacy_v34_mode() && shader_has_loop(nir)) ? nir_shader_clone(nullptr, nir) : nullptr;
+     bool lsr_or_unroll_changed = false;
+-    if (!legacy_v34_mode()) {
++    if (!compact_gen6 && !legacy_v34_mode()) {
+         if (opt_loop_strength_reduction(nir)) {
+             lsr_or_unroll_changed = true;
+             opt_loop_strength_reduction(nir);
+@@ -11260,7 +11279,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             nir_opt_dce(s);
+         }
+         opt_sink_loop_sfu_into_if(s);
+-        lower_ssbo_sub16_and_unaligned(s);
++        lower_ssbo_sub16_and_unaligned(s, compiler->gen == 6);
+         mark_nonuniform_bindless_accesses(s);
+         if (!legacy_v34_mode() && compiler->gen < 8u) {
+             widen_fp16_div_for_ftz(s);
+@@ -11302,7 +11321,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     }();
+     nir_shader *pre_licm_nir = nullptr;
+     bool licm_changed = false;
+-    if (!legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
++    if (!compact_gen6 && !legacy_v34_mode() && !s_disable_licm && shader_has_loop(nir)) {
+         pre_licm_nir = nir_shader_clone(nullptr, nir);
+         const NmLicmMode lmode = s_licm_spec ? NmLicmMode::FullSpec : NmLicmMode::DomOnly;
+         licm_changed = run_nm_licm(nir, lmode);
+@@ -11318,7 +11337,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // v338: Promote loop-carried f16 PHIs whose only uses are f2f32 (e.g. WLE #67) with a
+     // zero-spill / zero-occupancy-drop fallback clone.
+     nir_shader *pre_f2f32_phi_nir = nullptr;
+-    if (!legacy_v34_mode() && shader_has_loop(nir)) {
++    if (!compact_gen6 && !legacy_v34_mode() && shader_has_loop(nir)) {
+         bool has_f16_phi = false;
+         nir_foreach_function_impl (impl, nir) {
+             nir_foreach_block (blk, impl) {
+@@ -11344,22 +11363,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // introduces private-memory spilling (pvtmem_size > 0) or drops double_threadsize (W128->W64),
+     // we cleanly fall back to conservative v47 hoisting with zero regressions.
+     nir_shader *pre_hoist_nir =
+-        (!legacy_v34_mode() &&
++        (!compact_gen6 && !legacy_v34_mode() &&
+          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
+     mark_speculatable_global_const_loads(nir);
+-    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
++    if (!compact_gen6) hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
+     mark_speculatable_global_const_loads(nir);
+     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
+     // sharing 64-bit base pointers across long live ranges pushes a borderline 48-GPR shader
+     // into private-memory spilling (pvtmem_size > 0), we fall back cleanly without spilling.
+     nir_shader *pre_global_ir3_nir =
+-        (!legacy_v34_mode() &&
++        (!compact_gen6 && !legacy_v34_mode() &&
+          (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment))
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
+-    lower_global_to_ir3_base_offset(nir);
++    if (!compact_gen6) lower_global_to_ir3_base_offset(nir);
+     lower_ssbo_aligned_offset_shift(nir);
+     if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
+     mark_nonuniform_bindless_accesses(nir);
+@@ -11368,7 +11387,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
+     // expecting a dedicated FMT6_8_UINT descriptor that NativeMetal does not pack).
+     std::string ssbo_err;
+-    if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err)) {
++    if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err, compiler->gen == 6)) {
+         ralloc_free(nir);
+         if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
+         if (pre_licm_nir) ralloc_free(pre_licm_nir);
+@@ -11558,7 +11577,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         return 0ULL;
+     }();
+     struct ir3_shader_options sh_opts{};
+-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
++    if (compact_gen6 || (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
+         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
+         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
+@@ -11649,7 +11668,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     nir_shader *w128_retry_nir =
+         eligible_occ_clone ? nir_shader_clone(nullptr, nir) : nullptr;
+     nir_shader *safe_delay_nir =
+-        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
++        (!compact_gen6 && safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+             ? nir_shader_clone(nullptr, nir)
+             : nullptr;
+ 
+@@ -12138,7 +12157,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             if (!legacy_v34_mode()) loop_iv_strength_reduce(fb_nir);
+             mark_nonuniform_bindless_accesses(fb_nir);
+             std::string fb_ssbo_err;
+-            if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err)) {
++            if (!has_illegal_8bit_or_unaligned_ssbo(fb_nir, fb_ssbo_err, compiler->gen == 6)) {
+                 nir_shader *fb_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, fb_nir) : nullptr;
+                 nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
+                 struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..c3922f9 100644
+index ad89251..bb685c5 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,176 @@ public:
@@ -160,8 +374,8 @@ index ad89251..c3922f9 100644
 +                return 0x48000004u; // color_offset=0x90000, depth_offset=0, FULL/FULL, concurrent_resolve=1
 +            }
 +            return v;
-+        case 0xb2c3u: // TPL1_A2D_SRC_TEXTURE_PITCH -> A6XX 0xb4c3 (64B-aligned pitch at shift 9)
-+        case 0xb4c3u:
++        case 0xb2c4u: // TPL1_A2D_SRC_TEXTURE_PITCH -> A6XX 0xb4c4 (64B-aligned pitch at shift 9)
++        case 0xb4c4u:
 +            return v & 0x00FFFE00u;
 +        case 0xa9c3u: { // SP_CS_WIE_CNTL_1: THREADSIZE bit 8->9, THREADSIZE_SCALAR bit 9->10, drop bit 15
 +            const uint32_t low8 = v & 0xFFu;
@@ -263,40 +477,42 @@ index ad89251..c3922f9 100644
          break_sds_coalesce();
          const uint64_t combined = value | reg_lo.value;
          const NmEmitStatus st = claim_ib1_words(3u);
-@@ -381,6 +558,12 @@ public:
+@@ -381,6 +558,25 @@ public:
          return NM_EMIT_OK;
      }
      NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
-+        if (limits_.chip_id == NM_ADRENO650_CHIP_ID &&
-+            (opcode == CP_THREAD_CONTROL || opcode == CP_BV_BR_COUNT_OPS ||
-+             opcode == CP_WAIT_TIMESTAMP || opcode == CP_CCHE_INVALIDATE ||
-+             opcode == CP_MEM_TO_SCRATCH_MEM || opcode == CP_MODIFY_TIMESTAMP)) {
-+            return NM_EMIT_OK;
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID) {
++            if (opcode == CP_THREAD_CONTROL || opcode == CP_BV_BR_COUNT_OPS ||
++                opcode == CP_WAIT_TIMESTAMP || opcode == CP_CCHE_INVALIDATE ||
++                opcode == CP_MEM_TO_SCRATCH_MEM || opcode == CP_MODIFY_TIMESTAMP) {
++                return NM_EMIT_OK;
++            }
++            if (opcode == CP_EVENT_WRITE7 && count > 0u && payload) {
++                // Drop A7XX-only events BEFORE claim_ib1_words() so seg.word_count stays exact!
++                if ((payload[0] & 0x01030000u) != 0u) {
++                    return NM_EMIT_OK;
++                }
++                const uint32_t ev = payload[0] & 0xFFu;
++                const bool write_en = (count >= 4u) && ((payload[0] & (1u << 27)) != 0u);
++                if (ev == 0x1Fu || ev == 0x28u || ev == 0x29u || ev == 0x3Fu ||
++                    (!write_en && ev == 0x01u)) {
++                    return NM_EMIT_OK;
++                }
++            }
 +        }
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +735,38 @@ public:
+@@ -552,8 +748,27 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
 -        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
 -        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
 +        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && opcode == CP_EVENT_WRITE7 && count > 0u) {
-+            // Drop A7XX-only on-chip BV/BR sync writes and BV/BR counter increments
-+            if ((payload[0] & 0x01030000u) != 0u) {
-+                return NM_EMIT_OK;
-+            }
 +            uint32_t ev = payload[0] & 0xFFu;
 +            const uint32_t irq = payload[0] & 0x80000000u;
 +            const bool write_en = (count >= 4u) && ((payload[0] & (1u << 27)) != 0u);
-+            // Drop A7XX-only events that do not exist (or collide with 2D blit ops!) on A650:
-+            //   0x1f = CCU_END_RESOLVE_GROUP, 0x28 = LRZ_CACHE_INVALIDATE (A6XX BLIT_OP_COPY_2D!),
-+            //   0x29 = LRZ_Q_CACHE_INVALIDATE, 0x3f = DEBUG_LABEL
-+            if (ev == 0x1Fu || ev == 0x28u || ev == 0x29u || ev == 0x3Fu ||
-+                (!write_en && ev == 0x01u)) {
-+                return NM_EMIT_OK;
-+            }
 +            if (write_en && (ev == 0x01u || ev == 0x31u || ev == 0x32u || ev == 0x33u)) {
 +                ev = 0x04u; // A6XX CACHE_FLUSH_TS
 +            } else if (!write_en && (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u)) {
@@ -307,7 +523,7 @@ index ad89251..c3922f9 100644
 +                ev = 0x31u; // A7XX CACHE_INVALIDATE7 -> A6XX CACHE_INVALIDATE
 +            }
 +            const uint32_t w0 = ev | irq;
-+            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
++            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), static_cast<uint16_t>(count)));
 +            batch_.words.push_back(w0);
 +            if (count > 1u) batch_.words.insert(batch_.words.end(), payload + 1, payload + count);
 +        } else {
@@ -317,7 +533,7 @@ index ad89251..c3922f9 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +897,7 @@ public:
+@@ -684,6 +899,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -352,10 +568,18 @@ index daae07a..d3e59c1 100644
                      if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                          if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
 diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
-index 54bd9d0..22db01c 100644
+index 54bd9d0..ba399b0 100644
 --- a/cpp/pm4-a740/src/gmem_a740.cpp
 +++ b/cpp/pm4-a740/src/gmem_a740.cpp
-@@ -2448,10 +2448,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+@@ -1529,6 +1529,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
+     const uint32_t usable_gmem_bytes =
++        (chip_id == NM_ADRENO650_CHIP_ID) ? 0x90000u :
+         (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
+     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
+ 
+@@ -2448,10 +2449,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
      if (st != NM_EMIT_OK) return st;
      st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = draw_pitch - NM_A740_VSC_PAD_BYTES));
      if (st != NM_EMIT_OK) return st;
@@ -586,6 +810,256 @@ index b62dcef..b8dcd7a 100644
      // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
      for (uint32_t i = 0; i < 32u; ++i) {
          st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a2e0ced..cb34493 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1241,7 +1241,23 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
+ // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
+ // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
+ // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
++// Gen6 (Adreno 650) R32_UINT buffer descriptor matching ir3_pipeline.cpp word_loads legalization.
++static inline NmEmitStatus nm_a650_pack_buffer_descriptor(uint64_t address, uint64_t bytes, uint32_t *out) {
++    if (!out || !address || !bytes || (bytes / 4ULL) >= (1ULL << 27)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (((address | bytes) & 3ULL) != 0ULL) return NM_EMIT_ERR_INVALID_ALIGNMENT;
++    const uint64_t base = address & ~63ULL;
++    memset(out, 0, 64);
++    // FDL6 FMT6_32_UINT (0x4b), linear/WZYX, X/Y/Z/ONE.
++    out[0] = (0x4bu << 22) | (1u << 7) | (2u << 10) | (5u << 13);
++    out[1] = static_cast<uint32_t>(bytes / 4ULL);
++    out[2] = (4u << 29) | (1u << 4) | (static_cast<uint32_t>((address - base) / 4ULL) << 16);
++    out[4] = static_cast<uint32_t>(base & 0xFFFFFFFFULL);
++    out[5] = static_cast<uint32_t>(base >> 32);
++    return NM_EMIT_OK;
++}
++
+ static inline BOOL nm_v2_shared_rt_ubwc_allowed(uint32_t chipId) {
++    if (chipId == NM_ADRENO650_CHIP_ID) return NO; // UBWC4 is not a Gen6 layout
+     const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
+     if (e != nullptr && e[0] != '\0') {
+         return (strcmp(e, "0") == 0) ? YES : NO;
+@@ -1260,6 +1276,10 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
+                                                id<MTLDevice> airDev,
+                                                BOOL isFragment,
+                                                uint32_t rasterSampleCount) {
++    if (chipId == NM_ADRENO650_CHIP_ID) {
++        return NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE |
++               (isFragment ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
++    }
+     uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+     const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
+     if (singleSampleMode) {
+@@ -17976,6 +17996,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                                                         BOOL is3D,
+                                                         NSUInteger slices,
+                                                         uint32_t chipId) {
++    if (chipId == NM_ADRENO650_CHIP_ID) return NM_LAYOUT_LINEAR;
+     static const BOOL sDisableHeapTiled = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+@@ -18160,6 +18181,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+                                                         BOOL is3D,
+                                                         NSUInteger slices,
+                                                         uint32_t chipId) {
++    if (chipId == NM_ADRENO650_CHIP_ID) return NM_LAYOUT_TILED_6_3;
+     static const BOOL sDisableHeapDepthUbwc = []() {
+         const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_DEPTH_UBWC");
+         const char *e2 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
+@@ -28137,7 +28159,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                 // Promoted read-only as=1 dynamic-index Tier-2 ArgBuf storage buffer: pack as
+                 // 1D FMT6_16_UINT TPL1/LSU descriptor (supporting any 2B-aligned VA via hardware
+                 // STARTOFFSETTEXELS without CPU staging, bounds-clamped to live BO end).
+-                if ((va & 1ULL) == 0ULL) {
++                if (nm_v2_state_chip_id(tpSt) == NM_ADRENO650_CHIP_ID) {
++                    const uint64_t capped = std::min<uint64_t>(live.remain, kMaxSsboBytes);
++                    if ((va & 3ULL) == 0ULL && capped >= 4ULL) {
++                        leaseTargetInBatch(patchBatch, live.res);
++                        if (nm_a650_pack_buffer_descriptor(va, capped & ~3ULL, dstDesc) != NM_EMIT_OK) {
++                            memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
++                        }
++                    } else {
++                        memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
++                    }
++                } else if ((va & 1ULL) == 0ULL) {
+                     leaseTargetInBatch(patchBatch, live.res);
+                     const uint64_t remain = std::min<uint64_t>(live.remain, kMaxSsboBytes);
+                     if (nm_a740_pack_buffer_descriptor(va, remain, dstDesc) != NM_EMIT_OK) {
+@@ -28799,7 +28831,8 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
+                 sCsConcCnt.load(std::memory_order_relaxed),
+                 nm_v2_concurrent_cs_enabled() ? 1 : 0);
+     }
+-    if (dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _batch) {
++    if (dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _batch &&
++        nm_v2_state_chip_id(nm_v2_cb_device_state(self)) != NM_ADRENO650_CHIP_ID) {
+         (void)nm_v2_batch_set_compute_concurrent(_batch, 1u);
+     }
+     return enc;
+@@ -33549,7 +33582,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ - (void)insertCompressedTextureReinterpretationFlush {}
+ - (void)insertUncompressedToCompressedFlush {}
+ - (void)endEncoding {
+-    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
++    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch &&
++        nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) != NM_ADRENO650_CHIP_ID) {
+         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
+     }
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+@@ -33945,7 +33979,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     _lastCsBindlessPso = nil;
+     _tier2HeapsBound = NO;
+     _hasLastDpWords = NO;
+-    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
++    if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch &&
++        nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) != NM_ADRENO650_CHIP_ID) {
+         (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 1u);
+     }
+ }
+@@ -34739,7 +34774,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                         ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff,
+                                                   NO, _pipeline->_uboSlotSizes[slot])
+-                        : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                        : ((nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_ADRENO650_CHIP_ID)
++                            ? nm_a650_pack_buffer_descriptor(va,
++                                                             (((va & 3ULL) == 0ULL) && ((sz & 3ULL) != 0ULL) &&
++                                                              boundOff <= boundRes.size_bytes &&
++                                                              ((sz + 3ULL) & ~3ULL) <= (boundRes.size_bytes - boundOff))
++                                                                 ? ((sz + 3ULL) & ~3ULL)
++                                                                 : sz,
++                                                             slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
++                            : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+                     if (pst != NM_EMIT_OK) {
+                         NMV2_LOCK(_cmdBuf) {
+                             _cmdBuf->_error = nm_make_error(
+@@ -34804,8 +34847,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                     const NmEmitStatus pst = isUbo
+                         ? nm_a740_pack_ubo_descriptor(tbVa, sz,
+                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+-                        : nm_a740_pack_buffer_descriptor(tbVa, sz,
+-                                                         slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                        : ((nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_ADRENO650_CHIP_ID)
++                            ? nm_a650_pack_buffer_descriptor(tbVa,
++                                                             (((tbVa & 3ULL) == 0ULL) && ((sz & 3ULL) != 0ULL) &&
++                                                              tbOff <= boundTbRes.size_bytes &&
++                                                              ((sz + 3ULL) & ~3ULL) <= (boundTbRes.size_bytes - tbOff))
++                                                                 ? ((sz + 3ULL) & ~3ULL)
++                                                                 : sz,
++                                                             slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
++                            : nm_a740_pack_buffer_descriptor(tbVa, sz,
++                                                             slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
+                     if (pst != NM_EMIT_OK) {
+                         NMV2_LOCK(_cmdBuf) {
+                             _cmdBuf->_error = nm_make_error(
+@@ -37122,7 +37173,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                                                       nullptr, YES, declUboSz)
+                             : (isUbo
+                                 ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+-                                : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
++                                : ((nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)) == NM_ADRENO650_CHIP_ID)
++                                    ? nm_a650_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
++                                    : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))));
+                         if (pst != NM_EMIT_OK) {
+                             [self _recordError:NM_V2_ERR_INVALID_ARG
+                                        message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+@@ -39527,6 +39580,7 @@ static inline Class nm_v2_device_superclass(void) {
+ 
+ - (NSString *)name {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO650_CHIP_ID) return @"Qualcomm Adreno 650 (NativeMetal V2)";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
+         : @"Qualcomm Adreno 740 (NativeMetal V2)";
+@@ -39575,6 +39629,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (uint64_t)featureProfile { return 10002; }
+ - (NSString *)productName {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO650_CHIP_ID) return @"Qualcomm Adreno 650";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+         ? @"Qualcomm Adreno 750"
+         : @"Qualcomm Adreno 740";
+@@ -39602,6 +39657,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ - (NSString *)familyName {
+     NMV2DeviceState *st = nm_v2_state(self);
++    if (st && st->_devInfo.chip_id == NM_ADRENO650_CHIP_ID) return @"Adreno650";
+     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
+ }
+ - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+@@ -39794,9 +39850,15 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsBGR10A2 { return YES; }
+ - (BOOL)supportsExtendedXR10Formats { return NM_V2_ADVERTISE_EXTENDED_XR10; }
+ - (BOOL)supportsExtendedYUVFormats { return YES; }
+-- (BOOL)supportsNonUniformThreadgroupSize { return YES; }
++- (BOOL)supportsNonUniformThreadgroupSize {
++    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID) return NO;
++    return YES;
++}
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+-- (BOOL)supportsIndirectDrawAndDispatch { return YES; }
++- (BOOL)supportsIndirectDrawAndDispatch {
++    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID) return NO;
++    return YES;
++}
+ - (BOOL)supportsDepthClipMode { return YES; }
+ - (BOOL)supportsSamplerCompareFunction { return YES; }
+ - (BOOL)supportsBlackOrWhiteSamplerBorderColors { return YES; }
+@@ -39806,7 +39868,10 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsFragmentBufferWrites { return YES; }
+ - (BOOL)supportsRenderMemoryBarrier { return YES; }
+ - (BOOL)supportsComputeMemoryBarrier { return YES; }
+-- (BOOL)supportsConcurrentComputeDispatch { return YES; }
++- (BOOL)supportsConcurrentComputeDispatch {
++    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID) return NO;
++    return YES;
++}
+ - (BOOL)supportsCombinedMSAAStoreAndResolveAction { return YES; }
+ - (BOOL)supportsViewportAndScissorArray { return YES; }
+ - (BOOL)supportsArrayOfTextures { return YES; }
+@@ -40060,6 +40125,10 @@ static inline Class nm_v2_device_superclass(void) {
+ - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+ - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
++    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID &&
++        (gpuFamily == MTLGPUFamilyApple3 || gpuFamily == MTLGPUFamilyApple4)) {
++        return NO;
++    }
+     switch (gpuFamily) {
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+@@ -40161,6 +40230,7 @@ static inline Class nm_v2_device_superclass(void) {
+ }
+ 
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
++    if (nm_v2_state_chip_id(nm_v2_state(self)) == NM_ADRENO650_CHIP_ID) return sampleCount == 1;
+     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
+ }
+ 
+@@ -40848,7 +40918,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                          MTLTextureUsagePixelFormatView)) == 0));
+     NmA740Ubwc4Layout ubwc{};
+     const BOOL ubwcEligible =
+-        !sDisableUbwc &&
++        !sDisableUbwc && (chipId != NM_ADRENO650_CHIP_ID) &&
+         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
+         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+@@ -41150,7 +41220,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_small_cs_tile63_enabled(chipId) &&
+             desc.width <= 512 && desc.height <= 512;
+         NmA740Ubwc4MipLayout ubwcMip{};
+-        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
++        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc && (chipId != NM_ADRENO650_CHIP_ID) &&
+             isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
+             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
+             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
+@@ -41969,6 +42039,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
+         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
+         const BOOL geomUbwcScanoutEligible =
++            (nm_v2_state_chip_id(st) != NM_ADRENO650_CHIP_ID) &&
+             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
+              bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
 index f9f1edb..4b21103 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
@@ -608,6 +1082,19 @@ index f9f1edb..4b21103 100644
              && (self.params.flags & params_flags::IMPORT_RW_COHERENT) != 0
              && Self::coherent_client_iosurface_enabled()
      }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 1e3beb4..ab0311f 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -7161,7 +7161,7 @@ impl CommandPlan {
+                         resource_count: 1,
+                         payload_offset: 0,
+                         payload_bytes: 0,
+-                        inline_args: [u64::from(slot), va, 0, 0, 0],
++                        inline_args: [u64::from(slot), va, req_bytes, 0, 0],
+                     });
+                     relocs.push(NmRelocEntry {
+                         command_index: cmd_idx,
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
 index a5be5f6..e379ee1 100644
 --- a/rust/metal-plan/src/layout.rs
@@ -636,10 +1123,103 @@ index a5be5f6..e379ee1 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..47ef928 100644
+index 662199a..3314d7f 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -11061,7 +11061,10 @@ fn batch_commit_impl(
+@@ -615,15 +615,26 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+     | native_metal_schema::batch_flags::ALLOW_UBWC;
+ 
++#[inline]
++fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
++    if chip_id == native_metal_schema::ADRENO650_CHIP_ID {
++        // Gen6 (Adreno 650): SYSMEM-only, no A7xx GMEM binning or A7xx UBWC4.
++        native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
++    } else {
++        XNU_BATCH_FLAGS
++    }
++}
++
+ impl BatchPools {
+     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
+     fn checkout_plan(&mut self, batch_id: u64, chip_id: u32) -> CommandPlan {
++        let bflags = xnu_batch_flags_for_chip(chip_id);
+         let mut plan = match self.plan_pool.pop() {
+             Some(mut p) => {
+-                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
++                p.reset_for_reuse(batch_id, BackendKind::XnuAdreno, 0, bflags);
+                 p
+             }
+-            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS),
++            None => CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, bflags),
+         };
+         // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
+         // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
+@@ -701,7 +712,7 @@ impl DeviceInner {
+         if let Ok(mut p) = self.pools.lock() {
+             p.checkout_plan(batch_id, chip_id)
+         } else {
+-            let mut plan = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
++            let mut plan = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, xnu_batch_flags_for_chip(chip_id));
+             plan.set_ib_limits(
+                 DESKTOP_MAX_DWORDS_PER_IB,
+                 DESKTOP_MAX_BO_REFS_PER_IB,
+@@ -1315,7 +1326,7 @@ impl NmV2Device {
+                 p
+             }
+             None => {
+-                let mut p = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, XNU_BATCH_FLAGS);
++                let mut p = CommandPlan::new(batch_id, BackendKind::XnuAdreno, 0, xnu_batch_flags_for_chip(self.chip_id));
+                 p.set_ib_limits(
+                     DESKTOP_MAX_DWORDS_PER_IB,
+                     DESKTOP_MAX_BO_REFS_PER_IB,
+@@ -4756,6 +4767,10 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+             Err(rc) => return rc,
+         };
+         let d = unsafe { &*dev };
++        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID {
++            // A7xx precompiled SDS IB2s bypass IbWriter register translation; use inline emission on Gen6.
++            return NM_V2_ERR_UNSUPPORTED;
++        }
+         let Ok(g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+@@ -4845,6 +4860,10 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+             Err(rc) => return rc,
+         };
+         let d = unsafe { &*dev };
++        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID {
++            // A7xx binning SDS IB2s are incompatible with Gen6.
++            return NM_V2_ERR_UNSUPPORTED;
++        }
+         let Ok(g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+@@ -7613,7 +7632,11 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
+             Vec::new()
+         };
+         let key = PipelineCacheKeyInput {
+-            chip_id: ADRENO740_CHIP_ID,
++            chip_id: if driver_feature_bits as u32 == native_metal_schema::ADRENO650_CHIP_ID {
++                native_metal_schema::ADRENO650_CHIP_ID
++            } else {
++                ADRENO740_CHIP_ID
++            },
+             compiler_rev: rev_str.to_string(),
+             shader_abi,
+             shader_content_hash: sh,
+@@ -10599,9 +10622,7 @@ fn batch_commit_impl(
+             next_id,
+             BackendKind::XnuAdreno,
+             0,
+-            native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+-                | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+-                | native_metal_schema::batch_flags::ALLOW_UBWC,
++            xnu_batch_flags_for_chip(d.chip_id),
+         );
+         replacement.set_ib_limits(
+             DESKTOP_MAX_DWORDS_PER_IB,
+@@ -11061,7 +11082,10 @@ fn batch_commit_impl(
                      }
                  });
                  let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
@@ -651,6 +1231,20 @@ index 662199a..47ef928 100644
                      vsc_override != 0
                  } else {
                      !is_a750
+@@ -11647,9 +11671,10 @@ fn batch_commit_impl(
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let borrowed_pm4 = {
+             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+-                std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+-            });
++            let enable_ib2 = (d.chip_id != native_metal_schema::ADRENO650_CHIP_ID)
++                && *GMEM_IB2_ENABLED.get_or_init(|| {
++                    std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
++                });
+             let mut lrz_guard = d.lrz_tracker.lock().ok();
+             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
+                 if lrz_reset_tracker {
 diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
 index c3a4ab8..bf38825 100644
 --- a/schema/include/native_metal/resource_contract.h
