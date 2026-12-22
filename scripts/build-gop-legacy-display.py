@@ -1544,6 +1544,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         'W int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -19; }\n'
         'W void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
         'W uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
+        'W void pipa_dpu_vblank_telemetry(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e, uint32_t *f, uint64_t *g) { if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; if (e) *e = 0; if (f) *f = 0; if (g) *g = 0; }\n'
         'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
         'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
         'F void native_adreno_scanout_released(void) {}\n'

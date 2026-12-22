@@ -407,15 +407,16 @@ static void test_el0_va_allowed(void) {
     CHECK(swpac_patcher_el0_va_allowed(0x0000000100400000ULL, 0) == 0);
     CHECK(swpac_patcher_el0_va_allowed(0x000000017ffffffcULL, 0) == 0);
 
-    // Dyld shared cache [0x180000000, 0x280000000) -> always allowed
+    // Dyld shared cache [0x180000000, 0x380000000) -> always allowed (8 GiB macOS 27 shared region)
     CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 0) == 1);
     CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 1) == 1);
-    CHECK(swpac_patcher_el0_va_allowed(0x000000027ffffffcULL, 0) == 1);
-    CHECK(swpac_patcher_el0_va_allowed(0x000000027ffffffcULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000037ffffffcULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000037ffffffcULL, 1) == 1);
 
     // Above shared cache max -> refused
-    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 0) == 0);
-    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 1) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000380000000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000380000000ULL, 1) == 0);
 }
 
 int main(void) {

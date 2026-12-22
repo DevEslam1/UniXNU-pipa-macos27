@@ -159,6 +159,9 @@ volatile uint32_t gVsyncIrqCount = 0u;
 volatile uint32_t gVsyncIrqStorm = 0u;
 volatile uint32_t gVblankWanted = 0u;
 volatile uint32_t gVblankFaulted = 0u;
+volatile uint32_t gVblankRegCount = 0u;
+volatile uint32_t gVblankArmCount = 0u;
+volatile uint32_t gVblankLastUnexpSt = 0u;
 volatile uint64_t gLastVblankAbs = 0ull;
 void (*volatile gVblankCb)(void *) = nullptr;
 void *volatile gVblankCtx = nullptr;
@@ -190,13 +193,16 @@ void dispVsyncIrq(void *) {
         thread_wakeup(event_t(&gVsyncIrqCount));
         void (*cb)(void *) = __atomic_load_n(&gVblankCb, __ATOMIC_ACQUIRE);
         if (cb) cb(__atomic_load_n(&gVblankCtx, __ATOMIC_ACQUIRE));
-    } else if (++gVsyncIrqStorm > 100000u) {
+    } else {
+        __atomic_store_n(&gVblankLastUnexpSt, st, __ATOMIC_RELAXED);
+        if (++gVsyncIrqStorm > 100000u) {
         // Storm guard: mask INTF1 VSync if an unexpected level interrupt repeats without clearing.
         uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
         __asm__ volatile("dsb sy" ::: "memory");
-        __atomic_store_n(&gVblankFaulted, 1u, __ATOMIC_RELEASE);
-        gVsyncIrqAttached = false;
+            __atomic_store_n(&gVblankFaulted, 1u, __ATOMIC_RELEASE);
+            gVsyncIrqAttached = false;
+        }
     }
 }
 
@@ -765,11 +771,13 @@ extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
     if (vblankEn == 0u && legacyIrq == 0u) return -19;
     __atomic_store_n(&gVblankCtx, ctx, __ATOMIC_RELEASE);
     __atomic_store_n(&gVblankCb, cb, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gVblankRegCount, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 
 extern "C" void sheng_dpu_vblank_arm(bool enable) {
     const uint32_t want = enable ? 1u : 0u;
+    if (want) __atomic_add_fetch(&gVblankArmCount, 1u, __ATOMIC_RELAXED);
     const uint32_t prev = __atomic_exchange_n(&gVblankWanted, want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
     if (gVsyncIrqAttached && __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) {
@@ -779,6 +787,18 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
 
 extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
     return __atomic_load_n(&gLastVblankAbs, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void pipa_dpu_vblank_telemetry(uint32_t *irqs, uint32_t *arms, uint32_t *wanted,
+                                          uint32_t *reg, uint32_t *faulted,
+                                          uint32_t *last_unexp_st, uint64_t *last_abs) {
+    if (irqs)          *irqs          = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_RELAXED);
+    if (arms)          *arms          = __atomic_load_n(&gVblankArmCount, __ATOMIC_RELAXED);
+    if (wanted)        *wanted        = __atomic_load_n(&gVblankWanted, __ATOMIC_RELAXED);
+    if (reg)           *reg           = __atomic_load_n(&gVblankRegCount, __ATOMIC_RELAXED);
+    if (faulted)       *faulted       = __atomic_load_n(&gVblankFaulted, __ATOMIC_RELAXED);
+    if (last_unexp_st) *last_unexp_st = __atomic_load_n(&gVblankLastUnexpSt, __ATOMIC_RELAXED);
+    if (last_abs)      *last_abs      = __atomic_load_n(&gLastVblankAbs, __ATOMIC_RELAXED);
 }
 
 // Display-standby wake fence and direct-scanout slot/UBWC hooks consumed by GopFramebuffer (NativeLegacyDisplay.cpp).

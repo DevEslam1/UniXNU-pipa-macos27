@@ -274,6 +274,7 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
 // hand-off's calls/failures/retries/waits, and whether the refresh tick is running. A tick that stops while a client waits is the one
 // failure that would leave the render server with nothing to draw against: sent stops, age grows, wants stays 1.
 extern "C" unsigned native_legacy_vsync_state(uint64_t *,uint64_t *,unsigned *);
+extern "C" void pipa_dpu_vblank_telemetry(uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *) __attribute__((weak_import));
 extern "C" unsigned native_legacy_prepare_brief(char *out,unsigned cap) {
     return snprintf(out,cap,"prep c=%u f=%u r=%u ma=%u w=%llums | vs %uHz sent=%llu arms=%llu idle=%llu late=%llu",
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
@@ -283,7 +284,23 @@ extern "C" unsigned native_legacy_prepare_brief(char *out,unsigned cap) {
 extern "C" unsigned native_legacy_vsync_brief(char *out,unsigned cap) {
     uint64_t last=0,interval=0;unsigned rearms=0;
     const unsigned wants=native_legacy_vsync_state(&last,&interval,&rearms);
-    if(!interval)return snprintf(out,cap,"vs no timer wants=%u st=%llu rf=%llu",wants,(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    if(!interval) {
+        if(&pipa_dpu_vblank_telemetry!=nullptr) {
+            uint32_t irqs=0,arms=0,w=0,reg=0,flt=0,ust=0;
+            uint64_t lastAbs=0,age=0;
+            pipa_dpu_vblank_telemetry(&irqs,&arms,&w,&reg,&flt,&ust,&lastAbs);
+            if(lastAbs) {
+                uint64_t nowNs=0,wasNs=0;
+                absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+                absolutetime_to_nanoseconds(lastAbs,&wasNs);
+                if(nowNs>wasNs)age=(nowNs-wasNs)/1000000;
+            }
+            return snprintf(out,cap,"vs st=%llu rf=%llu wants=%u | hwvb reg=%u arms=%u w=%u irqs=%u flt=%u st=0x%x age=%llums",
+                (unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5],wants,
+                reg,arms,w,irqs,flt,ust,(unsigned long long)age);
+        }
+        return snprintf(out,cap,"vs no timer wants=%u st=%llu rf=%llu",wants,(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    }
     uint64_t age=0;
     if(last) {
         uint64_t now=0,was=0;

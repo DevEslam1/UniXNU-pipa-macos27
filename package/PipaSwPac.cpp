@@ -449,7 +449,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         incRelaxed(&pipa_swpac_fast_hits);
         if (!is_el1) {
             if (pc < 0x180000000ULL) incRelaxed(&pipa_swpac_el0_va_lo);
-            else if (pc < 0x280000000ULL) incRelaxed(&pipa_swpac_el0_va_dsc);
+            else if (pc < 0x380000000ULL) incRelaxed(&pipa_swpac_el0_va_dsc);
             else incRelaxed(&pipa_swpac_el0_va_hi);
         }
         uint64_t total = is_el1

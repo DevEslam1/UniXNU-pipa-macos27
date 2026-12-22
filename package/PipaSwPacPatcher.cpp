@@ -164,7 +164,7 @@ extern "C" void pipa_swpac_patcher_init(void) {
     }
     uint32_t standalone = 0u;
     PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
-    __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStandaloneEnabled, standalone, __ATOMIC_RELEASE);
     uint32_t batch = 0u;
     PE_parse_boot_argn("sw-pac-batch", &batch, sizeof(batch));
     __atomic_store_n(&gBatchEnabled, batch ? 1u : 0u, __ATOMIC_RELEASE);
@@ -201,11 +201,20 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         }
     }
 
-    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x280000000).
-    // Keep standalone 64-bit Mach-O executables [0x100000000, 0x180000000) strictly opt-in
-    // via sw-pac-standalone=1: hardware testing (boot_id=1b7f472b) confirmed standalone runtime
-    // patching triggers the launchd exit status 0x1 spawn loop even with single-instruction patching.
-    int allowStandalone = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
+    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x380000000).
+    // Keep standalone 64-bit Mach-O executables [0x100000000, 0x180000000) strictly opt-in:
+    //   sw-pac-standalone=0       -> disabled (default; avoids launchd/xpcproxy spawn loop in boot_id=1b7f472b)
+    //   sw-pac-standalone=1       -> allow all PIDs >= 25 (legacy opt-in)
+    //   sw-pac-standalone=<N>=2+  -> per-trap PID floor (e.g. 160 skips launchd/xpcproxy/amfid while patching WindowServer+)
+    uint32_t standaloneCfg = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE);
+    int allowStandalone = 0;
+    if (standaloneCfg == 1u) {
+        allowStandalone = 1;
+    } else if (standaloneCfg >= 2u && !is_el1 && va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
+        if (proc_selfpid() >= static_cast<int>(standaloneCfg)) {
+            allowStandalone = 1;
+        }
+    }
     if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {
         return SWPAC_PATCH_ERR_DISABLED;
     }

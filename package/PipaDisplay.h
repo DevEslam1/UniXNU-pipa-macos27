@@ -41,6 +41,9 @@ int pipa_display_wait_vsync(uint32_t timeout_us);
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void sheng_dpu_vblank_arm(bool enable);
 uint64_t sheng_dpu_vblank_last_abs(void);
+void pipa_dpu_vblank_telemetry(uint32_t *irqs, uint32_t *arms, uint32_t *wanted,
+                               uint32_t *reg, uint32_t *faulted,
+                               uint32_t *last_unexp_st, uint64_t *last_abs);
 void sheng_display_standby_notify(bool off);
 void sheng_display_standby_wait_awake(void);
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa);

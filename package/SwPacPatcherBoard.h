@@ -100,10 +100,10 @@ extern "C" {
 
 // EL0 Tier-2 VA regions (64-bit macOS arm64e):
 //   - Standalone Mach-O executables: [0x100000000, 0x180000000) (safe with 08-decmpfs + cs_ready)
-//   - Uncompressed dyld_shared_cache: [0x180000000, 0x280000000)
+//   - Uncompressed dyld_shared_cache: [0x180000000, 0x380000000) (8 GiB macOS 27 arm64e shared region)
 #define SWPAC_EL0_STANDALONE_MIN        0x100000000ULL
 #define SWPAC_EL0_SHARED_CACHE_MIN      0x180000000ULL
-#define SWPAC_EL0_SHARED_CACHE_MAX      0x280000000ULL
+#define SWPAC_EL0_SHARED_CACHE_MAX      0x380000000ULL
 
 static inline int swpac_patcher_el0_va_allowed(uint64_t va, int allow_standalone) {
     if (va >= SWPAC_EL0_SHARED_CACHE_MIN && va < SWPAC_EL0_SHARED_CACHE_MAX) {
