@@ -39,6 +39,10 @@ int main(void) {
     assert(pipa_iosurface_table_unregister(&tbl, 99u) == 0);
     assert(pipa_iosurface_table_lookup(&tbl, 99u, &e) == -2);
 
+    /* 5. Both XR10 FourCCs (w30r and b3a8) map to 4 bpp consistently with Dpu6BackendBoard.h. */
+    assert(pipa_iosurface_fourcc_bpp(PIPA_FOURCC_XR10) == 4u);
+    assert(pipa_iosurface_fourcc_bpp(PIPA_FOURCC_XR10_B3A8) == 4u);
+
     printf("PASS: PipaIoSurfaceTable (0x7e zero-copy lookup, 64B-pitch shadow planner, seed cache-clean)\n");
     return 0;
 }

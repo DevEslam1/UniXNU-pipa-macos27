@@ -21,7 +21,8 @@ extern "C" {
 #define PIPA_FOURCC_BGRA                0x42475241u  /* 'BGRA' (32 bpp) */
 #define PIPA_FOURCC_RGBA                0x52474241u  /* 'RGBA' (32 bpp) */
 #define PIPA_FOURCC_RGHA                0x52476841u  /* 'RGhA' (RGBA16F, 64 bpp) */
-#define PIPA_FOURCC_XR10                0x77333072u  /* 'w30r' (BGR10_XR, 32 bpp) */
+#define PIPA_FOURCC_XR10                0x77333072u  /* 'w30r' (BGR10_XR, 32 bpp single-plane) */
+#define PIPA_FOURCC_XR10_B3A8           0x62336138u  /* 'b3a8' (BGR10XR, 32 bpp plane-0, matches DPU6_FMT_XR10) */
 
 typedef struct {
     uint32_t surface_id;

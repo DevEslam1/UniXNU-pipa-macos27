@@ -368,7 +368,7 @@ index 827150e..83014dc 100644
 -static uint32_t stall_fence,stall_timeouts,stall_stage;   /* stage: 0 none yet, 1 write pointer given again, 2 translations dropped, 3 bus drained */
 -static uint64_t stall_began_us,stall_last_us;   /* the fence's first and latest timed-out wait */
 +/* A fence that has been stopped for this long is a GPU hang, not a slow frame: reset through the board's hook. */
-+enum : uint64_t {StallRestartUs=500000};
++enum : uint64_t {StallRestartUs=1500000};
  /* How long fences stayed pending from their first timed-out wait to their last: [i] under 1 << i ms for i < 7, [7] 64 ms or more. */
  extern "C" {volatile uint32_t native_adreno_fence_pending[8];}
  /* What the stall handler tried: [0] attempts, [1] the fence of the last attempt, [2] attempts after which that fence completed, [3] the
@@ -426,7 +426,7 @@ index 827150e..83014dc 100644
      }
      /* Still stopped well after that: the way a6xx drains the bus before a reset, which lets a write that was never acknowledged end. */
 -    if(now && stage_due(stall_stage,1,pending,200000)) {
-+    if(now && stage_due(stall_stage_,1,pending,200000)) {
++    if(now && stage_due(stall_stage_,1,pending,750000)) {
          uint32_t ack[2]={};
 -        native_adreno_unstick[4]=native_adreno_unstick[4]+1;native_adreno_unstick[7]=stall_fence;stall_stage=3;
 +        native_adreno_unstick[4]=native_adreno_unstick[4]+1;native_adreno_unstick[7]=stall_fence_;stall_stage_=3;

@@ -1391,6 +1391,7 @@ extern int (*native_adreno_bank_fault_end)(unsigned bank) __attribute__((weak_im
 extern int (*native_adreno_dram_read32)(uint64_t physical, uint32_t *value) __attribute__((weak_import));
 void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_mem[4 + 3 * 17 + 4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_unstick[13] __attribute__((weak_import));
 }
 
 uint32_t gpuUptimeSeconds() {
@@ -1437,8 +1438,10 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
               r[0], st210, rptr, wptr, (unsigned long long)ib1, rem1, hw, cpi, prot, pc, op);
         if (&native_adreno_stall_mem) {
             const volatile uint32_t *m = native_adreno_stall_mem;
-            IOLog("PipaGpu: ib1[0x%08x]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                  m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
+            const uint32_t ack0 = (&native_adreno_unstick) ? native_adreno_unstick[5] : 0u;
+            const uint32_t ack1 = (&native_adreno_unstick) ? native_adreno_unstick[6] : 0u;
+            IOLog("PipaGpu: ib1[tag=%08x ack=%08x/%08x]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                  m[4], ack0, ack1, m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
                   m[13], m[14], m[15], m[16], m[17], m[18], m[19], m[20]);
         }
     }
@@ -1472,7 +1475,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     }
     (void)gpuBankFaultEnd(0u);
     r[1] = 0; r[2] = 0; r[4] = r[4] + 1;
-    IOLog("PipaGpu: gpuRestart #%u succeeded (completed=%u rbbm=%08x)\n", r[4], completed, r[3]);
+    IOLog("PipaGpu: gpuRestart #%u succeeded (forced_completed=%u rbbm=%08x)\n", r[4], completed, r[3]);
     return kIOReturnSuccess;
 }
 

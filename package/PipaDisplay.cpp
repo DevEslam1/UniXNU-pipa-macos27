@@ -683,8 +683,8 @@ extern "C" int pipa_display_dpu6_preflight_scanout(uint64_t fb_pa, uint32_t widt
     if (!clocks_safe || !mdss_mapped) return -19;  // Refuse unguarded 0x0ae01000 access (zero SError)
     if (width == 0u || height == 0u || stride > DPU6_SSPP_MAX_STRIDE) return -22;
     if ((fb_pa & (DPU6_SSPP_ADDR_ALIGN - 1u)) != 0u || fb_pa > 0xffffffffULL) return -22;
-    if (fourcc == DPU6_FMT_XR10 && !xr10_arg) return -22;
-    if (ubwc_arg >= 2u && ((fb_pa & 0xFFFu) != 0u || (stride & 0xFFu) != 0u)) return -22;
+    if ((fourcc == DPU6_FMT_XR10 || fourcc == DPU6_FMT_XR10_W30R) && !xr10_arg) return -22;
+    (void)ubwc_arg;  // UBWC 4 KiB/256 B alignment is enforced on UBWC-active frames, not linear 7200B fallback
     return 0;
 }
 
@@ -716,38 +716,42 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     }
 
     if (gDisp.lock) IOLockLock(gDisp.lock);
+    static uint32_t sLastIntfFmt = 0xffffffffu;
+    static bool sLastWasUbwc = false;
     int rc = 0;
-    if (ten_bit) {
+    if (ten_bit || (sLastIntfFmt != 0xffffffffu && sLastIntfFmt != dpu6_select_intf_panel_format(0))) {
         uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
-        rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
-        if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+        if (intf_fmt != sLastIntfFmt) {
+            rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+            if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+            if (rc == 0) sLastIntfFmt = intf_fmt;
+        }
     }
 
     if (rc == 0 && ubwc && ubwc->active) {
         if (ubwc_arg < 2u || !dpu6_ubwc4_validate(ubwc, width, height)) {
             rc = -22;
+        } else if (!dpu6_ubwc4_validate_addr(ubwc, fb_pa)) {
+            rc = -75;
         } else {
             uint64_t pixel_pa = fb_pa + ubwc->pixel_offset;
-            if (pixel_pa > 0xffffffffULL) {
-                rc = -75;
-            } else {
-                const uint32_t sspp_src2_addr = 0x01cu;
-                const uint32_t sspp_ystride1  = 0x028u;
-                const uint32_t sspp_ubwc_ctrl = 0x044u;
-                const uint32_t ubwc4_rgb_ctrl = (1u << 30);  // Linux dpu_hw_sspp.c:329 (UBWC 4.0 RGB)
-                const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
-                for (int p = 0; p < 2 && rc == 0; ++p) {
-                    rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_YSTRIDE0, ubwc->pixel_pitch);
-                    if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + sspp_ystride1, ubwc->flag_pitch);
-                    if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC0_ADDR, (uint32_t)pixel_pa);
-                    if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + sspp_src2_addr, (uint32_t)fb_pa);
-                    if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + sspp_ubwc_ctrl, ubwc4_rgb_ctrl);
-                }
-                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
+            const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
+            for (int p = 0; p < 2 && rc == 0; ++p) {
+                rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_YSTRIDE0, ubwc->pixel_pitch);
+                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_YSTRIDE1, ubwc->flag_pitch);
+                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC0_ADDR, (uint32_t)pixel_pa);
+                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC2_ADDR, (uint32_t)fb_pa);
+                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, DPU6_UBWC4_RGB_STATIC_CTRL);
             }
+            if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
+            if (rc == 0) sLastWasUbwc = true;
         }
     } else if (rc == 0) {
-        rc = dpu6_present_linear(&guard, &mmio, fb_pa, width, height, stride, 0);
+        if (sLastWasUbwc) {
+            rc = dpu6_clear_ubwc_ctrl(&guard, &mmio);
+            if (rc == 0) sLastWasUbwc = false;
+        }
+        if (rc == 0) rc = dpu6_present_linear(&guard, &mmio, fb_pa, width, height, stride, 0);
     }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     return rc;

@@ -28,6 +28,7 @@ uint8_t pipa_iosurface_fourcc_bpp(uint32_t fourcc) {
     case PIPA_FOURCC_BGRA:
     case PIPA_FOURCC_RGBA:
     case PIPA_FOURCC_XR10:
+    case PIPA_FOURCC_XR10_B3A8:
         return 4u;
     case PIPA_FOURCC_RGHA:
         return 8u;

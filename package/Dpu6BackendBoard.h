@@ -44,8 +44,12 @@ extern "C" {
 #define DPU6_SSPP_SRC_SIZE          0x000u
 #define DPU6_SSPP_SRC_XY            0x008u
 #define DPU6_SSPP_SRC0_ADDR         0x014u
+#define DPU6_SSPP_SRC2_ADDR         0x01cu
 #define DPU6_SSPP_SRC_YSTRIDE0      0x024u
+#define DPU6_SSPP_SRC_YSTRIDE1      0x028u
 #define DPU6_SSPP_SRC_FORMAT        0x030u
+#define DPU6_SSPP_UBWC_STATIC_CTRL  0x044u
+#define DPU6_UBWC4_RGB_STATIC_CTRL  (1u << 30)
 #define DPU6_SSPP_DANGER_LUT        0x060u
 #define DPU6_SSPP_SAFE_LUT          0x064u
 #define DPU6_LINEAR_DANGER_LUT      0x000000ffu  // linux-pipa-patches 0213 (was 0xf; avoids FIFO underruns)
@@ -73,7 +77,8 @@ extern "C" {
 #define DPU6_FMT_BGRA8              0x42475241u  // 'BGRA'
 #define DPU6_FMT_BGRA8_COMP         0x26424741u  // '&BGA'
 #define DPU6_FMT_L10R               0x6c313072u  // 'l10r'
-#define DPU6_FMT_XR10               0x62336138u  // 'b3a8' (BGR10XR, 32-bit packed)
+#define DPU6_FMT_XR10               0x62336138u  // 'b3a8' (BGR10XR, 32-bit packed plane-0)
+#define DPU6_FMT_XR10_W30R          0x77333072u  // 'w30r' (BGR10_XR, 32-bit single-plane)
 #define DPU6_FMT_RGBA16F            0x52476841u  // 'RGhA'
 
 // Backend capability bits (matching NativeDpuBackend.h enum CapBits)
@@ -410,6 +415,15 @@ static inline int dpu6_ubwc4_validate(const dpu6_ubwc_info_t *u, uint32_t w, uin
     return 1;
 }
 
+// Validates 32-bit SSPP address bounds (no wrap past 4 GiB) and 4 KiB page alignment for UBWC 4.0.
+static inline int dpu6_ubwc4_validate_addr(const dpu6_ubwc_info_t *u, uint64_t fb_pa) {
+    if (!u || !u->active || fb_pa == 0ULL) return 0;
+    if ((fb_pa & (DPU6_UBWC_PIXEL_OFF_ALIGN - 1ULL)) != 0ULL) return 0;
+    if (fb_pa > 0xffffffffULL) return 0;
+    if ((uint64_t)u->total_bytes > (0xffffffffULL - fb_pa)) return 0;
+    return 1;
+}
+
 // ============================================================================
 // 4. 10-bit XR10 (`b3a8`) Validation & INTF_PANEL_FORMAT Selector
 // ============================================================================
@@ -496,6 +510,17 @@ static inline int dpu6_present_linear(dpu6_guard_state_t *g, const dpu6_mmio_ops
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC0_ADDR, addr32);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
+    return rc;
+}
+
+// Resets UBWC_STATIC_CTRL on both VIG pipes when transitioning from UBWC 4.0 back to linear scanout.
+static inline int dpu6_clear_ubwc_ctrl(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops) {
+    if (!dpu6_guard_ready(g)) {
+        if (g) g->writes_blocked++;
+        return -13;
+    }
+    int rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL, 0u);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_UBWC_STATIC_CTRL, 0u);
     return rc;
 }
 

@@ -278,6 +278,20 @@ int main(void) {
     test_smmu_cb4_map();
     test_smmu_cb4_l3_slots_and_latch();
     test_ubwc4_validation();
+    /* UBWC 4.0 address bounds & UBWC->linear VIG static-ctrl clear */
+    {
+        dpu6_ubwc_info_t u = { 1u, 4u, 16u, 6u, 1u, 131072u, 7424u, 128u, 131072u + 7424u * 2880u };
+        CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000000ULL) == 1);
+        CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000010ULL) == 0); /* not 4 KiB aligned */
+        CHECK(dpu6_ubwc4_validate_addr(&u, 0xfffff000ULL) == 0); /* fb_pa + total_bytes wraps 32-bit */
+        mock_dpu6_t m; memset(&m, 0, sizeof(m));
+        dpu6_guard_state_t g = { 1u, 1u, 0u, 0u };
+        dpu6_mmio_ops_t ops = { mock_wr32, &m };
+        CHECK(dpu6_clear_ubwc_ctrl(&g, &ops) == 0);
+        CHECK(m.count == 2u);
+        CHECK(m.offs[0] == DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL && m.vals[0] == 0u);
+        CHECK(m.offs[1] == DPU6_VIG1_OFF + DPU6_SSPP_UBWC_STATIC_CTRL && m.vals[1] == 0u);
+    }
     test_xr10_and_intf_format();
     test_clock_guard_and_present();
     printf("PASS: Dpu6BackendTests (all checks passed)\n");
