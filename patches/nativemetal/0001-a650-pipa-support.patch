@@ -49,10 +49,99 @@ index 2145d7d..d45e42c 100644
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
          // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..81ebe03 100644
+index ad89251..92815ba 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -381,6 +381,12 @@ public:
+@@ -333,6 +333,7 @@ public:
+         return sDisabled;
+     }
+     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && count == 1u && is_a7xx_only_reg(reg)) return NM_EMIT_OK;
+         // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+         if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -348,7 +349,72 @@ public:
+         batch_.words.insert(batch_.words.end(), values, values + count);
+         return NM_EMIT_OK;
+     }
++    static NM_PM4_ALWAYS_INLINE bool is_a7xx_only_reg(uint32_t reg) {
++        switch (reg) {
++            case 0x8007u: // GRAS_LRZ_CB_CNTL
++            case 0x8008u: // GRAS_BIN_FOVEAT
++            case 0x80a7u: // GRAS_ROTATION_CNTL
++            case 0x80f4u: // GRAS_VRS_CONFIG
++            case 0x80f5u: // GRAS_QUALITY_BUFFER_INFO
++            case 0x80f6u: // GRAS_QUALITY_BUFFER_DIMENSION
++            case 0x80fau: // GRAS_QUALITY_BUFFER_PITCH
++            case 0x810bu: // GRAS_LRZ_CNTL2
++            case 0x8111u: // GRAS_LRZ_DEPTH_CLEAR
++            case 0x8113u: // GRAS_LRZ_DEPTH_BUFFER_INFO
++            case 0x8116u: // GRAS_SU_RENDER_CNTL
++            case 0x8812u: // RB_BUFFER_CNTL
++            case 0x8899u: // RB_LRZ_CNTL2
++            case 0x88e4u: // RB_CLEAR_TARGET
++            case 0x88e5u: // RB_CCU_CACHE_CNTL
++            case 0x88f5u: // RB_BIN_FOVEAT
++            case 0x8c34u: // RB_A2D_DEST_BUFFER_ARRAY_PITCH
++            case 0x8e06u: // RB_CCU_DBG_ECO_CNTL
++            case 0x8e09u: // RB_UNKNOWN_8E09
++            case 0x8e79u: // RB_UNKNOWN_8E79
++            case 0x9109u: // VPC_PC_CNTL
++            case 0x910bu: // VPC_STEREO_RENDERING_VIEWMASK
++            case 0x910cu: // VPC_STEREO_RENDERING_CNTL
++            case 0x9308u: // VPC_ATTR_BUF_GMEM_SIZE
++            case 0x9309u: // VPC_ATTR_BUF_GMEM_BASE
++            case 0x930au: // VPC_UNKNOWN_CNTL
++            case 0x9317u: // VPC_RAST_STREAM_CNTL_V2
++            case 0x960au: // VPC_FLATSHADE_MODE_CNTL
++            case 0x9885u: // PC_HS_BUFFER_SIZE
++            case 0x9886u: // PC_TF_BUFFER_SIZE
++            case 0x9b09u: // PC_ATTR_BUF_GMEM_SIZE
++            case 0x9e24u: // PC_UNKNOWN_9E24
++            case 0xa600u: // VFD_DBG_ECO_CNTL
++            case 0xa82du: // SP_VS_VGS_CNTL
++            case 0xa9aau: // SP_RENDER_CNTL
++            case 0xa9acu: // SP_DITHER_CNTL
++            case 0xa9adu: // SP_VRS_CONFIG
++            case 0xa9aeu: // SP_PS_CNTL_1
++            case 0xa9c5u: // SP_CS_VGS_CNTL
++            case 0xa9dfu: // SP_CS_NDRANGE_7
++            case 0xaa01u: // SP_PS_VGS_CNTL
++            case 0xaa02u: // SP_PS_OUTPUT_CONST_CNTL
++            case 0xaa03u: // SP_PS_OUTPUT_CONST_MASK
++            case 0xab01u: // SP_UNKNOWN_AB01
++            case 0xab02u: // SP_HLSQ_MODE_CNTL
++            case 0xab22u: // SP_UNKNOWN_AB22
++            case 0xae06u: // SP_ISDB_CNTL
++            case 0xae08u: // SP_CHICKEN_BITS_1
++            case 0xae09u: // SP_CHICKEN_BITS_2
++            case 0xae0au: // SP_CHICKEN_BITS_3
++            case 0xae6au: // SP_UNKNOWN_AE6A
++            case 0xae6bu: // SP_HLSQ_TIMEOUT_THRESHOLD_DP
++            case 0xae6cu: // SP_HLSQ_DBG_ECO_CNTL
++            case 0xae73u: // SP_HLSQ_DBG_ECO_CNTL_1
++            case 0xb2d1u: // TPL1_A2D_WINDOW_OFFSET
++            case 0xb2d2u: // TPL1_A2D_BLT_CNTL
++            case 0xb310u: // SP_UNKNOWN_B310
++                return true;
++            default:
++                return false;
++        }
++    }
+     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && is_a7xx_only_reg(reg.reg)) return NM_EMIT_OK;
+         if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+@@ -364,6 +430,7 @@ public:
+         return NM_EMIT_OK;
+     }
+     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && is_a7xx_only_reg(reg_lo.reg)) return NM_EMIT_OK;
+         if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+@@ -381,6 +448,12 @@ public:
          return NM_EMIT_OK;
      }
      NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
@@ -65,7 +154,7 @@ index ad89251..81ebe03 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +558,23 @@ public:
+@@ -552,8 +625,23 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -91,7 +180,7 @@ index ad89251..81ebe03 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +705,7 @@ public:
+@@ -684,6 +772,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -121,10 +210,18 @@ index 54bd9d0..22db01c 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..d6727ed 100644
+index b62dcef..97f8b4b 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -2443,32 +2443,82 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -879,6 +879,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
+         return NM_EMIT_ERR_OUT_OF_CAPACITY;
+     }
+     for (size_t i = 0; i < count; ++i) {
++        if (is_a650() && is_a7xx_only_reg(reg_vals[i].first)) continue;
+         const uint32_t reg = reg_vals[i].first;
+         // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+         // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
+@@ -2443,32 +2444,82 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          RB_BIN_FOVEAT(A7XX, .dword = 0u),
          RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
      };
@@ -226,7 +323,7 @@ index b62dcef..d6727ed 100644
      const uint32_t bicubic_weights[5] = {
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0x00000000u).value),
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 1, .dword = 0x3fe05ff4u).value),
-@@ -2478,6 +2528,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2478,6 +2529,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      };
      st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
      if (st != NM_EMIT_OK) return st;
@@ -234,7 +331,7 @@ index b62dcef..d6727ed 100644
  
      // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
      //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
-@@ -2552,14 +2603,47 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2552,14 +2604,47 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
          GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
      };
