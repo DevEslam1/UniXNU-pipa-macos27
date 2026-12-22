@@ -49,20 +49,49 @@ index 2145d7d..d45e42c 100644
                 (!a740_early_preamble_enabled() || early_preamble_disabled())) {
          // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..7fc73c6 100644
+index ad89251..81ebe03 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -381,6 +381,9 @@ public:
+@@ -381,6 +381,12 @@ public:
          return NM_EMIT_OK;
      }
      NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
-+        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && (opcode == CP_THREAD_CONTROL || opcode == CP_BV_BR_COUNT_OPS)) {
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID &&
++            (opcode == CP_THREAD_CONTROL || opcode == CP_BV_BR_COUNT_OPS ||
++             opcode == CP_WAIT_TIMESTAMP || opcode == CP_CCHE_INVALIDATE ||
++             opcode == CP_MEM_TO_SCRATCH_MEM || opcode == CP_MODIFY_TIMESTAMP)) {
 +            return NM_EMIT_OK;
 +        }
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -684,6 +687,7 @@ public:
+@@ -552,8 +558,23 @@ public:
+         if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+             grow_words_slow(need);
+         }
+-        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
+-        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
++        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && opcode == CP_EVENT_WRITE7 && count > 0u) {
++            uint32_t ev = payload[0] & 0xFFu;
++            const uint32_t irq = payload[0] & 0x80000000u;
++            const bool write_en = (count == 4u) && ((payload[0] & (1u << 27)) != 0u);
++            if (write_en && (ev == 0x31u || ev == 0x32u || ev == 0x33u)) {
++                ev = 0x04u; // A6XX CACHE_FLUSH_TS
++            } else if (!write_en && (ev == 0x32u || ev == 0x33u)) {
++                ev = 0x31u; // A6XX CACHE_INVALIDATE
++            }
++            const uint32_t w0 = ev | irq;
++            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
++            batch_.words.push_back(w0);
++            if (count > 1u) batch_.words.insert(batch_.words.end(), payload + 1, payload + count);
++        } else {
++            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
++            if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
++        }
+         last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
+         return NM_EMIT_OK;
+     }
+@@ -684,6 +705,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
