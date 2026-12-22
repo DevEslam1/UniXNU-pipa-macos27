@@ -499,4 +499,26 @@ static inline int fc_telemetry_is_dirty(struct fc_telemetry_cache *c,
     return dirty;
 }
 
+// Thermal charging control & charge-bypass hysteresis policy (aligned with Xiaomi charging thermal policy).
+// Enforces charge-pump bypass (CHG_EN=0) when SoC >= 47.0 C or BQ25970 die >= 90.0 C,
+// and only re-enables once SoC <= 43.0 C and die <= 80.0 C (prevents rapid pump toggling).
+#define FC_THM_SOC_BYPASS_ON_MC    47000
+#define FC_THM_SOC_BYPASS_OFF_MC   43000
+#define FC_THM_DIE_BYPASS_ON_DC    900
+#define FC_THM_DIE_BYPASS_OFF_DC   800
+
+static inline int fc_thermal_charge_bypass(int soc_temp_mc, int tdie_deci_c, int prev_bypass) {
+    if (soc_temp_mc >= FC_THM_SOC_BYPASS_ON_MC || tdie_deci_c >= FC_THM_DIE_BYPASS_ON_DC) {
+        return 1;
+    }
+    if (prev_bypass) {
+        if ((soc_temp_mc <= 0 || soc_temp_mc <= FC_THM_SOC_BYPASS_OFF_MC) &&
+            tdie_deci_c <= FC_THM_DIE_BYPASS_OFF_DC) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 #endif  // PIPA_FASTCHARGE_BOARD_H

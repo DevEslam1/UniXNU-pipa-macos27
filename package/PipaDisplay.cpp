@@ -136,21 +136,45 @@ DisplayCtx gDisp = {};
 volatile bool gVsyncIrqAttached = false;
 volatile uint32_t gVsyncIrqCount = 0u;
 volatile uint32_t gVsyncIrqStorm = 0u;
+volatile uint32_t gVblankWanted = 0u;
+volatile uint32_t gVblankFaulted = 0u;
+volatile uint64_t gLastVblankAbs = 0ull;
+void (*volatile gVblankCb)(void *) = nullptr;
+void *volatile gVblankCtx = nullptr;
 
-// Opt-in hardware MDSS/DPU VSync IRQ handler (GIC SPI 83 / INTID 115, INTF1_VSYNC bit 27).
+void vblankApplyHw(bool enable) {
+    if (!gDisp.dpu.va || !gDisp.state.clocks_safe || !gDisp.mdss_mapped) return;
+    uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
+    if (enable) {
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en | DISP_DPU_INTR_INTF1_VSYNC;
+    } else {
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
+        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+// Hardware MDSS/DPU VSync IRQ handler (GIC SPI 83 / INTID 115, SM8250 DPU 6.0 INTF1_VSYNC bit 27).
 void dispVsyncIrq(void *) {
     if (!gDisp.dpu.va) return;
     const uint32_t st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
     if (st & DISP_DPU_INTR_INTF1_VSYNC) {
+        const uint64_t now = mach_absolute_time();
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
         __asm__ volatile("dsb sy" ::: "memory");
-        gVsyncIrqCount = gVsyncIrqCount + 1u;
+        __atomic_store_n(&gLastVblankAbs, now, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gVsyncIrqCount, 1u, __ATOMIC_RELAXED);
         gVsyncIrqStorm = 0u;
         thread_wakeup(event_t(&gVsyncIrqCount));
+        void (*cb)(void *) = __atomic_load_n(&gVblankCb, __ATOMIC_ACQUIRE);
+        if (cb) cb(__atomic_load_n(&gVblankCtx, __ATOMIC_ACQUIRE));
     } else if (++gVsyncIrqStorm > 100000u) {
         // Storm guard: mask INTF1 VSync if an unexpected level interrupt repeats without clearing.
         uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_store_n(&gVblankFaulted, 1u, __ATOMIC_RELEASE);
         gVsyncIrqAttached = false;
     }
 }
@@ -420,7 +444,10 @@ void displayWorker(void *, wait_result_t) {
 #endif
     uint32_t hz_arg = DISP_PERF_PRESET_HZ;
     uint32_t perf = 0u;
+    uint32_t dpu_vblank_arg = 0u;
     PE_parse_boot_argn("pipa-display", &stage, sizeof(stage));
+    PE_parse_boot_argn("dpu-vblank", &dpu_vblank_arg, sizeof(dpu_vblank_arg));
+    if (stage == 0u && dpu_vblank_arg != 0u) stage = 4u;
     int has_hz = PE_parse_boot_argn("pipa-display-hz", &hz_arg, sizeof(hz_arg)) != 0;
     PE_parse_boot_argn("pipa-perf", &perf, sizeof(perf));
     uint32_t hz = pipa_disp_resolve_target_hz(hz_arg, has_hz, perf != 0u);
@@ -453,19 +480,22 @@ void displayWorker(void *, wait_result_t) {
         uint32_t meas = measureLiveRefreshHz(&gDisp);
         if (meas > 0u) gDisp.state.measured_hz = meas;
 
-        // Opt-in hardware VSync IRQ (`pipa-display-irq=1`): zero-CPU-wakeup VSync pacing via SPI 83 / INTID 115.
+        // Hardware DPU VSync IRQ (`dpu-vblank=1` or legacy `pipa-display-irq=1`): phase-locked VSync pacing via GIC SPI 83 (INTID 115).
         uint32_t irq_arg = 0u;
         PE_parse_boot_argn("pipa-display-irq", &irq_arg, sizeof(irq_arg));
-        if (irq_arg && &armcpu_spi_attach != nullptr && gDisp.dpu.va) {
+        if ((dpu_vblank_arg != 0u || irq_arg != 0u) && &armcpu_spi_attach != nullptr && gDisp.dpu.va) {
+            // Mask and clear INTF1_VSYNC before attaching GIC SPI 83 so no stale level IRQ fires.
+            vblankApplyHw(false);
             uint32_t readback = 0u;
             uint64_t router = ~0ULL;
             if (armcpu_spi_attach(DISP_MDSS_GIC_INTID, false, dispVsyncIrq, nullptr, &readback, &router) == kIOReturnSuccess) {
-                dispWr32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_CLEAR, DISP_DPU_INTR_INTF1_VSYNC);
-                uint32_t en = dispRd32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_EN);
-                dispWr32(&gDisp, DISP_BLK_DPU, DISP_DPU_INTR_EN, en | DISP_DPU_INTR_INTF1_VSYNC);
                 gVsyncIrqAttached = true;
-                IOLog("PipaDisplay: hardware VSync IRQ attached (INTID %u, readback=%x)\n",
-                      DISP_MDSS_GIC_INTID, readback);
+                // Arm immediately if legacy pipa-display-irq=1 or if GopFramebuffer already requested arming.
+                if (irq_arg != 0u || __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+                    vblankApplyHw(true);
+                }
+                IOLog("PipaDisplay: hardware DPU VBlank IRQ attached (INTID %u, dpu-vblank=%u, readback=%x)\n",
+                      DISP_MDSS_GIC_INTID, dpu_vblank_arg, readback);
             }
         }
     }
@@ -686,4 +716,68 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     return rc;
+}
+
+// GopFramebuffer (NativeLegacyDisplay.cpp) hardware DPU VBlank IRQ hooks.
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    uint32_t vblankEn = 0u, legacyIrq = 0u;
+    PE_parse_boot_argn("dpu-vblank", &vblankEn, sizeof(vblankEn));
+    PE_parse_boot_argn("pipa-display-irq", &legacyIrq, sizeof(legacyIrq));
+    if (vblankEn == 0u && legacyIrq == 0u) return -19;
+    __atomic_store_n(&gVblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gVblankCb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    const uint32_t want = enable ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gVblankWanted, want, __ATOMIC_ACQ_REL);
+    if (prev == want) return;
+    if (gVsyncIrqAttached && __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) {
+        vblankApplyHw(enable);
+    }
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    return __atomic_load_n(&gLastVblankAbs, __ATOMIC_ACQUIRE);
+}
+
+// Display-standby wake fence and direct-scanout slot/UBWC hooks consumed by GopFramebuffer (NativeLegacyDisplay.cpp).
+static volatile uint32_t gDisplayStandbyOff = 0u;
+static volatile uint32_t gDisplayWaking = 0u;
+static volatile uint64_t gScanoutSlotPa[4] = {};
+
+extern "C" void sheng_display_standby_notify(bool off) {
+    const uint32_t next = off ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&gDisplayStandbyOff, next, __ATOMIC_ACQ_REL);
+    if (prev == next) return;
+    if (off) {
+        sheng_dpu_vblank_arm(false);
+    } else {
+        __atomic_store_n(&gDisplayWaking, 1u, __ATOMIC_RELEASE);
+        if (gVsyncIrqAttached && __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) {
+            vblankApplyHw(true);
+        }
+        __atomic_store_n(&gDisplayWaking, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" void sheng_display_standby_wait_awake(void) {
+    for (unsigned i = 0; i < 200u && __atomic_load_n(&gDisplayWaking, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IODelay(50u);
+    }
+}
+
+extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) {
+    if (slot < 4u) {
+        __atomic_store_n(&gScanoutSlotPa[slot], pa, __ATOMIC_RELEASE);
+    }
+}
+
+extern "C" bool native_dpu_ubwc_ready(void) {
+    unsigned ubwc_arg = 0u;
+    PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
+    return (ubwc_arg >= 2u) && gDisp.mdss_mapped && gDisp.state.clocks_safe &&
+           (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u);
 }

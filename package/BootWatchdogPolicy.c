@@ -357,6 +357,24 @@ static int pipa_klog_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, pipa_klog, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, pipa_klog_sysctl, "A", "temporary userspace klog");
 
+extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+static int unixnu_als_diag_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_als_stats) return ENOTSUP;
+  const volatile int32_t *a = native_als_stats;
+  char text[256];
+  int n = snprintf(text, sizeof text,
+                   "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n",
+                   a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                   a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+  if (n <= 0) return ENOTSUP;
+  size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  text[len] = 0;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag_sysctl, "A",
+            "Read-only Pipa ALS HID telemetry");
+
 static void pipa_install_swap_tune_plist(proc_t p, uint64_t scratch) {
  static const char dir[] = "/Library/LaunchDaemons";
  static const char path[] = "/Library/LaunchDaemons/org.unixnu.swaptune.plist";

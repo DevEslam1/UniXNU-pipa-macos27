@@ -13,6 +13,7 @@
 #ifndef PIPA_DISPLAY_H
 #define PIPA_DISPLAY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -35,6 +36,15 @@ int pipa_display_present_phys(uint64_t fb_pa, uint32_t width, uint32_t height, u
 
 // Wait for the next hardware VSync boundary (bounded by timeout_us); returns 0 on VSync or -ETIMEDOUT.
 int pipa_display_wait_vsync(uint32_t timeout_us);
+
+// Hardware DPU VBlank IRQ hooks consumed by GopFramebuffer (NativeLegacyDisplay.cpp, dpu-vblank=1).
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
+void sheng_dpu_vblank_arm(bool enable);
+uint64_t sheng_dpu_vblank_last_abs(void);
+void sheng_display_standby_notify(bool off);
+void sheng_display_standby_wait_awake(void);
+void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa);
+bool native_dpu_ubwc_ready(void);
 
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_display_row[160];

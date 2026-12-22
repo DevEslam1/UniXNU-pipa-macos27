@@ -588,6 +588,7 @@ extern void pipa_ethernet_probe(void);
 extern "C" void pipa_software_aes_probe(void);
 #endif
 extern void pipa_backlight_probe(void);
+extern void pipa_als_hid_probe(void) __attribute__((weak_import));
 extern void pipa_bt_probe(void);
 extern void pipa_audio_probe(void);
 extern void pipa_wcd9380_probe(void);
@@ -670,6 +671,7 @@ void native_legacy_display_late_probe(void) {
     boot_progress_stage("probe: post-eth");
     native_wifi_probe();
     pipa_backlight_probe();
+    if (&pipa_als_hid_probe) pipa_als_hid_probe();
     pipa_bt_probe();
     pipa_audio_probe();
     pipa_wcd9380_probe();

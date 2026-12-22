@@ -338,6 +338,12 @@ void thermalThread(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" int32_t pipa_thermal_max_temp_mc(void) {
+    int32_t cpu_mc = __atomic_load_n(&native_thermal_stats[0], __ATOMIC_ACQUIRE);
+    int32_t gpu_mc = __atomic_load_n(&native_thermal_stats[1], __ATOMIC_ACQUIRE);
+    return (gpu_mc > cpu_mc) ? gpu_mc : cpu_mc;
+}
+
 extern "C" void pipa_thermal_probe(void) {
     static int started = 0;
     if (started) return;

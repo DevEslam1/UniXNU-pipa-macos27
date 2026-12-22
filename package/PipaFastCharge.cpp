@@ -307,10 +307,15 @@ void fastchargeThread(void *, wait_result_t) {
     native_fastcharge_stage_done = 3u;
     if (gFc.stageReq >= 4u) native_fastcharge_stage_done = 4u;
 
-    // Poll telemetry & enforce strict safety gate every 2 s (well under 30 s hardware watchdog):
+    extern int32_t pipa_thermal_max_temp_mc(void) __attribute__((weak_import));
+    int thermalBypass = 0;
+    // Poll telemetry & enforce strict safety + thermal-bypass gate every 2 s (well under 30 s hardware watchdog):
     for (;;) {
         if (fc_read_telemetry(&io, gFc.vendor, &gFc.tel) == 0) {
-            int allow = (gFc.stageReq >= 4u) ? fc_safety_allow_pump(gFc.vendor, &gFc.tel) : 0;
+            int socMc = (&pipa_thermal_max_temp_mc) ? pipa_thermal_max_temp_mc() : 0;
+            thermalBypass = fc_thermal_charge_bypass(socMc, gFc.tel.tdie_deci_c, thermalBypass);
+            native_fastcharge_stats[14] = thermalBypass;
+            int allow = (gFc.stageReq >= 4u && !thermalBypass) ? fc_safety_allow_pump(gFc.vendor, &gFc.tel) : 0;
             if (allow != gFc.pumpEnabled) {
                 if (fc_set_pump_enable(&io, allow) == 0) {
                     gFc.pumpEnabled = allow;

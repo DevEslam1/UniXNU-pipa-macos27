@@ -162,6 +162,17 @@ int main(void) {
         CHECK(fc_telemetry_is_dirty(&fcc, &sample, 1) == 1); // pump toggle -> dirty
     }
 
-    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS safety gate)");
+    // Thermal charging bypass hysteresis (SoC 47C/43C, die 90C/80C):
+    {
+        CHECK(fc_thermal_charge_bypass(38000, 450, 0) == 0);   // cool -> allow
+        CHECK(fc_thermal_charge_bypass(47000, 450, 0) == 1);   // SoC >= 47C -> bypass ON
+        CHECK(fc_thermal_charge_bypass(45000, 450, 1) == 1);   // 45C hysteresis -> hold bypass
+        CHECK(fc_thermal_charge_bypass(43000, 450, 1) == 0);   // cooled <= 43C -> bypass OFF
+        CHECK(fc_thermal_charge_bypass(38000, 900, 0) == 1);   // die >= 90C -> bypass ON
+        CHECK(fc_thermal_charge_bypass(38000, 850, 1) == 1);   // die 85C hysteresis -> hold bypass
+        CHECK(fc_thermal_charge_bypass(38000, 800, 1) == 0);   // die <= 80C -> bypass OFF
+    }
+
+    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS + thermal bypass)");
     return 0;
 }

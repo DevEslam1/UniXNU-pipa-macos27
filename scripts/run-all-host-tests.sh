@@ -12,6 +12,7 @@ trap 'rm -rf "$TMP_BIN"' EXIT
 C11_TESTS=(
   AudioTests
   BacklightTests
+  PipaAlsHidTests
   BluetoothTests
   ButtonsTests
   CameraTests

@@ -17,7 +17,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSString.h>
@@ -63,6 +65,56 @@ struct BacklightState {
 
 BacklightState gBl;
 PipaBacklight *gService = nullptr;
+const OSMetaClass *gAppleBacklightMetaClass = nullptr;
+bool gBacklightImpersonating = false;
+
+// CoreBrightness macOS 27.3 calibration & marketing table (aligned with Kinetic KTZ8866
+// hardware exponential mode BLED_MAP=0, 1.003040572^code, DBV 100..2047, 1.355..500 nits).
+constexpr uint32_t kMacMinNits = 1u;
+constexpr uint32_t kMacMinMilliNits = 1355u;
+constexpr uint32_t kMacMidNits = 114u;
+constexpr uint32_t kMacMaxNits = 500u;
+constexpr uint32_t kMacMinLevel = 100u;
+
+static const int32_t kMacMarketingTable[17] = {
+    0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,  // DBV 100, 222, 343, 465
+    0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,  // DBV 587, 708, 830, 952
+    0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,  // DBV 1074, 1195, 1317, 1439
+    0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
+    static_cast<int32_t>(kMacMaxNits << 16),          // DBV 2047 (500 nits)
+};
+
+uint32_t milliNitsForLevel(uint32_t value) {
+    if (value == 0u) return 0u;
+    if (value <= kMacMinLevel) return kMacMinMilliNits;
+    if (value >= KTZ_MAX_BRIGHTNESS) return kMacMaxNits * 1000u;
+    static const uint64_t kExpBitQ24[11] = {
+        16828228ull, 16879396ull, 16982198ull, 17189684ull, 17612293ull, 18488935ull,
+        20375295ull, 24745026ull, 36496897ull, 79394785ull, 375719779ull
+    };
+    uint64_t acc = 1ull << 24;
+    for (unsigned bit = 0u; bit < 11u; ++bit) {
+        if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ull << 23)) >> 24;
+    }
+    const uint32_t milli = static_cast<uint32_t>((acc * 1000ull + (1ull << 23)) >> 24);
+    if (milli < kMacMinMilliNits) return kMacMinMilliNits;
+    if (milli > kMacMaxNits * 1000u) return kMacMaxNits * 1000u;
+    return milli;
+}
+
+uint32_t levelForNitsQ16(int32_t fixed) {
+    if (fixed <= 0) return 0u;
+    if (fixed <= kMacMarketingTable[0]) return kMacMinLevel;
+    const uint32_t targetMilli = static_cast<uint32_t>((static_cast<uint64_t>(fixed) * 1000ull + 32768ull) >> 16);
+    if (targetMilli >= kMacMaxNits * 1000u) return KTZ_MAX_BRIGHTNESS;
+    uint32_t lo = kMacMinLevel, hi = KTZ_MAX_BRIGHTNESS;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (milliNitsForLevel(mid) < targetMilli) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &out) {
     IODeviceMemory *mem = IODeviceMemory::withRange(phys, len);
@@ -247,6 +299,13 @@ int mapHardware(void) {
 
 OSDefineMetaClassAndStructors(PipaBacklight, IOService)
 
+const OSMetaClass *PipaBacklight::getMetaClass() const {
+    if (__atomic_load_n(&gBacklightImpersonating, __ATOMIC_ACQUIRE) && gAppleBacklightMetaClass) {
+        return gAppleBacklightMetaClass;
+    }
+    return &PipaBacklight::gMetaClass;
+}
+
 bool PipaBacklight::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     setName("PipaBacklight");
@@ -254,7 +313,60 @@ bool PipaBacklight::start(IOService *provider) {
     setProperty("I2CAddress", static_cast<uint64_t>(KTZ_I2C_ADDR), 32);
     setProperty("I2CBus", "i2c11");
     setProperty("MaxBrightness", static_cast<uint64_t>(KTZ_MAX_BRIGHTNESS), 32);
-    setProperty("backlight-control", kOSBooleanTrue);
+
+    // Impersonate AppleARMBacklight on macOS/iPadOS so CoreBrightness & WindowServer
+    // recognize the built-in display backlight and allow brightness / auto-brightness control.
+    uint32_t control = 1u;
+    PE_parse_boot_argn("backlight-control", &control, sizeof(control));
+    if (control == 1u) {
+        const OSSymbol *sym = OSSymbol::withCString("AppleARMBacklight");
+        const OSMetaClass *appleCls = sym ? OSMetaClass::getMetaClassWithName(sym) : nullptr;
+        OSSafeReleaseNULL(sym);
+        if (appleCls) {
+            gAppleBacklightMetaClass = appleCls;
+            __atomic_store_n(&gBacklightImpersonating, true, __ATOMIC_RELEASE);
+            setProperty("NativeSandboxGrantProcess", "backboardd,WindowServer,corebrightnessd");
+            setProperty("backlight-control", kOSBooleanTrue);
+            const uint8_t force = 1u;
+            if (OSData *d = OSData::withBytes(&force, sizeof(force))) {
+                setProperty("force-brightness-control", d);
+                d->release();
+            }
+        } else {
+            setProperty("backlight-control", kOSBooleanTrue);
+        }
+    }
+
+    // Publish CoreBrightness marketing & calibration tables (required for macOS 27.3 slider & auto-brightness).
+    if (OSData *marketing = OSData::withBytes(kMacMarketingTable, sizeof(kMacMarketingTable))) {
+        setProperty("backlight-marketing-table", marketing);
+        marketing->release();
+    }
+    if (OSData *lmax = OSData::withBytes(&kMacMarketingTable[16], sizeof(kMacMarketingTable[16]))) {
+        setProperty("LmaxProduct", lmax);
+        lmax->release();
+    }
+    setProperty("LminProduct", static_cast<uint64_t>(kMacMinNits), 32);
+    setProperty("LmidProduct", static_cast<uint64_t>(kMacMidNits), 32);
+    if (OSDictionary *cal = OSDictionary::withCapacity(6)) {
+        const struct { const char *key; uint32_t val; } fields[] = {
+            {"lMinProduct", static_cast<uint32_t>(kMacMarketingTable[0])},
+            {"lMidProduct", static_cast<uint32_t>(kMacMarketingTable[12])},
+            {"lMaxProduct", static_cast<uint32_t>(kMacMarketingTable[16])},
+            {"lMinPanel",   static_cast<uint32_t>(kMacMarketingTable[0])},
+            {"lMidPanel",   static_cast<uint32_t>(kMacMarketingTable[12])},
+            {"lMaxPanel",   static_cast<uint32_t>(kMacMarketingTable[16])},
+        };
+        for (const auto &f : fields) {
+            if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(f.val), 32)) {
+                cal->setObject(f.key, n);
+                n->release();
+            }
+        }
+        setProperty("backlight-calibration-parameters", cal);
+        cal->release();
+    }
+
     publishTelemetry();
     registerService();
     return true;
@@ -271,13 +383,13 @@ void PipaBacklight::publishTelemetry(void) {
     setProperty("BacklightEnabled", gBl.currentBrightness > 0 && !gBl.blanked);
     setProperty("SinksMask", static_cast<uint64_t>(gBl.blSinks), 32);
 
-    // Publish standard macOS IODisplayParameters for CoreBrightness / DisplayServices.
-    OSDictionary *params = OSDictionary::withCapacity(2);
+    // Publish standard macOS IODisplayParameters (including BrightnessMilliNits for CoreBrightness).
+    OSDictionary *params = OSDictionary::withCapacity(3);
     if (params) {
-        auto addRange = [](OSDictionary *dst, const char *key, uint32_t maxVal, uint32_t curVal) {
+        auto addRange = [](OSDictionary *dst, const char *key, uint32_t minVal, uint32_t maxVal, uint32_t curVal) {
             OSDictionary *entry = OSDictionary::withCapacity(3);
             if (!entry) return;
-            OSPtr<OSNumber> nMin = OSNumber::withNumber(static_cast<unsigned long long>(0u), 32);
+            OSPtr<OSNumber> nMin = OSNumber::withNumber(static_cast<unsigned long long>(minVal), 32);
             OSPtr<OSNumber> nMax = OSNumber::withNumber(static_cast<unsigned long long>(maxVal), 32);
             OSPtr<OSNumber> nVal = OSNumber::withNumber(static_cast<unsigned long long>(curVal), 32);
             if (nMin) { entry->setObject("min", nMin); nMin->release(); }
@@ -288,8 +400,9 @@ void PipaBacklight::publishTelemetry(void) {
         };
         const uint32_t cur = ktz_clamp_brightness(gBl.currentBrightness);
         const uint32_t lin = (cur * 65536u + (KTZ_MAX_BRIGHTNESS / 2u)) / KTZ_MAX_BRIGHTNESS;
-        addRange(params, "brightness", KTZ_MAX_BRIGHTNESS, cur);
-        addRange(params, "linear-brightness", 65536u, lin);
+        addRange(params, "brightness", 0u, KTZ_MAX_BRIGHTNESS, cur);
+        addRange(params, "linear-brightness", 0u, 65536u, lin);
+        addRange(params, "BrightnessMilliNits", kMacMinMilliNits, kMacMaxNits * 1000u, milliNitsForLevel(cur));
         setProperty("IODisplayParameters", params);
         params->release();
     }
@@ -328,6 +441,10 @@ IOReturn PipaBacklight::setProperties(OSObject *properties) {
     if (OSBoolean *dimObj = OSDynamicCast(OSBoolean, dict->getObject("dim"))) {
         IOReturn r = setDimmed(dimObj->isTrue());
         if (r != kIOReturnSuccess) return r;
+    }
+    if (OSNumber *nitsObj = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
+        const int32_t fixed = static_cast<int32_t>(nitsObj->unsigned32BitValue());
+        return setBrightnessRaw(levelForNitsQ16(fixed));
     }
     if (OSNumber *brtObj = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
         return setBrightnessRaw(brtObj->unsigned32BitValue());

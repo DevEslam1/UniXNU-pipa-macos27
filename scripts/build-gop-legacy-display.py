@@ -1268,6 +1268,89 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             objs.append(bt_lo)
             src_hashes[str(bt_src.relative_to(ROOT))]=sha(bt_src)
             print('PASS: 26C5035r PipaBluetoothSerial (IOSerialFamily::IORS232SerialStreamSync, size 0x98, 301/301 PAC diversities verified) staged')
+        # Compile AppleKeyStoreState (NativeKeyStoreEvents.cpp + KeyStoreProbe.cpp) for macOS 27.3
+        # pure-integer software keybag (aks=1, aks-sls=3, aks-data-identity=2, aks-keybag=1).
+        _aks_candidates=[ROOT/'drivers/AppleKeyStoreState']
+        if os.environ.get('UNIXNU_AKS_DIR'):
+            _aks_candidates.insert(0,Path(os.environ['UNIXNU_AKS_DIR']))
+        if os.environ.get('UNIXNU_CORE'):
+            _aks_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/AppleKeyStoreState')
+        _aks_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/AppleKeyStoreState'))
+        _aks_dir=next((p for p in _aks_candidates if (p/'NativeKeyStoreEvents.cpp').is_file()),None)
+        _use_macos27_aks=bool(_aks_dir and (ROOT/'kits/pipa/KeyStoreProbe.cpp').is_file())
+        if _use_macos27_aks:
+            ks_src=ROOT/'kits/pipa/KeyStoreProbe.cpp'
+            ks_o=fp_dir/'KeyStoreProbe.o'
+            _cxx(ks_src,ks_o,extra=('-I',str(_aks_dir)))
+            objs.append(ks_o)
+            src_hashes[str(ks_src.relative_to(ROOT))]=sha(ks_src)
+            ke_src=_aks_dir/'NativeKeyStoreEvents.cpp'
+            ke_o=fp_dir/'NativeKeyStoreEvents.o';ke_lo=fp_dir/'NativeKeyStoreEvents.late.o'
+            _cxx(ke_src,ke_o,extra=('-I',str(_aks_dir),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',ke_o,ke_lo])
+            require(_text_bytes(ke_o)==_text_bytes(ke_lo),'NativeKeyStoreEvents: text changed during late init staging')
+            objs.append(ke_lo)
+            src_hashes['drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp']=sha(ke_src)
+            print(f'PASS: 26C5035r AppleKeyStoreState (KeyStoreProbe + NativeKeyStoreEvents from {_aks_dir}) staged')
+        # Stage native macOS IOHIDEventService ALS (PipaAlsHidService) when IOHIDFamily headers + 26C5035r ABI exist.
+        _als_abi_path=ROOT/'scripts/hid-event-service-26C5035r.json'
+        _als_src=ROOT/'kits/pipa/PipaAlsHidService.cpp'
+        _hid_hdr_candidates=[
+            ROOT/'refer/IOHIDFamily',
+            Path(os.environ['UNIXNU_CORE'])/'refer/IOHIDFamily' if os.environ.get('UNIXNU_CORE') else ROOT/'_none',
+            Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/refer/IOHIDFamily'),
+        ]
+        _hid_hdr_dir=next((p for p in _hid_hdr_candidates if (p/'IOHIDFamily/IOHIDEventService.h').is_file()),None)
+        _use_macos27_als=bool('com.apple.iokit.IOHIDFamily' in kc_ents and _als_abi_path.is_file() and _als_src.is_file() and _hid_hdr_dir)
+        if _use_macos27_als:
+            _als_inc=fp_dir/'als-hid-inc'/'IOKit'/'hid'
+            _als_inc.mkdir(parents=True,exist_ok=True)
+            for _hf in ('IOHIDEventService.h','IOHIDEvent.h','IOHIDEventData.h','IOHIDKeys.h','IOHIDUsageTables.h','IOHIDEventTypes.h','IOHIDDevice.h','IOHIDElement.h','IOHIDInterface.h','IOHIDLibUserClient.h','IOHIDPrivateKeys.h'):
+                _src_h=_hid_hdr_dir/'IOHIDFamily'/_hf
+                if not _src_h.is_file():
+                    _src_h=_hid_hdr_dir/'IOHIDSystem'/'IOKit'/'hidsystem'/_hf
+                if _src_h.is_file():
+                    shutil.copy2(_src_h,_als_inc/_hf)
+            als_o=fp_dir/'PipaAlsHidService.o';als_lo=fp_dir/'PipaAlsHidService.late.o'
+            _cxx(_als_src,als_o,extra=('-Oz','-I',str(fp_dir/'als-hid-inc'),'-I',str(_hid_hdr_dir/'IOHIDFamily'),'-Wno-overloaded-virtual'))
+            run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                 '--globalize-symbol=__GLOBAL__sub_I_PipaAlsHidService.cpp',als_o,als_lo])
+            require(_text_bytes(als_o)==_text_bytes(als_lo),'PipaAlsHidService: text changed during late init staging')
+            als_abi=json.loads(_als_abi_path.read_text())
+            als_syms=_entry_syms('com.apple.iokit.IOHIDFamily')
+            araw=als_o.read_bytes();aimg=_macho_any(araw)
+            ast=next(p for c,p,_ in aimg['commands'] if c==2)
+            asy,ascnt,astrs,_=struct.unpack_from('<4I',araw,ast+8)
+            asyms=[]
+            for aidx in range(ascnt):
+                aix,akind,_,_,ava=struct.unpack_from('<IBBHQ',araw,asy+aidx*16)
+                asyms.append((araw[astrs+aix:araw.index(b'\0',astrs+aix)].decode(),ava,akind))
+            aundef={nm for nm,_,k in asyms if k==1 and ('17IOHIDEventService' in nm or '10IOHIDEvent' in nm)}
+            abind={}
+            for nm in aundef:
+                if nm in als_syms:
+                    abind[nm]=als_syms[nm]
+            if not (aundef-set(abind)):
+                adata={nm for nm in abind if nm.startswith('__ZTV') or nm.endswith('10gMetaClassE')}
+                atxt,aaddr='.text\n.p2align 2\n',''
+                for nm,va in sorted(abind.items()):
+                    if nm in adata:
+                        aaddr+=f'.globl {nm}\n.set {nm}, {va+slide:#x}\n'
+                    else:
+                        aaddr+=f'.globl {nm}.original\n.set {nm}.original, {va+slide:#x}\n'
+                        atxt+=f'.globl {nm}\n{nm}:\n bti c\n b {nm}.original\n'
+                abind_s=fp_dir/'als-hid-bindings.S';aaddr_s=fp_dir/'als-hid-addresses.S'
+                abind_s.write_text(atxt);aaddr_s.write_text(aaddr)
+                for s_in,o_out in ((abind_s,fp_dir/'als-hid-bindings.o'),(aaddr_s,fp_dir/'als-hid-addresses.o')):
+                    run([clang_bin,target_flag,'-c',s_in,'-o',o_out])
+                    objs.append(o_out)
+                objs.append(als_lo)
+                src_hashes[str(_als_src.relative_to(ROOT))]=sha(_als_src)
+                print('PASS: 26C5035r PipaAlsHidService (IOHIDEventService ALS 0xFF00/0x04) staged')
+            else:
+                _use_macos27_als=False
+                print(f'WARN: PipaAlsHidService skipped (unbound IOHIDEventService symbols: {sorted(aundef-set(abind))[:4]})')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False
@@ -1278,6 +1361,8 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         _use_macos27_kbd=False
         _use_macos27_usb=False
         _use_macos27_bt=False
+        _use_macos27_aks=False
+        _use_macos27_als=False
     # Weak defaults for weak_import telemetry/driver hooks referenced by BootRamoops.c,
     # PipaVenus.cpp, PipaWifiPcie.cpp, PipaSwPac.cpp, and LegacyDisplayProbe.cpp when
     # optional archives are not linked (Mach-O static kernel links require every weak_import to resolve).
@@ -1322,8 +1407,10 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         )
     else:
         weak_lines.append(
-            'F void native_keystore_probe(void) {}\n'
-            'F void native_gestures_probe(void) {}\n'
+            ('' if _use_macos27_aks else 'F void native_keystore_probe(void) {}\n')
+            + ('W char boot_progress_ext[8][48];\n' if _use_macos27_aks else '')
+            + ('' if _use_macos27_als else 'W void pipa_als_hid_probe(void) {}\n')
+            + 'F void native_gestures_probe(void) {}\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
             'F void native_flip_probe(void) {}\n'
@@ -1425,18 +1512,18 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         '#endif\n'
         'W int native_ufs_store_write_cached(uint64_t b, uint32_t n, const void *s) { (void)b; (void)n; (void)s; return 0; }\n'
         'F void sheng_gpu_note_display_wait(void) {}\n'
-        'F int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -19; }\n'
-        'F void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
-        'F uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
+        'W int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -19; }\n'
+        'W void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
+        'W uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
         'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
         'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
-        'F void native_adreno_scanout_released(void) {}\n'
-        'F _Bool native_dpu_ubwc_ready(void) { return 0; }\n'
-        'F void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) { (void)slot; (void)pa; }\n'
-        'F _Bool native_dpu_retain_ubwc_companion(uint64_t pa, void **out, uint32_t *a, uint32_t *b, uint64_t *c) { (void)pa; (void)out; (void)a; (void)b; (void)c; return 0; }\n'
-        'F _Bool native_dpu_ubwc_companion_matches(uint64_t pa, const void *desc, _Bool active) { (void)pa; (void)desc; (void)active; return 0; }\n'
-        'F void sheng_display_standby_notify(_Bool off) { (void)off; }\n'
-        'F void sheng_display_standby_wait_awake(void) {}\n'
+        'W void native_adreno_scanout_released(void) {}\n'
+        'W _Bool native_dpu_ubwc_ready(void) { return 0; }\n'
+        'W void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) { (void)slot; (void)pa; }\n'
+        'W _Bool native_dpu_retain_ubwc_companion(uint64_t pa, void **out, uint32_t *a, uint32_t *b, uint64_t *c) { (void)pa; (void)out; (void)a; (void)b; (void)c; return 0; }\n'
+        'W _Bool native_dpu_ubwc_companion_matches(uint64_t pa, const void *desc, _Bool active) { (void)pa; (void)desc; (void)active; return 0; }\n'
+        'W void sheng_display_standby_notify(_Bool off) { (void)off; }\n'
+        'W void sheng_display_standby_wait_awake(void) {}\n'
         'F int native_legacy_relbufinfo_notify_dispatch(void *d, uint32_t s, uint64_t t1, uint64_t t2) { (void)d; (void)s; (void)t1; (void)t2; return 0; }\n'
     )
     _ath11k_a=ROOT/'build/pipa-ath11k-wifi/libPipaAth11kWifi.a'

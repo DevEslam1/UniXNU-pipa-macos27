@@ -38,6 +38,7 @@ class PipaBacklight : public IOService {
     OSDeclareDefaultStructors(PipaBacklight)
 
 public:
+    const OSMetaClass *getMetaClass() const override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     IOReturn setProperties(OSObject *properties) override;

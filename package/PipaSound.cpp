@@ -60,6 +60,9 @@ constexpr uint32_t kOutPeriodBytes = kPeriod * kOutChannels * 2u;  // 1920 B (10
 constexpr uint32_t kInPeriodBytes  = kPeriod * kInChannels * 2u;   //  960 B (10 ms @ 48 kHz mono 16-bit)
 constexpr uint32_t kSlots = 8u, kInFlight = 4u;
 constexpr uint32_t kTxBufOffset = 32768u;  // Upper 32 KiB of the 64 KiB mapped APR SMMU buffer (8 * 960 = 7680 B <= 32768 B)
+// UniXNU-sheng PR #273: mono S16 capture slots must start on 64-byte Hexagon cache lines (2 ms = 192 B, 10 ms = 960 B).
+static_assert((kTxBufOffset % 64u) == 0u && (kInPeriodBytes % 64u) == 0u,
+              "Microphone capture slots must align to 64-byte Hexagon cache lines");
 constexpr uint32_t kLead = 30u * kPeriod, kKeepMs = 5000u;
 constexpr uint32_t kAmpSafeCapSteps = 96u; // -12.0 dB (matches AudioBoard.h kAmpSafeCapSteps)
 

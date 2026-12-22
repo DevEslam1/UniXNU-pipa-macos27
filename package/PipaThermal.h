@@ -25,6 +25,7 @@ void pipa_thermal_probe(void);
 extern char native_thermal_row[160];
 extern volatile int32_t native_thermal_stats[16];
 extern volatile int native_thermal_error;
+int32_t pipa_thermal_max_temp_mc(void);
 
 #ifdef __cplusplus
 }
