@@ -1745,6 +1745,16 @@ extern "C" int pipa_gpu_wait_fence(uint32_t fence, uint64_t timeout_us) {
     return rc ? -110 : 0;
 }
 
+// Live Adreno 650 ring-0 submitted/retired fences for SM8250 DPU v6.0 zero-copy scanout (PipaDisplay.cpp).
+extern "C" bool pipa_adreno_fences(uint32_t *outSubmitted, uint32_t *outRetired) {
+    if (!outSubmitted || !outRetired || !gRing || gRing->poisoned()) return false;
+    uint32_t retired = 0u;
+    if (gRing->fenceValue(&retired) != kIOReturnSuccess) return false;
+    *outSubmitted = gRing->lastSubmitted();
+    *outRetired = retired;
+    return true;
+}
+
 extern "C" int pipa_gpu_spare_acquire(void) {
     if (native_gpu_spare_pool.capacity == 0u) gpb_spare_pool_init(&native_gpu_spare_pool, GPB_SPARE_POOL_MAX);
     return gpb_spare_pool_acquire(&native_gpu_spare_pool);

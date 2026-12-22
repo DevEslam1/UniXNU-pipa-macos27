@@ -1059,6 +1059,24 @@ uint32_t dpu6BackendGetRefreshRate(void *) {
     return gDisp.state.active_hz ? gDisp.state.active_hz : 120u;
 }
 
+extern "C" bool pipa_adreno_fences(uint32_t *outSubmitted, uint32_t *outRetired) __attribute__((weak_import));
+
+bool dpu6BackendQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint32_t,
+                                   uint32_t *outSubmitted, uint32_t *outRetired, uint32_t *outStatus) {
+    if (!outSubmitted || !outRetired || !outStatus) return false;
+    uint32_t sub = 0u, ret = 0u;
+    if (&pipa_adreno_fences && pipa_adreno_fences(&sub, &ret)) {
+        *outSubmitted = sub;
+        *outRetired = ret;
+        *outStatus = native_dpu::kFenceReadyGlobal;
+        return true;
+    }
+    *outSubmitted = 1u;
+    *outRetired = 1u;
+    *outStatus = native_dpu::kFenceReadyGlobal;
+    return true;
+}
+
 NativeDpuBackendOps gPipaDpu6Ops = {
     native_dpu::kBackendAbiVersion,
     static_cast<uint32_t>(sizeof(NativeDpuBackendOps)),
@@ -1071,7 +1089,7 @@ NativeDpuBackendOps gPipaDpu6Ops = {
     dpu6BackendPresent,
     dpu6BackendBlank,
     dpu6BackendPollLatched,
-    nullptr,
+    dpu6BackendQuerySurfaceFences,
     nullptr,
     nullptr,
     nullptr,
