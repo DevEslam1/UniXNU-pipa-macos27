@@ -640,7 +640,7 @@ index ad89251..542f676 100644
 +                // Must emit real 4-dword PC_CCU_FLUSH_COLOR_TS (0x1d) / PC_CCU_FLUSH_DEPTH_TS (0x1c) /
 +                // CACHE_FLUSH_TS (0x04) writing to our 4 KiB scratch page + CP_WAIT_MEM_WRITES.
 +                if (!write_en && limits_.vsc_bo_va != 0ULL &&
-+                    (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u ||
++                    (ev == 0x20u || ev == 0x21u || ev == 0x32u || ev == 0x35u ||
 +                     ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au || ev == 0x1Cu || ev == 0x1Du)) {
 +                    uint32_t ts_ev = 0x04u; // CACHE_FLUSH_TS
 +                    uint64_t ts_va = limits_.vsc_bo_va + 0x20ULL;
@@ -688,7 +688,7 @@ index ad89251..542f676 100644
 +                ev = 0x04u; // A6XX CACHE_FLUSH_TS (4-dword timestamp write)
 +            } else if (!write_en && (ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au ||
 +                                     ev == 0x1Cu || ev == 0x1Du || ev == 0x20u || ev == 0x21u ||
-+                                     ev == 0x31u || ev == 0x32u || ev == 0x35u)) {
++                                     ev == 0x32u || ev == 0x35u)) {
 +                // On A6XX, 0x16 is RB_DONE_TS (4-dword write packet!), NOT a 1-dword event.
 +                // Map all 1-dword A7XX flush/clean/fence events (and any count<4 *_TS) to
 +                // A6XX CACHE_FLUSH (0x06), which is a genuine 1-dword non-TS event.

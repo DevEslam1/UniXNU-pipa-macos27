@@ -1415,7 +1415,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
               r[0], st210, rptr, wptr, (unsigned long long)ib1, rem1, hw, cpi, prot, pc, op);
         if (&native_adreno_stall_mem) {
             const volatile uint32_t *m = native_adreno_stall_mem;
-            IOLog("PipaGpu: ib1[%u]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+            IOLog("PipaGpu: ib1[0x%08x]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
                   m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
                   m[13], m[14], m[15], m[16], m[17], m[18], m[19], m[20]);
         }

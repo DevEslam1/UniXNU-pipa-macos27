@@ -546,6 +546,61 @@ static void test_nv12_and_opp_scaling(void) {
     CHECK(venus_select_opp_hz(4096u, 2160u, 240u) == 0u); // exceeds max_load 7833600
 }
 
+static void test_sm8250_iris_gen1_fixes(void) {
+    // Patch 0088: SM8250 secure CP layout
+    CHECK(VENUS_CP_START == 0ULL);
+    CHECK(VENUS_CP_SIZE == 0x25800000ULL);
+    CHECK(VENUS_CP_NONPIXEL_START == 0x01000000ULL);
+    CHECK(VENUS_CP_NONPIXEL_SIZE == 0x24800000ULL);
+    CHECK(venus_cp_layout_valid() == 1);
+
+    // Patch 0173/0201: Linear NV12 & P010 only; reject UBWC 4.0
+    CHECK(venus_color_fmt_is_linear(HFI_COLOR_FORMAT_NV12) == 1);
+    CHECK(venus_color_fmt_is_linear(HFI_COLOR_FORMAT_P010) == 1);
+    CHECK(venus_color_fmt_is_linear(HFI_COLOR_FORMAT_NV12_UBWC) == 0);
+    CHECK(venus_color_fmt_is_linear(0xc002u) == 0); // TP10 UBWC rejected
+
+    struct venus_hfi_session_prop_format_pkt cf;
+    CHECK(venus_pkt_session_set_format(&cf, 0x101u, HFI_BUFFER_OUTPUT, HFI_COLOR_FORMAT_NV12) == 0);
+    CHECK(venus_pkt_session_set_format(&cf, 0x101u, HFI_BUFFER_OUTPUT, HFI_COLOR_FORMAT_P010) == 0);
+    CHECK(venus_pkt_session_set_format(&cf, 0x101u, HFI_BUFFER_OUTPUT, HFI_COLOR_FORMAT_NV12_UBWC) == -22);
+
+    // P010 1920x1080 -> y_stride = ALIGN(1920*2, 256) = 3840, y_scanlines = 1088, 4 KiB page total
+    struct venus_nv12_layout p010;
+    CHECK(venus_p010_calc_layout(1920u, 1080u, &p010) == 0);
+    CHECK(p010.y_stride == 3840u && p010.y_scanlines == 1088u);
+    CHECK(p010.y_plane_bytes == 3840u * 1088u);
+    CHECK((p010.total_bytes & 4095u) == 0u);
+
+    // P010 1280x720 -> ALIGN(2560, 256) = 2560, y_scanlines = ALIGN(720, 32) = 736
+    CHECK(venus_p010_calc_layout(1280u, 720u, &p010) == 0);
+    CHECK(p010.y_stride == 2560u && p010.y_scanlines == 736u);
+
+    // Patch 0195: SM8250 VP9 non-secure session property packet
+    struct venus_hfi_session_prop_u32_pkt sec;
+    venus_pkt_session_set_secure(&sec, 0x103u, 0u);
+    CHECK(sec.shdr.hdr.size == sizeof(sec));
+    CHECK(sec.shdr.hdr.pkt_type == HFI_CMD_SESSION_SET_PROPERTY);
+    CHECK(sec.shdr.session_id == 0x103u);
+    CHECK(sec.num_properties == 1u);
+    CHECK(sec.property == HFI_PROPERTY_PARAM_SECURE_SESSION);
+    CHECK(sec.value == 0u);
+
+    // Patch 0196: preserve timestamp_us on error FBD messages
+    uint8_t msg[128];
+    memset(msg, 0, sizeof(msg));
+    put_le32(msg + 0, 100u);
+    put_le32(msg + 4, HFI_MSG_SESSION_FILL_BUFFER);
+    put_le32(msg + 8, 0x103u);
+    put_le32(msg + 20, 0x05u);       // non-zero error
+    put_le32(msg + 24, 0u);          // ts_hi
+    put_le32(msg + 28, 123456u);     // ts_lo
+    put_le32(msg + 52, 0u);          // empty payload on error
+    struct venus_hfi_msg_info mi;
+    CHECK(venus_hfi_parse_msg(msg, 100u, 0, &mi) == 0);
+    CHECK(mi.error_type == 0x05u && mi.filled_len == 0u && mi.timestamp_us == 123456ULL);
+}
+
 int main(void) {
     test_hardware_constants();
     test_stage1_snapshot_gating();
@@ -554,6 +609,7 @@ int main(void) {
     test_iris2_boot_and_halt();
     test_hfi_queues_and_packets();
     test_nv12_and_opp_scaling();
+    test_sm8250_iris_gen1_fixes();
 
     if (g_failures) {
         fprintf(stderr, "VenusTests: %d failure(s)\n", g_failures);

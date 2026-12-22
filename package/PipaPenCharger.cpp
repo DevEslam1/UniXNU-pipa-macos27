@@ -252,7 +252,14 @@ void setReverseChargeHw(uintptr_t tlmm, uintptr_t se, bool enable) {
         wr32(tlmm, pen_tlmm_io_off(PEN_GPIO_REV_BOOST), PEN_TLMM_IO_OUT);
         wr32(tlmm, pen_tlmm_io_off(PEN_GPIO_REV_CHG_OVP), PEN_TLMM_IO_OUT);
         IOSleep(10u);
-        (void)rx1665WriteReg(se, RX1665_REG_TRX_MODE_EN, RX1665_TRX_ENABLE);
+        int rc = rx1665WriteReg(se, RX1665_REG_TRX_MODE_EN, RX1665_TRX_ENABLE);
+        if (rc != 0) {
+            native_pen_error = rc;
+            wr32(tlmm, pen_tlmm_io_off(PEN_GPIO_REV_CHG_OVP), 0u);
+            wr32(tlmm, pen_tlmm_io_off(PEN_GPIO_REV_BOOST), 0u);
+            native_pen_charging = 0u;
+            return;
+        }
     } else {
         (void)rx1665WriteReg(se, RX1665_REG_TRX_MODE_EN, RX1665_TRX_DISABLE);
         wr32(tlmm, pen_tlmm_io_off(PEN_GPIO_REV_CHG_OVP), 0u);

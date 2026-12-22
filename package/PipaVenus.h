@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../userland-shims/media/pipa_media_abi.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,19 +37,6 @@ void pipa_venus_probe(void);
 // Optional hook to register a pre-loaded squashed `venus.mbn` image (from `.cache/firmware/venus/`)
 // before Stage 3 runs. Never commits proprietary firmware into the kernel tree.
 void pipa_venus_set_firmware(const uint8_t *data, size_t size);
-
-// PipaVenusUserClient IOConnectCallMethod selectors (Stage 4 VideoToolbox / userspace bridge).
-enum pipa_venus_uc_selector {
-    PIPA_VENUS_UC_GET_CAPS          = 0,
-    PIPA_VENUS_UC_CREATE_SESSION    = 1,
-    PIPA_VENUS_UC_CONFIGURE_SESSION = 2,
-    PIPA_VENUS_UC_SUBMIT_INPUT      = 3,
-    PIPA_VENUS_UC_SUBMIT_OUTPUT     = 4,
-    PIPA_VENUS_UC_POLL_COMPLETION   = 5,
-    PIPA_VENUS_UC_FLUSH_SESSION     = 6,
-    PIPA_VENUS_UC_DESTROY_SESSION   = 7,
-    PIPA_VENUS_UC_SELECTOR_COUNT    = 8
-};
 
 #ifdef __cplusplus
 }

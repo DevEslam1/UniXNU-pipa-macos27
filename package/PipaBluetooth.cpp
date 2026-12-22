@@ -382,7 +382,7 @@ size_t uartDrainRxNowLocked(uint8_t *buf, size_t cap) {
     uintptr_t se = gBt.se.va;
     size_t got = 0u;
 
-    for (unsigned pass = 0; pass < 8u && got < cap; ++pass) {
+    for (unsigned pass = 0; pass < 32u && got < cap; ++pass) {
         uint32_t rxStat = rd32(se, BT_GENI_RX_FIFO_STATUS);
         uint32_t wc = rxStat & BT_GENI_RX_WC_MASK;
         uint32_t lastValid = (rxStat >> BT_GENI_RX_LAST_VALID_SHIFT) & 0x7u;
@@ -996,7 +996,7 @@ void traceRxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
     }
 }
 void btTtyThread(void *, int) {
-    static uint8_t rx[2048], tx[2048];
+    static uint8_t rx[4096], tx[4096];
     static bt_h4_walk rxWalk;
     static HciTraceState hciTrace;
     bool answerWake = false, hostAwake = false, askedWake = false, wasActive = false;

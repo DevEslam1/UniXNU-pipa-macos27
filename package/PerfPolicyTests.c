@@ -94,15 +94,15 @@ static void test_daemon_trim_policy(void) {
  assert(count_occurrences(buf, "com.apple.metadata.mds") == 0U);
  assert(count_occurrences(buf, "com.apple.assistantd") == 0U);
 
- // 3. All 13 non-essential daemons trimmed when trim-daemons=1 / pipa-perf=1.
- assert(pipa_trimmed_daemon_count() == 17U);
+ // 3. All 20 non-essential daemons trimmed when trim-daemons=1 / pipa-perf=1.
+ assert(pipa_trimmed_daemon_count() == 20U);
  assert(pipa_build_disabled_plist(buf, sizeof(buf), 1, "", 1, &len) == 0);
  assert(len > 0U && len < sizeof(buf));
  assert(strncmp(buf, "<?xml version=\"1.0\"", 19U) == 0);
  assert(strstr(buf, "</dict></plist>\n") != NULL);
  assert(count_occurrences(buf, "<key>com.apple.watchdogd</key><true/>") == 1U);
 
- static const char *const expected_13[] = {
+ static const char *const expected_daemons[] = {
   "com.apple.metadata.mds",
   "com.apple.mds_stores",
   "com.apple.cloudd",
@@ -116,19 +116,22 @@ static void test_daemon_trim_policy(void) {
   "com.apple.mediaanalysisd",
   "com.apple.assistantd",
   "com.apple.siriactionsd",
- "com.apple.managedcorespotlightd",
- "com.apple.spotlightknowledged",
- "com.apple.itunescloudd",
- "com.apple.liveactivitiesd",
+  "com.apple.managedcorespotlightd",
+  "com.apple.spotlightknowledged",
+  "com.apple.spotlightknowledged.updater",
+  "com.apple.corespotlightd",
+  "com.apple.metadata.mds.index",
+  "com.apple.itunescloudd",
+  "com.apple.liveactivitiesd",
  };
- for (size_t i = 0U; i < 17U; ++i) {
+ for (size_t i = 0U; i < 20U; ++i) {
   char tag[96];
-  int n = snprintf(tag, sizeof(tag), "<key>%s</key><true/>", expected_13[i]);
+  int n = snprintf(tag, sizeof(tag), "<key>%s</key><true/>", expected_daemons[i]);
   assert(n > 0 && (size_t)n < sizeof(tag));
   assert(count_occurrences(buf, tag) == 1U);
-  assert(strcmp(pipa_trimmed_daemon_label(i), expected_13[i]) == 0);
+  assert(strcmp(pipa_trimmed_daemon_label(i), expected_daemons[i]) == 0);
  }
- assert(pipa_trimmed_daemon_label(17U) == NULL);
+ assert(pipa_trimmed_daemon_label(20U) == NULL);
 
  // 4. Deduplication with sheng-disable-jobs + watchdogd.
  const char *jobs = "com.apple.cloudd,com.apple.identityservicesd,com.apple.watchdogd,com.apple.analyticsd,com.apple.identityservicesd";
@@ -137,8 +140,8 @@ static void test_daemon_trim_policy(void) {
  assert(count_occurrences(buf, "<key>com.apple.cloudd</key><true/>") == 1U);
  assert(count_occurrences(buf, "<key>com.apple.analyticsd</key><true/>") == 1U);
  assert(count_occurrences(buf, "<key>com.apple.identityservicesd</key><true/>") == 1U);
- // Total keys: 1 watchdogd + 1 identityservicesd + 13 trimmed = 15 unique keys.
- assert(count_occurrences(buf, "<key>") == 19U);
+ // Total keys: 1 watchdogd + 1 identityservicesd + 20 trimmed = 22 unique keys.
+ assert(count_occurrences(buf, "<key>") == 22U);
 
  // 5. Reject unsafe characters in sheng-disable-jobs.
  assert(pipa_build_disabled_plist(buf, sizeof(buf), 1, "com.apple.foo;bar", 1, &len) == EINVAL);

@@ -450,9 +450,12 @@ void kbdThread(void *, wait_result_t) {
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_I2C_SDA), kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_QUP2, KBD_DRIVE_2MA, 0));
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_I2C_SCL), kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_QUP2, KBD_DRIVE_2MA, 0));
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_IRQ),     kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 0));
-    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_RESET),   kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
-    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_SLEEP),   kbd_pin_cfg(KBD_PULL_DOWN, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
-    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_VDD),     kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
+    wr32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_RESET), 0u);
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_RESET), kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
+    wr32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_SLEEP), 0u);
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_SLEEP), kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
+    wr32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_VDD),   0u);
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_VDD),   kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 1));
 
     gKbd.fwRev = rd32(gKbd.se.va, KBD_GENI_FW_REVISION_RO);
     geniI2cInit(gKbd.se.va);

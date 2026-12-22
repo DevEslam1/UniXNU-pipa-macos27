@@ -534,9 +534,14 @@ extern "C" void pipa_wcd9380_probe(void) {
     // Stage 2: configure LPI SWR pins, pulse WCD9380 reset, start SWR2 v1.5.1 master, and enumerate WCD9380 TX slave.
     if (gWcd.swr2Ver != SWRM_VERSION_1_5_1) {
         pipa_wcd9380_error = -15;
-        updateRow("swr-ver-mismatch");
-        IOLog("PipaWcd9380: expected SWRM v1.5.1 (0x%08x), got swr1=0x%08x swr2=0x%08x\n",
-              SWRM_VERSION_1_5_1, gWcd.swr1Ver, gWcd.swr2Ver);
+        if (gWcd.swr1Ver == 0u && gWcd.swr2Ver == 0u) {
+            updateRow("swr-deferred");
+            IOLog("PipaWcd9380: LPASS/SWRM not powered yet (swr1=0 swr2=0), deferring stage2\n");
+        } else {
+            updateRow("swr-ver-mismatch");
+            IOLog("PipaWcd9380: expected SWRM v1.5.1 (0x%08x), got swr1=0x%08x swr2=0x%08x\n",
+                  SWRM_VERSION_1_5_1, gWcd.swr1Ver, gWcd.swr2Ver);
+        }
         return;
     }
 

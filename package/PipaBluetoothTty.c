@@ -27,7 +27,7 @@
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
 #endif
 extern kern_return_t thread_terminate(thread_t);
-#define BT_TTY_FIFO 16384u
+#define BT_TTY_FIFO 65536u
 #define BT_TTY_NAME "cu.BLTH"
 /* The ioctls of a 64-bit client (sys/ttycom.h, sys/filio.h, IOKit/serial/ioss.h). */
 #define BT_TIOCGETA   0x40487413u
@@ -220,7 +220,7 @@ static int bt_tty_io_status(void)
 }
 static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 {
-    uint8_t chunk[512];
+    uint8_t chunk[1024];
     int error=0;
     lck_mtx_lock(&bt_tty_lock);
     while(!bt_tty.rx_len) {
@@ -248,7 +248,7 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 }
 static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
 {
-    uint8_t chunk[512];
+    uint8_t chunk[1024];
     int error=0;
     while(uio_resid(uio)>0 && !error) {
         uint32_t n=(uint32_t)MIN((user_ssize_t)sizeof(chunk),uio_resid(uio));
@@ -291,6 +291,7 @@ static int bt_tty_select(dev_t dev __unused,int which,void *wql,struct proc *p)
 static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __unused,struct proc *p __unused)
 {
     int error=0;
+    bool kick=false;
     lck_mtx_lock(&bt_tty_lock);
     switch((uint32_t)cmd) {
     case BT_TIOCGETA:
@@ -307,7 +308,16 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     }
     case BT_TIOCFLUSH: {
         int what;memcpy(&what,data,sizeof(what));
-        if(!what || (what&FREAD)) bt_tty.rx_head=bt_tty.rx_len=0;
+        if(!what || (what&FREAD)) {
+            bt_tty.rx_head=bt_tty.rx_len=0;
+            bt_tty_wake_readers();
+            kick=true;
+        }
+        if(!what || (what&FWRITE)) {
+            bt_tty.tx_head=bt_tty.tx_len=0;
+            bt_tty_wake_writers();
+            kick=true;
+        }
         break;
     }
     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}
@@ -326,6 +336,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
         error=ENOTTY;
     }
     lck_mtx_unlock(&bt_tty_lock);
+    if(kick) bt_kick();
     return error;
 }
 static const struct cdevsw bt_tty_cdevsw={

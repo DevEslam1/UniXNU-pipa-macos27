@@ -664,11 +664,21 @@ int handle(bool kernel, unsigned long cmd, apple80211req &rq) {
   const bool set = cmd == PIPA_SIOCSA80211;
   const uint32_t len = rq.req_len; const int32_t val = rq.req_val; const int type = rq.req_type;
   const int e = apple80211(set, rq);
-  // every request with its answer, for the first few hundred; then all sets, a type's first one, and joins
+  // every request with its answer, for the first few hundred; then all sets, a type's first one, joins, and state changes
   static unsigned shown;
+  static int lastAssocErr = -1;
+  static int32_t lastAssocVal = -1;
   const bool first = type >= 0 && type < kLoggedMax && !(gLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < kLoggedMax) gLogged[type / 32] |= 1u << (type % 32);
-  if (shown < 200 || set || first || type == kAssociate || type == kAssociateResult || type == kDisassociate) {
+  bool assocChanged = false;
+  if (type == kAssociateResult) {
+    if (first || e != 0 || e != lastAssocErr || rq.req_val != lastAssocVal) {
+      assocChanged = true;
+      lastAssocErr = e;
+      lastAssocVal = rq.req_val;
+    }
+  }
+  if ((shown < 200 && type != kAssociateResult) || set || first || type == kAssociate || assocChanged || type == kDisassociate || e != 0) {
     ++shown;
     log(6, "PipaAirport: %s %s type %d len %u val %d -> %d (len %u val %d)", kernel ? "uc" : "ioctl", set ? "set" : "get", type, len,
         val, e, rq.req_len, rq.req_val);

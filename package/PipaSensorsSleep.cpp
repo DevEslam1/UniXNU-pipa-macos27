@@ -307,6 +307,7 @@ void PipaSleep::publishTelemetry(void) {
     setProperty("PSCIVersion", static_cast<uint64_t>(gSleep.psciVer), 32);
     setProperty("PSCIFeaturesMask", static_cast<uint64_t>(gSleep.featMask), 32);
     setProperty("PowerCollapseEnabled", gSleep.powerdownAllowed);
+    setProperty("WarmResumeRegistered", false);
     setProperty("IdleGovernorProfile", gSleep.perfMode ? "perf" : "balanced");
     setProperty("AOSDCount", static_cast<uint64_t>(aosdCnt), 32);
     setProperty("CXSDCount", static_cast<uint64_t>(cxsdCnt), 32);

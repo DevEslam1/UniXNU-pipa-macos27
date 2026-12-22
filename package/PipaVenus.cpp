@@ -477,6 +477,38 @@ public:
 
 OSDefineMetaClassAndStructors(PipaVenusService, IOService)
 
+static uint32_t abiCodecToHfi(uint32_t codecBit) {
+    switch (codecBit) {
+    case PIPA_VENUS_CODEC_H264: return HFI_VIDEO_CODEC_H264;
+    case PIPA_VENUS_CODEC_HEVC: return HFI_VIDEO_CODEC_HEVC;
+    case PIPA_VENUS_CODEC_VP9:  return HFI_VIDEO_CODEC_VP9;
+    case PIPA_VENUS_CODEC_VP8:  return HFI_VIDEO_CODEC_VP8;
+    default:                    return 0u;
+    }
+}
+
+static uint32_t abiPixfmtToHfi(uint32_t pixfmt) {
+    if (pixfmt == PIPA_VENUS_PIXFMT_NV12) return HFI_COLOR_FORMAT_NV12;
+    if (pixfmt == PIPA_VENUS_PIXFMT_P010) return HFI_COLOR_FORMAT_P010;
+    return 0u;
+}
+
+static void fillCapsLocked(struct pipa_venus_caps *out) {
+    memset(out, 0, sizeof(*out));
+    out->abi_version    = PIPA_MEDIA_ABI_VERSION;
+    out->hw_version     = gVenus.hwVersion;
+    out->hfi_ready      = gVenus.hfiReady ? 1u : 0u;
+    out->codec_mask_dec = PIPA_VENUS_CODEC_H264 | PIPA_VENUS_CODEC_HEVC | PIPA_VENUS_CODEC_VP9 | PIPA_VENUS_CODEC_VP8;
+    out->codec_mask_enc = PIPA_VENUS_CODEC_H264 | PIPA_VENUS_CODEC_HEVC | PIPA_VENUS_CODEC_VP8;
+    out->max_width      = PIPA_VENUS_MAX_WIDTH;
+    out->max_height     = PIPA_VENUS_MAX_HEIGHT;
+    out->max_sessions   = kMaxSessions;
+    out->max_load_mbps  = VENUS_MAX_LOAD_MBPS;
+    out->flags          = PIPA_VENUS_CAP_LINEAR_ONLY | PIPA_VENUS_CAP_P010_LINEAR;
+    out->dma_limit      = VENUS_DMA_ADDR_LIMIT;
+    out->cp_size        = VENUS_CP_SIZE;
+}
+
 class PipaVenusUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PipaVenusUserClient)
 public:
@@ -494,22 +526,30 @@ public:
         struct venus_io io = { &gVenus, venusIoRd, venusIoWr, venusIoDelayUs };
         IOLockLock(gVenus.lock);
         IOReturn ret = kIOReturnSuccess;
+        struct pipa_venus_caps caps;
+        fillCapsLocked(&caps);
 
         switch (selector) {
         case PIPA_VENUS_UC_GET_CAPS:
-            if (args->scalarOutputCount < 4u) { ret = kIOReturnBadArgument; break; }
-            args->scalarOutput[0] = gVenus.hwVersion;
-            args->scalarOutput[1] = HFI_VIDEO_CODEC_H264 | HFI_VIDEO_CODEC_HEVC | HFI_VIDEO_CODEC_VP9 | HFI_VIDEO_CODEC_VP8;
-            args->scalarOutput[2] = VENUS_MAX_LOAD_MBPS;
-            args->scalarOutput[3] = gVenus.hfiReady ? 1u : 0u;
-            args->scalarOutputCount = 4u;
+            if (!args->structureOutput || args->structureOutputSize < sizeof(caps)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            memcpy(args->structureOutput, &caps, sizeof(caps));
+            args->structureOutputSize = sizeof(caps);
             break;
 
         case PIPA_VENUS_UC_CREATE_SESSION: {
-            if (args->scalarInputCount < 2u || args->scalarOutputCount < 1u) { ret = kIOReturnBadArgument; break; }
-            uint32_t domain = static_cast<uint32_t>(args->scalarInput[0]);
-            uint32_t codec  = static_cast<uint32_t>(args->scalarInput[1]);
-            if (!venus_codec_supported(domain, codec)) { ret = kIOReturnUnsupported; break; }
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_create_req) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(struct pipa_venus_create_resp)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_create_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            if (pipa_venus_validate_create(&req, &caps) != 0) { ret = kIOReturnUnsupported; break; }
+            uint32_t codec = abiCodecToHfi(req.codec_bit);
+            if (!venus_codec_supported(req.domain, codec)) { ret = kIOReturnUnsupported; break; }
             VenusSessionSlot *slot = nullptr;
             for (unsigned i = 0; i < kMaxSessions; ++i) {
                 if (!gVenus.sessions[i].active) { slot = &gVenus.sessions[i]; break; }
@@ -518,39 +558,47 @@ public:
             *slot = VenusSessionSlot{};
             slot->active = true;
             slot->sessionId = ++gVenus.nextSessionId;
-            slot->domain = domain;
+            slot->domain = req.domain;
             slot->codec = codec;
             native_venus_sessions_active = native_venus_sessions_active + 1u;
 
             if (gVenus.hfiReady) {
                 struct venus_hfi_session_init_pkt pkt;
-                if (venus_pkt_session_init(&pkt, slot->sessionId, domain, codec) == 0) {
+                if (venus_pkt_session_init(&pkt, slot->sessionId, req.domain, codec) == 0) {
                     (void)hfiSendCmdLocked(io, &pkt, true);
                 }
             }
-            args->scalarOutput[0] = slot->sessionId;
-            args->scalarOutputCount = 1u;
+            struct pipa_venus_create_resp resp = { slot->sessionId, 0u };
+            memcpy(args->structureOutput, &resp, sizeof(resp));
+            args->structureOutputSize = sizeof(resp);
             break;
         }
 
         case PIPA_VENUS_UC_CONFIGURE_SESSION: {
-            if (args->scalarInputCount < 5u || args->scalarOutputCount < 3u) { ret = kIOReturnBadArgument; break; }
-            uint32_t sid   = static_cast<uint32_t>(args->scalarInput[0]);
-            uint32_t w     = static_cast<uint32_t>(args->scalarInput[1]);
-            uint32_t h     = static_cast<uint32_t>(args->scalarInput[2]);
-            uint32_t fps   = static_cast<uint32_t>(args->scalarInput[3]);
-            uint32_t fmt   = static_cast<uint32_t>(args->scalarInput[4]);
-            VenusSessionSlot *slot = findSessionLocked(sid);
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_config_req) ||
+                !args->structureOutput || args->structureOutputSize < sizeof(struct pipa_venus_config_resp)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_config_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            if (pipa_venus_validate_config(&req, &caps) != 0) { ret = kIOReturnBadArgument; break; }
+            uint32_t hfiFmt = abiPixfmtToHfi(req.pixel_format);
+            if (!hfiFmt || !venus_color_fmt_is_linear(hfiFmt)) { ret = kIOReturnUnsupported; break; }
+            VenusSessionSlot *slot = findSessionLocked(req.session_id);
             if (!slot) { ret = kIOReturnNotFound; break; }
-            struct venus_nv12_layout nv12;
-            uint32_t opp = venus_select_opp_hz(w, h, fps);
-            if (venus_nv12_calc_layout(w, h, &nv12) != 0 || opp == 0u) { ret = kIOReturnBadArgument; break; }
-            slot->width = w;
-            slot->height = h;
-            slot->fps = fps;
-            slot->colorFmt = fmt ? fmt : HFI_COLOR_FORMAT_NV12;
+            struct venus_nv12_layout layout;
+            uint32_t opp = venus_select_opp_hz(req.width, req.height, req.fps);
+            int lrc = (hfiFmt == HFI_COLOR_FORMAT_P010)
+                          ? venus_p010_calc_layout(req.width, req.height, &layout)
+                          : venus_nv12_calc_layout(req.width, req.height, &layout);
+            if (lrc != 0 || opp == 0u) { ret = kIOReturnBadArgument; break; }
+            slot->width = req.width;
+            slot->height = req.height;
+            slot->fps = req.fps;
+            slot->colorFmt = hfiFmt;
             slot->oppHz = opp;
-            slot->nv12 = nv12;
+            slot->nv12 = layout;
             slot->configured = true;
 
             if (gVenus.hfiReady) {
@@ -558,46 +606,56 @@ public:
                 struct venus_hfi_session_prop_format_pkt cf;
                 struct venus_hfi_session_hdr cmd;
                 uint32_t rawBuf = (slot->domain == HFI_SESSION_TYPE_DEC) ? HFI_BUFFER_OUTPUT : HFI_BUFFER_INPUT;
-                venus_pkt_session_set_framesize(&fsz, sid, rawBuf, w, h);
+                // iris-gen1 0195: SM8250 VP9 decode requires explicit non-secure session before LOAD_RESOURCES.
+                if (slot->domain == HFI_SESSION_TYPE_DEC && slot->codec == HFI_VIDEO_CODEC_VP9) {
+                    struct venus_hfi_session_prop_u32_pkt sec;
+                    venus_pkt_session_set_secure(&sec, req.session_id, 0u);
+                    (void)hfiSendCmdLocked(io, &sec, false);
+                }
+                venus_pkt_session_set_framesize(&fsz, req.session_id, rawBuf, req.width, req.height);
                 (void)hfiSendCmdLocked(io, &fsz, false);
-                venus_pkt_session_set_format(&cf, sid, rawBuf, slot->colorFmt);
-                (void)hfiSendCmdLocked(io, &cf, false);
+                if (venus_pkt_session_set_format(&cf, req.session_id, rawBuf, hfiFmt) == 0) {
+                    (void)hfiSendCmdLocked(io, &cf, false);
+                }
                 if (!slot->started) {
-                    venus_pkt_session_cmd(&cmd, sid, HFI_CMD_SESSION_LOAD_RESOURCES);
+                    venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SESSION_LOAD_RESOURCES);
                     (void)hfiSendCmdLocked(io, &cmd, false);
-                    venus_pkt_session_cmd(&cmd, sid, HFI_CMD_SESSION_START);
+                    venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SESSION_START);
                     (void)hfiSendCmdLocked(io, &cmd, true);
                     slot->started = true;
                 }
             }
-            args->scalarOutput[0] = nv12.y_stride;
-            args->scalarOutput[1] = nv12.total_bytes;
-            args->scalarOutput[2] = opp;
-            args->scalarOutputCount = 3u;
+            struct pipa_venus_config_resp resp = {
+                layout.y_stride, layout.y_scanlines, layout.uv_offset,
+                layout.total_bytes, opp, req.pixel_format
+            };
+            memcpy(args->structureOutput, &resp, sizeof(resp));
+            args->structureOutputSize = sizeof(resp);
             break;
         }
 
         case PIPA_VENUS_UC_SUBMIT_INPUT: {
-            if (args->scalarInputCount < 7u) { ret = kIOReturnBadArgument; break; }
-            uint32_t sid = static_cast<uint32_t>(args->scalarInput[0]);
-            uint64_t dma = args->scalarInput[1];
-            uint32_t allocLen = static_cast<uint32_t>(args->scalarInput[2]);
-            uint32_t fillLen  = static_cast<uint32_t>(args->scalarInput[3]);
-            uint64_t tsUs     = args->scalarInput[4];
-            uint32_t flags    = static_cast<uint32_t>(args->scalarInput[5]);
-            uint32_t tag      = static_cast<uint32_t>(args->scalarInput[6]);
-            VenusSessionSlot *slot = findSessionLocked(sid);
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_submit_req)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_submit_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            if (pipa_venus_validate_submit(&req, &caps) != 0) { ret = kIOReturnBadArgument; break; }
+            VenusSessionSlot *slot = findSessionLocked(req.session_id);
             if (!slot || !slot->configured) { ret = kIOReturnNotReady; break; }
             if (!gVenus.hfiReady) { ret = kIOReturnOffline; break; }
 
             int rc = 0;
             if (slot->domain == HFI_SESSION_TYPE_DEC) {
                 struct venus_hfi_session_etb_dec_pkt etb;
-                rc = venus_pkt_session_etb_dec(&etb, sid, dma, allocLen, fillLen, 0u, tsUs, flags, tag);
+                rc = venus_pkt_session_etb_dec(&etb, req.session_id, req.dma_addr, req.alloc_len,
+                                               req.filled_len, 0u, req.pts_us, req.flags, req.tag);
                 if (rc == 0) rc = hfiSendCmdLocked(io, &etb, false);
             } else {
                 struct venus_hfi_session_etb_enc_pkt etb;
-                rc = venus_pkt_session_etb_enc(&etb, sid, dma, allocLen, fillLen, 0u, tsUs, flags, tag);
+                rc = venus_pkt_session_etb_enc(&etb, req.session_id, req.dma_addr, req.alloc_len,
+                                               req.filled_len, 0u, req.pts_us, req.flags, req.tag);
                 if (rc == 0) rc = hfiSendCmdLocked(io, &etb, false);
             }
             if (rc != 0) ret = (rc == -28) ? kIOReturnNoSpace : kIOReturnBadArgument;
@@ -606,23 +664,28 @@ public:
         }
 
         case PIPA_VENUS_UC_SUBMIT_OUTPUT: {
-            if (args->scalarInputCount < 4u) { ret = kIOReturnBadArgument; break; }
-            uint32_t sid = static_cast<uint32_t>(args->scalarInput[0]);
-            uint64_t dma = args->scalarInput[1];
-            uint32_t allocLen = static_cast<uint32_t>(args->scalarInput[2]);
-            uint32_t tag = static_cast<uint32_t>(args->scalarInput[3]);
-            VenusSessionSlot *slot = findSessionLocked(sid);
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_output_req)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_output_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            if (pipa_venus_validate_output(&req, &caps) != 0) { ret = kIOReturnBadArgument; break; }
+            VenusSessionSlot *slot = findSessionLocked(req.session_id);
             if (!slot || !slot->configured) { ret = kIOReturnNotReady; break; }
             if (!gVenus.hfiReady) { ret = kIOReturnOffline; break; }
             struct venus_hfi_session_ftb_pkt ftb;
-            int rc = venus_pkt_session_ftb(&ftb, sid, 0u, dma, allocLen, tag);
+            int rc = venus_pkt_session_ftb(&ftb, req.session_id, 0u, req.dma_addr, req.alloc_len, req.tag);
             if (rc == 0) rc = hfiSendCmdLocked(io, &ftb, false);
             if (rc != 0) ret = (rc == -28) ? kIOReturnNoSpace : kIOReturnBadArgument;
             break;
         }
 
         case PIPA_VENUS_UC_POLL_COMPLETION: {
-            if (args->scalarOutputCount < 6u) { ret = kIOReturnBadArgument; break; }
+            if (!args->structureOutput || args->structureOutputSize < sizeof(struct pipa_venus_completion)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
             if (gVenus.hfiReady) {
                 uint32_t st = venus_iris2_ack_irq(&io);
                 if (st & VENUS_WRAPPER_INTR_A2H) gVenus.irqCount++;
@@ -630,44 +693,51 @@ public:
             }
             struct venus_hfi_msg_info mi;
             if (!popCompletionLocked(mi)) { ret = kIOReturnNotFound; break; }
-            args->scalarOutput[0] = mi.pkt_type;
-            args->scalarOutput[1] = mi.session_id;
-            args->scalarOutput[2] = mi.tag;
-            args->scalarOutput[3] = mi.filled_len;
-            args->scalarOutput[4] = mi.timestamp_us;
-            args->scalarOutput[5] = mi.error_type;
-            args->scalarOutputCount = 6u;
+            // iris-gen1 0196: preserve pts_us even on error buffers.
+            struct pipa_venus_completion comp = {
+                mi.pkt_type, mi.session_id, mi.tag, mi.filled_len,
+                mi.error_type, mi.flags, mi.timestamp_us
+            };
+            memcpy(args->structureOutput, &comp, sizeof(comp));
+            args->structureOutputSize = sizeof(comp);
             break;
         }
 
         case PIPA_VENUS_UC_FLUSH_SESSION: {
-            if (args->scalarInputCount < 2u) { ret = kIOReturnBadArgument; break; }
-            uint32_t sid = static_cast<uint32_t>(args->scalarInput[0]);
-            uint32_t flushType = static_cast<uint32_t>(args->scalarInput[1]);
-            VenusSessionSlot *slot = findSessionLocked(sid);
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_flush_req)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_flush_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            VenusSessionSlot *slot = findSessionLocked(req.session_id);
             if (!slot) { ret = kIOReturnNotFound; break; }
             if (gVenus.hfiReady) {
                 struct venus_hfi_session_flush_pkt fl;
-                venus_pkt_session_flush(&fl, sid, flushType ? flushType : HFI_FLUSH_ALL);
+                venus_pkt_session_flush(&fl, req.session_id, req.flush_type ? req.flush_type : HFI_FLUSH_ALL);
                 (void)hfiSendCmdLocked(io, &fl, true);
             }
             break;
         }
 
         case PIPA_VENUS_UC_DESTROY_SESSION: {
-            if (args->scalarInputCount < 1u) { ret = kIOReturnBadArgument; break; }
-            uint32_t sid = static_cast<uint32_t>(args->scalarInput[0]);
-            VenusSessionSlot *slot = findSessionLocked(sid);
+            if (!args->structureInput || args->structureInputSize < sizeof(struct pipa_venus_destroy_req)) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            struct pipa_venus_destroy_req req;
+            memcpy(&req, args->structureInput, sizeof(req));
+            VenusSessionSlot *slot = findSessionLocked(req.session_id);
             if (!slot) { ret = kIOReturnNotFound; break; }
             if (gVenus.hfiReady) {
                 struct venus_hfi_session_hdr cmd;
                 if (slot->started) {
-                    venus_pkt_session_cmd(&cmd, sid, HFI_CMD_SESSION_STOP);
+                    venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SESSION_STOP);
                     (void)hfiSendCmdLocked(io, &cmd, false);
-                    venus_pkt_session_cmd(&cmd, sid, HFI_CMD_SESSION_RELEASE_RESOURCES);
+                    venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SESSION_RELEASE_RESOURCES);
                     (void)hfiSendCmdLocked(io, &cmd, false);
                 }
-                venus_pkt_session_cmd(&cmd, sid, HFI_CMD_SYS_SESSION_END);
+                venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SYS_SESSION_END);
                 (void)hfiSendCmdLocked(io, &cmd, true);
             }
             slot->active = false;

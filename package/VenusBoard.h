@@ -72,6 +72,13 @@ extern "C" {
 #define VENUS_MAX_LOAD_MBPS             7833600u
 #define VENUS_NUM_VPP_PIPES             4u
 
+// maakiopus/linux-pipa-patches 0088-media-venus-add-SM8250-secure-CP-layout.patch:
+#define VENUS_CP_START                  0x00000000ULL
+#define VENUS_CP_SIZE                   0x25800000ULL
+#define VENUS_CP_NONPIXEL_START         0x01000000ULL
+#define VENUS_CP_NONPIXEL_SIZE          0x24800000ULL
+#define VENUS_VP9_EXTRADATA_SIZE        (16u * 1024u)
+
 // Qualcomm SIP SCM SMC64 call IDs (qcom_scm.h & package/GpuProbe.cpp:863):
 //   ARM_SMCCC_CALL_VAL(STD=0, SMC_64=1<<30, OWNER_SIP=2<<24, svc<<8 | cmd) = 0x42000000 | (svc << 8) | cmd
 #define VENUS_SCM_SMC64(svc, cmd)       (0x42000000u | (((uint32_t)(svc) & 0xffu) << 8) | ((uint32_t)(cmd) & 0xffu))
@@ -296,6 +303,7 @@ extern "C" {
 #define HFI_PROPERTY_SYS_IMAGE_VERSION          0x6u
 #define HFI_PROPERTY_PARAM_FRAME_SIZE           0x1001u
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_FMT_SEL 0x1003u
+#define HFI_PROPERTY_PARAM_SECURE_SESSION       0x1011u
 #define HFI_PROPERTY_PARAM_WORK_MODE            0x1015u
 #define HFI_PROPERTY_PARAM_WORK_ROUTE           0x1017u
 #define HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL  0x201001u
@@ -303,8 +311,15 @@ extern "C" {
 #define HFI_PROPERTY_CONFIG_FRAME_RATE          0x2001u
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE 0x2006001u
 
+// Linear formats ONLY (no UBWC 4.0 enabled). P010 from iris-gen1 patch 0173.
 #define HFI_COLOR_FORMAT_NV12                   0x0002u
-#define HFI_COLOR_FORMAT_NV12_UBWC              0x8002u
+#define HFI_COLOR_FORMAT_P010                   0x4003u
+#define HFI_COLOR_FORMAT_NV12_UBWC              0x8002u // defined only to reject
+
+#define HFI_BIT_DEPTH_LUMA_MASK                 0x0000ffffu
+#define HFI_BIT_DEPTH_CHROMA_MASK               0xffff0000u
+#define HFI_BIT_DEPTH_8                         0x0u
+#define HFI_BIT_DEPTH_10                        0x2u
 
 // Buffer types for HFI_VERSION_4XX / HFI_VERSION_6XX (hfi_helper.h:393-406)
 #define HFI_BUFFER_INPUT                        0x1u
@@ -428,6 +443,13 @@ struct venus_hfi_session_prop_bufcount_pkt {
     uint32_t property;
     uint32_t buffer_type;
     uint32_t count_actual;
+};
+
+struct venus_hfi_session_prop_u32_pkt {
+    struct venus_hfi_session_hdr shdr;
+    uint32_t num_properties;
+    uint32_t property;
+    uint32_t value;
 };
 
 struct venus_hfi_session_etb_dec_pkt {
@@ -1151,8 +1173,13 @@ static inline void venus_pkt_session_set_framesize(struct venus_hfi_session_prop
     p->height = height;
 }
 
-static inline void venus_pkt_session_set_format(struct venus_hfi_session_prop_format_pkt *p,
-                                                uint32_t session_id, uint32_t buf_type, uint32_t color_fmt) {
+static inline int venus_color_fmt_is_linear(uint32_t color_fmt) {
+    return color_fmt == HFI_COLOR_FORMAT_NV12 || color_fmt == HFI_COLOR_FORMAT_P010;
+}
+
+static inline int venus_pkt_session_set_format(struct venus_hfi_session_prop_format_pkt *p,
+                                               uint32_t session_id, uint32_t buf_type, uint32_t color_fmt) {
+    if (!p || !session_id || !venus_color_fmt_is_linear(color_fmt)) return -22;
     memset(p, 0, sizeof(*p));
     p->shdr.hdr.size = (uint32_t)sizeof(*p);
     p->shdr.hdr.pkt_type = HFI_CMD_SESSION_SET_PROPERTY;
@@ -1161,6 +1188,18 @@ static inline void venus_pkt_session_set_format(struct venus_hfi_session_prop_fo
     p->property = HFI_PROPERTY_PARAM_UNCOMPRESSED_FMT_SEL;
     p->buffer_type = buf_type;
     p->format = color_fmt;
+    return 0;
+}
+
+static inline void venus_pkt_session_set_secure(struct venus_hfi_session_prop_u32_pkt *p,
+                                                uint32_t session_id, uint32_t secure) {
+    memset(p, 0, sizeof(*p));
+    p->shdr.hdr.size = (uint32_t)sizeof(*p);
+    p->shdr.hdr.pkt_type = HFI_CMD_SESSION_SET_PROPERTY;
+    p->shdr.session_id = session_id;
+    p->num_properties = 1u;
+    p->property = HFI_PROPERTY_PARAM_SECURE_SESSION;
+    p->value = secure ? 1u : 0u;
 }
 
 static inline void venus_pkt_session_set_bufcount(struct venus_hfi_session_prop_bufcount_pkt *p,
@@ -1376,6 +1415,34 @@ static inline int venus_nv12_calc_layout(uint32_t width, uint32_t height, struct
     out->uv_plane_bytes = uv_bytes;
     out->total_bytes    = total;
     return 0;
+}
+
+// SM8250 Venus Iris2 / Gen1 linear 10-bit P010 plane alignment (iris-gen1 0173/0201):
+// 256-byte stride on width * 2, 32-line Y scanlines, 16-line UV scanlines, 4 KiB page total. NO UBWC 4.0.
+static inline int venus_p010_calc_layout(uint32_t width, uint32_t height, struct venus_nv12_layout *out) {
+    memset(out, 0, sizeof(*out));
+    if (width < 64u || height < 64u || width > 4096u || height > 2304u) return -22;
+
+    uint32_t y_stride     = venus_align_up(width * 2u, 256u);
+    uint32_t y_scanlines  = venus_align_up(height, 32u);
+    uint32_t uv_scanlines = venus_align_up((height + 1u) / 2u, 16u);
+    uint32_t y_bytes      = y_stride * y_scanlines;
+    uint32_t uv_bytes     = y_stride * uv_scanlines;
+    uint32_t total        = venus_align_up(y_bytes + uv_bytes, 4096u);
+
+    out->y_stride       = y_stride;
+    out->y_scanlines    = y_scanlines;
+    out->y_plane_bytes  = y_bytes;
+    out->uv_offset      = y_bytes;
+    out->uv_plane_bytes = uv_bytes;
+    out->total_bytes    = total;
+    return 0;
+}
+
+static inline int venus_cp_layout_valid(void) {
+    return VENUS_CP_SIZE == 0x25800000ULL &&
+           VENUS_CP_NONPIXEL_START + VENUS_CP_NONPIXEL_SIZE == VENUS_CP_SIZE &&
+           VENUS_CP_SIZE < VENUS_DMA_ADDR_LIMIT;
 }
 
 // Select SM8250 Venus OPP frequency (Hz) from macroblocks/sec load (core.c:819-838).

@@ -44,6 +44,9 @@ static const char *const pipa_trimmed_daemons[] = {
  "com.apple.siriactionsd",
  "com.apple.managedcorespotlightd",
  "com.apple.spotlightknowledged",
+ "com.apple.spotlightknowledged.updater",
+ "com.apple.corespotlightd",
+ "com.apple.metadata.mds.index",
  "com.apple.itunescloudd",
  "com.apple.liveactivitiesd",
 };
