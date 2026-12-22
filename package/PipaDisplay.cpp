@@ -716,9 +716,12 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     }
 
     if (gDisp.lock) IOLockLock(gDisp.lock);
-    uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
-    int rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
-    if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+    int rc = 0;
+    if (ten_bit) {
+        uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
+        rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+        if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
+    }
 
     if (rc == 0 && ubwc && ubwc->active) {
         if (ubwc_arg < 2u || !dpu6_ubwc4_validate(ubwc, width, height)) {
