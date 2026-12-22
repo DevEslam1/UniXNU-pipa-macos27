@@ -84,6 +84,16 @@ jobs:
           set -euo pipefail
           export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "${{ runner.temp }}/mesa-src"
+          for p in ir3-dedup-preamble-slots.patch ir3-fuse-subgroup-reduce-clusters.patch ir3-opt-hoist-simplify-imul.patch; do
+            PATCH="${{ github.workspace }}/patches/mesa/$p"
+            if git -C "${{ runner.temp }}/mesa-src" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+              echo "Mesa patch already applied: $p"
+            else
+              git -C "${{ runner.temp }}/mesa-src" apply --check "$PATCH"
+              git -C "${{ runner.temp }}/mesa-src" apply "$PATCH"
+              echo "Applied Mesa patch: $p"
+            fi
+          done
           python3 - "${{ runner.temp }}/mesa-src/src/freedreno/ir3/ir3_disk_cache.c" << 'PY'
           import pathlib, sys
           p = pathlib.Path(sys.argv[1])

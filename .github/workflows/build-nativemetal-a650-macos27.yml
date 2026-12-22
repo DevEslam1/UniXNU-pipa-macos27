@@ -84,6 +84,26 @@ jobs:
           git -C NativeMetal apply "$PWD/pipa/patches/nativemetal/0001-a650-pipa-support.patch"
           git -C NativeMetal status --short
 
+      - name: Stage and idempotently apply Mesa ir3 PR #385 patches
+        run: |
+          set -euo pipefail
+          PATCH_DIR="$PWD/pipa/patches/mesa"
+          for p in ir3-dedup-preamble-slots.patch ir3-fuse-subgroup-reduce-clusters.patch ir3-opt-hoist-simplify-imul.patch; do
+            if [ -d "$PWD/UniXNU/patches/mesa" ]; then
+              cp -f "$PATCH_DIR/$p" "$PWD/UniXNU/patches/mesa/$p"
+            fi
+            for MESA_DIR in "$PWD/UniXNU/mesa" "$PWD/UniXNU/external/mesa" "$PWD/UniXNU/deps/mesa" "$PWD/UniXNU/third_party/mesa" "$PWD/UniXNU/build/mesa-work"; do
+              [ -d "$MESA_DIR/src/freedreno/ir3" ] || continue
+              if git -C "$MESA_DIR" apply --reverse --check "$PATCH_DIR/$p" >/dev/null 2>&1; then
+                echo "Mesa patch already applied in $MESA_DIR: $p"
+              else
+                git -C "$MESA_DIR" apply --check "$PATCH_DIR/$p"
+                git -C "$MESA_DIR" apply "$PATCH_DIR/$p"
+                echo "Applied Mesa patch in $MESA_DIR: $p"
+              fi
+            done
+          done
+
       - name: Add MacOSX15.5.sdk compat shims for macOS 26+ Metal types in NativeAdrenoMetalV2.mm
         run: |
           set -euo pipefail

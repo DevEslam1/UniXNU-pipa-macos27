@@ -16,6 +16,13 @@ int main(void) {
     CHECK(battery_percent(1) == 1);
     CHECK(battery_percent(0) == 0);
 
+    // Effective SOC floor when voltage > 3700 mV (linux-pipa-patches 0092).
+    CHECK(battery_effective_percent(0u, 3800) == 2u);
+    CHECK(battery_effective_percent(1u, 3701) == 2u);
+    CHECK(battery_effective_percent(1u, 3700) == 1u);
+    CHECK(battery_effective_percent(0u, 3600) == 0u);
+    CHECK(battery_effective_percent(50u, 3900) == 50u);
+
     // VBATT: 4484607 uV on the tablet is 36739 counts of 122070/1000 uV.
     CHECK(battery_voltage_uv(36739) == 4484729);
     CHECK(battery_voltage_uv(0) == 0);

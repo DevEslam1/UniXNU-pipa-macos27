@@ -13,7 +13,7 @@
 //         * PipaSleep       -> stage 2 (PSCI 1.0 probe + rpmh-stats + WFI standby + IOService; no deep cluster collapse)
 //         * PipaFastCharge  -> stage 3 (i2c16 0x66 probe + protection thresholds + continuous ADC, CHG_EN=0 safe)
 //         * PipaPenCharger  -> stage 4 (i2c8 RX1665 + PipaPenCharger IOService + WGP stylus HID bridge)
-//         * PipaDisplayPort -> stage 2 (SError-gated clock/MDSS/QMP snapshot + HPD/orientation readiness)
+//         * PipaDisplayPort -> stage 1 (SError-safe read-only GCC/DISPCC/TLMM snapshot; stage 2..4 opt-in)
 //         * PipaVenus       -> stage 1 (prerequisite-gated read-only GCC/videocc/Iris2 snapshot)
 //         * PipaCamera      -> stage 1 (prerequisite-gated read-only GCC/camcc/TLMM/CCI snapshot)
 //     - `pipa-extra=2` (full active bring-up, opt-in): promotes all drivers to their maximum active stage.

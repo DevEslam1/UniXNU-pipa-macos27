@@ -260,8 +260,8 @@ static int sample_now(battery_sample *s) {
     if (read8(gMisc, BAT_SMB_WD_CFG, &wd51) || read8(gMisc, BAT_SMB_WDOG_CFG, &wd)) return -6;
 
     s->soc_raw = soc[0];
-    s->percent = battery_percent(soc[0]);
     s->voltage_mv = battery_voltage_uv(vbat) / 1000;
+    s->percent = battery_effective_percent(battery_percent(soc[0]), s->voltage_mv);
     s->current_ma = -battery_current_ua(ibat) / 1000;
     s->stage = stage & 7u;
     s->charge_enable = enable & 1u;

@@ -78,6 +78,13 @@ static inline unsigned battery_percent(unsigned raw) {
     return ((raw - 1) * 98 + 126) / 253 + 1;
 }
 
+// Clamp reported SOC to 2% when fuel gauge reads 0-1% but pack voltage is still above 3700 mV
+// (matches linux-pipa-patches 0092 to avoid spurious 0%/1% emergency shutdowns).
+static inline unsigned battery_effective_percent(unsigned percent, int voltage_mv) {
+    if (percent <= 1u && voltage_mv > 3700) return 2u;
+    return percent;
+}
+
 static inline int battery_voltage_uv(unsigned raw) {
     return (int)((uint64_t)raw * 122070u / 1000u);
 }
