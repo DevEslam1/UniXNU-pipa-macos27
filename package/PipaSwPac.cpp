@@ -74,6 +74,9 @@ volatile uint64_t pipa_swpac_pstate;
 volatile uint64_t pipa_swpac_sha3;
 volatile uint64_t pipa_swpac_mem_faults;
 volatile uint64_t pipa_swpac_fast_hits;
+volatile uint64_t pipa_swpac_el0_va_lo;
+volatile uint64_t pipa_swpac_el0_va_dsc;
+volatile uint64_t pipa_swpac_el0_va_hi;
 volatile uint32_t pipa_swpac_mode = SWPAC_MODE_CANONICAL;
 
 namespace {
@@ -103,17 +106,17 @@ const char *modeName(enum swpac_mode m) {
 
 void updateRow(void) {
     snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu fcma=%llu flagm=%llu ps=%llu fj=%llu sha3=%llu m=%s",
+             "swpac: el0=%llu el1=%llu rw=%llu ldraa=%llu lrcpc=%llu ps=%llu sha3=%llu va=%llu/%llu/%llu m=%s",
              static_cast<unsigned long long>(pipa_swpac_el0_traps),
              static_cast<unsigned long long>(pipa_swpac_el1_traps),
              static_cast<unsigned long long>(pipa_swpac_patched),
              static_cast<unsigned long long>(pipa_swpac_ldraa),
              static_cast<unsigned long long>(pipa_swpac_ldapr),
-             static_cast<unsigned long long>(pipa_swpac_fcma),
-             static_cast<unsigned long long>(pipa_swpac_flagm),
              static_cast<unsigned long long>(pipa_swpac_pstate),
-             static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
              static_cast<unsigned long long>(pipa_swpac_sha3),
+             static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
+             static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
+             static_cast<unsigned long long>(pipa_swpac_el0_va_hi),
              modeName(gCfg.mode));
 }
 
@@ -444,6 +447,11 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         }
 
         incRelaxed(&pipa_swpac_fast_hits);
+        if (!is_el1) {
+            if (pc < 0x180000000ULL) incRelaxed(&pipa_swpac_el0_va_lo);
+            else if (pc < 0x280000000ULL) incRelaxed(&pipa_swpac_el0_va_dsc);
+            else incRelaxed(&pipa_swpac_el0_va_hi);
+        }
         uint64_t total = is_el1
             ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
             : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));

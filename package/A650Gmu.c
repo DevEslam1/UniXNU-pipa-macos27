@@ -353,8 +353,8 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (r->vote_status != AdrenoHfiSuccess) return r->vote_status == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
     if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A650GmuIoError;
     A650GmuStatus status = A650GmuTimeout;
-    /* Bounded fault-safe OOB wait (<= 2000 ms ceiling per linux-pipa-patches 0219): abort immediately on CM3_FATAL. */
-    for (r->oob_polls = 1; r->oob_polls <= 100; ++r->oob_polls) {
+    /* Bounded fault-safe OOB wait (200 ms ceiling; linux-pipa-patches 0219 max is 2000 ms): abort immediately on CM3_FATAL. */
+    for (r->oob_polls = 1; r->oob_polls <= 2000; ++r->oob_polls) {
         if (core_read(d, GMU_GMU2HOST_INTR_INFO, &r->oob_info, &io)) return A650GmuIoError;
         if (r->oob_info & CM3_FATAL) {
             (void)core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &io);
@@ -377,13 +377,25 @@ A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *d, unsigned perf_index, uint32_
     if (!d || perf_index < 1 || perf_index > 7) return A650GmuArgument;
     if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
     if (!d->startup.completed) return A650GmuStateMismatch;
+    uint32_t cm3_fault = 0u;
+    if (A650GmuClearCm3FaultOnly(d, &cm3_fault) == A650GmuFault) {
+        if (vote_error) *vote_error = cm3_fault;
+        return A650GmuFault;
+    }
     const uint32_t vote[3] = {1, perf_index, A650GmuDdrVote ? 1u : 0u};
     uint32_t out[16]; size_t count = 0;
     uint32_t err = 0;
     const AdrenoHfiStatus st = AdrenoHfiExchange(&d->hfi, 30, vote, 3, 1000, hfi_wait, out, 16, &count, &err);
     if (vote_status) *vote_status = (uint32_t)st;
     if (vote_error) *vote_error = err;
-    if (st != AdrenoHfiSuccess) return st == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
+    if (st != AdrenoHfiSuccess) {
+        (void)A650GmuClearCm3FaultOnly(d, &cm3_fault);
+        if (cm3_fault) {
+            if (vote_error) *vote_error = cm3_fault;
+            return A650GmuFault;
+        }
+        return st == AdrenoHfiFirmwareError ? A650GmuProtocolError : A650GmuTimeout;
+    }
     return A650GmuSuccess;
 }
 

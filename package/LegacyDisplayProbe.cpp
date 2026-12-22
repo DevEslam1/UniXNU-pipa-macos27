@@ -283,7 +283,7 @@ extern "C" unsigned native_legacy_prepare_brief(char *out,unsigned cap) {
 extern "C" unsigned native_legacy_vsync_brief(char *out,unsigned cap) {
     uint64_t last=0,interval=0;unsigned rearms=0;
     const unsigned wants=native_legacy_vsync_state(&last,&interval,&rearms);
-    if(!interval)return snprintf(out,cap,"vs no timer wants=%u",wants);
+    if(!interval)return snprintf(out,cap,"vs no timer wants=%u st=%llu rf=%llu",wants,(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
     uint64_t age=0;
     if(last) {
         uint64_t now=0,was=0;

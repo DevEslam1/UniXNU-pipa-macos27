@@ -234,7 +234,7 @@ int main(int argc, char **argv)
         reset(); f.peer = 1; f.hold_gx = 1;
         A650GmuStartupResult r;
         CHECK(A650GmuColdStart(&device, &config, &startup, &limits, &r) == A650GmuSuccess);
-        CHECK(A650GmuPowerGx(&device, 1, &gx) == A650GmuTimeout && !gx.gx_on && gx.oob_polls == 101 && gx.gx_after == 0xc0);
+        CHECK(A650GmuPowerGx(&device, 1, &gx) == A650GmuTimeout && !gx.gx_on && gx.oob_polls == 2001 && gx.gx_after == 0xc0);
     }
     /* A GMU not held in reset is refused before any write. */
     {

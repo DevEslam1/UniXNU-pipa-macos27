@@ -26,6 +26,7 @@ extern "C" {
 #define SWPAC_INSN_LDUR_SIMM9_64_BASE   0xf8400000u  // LDUR Xt, [Xn, #simm9]
 #define SWPAC_INSN_LDR_PRE64_BASE       0xf8400c00u  // LDR Xt, [Xn, #simm9]!
 #define SWPAC_INSN_LDAR_BASE            0x08dffc00u  // LDARB/H/32/64 (| (size<<30) | (Rn<<5) | Rt)
+#define SWPAC_INSN_STLR_BASE            0x089ffc00u  // STLRB/H/32/64 (| (size<<30) | (Rn<<5) | Rt)
 
 // ARMv8.3 FEAT_LRCPC: LDAPRB (0x38BFC000), LDAPRH (0x78BFC000), LDAPR32 (0xB8BFC000), LDAPR64 (0xF8BFC000)
 // Exact ARM DDI 0487 encoding: size[31:30] 111000 101 11111 1100 00 Rn[9:5] Rt[4:0]
@@ -340,6 +341,29 @@ static inline int swpac_compute_rewrite(uint32_t insn, int canonical_mode,
         plan->rt       = (uint8_t)(insn & 31u);
         plan->rc       = SWPAC_PATCH_OK;
         return SWPAC_PATCH_OK;
+    }
+
+    // 9b. ARMv8.4 FEAT_LRCPC2 zero-offset subset (imm9 == 0 only):
+    // LDAPUR (opc == 1) -> LDAR*, STLUR (opc == 0) -> STLR*. Non-zero imm9 stays Tier-3.
+    if ((insn & 0x3F200C00u) == 0x19000000u && ((insn >> 12) & 0x1ffu) == 0u) {
+        uint32_t size = (insn >> 30) & 3u;
+        uint32_t opc  = (insn >> 22) & 3u;
+        if (opc == 1u) {
+            plan->new_insn = (size << 30) | SWPAC_INSN_LDAR_BASE | (insn & 0x3ffu);
+            plan->kind     = SWPAC_RW_LDAR_LRCPC;
+            plan->rn       = (uint8_t)((insn >> 5) & 31u);
+            plan->rt       = (uint8_t)(insn & 31u);
+            plan->rc       = SWPAC_PATCH_OK;
+            return SWPAC_PATCH_OK;
+        }
+        if (opc == 0u) {
+            plan->new_insn = (size << 30) | SWPAC_INSN_STLR_BASE | (insn & 0x3ffu);
+            plan->kind     = SWPAC_RW_LDAR_LRCPC;
+            plan->rn       = (uint8_t)((insn >> 5) & 31u);
+            plan->rt       = (uint8_t)(insn & 31u);
+            plan->rc       = SWPAC_PATCH_OK;
+            return SWPAC_PATCH_OK;
+        }
     }
 
     // 10. ARMv8.4/v8.5 PSTATE immediate forms (MSR DIT/SSBS, #imm), FEAT_SB (SB), and

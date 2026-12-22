@@ -1442,11 +1442,6 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
             'F void native_flip_probe(void) {}\n'
             'F void native_flip_frame_offered(void) {}\n'
-            'F void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, _Bool d) { (void)a; (void)b; (void)c; (void)d; }\n'
-            'F void native_adreno_disarm_display_watch(void) {}\n'
-            'F _Bool native_adreno_fences(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
-            'F _Bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) { (void)a; (void)b; (void)c; return 0; }\n'
-            'F void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }\n'
             'F _Bool native_adreno_surface_fence(uint64_t a, uint64_t b, uint64_t c, void *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
             'F _Bool native_gpu_trace_enabled(void) { return 0; }\n'
             'F void native_gpu_trace_record(uint32_t a, uint32_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; }\n'
@@ -1463,7 +1458,14 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
                 'F void native_buttons_probe(void) {}\n'
             )
         if not _use_macos27_gpu:
-            weak_lines.append('F void native_gpu_probe(void) {}\n')
+            weak_lines.append(
+                'F void native_gpu_probe(void) {}\n'
+                'F void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, _Bool d) { (void)a; (void)b; (void)c; (void)d; }\n'
+                'F void native_adreno_disarm_display_watch(void) {}\n'
+                'F _Bool native_adreno_fences(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
+                'F _Bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) { (void)a; (void)b; (void)c; return 0; }\n'
+                'F void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }\n'
+            )
         elif not _use_macos27_accel:
             weak_lines.append(
                 'F void native_adreno_accelerator_static_init_stub(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp");\n'

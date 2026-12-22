@@ -439,8 +439,8 @@ static inline unsigned thm_turbo_domain_pct_cap_eshed(enum thm_tier tier, int co
     if (tier >= THM_TIER_CRITICAL) return 30u;
     if (tier == THM_TIER_NOMINAL) return 100u;
 
-    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  78u, 100u, 100u };
-    static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  50u,  76u,  72u };
+    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  72u,  92u,  90u };
+    static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  50u,  76u,  80u };
     static const unsigned kPhase2End[THM_EPSS_DOMAINS]   = {  45u,  50u,  45u };
 
     if (control_temp_mc <= THM_ESHED_MID_MC) {

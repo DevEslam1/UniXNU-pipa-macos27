@@ -1043,6 +1043,27 @@ bool leaveSecure() {
 // The GPU interrupt (DT kgsl_3d0_irq: SPI 300, level high = INTID 332). As a6xx_irq: read RBBM_INT_0_STATUS and clear it through
 // RBBM_INT_CLEAR_CMD before anything else, so the level line drops before the EOI; the same status 100000 times in a row masks
 // the GPU interrupts. Each interrupt wakes the fence waiters (naIdle).
+static void (*gDisplayWakeCb)(void *) = nullptr;
+static void *gDisplayWakeCtx = nullptr;
+static uint32_t gDisplayWatchArmed = 0u;
+static uint32_t gDisplayWatchTarget = 0u;
+static uint32_t gDisplayWakeInFlight = 0u;
+
+static inline void fireDisplayWakeIfReady() {
+    if (!__atomic_load_n(&gDisplayWatchArmed, __ATOMIC_ACQUIRE)) return;
+    NativeAdrenoRing *ring = __atomic_load_n(&gRing, __ATOMIC_ACQUIRE);
+    if (!ring) return;
+    const uint32_t target = __atomic_load_n(&gDisplayWatchTarget, __ATOMIC_RELAXED);
+    if (!ring->fencePassed(target)) return;
+    uint32_t expected = 1u;
+    if (!__atomic_compare_exchange_n(&gDisplayWatchArmed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    __atomic_fetch_add(&gDisplayWakeInFlight, 1u, __ATOMIC_ACQ_REL);
+    void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
+    void *ctx = __atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED);
+    if (cb) cb(ctx);
+    __atomic_fetch_sub(&gDisplayWakeInFlight, 1u, __ATOMIC_RELEASE);
+}
+
 void gpuIrq(void *) {
     const uint32_t status = gpuRead(0x201);
     if (status) gw(0x37, status);
@@ -1052,6 +1073,7 @@ void gpuIrq(void *) {
     gIrqCount = gIrqCount + 1;
     if (gIrqRepeat > 100000) {gw(0x38, 0); gIrqMasked = 1;}
     thread_wakeup(event_t(&gIrqCount));
+    fireDisplayWakeIfReady();
 }
 // The secure-mode fence left CP_CACHE_FLUSH_TS set, so a working line fires as soon as it is enabled; a CP_NOP fence must fire it
 // again.
@@ -1529,7 +1551,7 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     PE_parse_boot_argn("pipa-perf", &perfArg, sizeof perfArg);
     PE_parse_boot_argn("gpu-dcvs-span", &spanArg, sizeof spanArg);
     PE_parse_boot_argn("gpu-dcvs-thermal", &thermalArg, sizeof thermalArg);
-    const unsigned floorTarget = perfArg ? 6u : 3u;   // 587 MHz floor (lv6..7) under pipa-perf=1; thermal caps 5/3/1 still override
+    const unsigned floorTarget = perfArg ? 7u : 3u;   // 670 MHz floor (lv7) under pipa-perf=1 to avoid lv6<->lv7 fence stalls; thermal caps 5/3/1 still override
     const unsigned minLevel = gInitialPerf < floorTarget ? gInitialPerf : floorTarget;
     A650GmuDcvsInit(&gDcvs, minLevel, gInitialPerf, gInitialPerf);
     A650GmuDcvsSetCalmThreshold(&gDcvs, 25u);          // ~400 ms calm hysteresis @ 16 ms tick
@@ -1762,4 +1784,49 @@ extern "C" int pipa_gpu_spare_acquire(void) {
 
 extern "C" void pipa_gpu_spare_release(int slot) {
     gpb_spare_pool_release(&native_gpu_spare_pool, slot);
+}
+
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
+    if (!cb) {
+        __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayWakeCb, static_cast<void (*)(void *)>(nullptr), __ATOMIC_RELEASE);
+        while (__atomic_load_n(&gDisplayWakeInFlight, __ATOMIC_ACQUIRE) != 0u) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+        __atomic_store_n(&gDisplayWakeCtx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&gDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWakeCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void native_adreno_arm_display_watch(uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface) {
+    (void)r1Target;
+    (void)useSurface;
+    const uint32_t target = r0Target ? r0Target : globalTarget;
+    __atomic_store_n(&gDisplayWatchTarget, target, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWatchArmed, 1u, __ATOMIC_RELEASE);
+    fireDisplayWakeIfReady();
+}
+
+extern "C" void native_adreno_disarm_display_watch(void) {
+    __atomic_store_n(&gDisplayWatchArmed, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+    NativeAdrenoRing *ring = __atomic_load_n(&gRing, __ATOMIC_ACQUIRE);
+    if (!ring || !submitted || !retired) return false;
+    *submitted = ring->lastSubmitted();
+    *retired = ring->completedFence();
+    return true;
+}
+
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
+    if (!native_adreno_fences(submitted, retired)) return false;
+    if (detail) {
+        detail[0] = *retired;
+        detail[1] = 0u;
+        detail[2] = 2u;
+    }
+    return true;
 }
