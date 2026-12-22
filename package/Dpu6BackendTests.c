@@ -177,15 +177,19 @@ static void test_clock_guard_and_present(void) {
     CHECK(dpu6_guarded_wr32(&g, &ops, DPU6_DPU_SIZE, 1u) == -22);
     CHECK(m.count == 0u);
 
-    // Valid linear dual-pipe flip
+    // Valid linear dual-pipe flip (with SM8250 0213 linear danger/safe LUTs)
     CHECK(dpu6_present_linear(&g, &ops, 0xc0000000ULL, 1800u, 2880u, 7424u, 0) == 0);
-    CHECK(m.count == 5u);
-    CHECK(m.offs[0] == DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0 && m.vals[0] == 7424u);
-    CHECK(m.offs[1] == DPU6_VIG0_OFF + DPU6_SSPP_SRC0_ADDR    && m.vals[1] == 0xc0000000u);
-    CHECK(m.offs[2] == DPU6_VIG1_OFF + DPU6_SSPP_SRC_YSTRIDE0 && m.vals[2] == 7424u);
-    CHECK(m.offs[3] == DPU6_VIG1_OFF + DPU6_SSPP_SRC0_ADDR    && m.vals[3] == 0xc0000000u);
-    CHECK(m.offs[4] == DPU6_CTL0_FLUSH                        && m.vals[4] == 0x3u);
-    CHECK(g.writes_allowed == 5u);
+    CHECK(m.count == 9u);
+    CHECK(m.offs[0] == DPU6_VIG0_OFF + DPU6_SSPP_DANGER_LUT   && m.vals[0] == 0x000000ffu);
+    CHECK(m.offs[1] == DPU6_VIG0_OFF + DPU6_SSPP_SAFE_LUT     && m.vals[1] == 0x0000fff0u);
+    CHECK(m.offs[2] == DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0 && m.vals[2] == 7424u);
+    CHECK(m.offs[3] == DPU6_VIG0_OFF + DPU6_SSPP_SRC0_ADDR    && m.vals[3] == 0xc0000000u);
+    CHECK(m.offs[4] == DPU6_VIG1_OFF + DPU6_SSPP_DANGER_LUT   && m.vals[4] == 0x000000ffu);
+    CHECK(m.offs[5] == DPU6_VIG1_OFF + DPU6_SSPP_SAFE_LUT     && m.vals[5] == 0x0000fff0u);
+    CHECK(m.offs[6] == DPU6_VIG1_OFF + DPU6_SSPP_SRC_YSTRIDE0 && m.vals[6] == 7424u);
+    CHECK(m.offs[7] == DPU6_VIG1_OFF + DPU6_SSPP_SRC0_ADDR    && m.vals[7] == 0xc0000000u);
+    CHECK(m.offs[8] == DPU6_CTL0_FLUSH                        && m.vals[8] == 0x3u);
+    CHECK(g.writes_allowed == 9u);
 }
 
 static void test_smmu_cb4_l3_slots_and_latch(void) {

@@ -27,6 +27,8 @@ namespace {
 volatile uint32_t *gSpmiCore = nullptr;
 volatile uint32_t *gSpmiCnfg = nullptr;
 volatile uint32_t *gRtcObs = nullptr;
+volatile uint32_t *gSdam2Obs = nullptr;
+uint32_t gSdamRtcOffset = 0u;
 uint32_t gApidCount = 0;
 int gHasReset2 = 0;
 int gHasSystemOff = 0;
@@ -140,8 +142,9 @@ extern "C" int pipa_rtc_read_epoch(uint32_t *out_sec) {
         rc = spmiReadU32(gRtcObs, RTCP_RTC_READ_DATA0, &b);
         if (rc != 0) return rc;
         if (rtcp_stable_read_match(a, b)) {
-            *out_sec = b;
-            native_rtcpower_epoch = b;
+            uint32_t eff = rtcp_effective_epoch(b, gSdamRtcOffset);
+            *out_sec = eff;
+            native_rtcpower_epoch = eff;
             return 0;
         }
     }
@@ -193,6 +196,19 @@ extern "C" void pipa_rtcpower_probe(void) {
 
     uint8_t ctrl = 0;
     int rtcEn = (spmiReadByte(gRtcObs, RTCP_RTC_CTRL, &ctrl) == 0 && (ctrl & RTCP_RTC_CTRL_ENABLE)) ? 1 : 0;
+
+    // 2b. Optional PM8150 SDAM2 rtc_offset@bc (read-only; linux-pipa-patches 0205).
+    int sdamApid = spmiFindApid(RTCP_PM8150_SDAM2_PPID);
+    if (sdamApid >= 0) {
+        gSdam2Obs = mapPageOffset(RTCP_SPMI_OBSRVR + RTCP_SPMI_OBS_STRIDE * static_cast<uint64_t>(sdamApid));
+        if (gSdam2Obs) {
+            uint32_t off = 0u;
+            if (spmiReadU32(gSdam2Obs, RTCP_SDAM2_RTC_OFFSET_REG, &off) == 0) {
+                gSdamRtcOffset = off;
+            }
+        }
+    }
+
     uint32_t epoch = 0;
     int rc = pipa_rtc_read_epoch(&epoch);
     if (rc != 0) {
@@ -201,7 +217,9 @@ extern "C" void pipa_rtcpower_probe(void) {
         return;
     }
 
-    const char *note = rtcp_epoch_plausible(epoch) ? "ok" : "epoch-uninitialized";
+    const char *note = rtcp_epoch_plausible(epoch)
+        ? (gSdamRtcOffset ? "ok+sdam2" : "ok")
+        : "epoch-uninitialized";
     publishTelemetry(epoch, rtcEn, note);
     IOLog("PipaRtcPower: %s\n", native_rtcpower_row);
 }

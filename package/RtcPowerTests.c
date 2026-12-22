@@ -11,6 +11,9 @@ int main(void) {
     assert(rtcp_epoch_plausible(1797792000u) == 1);
     assert(rtcp_epoch_plausible(1000u) == 0);
     assert(rtcp_epoch_plausible(0xFFFFFFFFu) == 0);
+    assert(rtcp_effective_epoch(1000u, 1797791000u) == 1797792000u);
+    assert(rtcp_effective_epoch(1797792000u, 0u) == 1797792000u);
+    assert(rtcp_effective_epoch(1797792000u, 0xDEADBEEFu) == 1797792000u);
 
     assert(rtcp_stable_read_match(1797792000u, 1797792000u) == 1);
     assert(rtcp_stable_read_match(1797792000u, 1797792001u) == 1);

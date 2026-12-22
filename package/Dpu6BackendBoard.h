@@ -46,6 +46,10 @@ extern "C" {
 #define DPU6_SSPP_SRC0_ADDR         0x014u
 #define DPU6_SSPP_SRC_YSTRIDE0      0x024u
 #define DPU6_SSPP_SRC_FORMAT        0x030u
+#define DPU6_SSPP_DANGER_LUT        0x060u
+#define DPU6_SSPP_SAFE_LUT          0x064u
+#define DPU6_LINEAR_DANGER_LUT      0x000000ffu  // linux-pipa-patches 0213 (was 0xf; avoids FIFO underruns)
+#define DPU6_LINEAR_SAFE_LUT        0x0000fff0u  // SM8250 DPU 6.0 linear safe LUT
 #define DPU6_SSPP_ADDR_ALIGN        16u
 #define DPU6_SSPP_MAX_STRIDE        0xffffu
 
@@ -483,8 +487,12 @@ static inline int dpu6_present_linear(dpu6_guard_state_t *g, const dpu6_mmio_ops
         stride > DPU6_SSPP_MAX_STRIDE) return -22;
 
     uint32_t addr32 = (uint32_t)iova;
-    int rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
+    int rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_DANGER_LUT, DPU6_LINEAR_DANGER_LUT);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SAFE_LUT, DPU6_LINEAR_SAFE_LUT);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG0_OFF + DPU6_SSPP_SRC0_ADDR, addr32);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_DANGER_LUT, DPU6_LINEAR_DANGER_LUT);
+    if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SAFE_LUT, DPU6_LINEAR_SAFE_LUT);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC_YSTRIDE0, stride);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_VIG1_OFF + DPU6_SSPP_SRC0_ADDR, addr32);
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);

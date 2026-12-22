@@ -46,6 +46,10 @@ extern "C" {
 #define RTCP_RTC_CTRL_ENABLE        0x80u
 #define RTCP_RTC_READ_DATA0         0x48u
 
+// PM8150 (USID 0) SDAM2 NVMEM cell `rtc_offset@bc` (4 bytes LE; linux-pipa-patches 0205).
+#define RTCP_PM8150_SDAM2_PPID      0x00B1u  // (USID 0 << 8) | 0xB1
+#define RTCP_SDAM2_RTC_OFFSET_REG   0xBCu
+
 // Plausible Unix epoch window: 2020-01-01T00:00:00Z .. 2100-01-01T00:00:00Z.
 #define RTCP_EPOCH_MIN_SEC          1577836800u
 #define RTCP_EPOCH_MAX_SEC          4102444800u
@@ -77,6 +81,15 @@ static inline void rtcp_encode_u32_le(uint32_t v, uint8_t out[4]) {
 
 static inline int rtcp_epoch_plausible(uint32_t sec) {
     return (sec >= RTCP_EPOCH_MIN_SEC && sec <= RTCP_EPOCH_MAX_SEC) ? 1 : 0;
+}
+
+// Combine hardware RTC counter with PM8150 SDAM2 rtc_offset@bc when plausible.
+static inline uint32_t rtcp_effective_epoch(uint32_t raw_rtc, uint32_t sdam_offset) {
+    if (sdam_offset != 0u) {
+        uint32_t adj = raw_rtc + sdam_offset;
+        if (rtcp_epoch_plausible(adj)) return adj;
+    }
+    return raw_rtc;
 }
 
 // Glitch-free 32-bit RTC read guard: two consecutive reads must agree (or differ by at most 1s).
