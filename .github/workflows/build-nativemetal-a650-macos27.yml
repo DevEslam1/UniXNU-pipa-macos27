@@ -92,7 +92,7 @@ jobs:
             if [ -d "$PWD/UniXNU/patches/mesa" ]; then
               cp -f "$PATCH_DIR/$p" "$PWD/UniXNU/patches/mesa/$p"
             fi
-            for MESA_DIR in "$PWD/UniXNU/mesa" "$PWD/UniXNU/external/mesa" "$PWD/UniXNU/deps/mesa" "$PWD/UniXNU/third_party/mesa" "$PWD/UniXNU/build/mesa-work"; do
+            for MESA_DIR in "$PWD/UniXNU/.cache/mesa-work" "$PWD/UniXNU/mesa" "$PWD/UniXNU/external/mesa" "$PWD/UniXNU/deps/mesa" "$PWD/UniXNU/third_party/mesa" "$PWD/UniXNU/build/mesa-work"; do
               [ -d "$MESA_DIR/src/freedreno/ir3" ] || continue
               if git -C "$MESA_DIR" apply --reverse --check "$PATCH_DIR/$p" >/dev/null 2>&1; then
                 echo "Mesa patch already applied in $MESA_DIR: $p"
