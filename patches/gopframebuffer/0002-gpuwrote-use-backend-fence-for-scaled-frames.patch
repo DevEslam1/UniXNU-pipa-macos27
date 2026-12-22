@@ -1,0 +1,55 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a2acae6..41d40df 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1050,7 +1050,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
+         const NativeDpuBackendOps *dpuOps=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+-        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences && (slot!=nullptr);
++        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences;
+         // Preserve the CPU-only backend when no GPU fence interface is linked.
+         if(!useBackendFence && !&native_adreno_surface_fence && !&native_adreno_both_rings_fences &&
+            !&native_adreno_fences_detail && !&native_adreno_fences) {
+@@ -1064,10 +1064,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         uint32_t r0Sub=0,r0Hw=0,r1Sub=0,r1Hw=0;
+         const bool useE1Query=!useBackendFence && (&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);
+         if(useBackendFence) {
+-            native_dpu::SurfaceKey key={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,
+-                slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u,slot->used};
++            native_dpu::SurfaceKey key={};
++            if(slot) {
++                key={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,
++                    slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u,slot->used};
++            }
+             uint32_t bStatus=0;
+-            known=dpuOps->querySurfaceFences(dpuOps->context,&key,1u,&submitted,&retired,&bStatus);
++            known=dpuOps->querySurfaceFences(dpuOps->context,slot?&key:nullptr,slot?1u:0u,&submitted,&retired,&bStatus);
+             detail[0]=retired;detail[1]=submitted;detail[2]=bStatus;
+             if(!known && bStatus==native_dpu::kFenceLockContended) {
+                 // Deferred lock-contention re-query: retry cleanly on the next poll/wake without discarding target.
+@@ -1360,16 +1363,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(!latchRequest)return;
+         const uint64_t latchNow=mach_absolute_time();
+         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+-        const uint32_t flush=mdp[kCtlFlush/4];
+-        bool pending=(flush&0x3)!=0;
++        uint32_t flush=0;
++        bool pending=false;
++        bool polledByBackend=false;
+         if(backendActive) {
+             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                 if(ops->pollLatched) {
+                     uint64_t backendConfirm=0;
+                     pending=!ops->pollLatched(ops->context,&backendConfirm);
++                    polledByBackend=true;
+                 }
+             }
+         }
++        if(!polledByBackend) {
++            flush=mdp[kCtlFlush/4];
++            pending=(flush&0x3)!=0;
++        }
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
+         const bool late=ns>=50000000ull;
+         if(pending && !late){armLatchTimer(false);return;}
