@@ -3,8 +3,12 @@
 // Xiaomi Pad 6 (pipa, SM8250) under UniXNU (macOS 27 / iPadOS 26/27).
 //
 // Boot argument:
-//   sw-pac-rewrite=<0|1>   0 = disabled (default / safe measurement baseline);
-//                          1 = enable trap-once in-place rewrite in canonical mode (`sw-pac=canonical`).
+//   sw-pac-rewrite=<0|1>    0 = disabled (default / safe measurement baseline);
+//                           1 = enable trap-once in-place rewrite in canonical mode (`sw-pac=canonical`).
+//   sw-pac-standalone=<0|1> 1 = allow single-instruction EL0 patching on standalone Mach-O
+//                           [0x100000000, 0x180000000) (default); 0 = shared cache only.
+//   sw-pac-batch=<0|1>      0 = single-instruction trap-once patching (default, safe);
+//                           1 = experimental EL0 4 KiB page-batch scanning (opt-in only).
 //
 // Tier 2/3 contract (aligned with PipaSwPac.cpp):
 //   pipa_swpac_try_patch() is weak-imported by Tier 3 (PipaSwPac) and returns 0 when the trapped

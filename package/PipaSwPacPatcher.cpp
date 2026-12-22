@@ -38,7 +38,8 @@ namespace {
 volatile uint32_t gPatcherClaimed = 0u;
 volatile uint32_t gPatcherReady   = 0u;
 volatile uint32_t gPatcherEnabled    = 0u;
-volatile uint32_t gStandaloneEnabled = 0u;
+volatile uint32_t gStandaloneEnabled = 1u;
+volatile uint32_t gBatchEnabled      = 0u;
 volatile uint32_t gFipsPassed        = 0u;
 swpac_patcher_stats_t gStats = {};
 
@@ -161,9 +162,12 @@ extern "C" void pipa_swpac_patcher_init(void) {
     if (PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite)) && rewrite != 0u) {
         __atomic_store_n(&gPatcherEnabled, 1u, __ATOMIC_RELEASE);
     }
-    uint32_t standalone = 0u;
+    uint32_t standalone = 1u;
     PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
     __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t batch = 0u;
+    PE_parse_boot_argn("sw-pac-batch", &batch, sizeof(batch));
+    __atomic_store_n(&gBatchEnabled, batch ? 1u : 0u, __ATOMIC_RELEASE);
     mirrorStatsToTelemetry();
     formatRow();
     __atomic_store_n(&gPatcherReady, 1u, __ATOMIC_RELEASE);
@@ -214,11 +218,14 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     };
 
     swpac_patcher_stats_t delta = {};
-    // Keep single-instruction patching on EL0 by default; page-batch + standalone patching broke
-    // launchd/xpcproxy (exit status 0x1 loop in LOG.BIN v28). Opt-in only via sw-pac-standalone=1.
-    int rc = (is_el1 || !allowStandalone)
-        ? swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta)
-        : swpac_patcher_apply_page_batch(enabled, va, orig_insn, 0, canonical_mode, &ops, &delta);
+    // Single-instruction trap-once patching is safe on both shared cache and standalone executables
+    // (08-decmpfs-swpac-verify-clean.patch + pipa_swpac_pa_is_cs_ready()). Keep page-batch scanning
+    // strictly opt-in via sw-pac-batch=1 because linear page scanning can rewrite embedded literal
+    // pool words and broke launchd/xpcproxy (exit status 0x1 loop in LOG.BIN v28).
+    int allowBatch = (!is_el1 && __atomic_load_n(&gBatchEnabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+    int rc = allowBatch
+        ? swpac_patcher_apply_page_batch(enabled, va, orig_insn, 0, canonical_mode, &ops, &delta)
+        : swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta);
 
     // Accumulate lock-free atomic counters so concurrent EL0/EL1 traps on SMP never lose counts.
     if (delta.patched_total)   __atomic_fetch_add(&gStats.patched_total,   delta.patched_total,   __ATOMIC_RELAXED);
@@ -239,9 +246,13 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     if (delta.patched_pstate)  __atomic_fetch_add(&gStats.patched_pstate,  delta.patched_pstate,  __ATOMIC_RELAXED);
     if (delta.patched_batch)   __atomic_fetch_add(&gStats.patched_batch,   delta.patched_batch,   __ATOMIC_RELAXED);
 
-    mirrorStatsToTelemetry();
-    if (rc == SWPAC_PATCH_OK && (gStats.patched_total <= 16u || (gStats.patched_total & 0xffu) == 0u)) {
+    uint32_t patched_total = __atomic_load_n(&gStats.patched_total, __ATOMIC_RELAXED);
+    if (rc == SWPAC_PATCH_OK && (patched_total <= 16u || (patched_total & 0x3ffu) == 0u)) {
+        mirrorStatsToTelemetry();
         formatRow();
+    } else if (delta.patched_total || delta.refused_mode || delta.refused_opcode ||
+               delta.refused_range || delta.refused_cas || delta.refused_fault) {
+        mirrorStatsToTelemetry();
     }
     return rc;
 }

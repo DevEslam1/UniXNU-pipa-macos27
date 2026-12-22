@@ -325,11 +325,18 @@ void gmuColdStart(const gpb_result &r, const gpb_gmu_clock_on &o) {
     unsigned ddrVote = 0;
     PE_parse_boot_argn("pipa-gpu-bw", &ddrVote, sizeof ddrVote);
     A650GmuDdrVote = ddrVote ? 1 : 0;
+    unsigned perfArg = 1, turboOpp = 0;
+    PE_parse_boot_argn("pipa-perf", &perfArg, sizeof perfArg);
+    const int hasTurbo = PE_parse_boot_argn("pipa-gpu-turbo", &turboOpp, sizeof turboOpp) != 0;
+    A650GmuTurboOpp = hasTurbo ? (turboOpp ? 1u : 0u) : (perfArg ? 1u : 0u);
     const AdrenoHfiStartupStatus built = A650GmuBuildStartup(gDbFound[0].aux, gDbFound[0].aux_bytes, gDbFound[1].aux,
         gDbFound[1].aux_bytes, gDbFound[2].aux, gDbFound[2].aux_bytes, gDbFound[5].address, gDbFound[4].address,
         gDbFound[6].address, gDbFound[7].address, &gStartup);
     if (built) {snprintf(load, cap, "LOAD vote table %u", built); changed(); return;}
-    snprintf(load, cap, "LOAD running, gpu votes %08x..%08x gmu %08x", gStartup.gpu[1].vote, gStartup.gpu[7].vote, gStartup.gmu[1].vote);
+    snprintf(load, cap, "LOAD running, turbo %u (%llu/%lluMHz) gpu votes %08x..%08x gmu %08x",
+             A650GmuTurboOpp, (unsigned long long)(gStartup.gpu[7].hz / 1000000ull),
+             (unsigned long long)(gStartup.gmu[1].hz / 1000000ull),
+             gStartup.gpu[1].vote, gStartup.gpu[7].vote, gStartup.gmu[1].vote);
     changed();
     native_gpu_step = 90;
     const A650GmuStartupLimits limits = {1000, 100, 50000, 2000000};
@@ -1522,7 +1529,7 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     PE_parse_boot_argn("pipa-perf", &perfArg, sizeof perfArg);
     PE_parse_boot_argn("gpu-dcvs-span", &spanArg, sizeof spanArg);
     PE_parse_boot_argn("gpu-dcvs-thermal", &thermalArg, sizeof thermalArg);
-    const unsigned floorTarget = perfArg ? 5u : 3u;   // 525 MHz floor under pipa-perf=1 for locked 120 Hz pacing
+    const unsigned floorTarget = perfArg ? 6u : 3u;   // 587 MHz floor (lv6..7) under pipa-perf=1; thermal caps 5/3/1 still override
     const unsigned minLevel = gInitialPerf < floorTarget ? gInitialPerf : floorTarget;
     A650GmuDcvsInit(&gDcvs, minLevel, gInitialPerf, gInitialPerf);
     A650GmuDcvsSetCalmThreshold(&gDcvs, 25u);          // ~400 ms calm hysteresis @ 16 ms tick

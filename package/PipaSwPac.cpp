@@ -416,7 +416,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         uint64_t total = is_el1
             ? (incRelaxed(&pipa_swpac_el1_traps) + __atomic_load_n(&pipa_swpac_el0_traps, __ATOMIC_RELAXED))
             : (incRelaxed(&pipa_swpac_el0_traps) + __atomic_load_n(&pipa_swpac_el1_traps, __ATOMIC_RELAXED));
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
             updateRow();
         }
         return 1;
@@ -453,7 +453,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
                 incRelaxed(&pipa_swpac_patched);
             }
         }
-        if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+        if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
             updateRow();
         }
         return 1;
@@ -548,7 +548,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
         }
     }
 
-    if (__builtin_expect(total <= 16ULL || (total & 0xFFULL) == 0ULL, 0)) {
+    if (__builtin_expect(total <= 16ULL || (total & 0xFFFFULL) == 0ULL, 0)) {
         updateRow();
     }
     return 1;

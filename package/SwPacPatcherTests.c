@@ -393,7 +393,33 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     CHECK(swpac_compute_rewrite(0xba00040fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // RMIF x0, #0, #0xf
 }
 
+static void test_el0_va_allowed(void) {
+    // Below standalone minimum (PAGEZERO / NULL) -> always refused
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000000000000ULL, 1) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x00000000ffffffffULL, 1) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x00000000ffffffffULL, 0) == 0);
+
+    // Standalone Mach-O range [0x100000000, 0x180000000) -> gated by allow_standalone
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100000000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100400000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000017ffffffcULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100000000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000100400000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000017ffffffcULL, 0) == 0);
+
+    // Dyld shared cache [0x180000000, 0x280000000) -> always allowed
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000180000000ULL, 1) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000027ffffffcULL, 0) == 1);
+    CHECK(swpac_patcher_el0_va_allowed(0x000000027ffffffcULL, 1) == 1);
+
+    // Above shared cache max -> refused
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 0) == 0);
+    CHECK(swpac_patcher_el0_va_allowed(0x0000000280000000ULL, 1) == 0);
+}
+
 int main(void) {
+    test_el0_va_allowed();
     test_ret_br_blr_rewrites();
     test_pac_aut_xpac_and_refusals();
     test_ldraa_ldrab_exhaustive_bounds();
