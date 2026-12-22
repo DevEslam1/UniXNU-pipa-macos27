@@ -263,10 +263,10 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..df809e7 100644
+index ad89251..4415cf0 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,258 @@ public:
+@@ -332,11 +332,260 @@ public:
          }();
          return sDisabled;
      }
@@ -452,6 +452,8 @@ index ad89251..df809e7 100644
 +            const uint32_t tss = (v >> 9u) & 0x1u;
 +            return low8 | (ts << 9u) | (tss << 10u);
 +        }
++        case 0xa99eu: // SP_PS_INITIAL_TEX_LOAD_CNTL: drop A7XX-only constslotid4coord [24:16]
++            return v & ~0x01FF0000u;
 +        case 0xa99fu: // SP_PS_INITIAL_TEX_LOAD_CMD[0..3] (NOT 0xa982..0xa985 which are SP_PS_PC_OFF/SP_PS_BASE!)
 +        case 0xa9a0u:
 +        case 0xa9a1u:
@@ -525,7 +527,7 @@ index ad89251..df809e7 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,6 +599,13 @@ public:
+@@ -352,6 +601,13 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -539,7 +541,7 @@ index ad89251..df809e7 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(2u);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -360,27 +614,90 @@ public:
+@@ -360,27 +616,90 @@ public:
              grow_words_slow(need);
          }
          batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
@@ -635,7 +637,7 @@ index ad89251..df809e7 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +869,30 @@ public:
+@@ -552,8 +871,30 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -668,7 +670,7 @@ index ad89251..df809e7 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1023,7 @@ public:
+@@ -684,6 +1025,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -732,7 +734,7 @@ index 54bd9d0..ba399b0 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..25d3985 100644
+index b62dcef..9fe2eb7 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -872,6 +872,53 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
@@ -973,6 +975,94 @@ index b62dcef..25d3985 100644
      // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
      for (uint32_t i = 0; i < 32u; ++i) {
          st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+@@ -2862,7 +3005,25 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     };
+     NmEmitStatus st = emit_context_reg_bunch(bunch, 20);
+     if (st != NM_EMIT_OK) return st;
+-    return emit_reg32(ps_wave_cs);
++    st = emit_reg32(ps_wave_cs);
++    if (st != NM_EMIT_OK) return st;
++    if (is_a650() && state.shader_va != 0ULL) {
++        const uint32_t cs_blocks = state.instrlen > 0 ? state.instrlen : 1u;
++        const uint32_t cs_load_units = (cs_blocks > 64u) ? 64u : cs_blocks;
++        const uint32_t ls0 =
++            CP_LOAD_STATE6_0_STATE_TYPE(ST6_SHADER) |
++            CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
++            CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
++            CP_LOAD_STATE6_0_NUM_UNIT(cs_load_units);
++        const uint32_t cs_pkt[3] = {
++            ls0,
++            static_cast<uint32_t>(state.shader_va & 0xFFFFFFFFULL),
++            static_cast<uint32_t>(state.shader_va >> 32u),
++        };
++        st = emit_pkt7(CP_LOAD_STATE6_FRAG, cs_pkt, 3u);
++        if (st != NM_EMIT_OK) return st;
++    }
++    return NM_EMIT_OK;
+ }
+ 
+ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_height,
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 846f918..1523212 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1527,7 +1527,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     // Mesa Turnip tu_pipeline.cc (a7xx has_coherent_ubwc_flag_caches): Adreno 740 uses
+     // FLUSH_PER_OVERLAP (0x3) for feedback loops rather than FLUSH_PER_OVERLAP_AND_OVERWRITE (0x1).
+     const auto fb_prim_mode =
+-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
++        (writer.is_a750() || writer.is_a650()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+     const auto gras_sc = GRAS_SC_CNTL(
+         A7XX,
+         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
+@@ -3000,6 +3000,23 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         };
+         st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
+         if (st != NM_EMIT_OK) return st;
++        if (writer.is_a650() && pl.vs_va != 0ULL) {
++            const uint32_t vs_blocks = pl.vs_instrlen ? pl.vs_instrlen : 1u;
++            const uint32_t vs_load_units = (vs_blocks > 64u) ? 64u : vs_blocks;
++            const auto ls_vs = CP_LOAD_STATE6_0(
++                .state_type = ST6_SHADER,
++                .state_src = SS6_INDIRECT,
++                .state_block = SB6_VS_SHADER,
++                .num_unit = vs_load_units,
++            );
++            const uint32_t vs_pkt[3] = {
++                static_cast<uint32_t>(ls_vs.value),
++                static_cast<uint32_t>(pl.vs_va & 0xFFFFFFFFULL),
++                static_cast<uint32_t>(pl.vs_va >> 32u),
++            };
++            st = writer.emit_pkt7(CP_LOAD_STATE6_GEOM, vs_pkt, 3u);
++            if (st != NM_EMIT_OK) return st;
++        }
+ 
+         // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
+         const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
+@@ -3017,6 +3034,23 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         };
+         st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
+         if (st != NM_EMIT_OK) return st;
++        if (writer.is_a650() && !binning_only && pl.fs_va != 0ULL) {
++            const uint32_t fs_blocks = pl.fs_instrlen ? pl.fs_instrlen : 1u;
++            const uint32_t fs_load_units = (fs_blocks > 64u) ? 64u : fs_blocks;
++            const auto ls_fs = CP_LOAD_STATE6_0(
++                .state_type = ST6_SHADER,
++                .state_src = SS6_INDIRECT,
++                .state_block = SB6_FS_SHADER,
++                .num_unit = fs_load_units,
++            );
++            const uint32_t fs_pkt[3] = {
++                static_cast<uint32_t>(ls_fs.value),
++                static_cast<uint32_t>(pl.fs_va & 0xFFFFFFFFULL),
++                static_cast<uint32_t>(pl.fs_va >> 32u),
++            };
++            st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, fs_pkt, 3u);
++            if (st != NM_EMIT_OK) return st;
++        }
+ 
+         // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
+         //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 index a2e0ced..2501342 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
