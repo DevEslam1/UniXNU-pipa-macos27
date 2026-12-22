@@ -263,10 +263,10 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..bb685c5 100644
+index ad89251..37fb04e 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,176 @@ public:
+@@ -332,11 +332,216 @@ public:
          }();
          return sDisabled;
      }
@@ -306,6 +306,21 @@ index ad89251..bb685c5 100644
 +            case 0xa9f8u: return 0xa9f2u; // SP_CS_UAV_BASE_LO
 +            case 0xa9f9u: return 0xa9f3u; // SP_CS_UAV_BASE_HI
 +            case 0xab03u: return 0xbb10u; // SP_PS_CONST_CONFIG -> HLSQ_FS_CNTL
++            // A7XX SP_GFX_BINDLESS_BASE[0..4] (0xab0a..0xab13) -> A6XX SP_GFX_BINDLESS_BASE[0..4] (0xab10..0xab19)
++            case 0xab0au: return 0xab10u;
++            case 0xab0bu: return 0xab11u;
++            case 0xab0cu: return 0xab12u;
++            case 0xab0du: return 0xab13u;
++            case 0xab0eu: return 0xab14u;
++            case 0xab0fu: return 0xab15u;
++            case 0xab10u: return 0xab16u;
++            case 0xab11u: return 0xab17u;
++            case 0xab12u: return 0xab18u;
++            case 0xab13u: return 0xab19u;
++            // Drop A7XX-only bindless sets [5..7] (A6XX has 5 sets [0..4]; 0xa9f2 collides with A6XX SP_CS_UAV_BASE)
++            case 0xab14u: case 0xab15u: case 0xab16u: case 0xab17u: case 0xab18u: case 0xab19u:
++            case 0xa9f2u: case 0xa9f3u: case 0xa9f4u: case 0xa9f5u: case 0xa9f6u: case 0xa9f7u:
++                return 0u;
 +            case 0xab1cu: return 0xbb00u; // SP_DRAW_INITIATOR
 +            case 0xab1du: return 0xbb01u; // SP_KERNEL_INITIATOR
 +            case 0xab1eu: return 0xbb02u; // SP_EVENT_INITIATOR
@@ -356,6 +371,18 @@ index ad89251..bb685c5 100644
 +            default:
 +                return reg;
 +        }
++    }
++
++    // On A6XX (Adreno 650), bindless base addresses must be programmed to BOTH SP_*_BINDLESS_BASE
++    // AND HLSQ_*_BINDLESS_BASE (A7XX merged HLSQ into SP). Returns the HLSQ mirror offset or 0.
++    static inline uint32_t a650_hlsq_mirror_reg(uint32_t orig_reg) {
++        if (orig_reg >= 0xab0au && orig_reg <= 0xab13u) {
++            return 0xbb20u + (orig_reg - 0xab0au); // A6XX HLSQ_BINDLESS_BASE[0..4]
++        }
++        if (orig_reg >= 0xa9e8u && orig_reg <= 0xa9f1u) {
++            return 0xb9c0u + (orig_reg - 0xa9e8u); // A6XX HLSQ_CS_BINDLESS_BASE[0..4]
++        }
++        return 0u;
 +    }
 +
 +    // Translate A7XX-packed register values to A6XX (Adreno 650) bitfield layout where
@@ -412,7 +439,8 @@ index ad89251..bb685c5 100644
 +            bool any_changed = false;
 +            for (uint32_t i = 0; i < count; ++i) {
 +                if (a650_translate_reg(reg + i) != (reg + i) ||
-+                    a650_translate_val(reg + i, values[i]) != values[i]) {
++                    a650_translate_val(reg + i, values[i]) != values[i] ||
++                    a650_hlsq_mirror_reg(reg + i) != 0u) {
 +                    any_changed = true;
 +                    break;
 +                }
@@ -435,6 +463,18 @@ index ad89251..bb685c5 100644
 +                    for (uint32_t k = 0; k < run; ++k) {
 +                        batch_.words.push_back(a650_translate_val(reg + i + k, values[i + k]));
 +                    }
++                    // Also mirror SP_*_BINDLESS_BASE writes to A6XX HLSQ_*_BINDLESS_BASE
++                    for (uint32_t k = 0; k < run; ++k) {
++                        const uint32_t mirror = a650_hlsq_mirror_reg(reg + i + k);
++                        if (mirror != 0u) {
++                            const NmEmitStatus mst = claim_ib1_words(2u);
++                            if (__builtin_expect(mst != NM_EMIT_OK, 0)) return mst;
++                            const size_t mneed = batch_.words.size() + 2u;
++                            if (__builtin_expect(mneed > batch_.words.capacity(), 0)) grow_words_slow(mneed);
++                            batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(mirror), 1u));
++                            batch_.words.push_back(a650_translate_val(reg + i + k, values[i + k]));
++                        }
++                    }
 +                    i += run;
 +                }
 +                return NM_EMIT_OK;
@@ -443,7 +483,7 @@ index ad89251..bb685c5 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,6 +517,13 @@ public:
+@@ -352,6 +557,13 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -457,7 +497,7 @@ index ad89251..bb685c5 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(2u);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -360,13 +532,18 @@ public:
+@@ -360,27 +572,60 @@ public:
              grow_words_slow(need);
          }
          batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
@@ -469,15 +509,35 @@ index ad89251..bb685c5 100644
          if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
++        uint32_t hlsq_mirror = 0u;
 +        if (__builtin_expect(limits_.chip_id == NM_ADRENO650_CHIP_ID, 0)) {
++            hlsq_mirror = a650_hlsq_mirror_reg(reg_lo.reg);
 +            const uint32_t mapped = a650_translate_reg(reg_lo.reg);
 +            if (mapped == 0u) return NM_EMIT_OK;
 +            reg_lo.reg = mapped;
 +        }
          break_sds_coalesce();
          const uint64_t combined = value | reg_lo.value;
-         const NmEmitStatus st = claim_ib1_words(3u);
-@@ -381,6 +558,25 @@ public:
+-        const NmEmitStatus st = claim_ib1_words(3u);
++        const NmEmitStatus st = claim_ib1_words(hlsq_mirror ? 6u : 3u);
+         if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+-        const size_t need = batch_.words.size() + 3u;
++        const size_t need = batch_.words.size() + (hlsq_mirror ? 6u : 3u);
+         if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+             grow_words_slow(need);
+         }
++        const uint32_t lo = static_cast<uint32_t>(combined & 0xFFFFFFFFu);
++        const uint32_t hi = static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu);
+         batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
+-        batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
+-        batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
++        batch_.words.push_back(lo);
++        batch_.words.push_back(hi);
++        if (__builtin_expect(hlsq_mirror != 0u, 0)) {
++            batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(hlsq_mirror), 2u));
++            batch_.words.push_back(lo);
++            batch_.words.push_back(hi);
++        }
          return NM_EMIT_OK;
      }
      NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
@@ -503,7 +563,7 @@ index ad89251..bb685c5 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +748,27 @@ public:
+@@ -552,8 +797,27 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -533,7 +593,7 @@ index ad89251..bb685c5 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +899,7 @@ public:
+@@ -684,6 +948,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -597,10 +657,10 @@ index 54bd9d0..ba399b0 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..b8dcd7a 100644
+index b62dcef..49bc04f 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -872,6 +872,49 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
+@@ -872,6 +872,53 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
      if (!segment_open_ || batch_.segments.empty()) {
          return NM_EMIT_ERR_INVALID_ARGUMENT;
      }
@@ -641,16 +701,20 @@ index b62dcef..b8dcd7a 100644
 +            last_pkt_was_wfi_ = false;
 +        }
 +        for (const auto &kv : pkt4_fallback) {
-+            const uint32_t v = kv.second;
-+            const NmEmitStatus st = emit_pkt4(kv.first, &v, 1u);
++            break_sds_coalesce();
++            const NmEmitStatus st = claim_ib1_words(2u);
 +            if (st != NM_EMIT_OK) return st;
++            const size_t need = batch_.words.size() + 2u;
++            if (need > batch_.words.capacity()) grow_words_slow(need);
++            batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(kv.first), 1u));
++            batch_.words.push_back(kv.second);
 +        }
 +        return NM_EMIT_OK;
 +    }
      const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
      auto &seg = batch_.segments.back();
      if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
-@@ -2443,32 +2486,78 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2443,32 +2490,78 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          RB_BIN_FOVEAT(A7XX, .dword = 0u),
          RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
      };
@@ -748,7 +812,7 @@ index b62dcef..b8dcd7a 100644
      const uint32_t bicubic_weights[5] = {
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0x00000000u).value),
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 1, .dword = 0x3fe05ff4u).value),
-@@ -2478,6 +2567,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2478,6 +2571,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      };
      st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
      if (st != NM_EMIT_OK) return st;
@@ -756,7 +820,7 @@ index b62dcef..b8dcd7a 100644
  
      // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
      //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
-@@ -2552,14 +2642,47 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2552,14 +2646,47 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
          GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
      };
