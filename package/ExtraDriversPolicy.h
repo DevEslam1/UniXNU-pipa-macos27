@@ -56,7 +56,7 @@ static inline uint32_t pipa_extra_safe_stage(enum pipa_extra_driver drv) {
         case PIPA_EXTRA_SLEEP:       return 2u;  // PSCI 1.0 + rpmh-stats + WFI standby (stage 3 opt-in)
         case PIPA_EXTRA_FASTCHARGE:  return 3u;  // i2c16 0x66 + thresholds + ADC, CHG_EN=0 (stage 4 opt-in)
         case PIPA_EXTRA_PEN:         return 4u;  // RX1665 + WGP stylus HID + Hall dock supervisor
-        case PIPA_EXTRA_DISPLAYPORT: return 2u;  // SError-gated clock/QMP/orientation probe (stage 4 opt-in)
+        case PIPA_EXTRA_DISPLAYPORT: return 1u;  // SError-safe read-only GCC/DISPCC/TLMM snapshot (stage 2..4 opt-in)
         case PIPA_EXTRA_VENUS:       return 1u;  // Read-only GCC/videocc/Iris2 snapshot (stage 3/4 opt-in)
         case PIPA_EXTRA_CAMERA:      return 1u;  // Read-only GCC/camcc/TLMM/CCI snapshot (stage 2..4 opt-in)
         default:                     return 0u;

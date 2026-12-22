@@ -234,6 +234,14 @@ void dpWorker(void *, wait_result_t) {
     publishStats(gDp.state);
 
     if (gDp.state.stage_done >= 4u) {
+        static int metaReady = 0;
+        if (!metaReady) {
+            void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (!h) return;
+            pipa_dp_static_init();
+            if (OSMetaClass::postModLoad(h) != kIOReturnSuccess) return;
+            metaReady = 1;
+        }
         PipaDisplayPortService *svc = new PipaDisplayPortService;
         if (svc && svc->init()) {
             svc->setName("PipaDisplayPort");
@@ -256,7 +264,6 @@ extern "C" void pipa_dp_probe(void) {
     uint32_t stage = pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, hasExplicit, rawStage, extraArg);
     if (stage == 0u) return;
     gDp.started = true;
-    pipa_dp_static_init();
     thread_t th = THREAD_NULL;
     if (kernel_thread_start(dpWorker, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
         thread_deallocate(th);

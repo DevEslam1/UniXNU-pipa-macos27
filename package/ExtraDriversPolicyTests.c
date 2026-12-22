@@ -17,7 +17,7 @@ int main(void) {
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_SLEEP,       0, 0u, 1u) == 2u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_FASTCHARGE,  0, 0u, 1u) == 3u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_PEN,         0, 0u, 1u) == 4u);
-    CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, 0, 0u, 1u) == 2u);
+    CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, 0, 0u, 1u) == 1u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_VENUS,       0, 0u, 1u) == 1u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_CAMERA,      0, 0u, 1u) == 1u);
 
