@@ -299,13 +299,6 @@ int mapHardware(void) {
 
 OSDefineMetaClassAndStructors(PipaBacklight, IOService)
 
-const OSMetaClass *PipaBacklight::getMetaClass() const {
-    if (__atomic_load_n(&gBacklightImpersonating, __ATOMIC_ACQUIRE) && gAppleBacklightMetaClass) {
-        return gAppleBacklightMetaClass;
-    }
-    return &PipaBacklight::gMetaClass;
-}
-
 bool PipaBacklight::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     setName("PipaBacklight");

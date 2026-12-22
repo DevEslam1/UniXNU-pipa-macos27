@@ -28,6 +28,7 @@
 extern "C" {
 #include "FastChargeBoard.h"
 #include "ExtraDriversPolicy.h"
+int32_t pipa_thermal_max_temp_mc(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -307,7 +308,6 @@ void fastchargeThread(void *, wait_result_t) {
     native_fastcharge_stage_done = 3u;
     if (gFc.stageReq >= 4u) native_fastcharge_stage_done = 4u;
 
-    extern int32_t pipa_thermal_max_temp_mc(void) __attribute__((weak_import));
     int thermalBypass = 0;
     // Poll telemetry & enforce strict safety + thermal-bypass gate every 2 s (well under 30 s hardware watchdog):
     for (;;) {

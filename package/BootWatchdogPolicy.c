@@ -357,7 +357,7 @@ static int pipa_klog_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, pipa_klog, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, pipa_klog_sysctl, "A", "temporary userspace klog");
 
-extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+volatile int32_t native_als_stats[16] __attribute__((weak));
 static int unixnu_als_diag_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_als_stats) return ENOTSUP;

@@ -221,7 +221,7 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
             uint8_t idBuf[32];
             memset(idBuf, 0, sizeof(idBuf));
             const bool allowCreate = (mode >= 2);
-            if (unixnu::aks_identity::loadOrCreate(native_owner_data_device, allowCreate, idBuf, sizeof(idBuf)) == 0) {
+            if (unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, idBuf, allowCreate) == 0) {
                 memcpy(cachedId, idBuf, sizeof(idBuf));
                 cachedLen = sizeof(idBuf);
             }
@@ -259,6 +259,9 @@ void native_aks_call(uint32_t selector, int32_t result) {
     }
     aks_publish();
 }
+extern "C" void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
+extern "C" int native_aks_per_user_not_found(void) { return 0; }
+extern "C" int native_aks_soft_screen_lock(void) { return 0; }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||

@@ -1361,6 +1361,7 @@ uint32_t native_pipa_gpu_restart[6];
 extern int (*native_adreno_bank_fault_end)(unsigned bank) __attribute__((weak_import));
 extern int (*native_adreno_dram_read32)(uint64_t physical, uint32_t *value) __attribute__((weak_import));
 void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie) __attribute__((weak_import));
+extern volatile uint32_t native_adreno_stall_mem[4 + 3 * 17 + 4] __attribute__((weak_import));
 }
 
 uint32_t gpuUptimeSeconds() {
@@ -1397,6 +1398,21 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         return status ? status : kIOReturnIOError;
     };
     if (!ring || !gCpInit) return fail(1, kIOReturnNotReady);
+    if (r[0] <= 3) {
+        const uint32_t st210 = gpuRead(0x210), rptr = gpuRead(0x806), wptr = gpuRead(0x807);
+        const uint64_t ib1 = gpuRead(0x928) | (uint64_t(gpuRead(0x929)) << 32);
+        const uint32_t rem1 = gpuRead(0x92a), hw = gpuRead(0x821), cpi = gpuRead(0x823), prot = gpuRead(0x824);
+        gw(0x908, 0);
+        const uint32_t pc = gpuRead(0x909), op = gpuRead(0x909);
+        IOLog("PipaGpu: hang#%u st=%08x r=%x/%x ib1=%llx+%x hw=%x cpi=%x prot=%x sqe=%x/%08x\n",
+              r[0], st210, rptr, wptr, (unsigned long long)ib1, rem1, hw, cpi, prot, pc, op);
+        if (&native_adreno_stall_mem) {
+            const volatile uint32_t *m = native_adreno_stall_mem;
+            IOLog("PipaGpu: ib1[%u]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                  m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
+                  m[13], m[14], m[15], m[16], m[17], m[18], m[19], m[20]);
+        }
+    }
     (void)gpuBankFaultEnd(0u);
     r[5] = uint32_t(ring->busHalt(true, 1000000));
     gw(0x0043, 1); (void)gpuRead(0x0043);  // RBBM_SW_RESET_CMD

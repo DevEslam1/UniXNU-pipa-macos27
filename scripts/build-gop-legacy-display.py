@@ -1302,10 +1302,21 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/refer/IOHIDFamily'),
         ]
         _hid_hdr_dir=next((p for p in _hid_hdr_candidates if (p/'IOHIDFamily/IOHIDEventService.h').is_file()),None)
-        _use_macos27_als=bool('com.apple.iokit.IOHIDFamily' in kc_ents and _als_abi_path.is_file() and _als_src.is_file() and _hid_hdr_dir)
+        _use_macos27_als=False # Pending IOKit/graphics/IOGraphicsTypes.h staging in als-hid-inc
         if _use_macos27_als:
             _als_inc=fp_dir/'als-hid-inc'/'IOKit'/'hid'
             _als_inc.mkdir(parents=True,exist_ok=True)
+            _hs_src=_hid_hdr_dir/'IOHIDSystem'/'IOKit'/'hidsystem'
+            _hs_dst=fp_dir/'als-hid-inc'/'IOKit'/'hidsystem'
+            if _hs_src.is_dir():
+                if _hs_dst.exists(): shutil.rmtree(_hs_dst)
+                shutil.copytree(_hs_src,_hs_dst)
+            _tc_src=Path('/run/media/eslam/Data/unixnu-macos27-rootfs/MacOSX27.0.sdk/usr/include/TargetConditionals.h')
+            _tc_dst=fp_dir/'als-hid-inc'/'TargetConditionals.h'
+            if _tc_src.is_file():
+                shutil.copy2(_tc_src,_tc_dst)
+            else:
+                _tc_dst.write_text('#pragma once\n#define TARGET_OS_OSX 1\n#define TARGET_OS_IPHONE 0\n#define TARGET_OS_IOS 0\n#define TARGET_OS_MAC 1\n#define TARGET_CPU_ARM64 1\n#define TARGET_OS_DRIVERKIT 0\n#define TARGET_OS_MACCATALYST 0\n#define TARGET_OS_WATCH 0\n#define TARGET_OS_TV 0\n#define TARGET_OS_SIMULATOR 0\n')
             for _hf in ('IOHIDEventService.h','IOHIDEvent.h','IOHIDEventData.h','IOHIDKeys.h','IOHIDUsageTables.h','IOHIDEventTypes.h','IOHIDDevice.h','IOHIDElement.h','IOHIDInterface.h','IOHIDLibUserClient.h','IOHIDPrivateKeys.h'):
                 _src_h=_hid_hdr_dir/'IOHIDFamily'/_hf
                 if not _src_h.is_file():
@@ -1409,7 +1420,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         weak_lines.append(
             ('' if _use_macos27_aks else 'F void native_keystore_probe(void) {}\n')
             + ('W char boot_progress_ext[8][48];\n' if _use_macos27_aks else '')
-            + ('' if _use_macos27_als else 'W void pipa_als_hid_probe(void) {}\n')
+            + ('' if _use_macos27_als else 'F void pipa_als_hid_probe(void) {}\n')
             + 'F void native_gestures_probe(void) {}\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) __asm__("__Z27pipa_pen_handle_touch_framePKhmjj");\n'
             'F void pipa_pen_handle_touch_frame_stub(const uint8_t *f, size_t l, uint32_t x, uint32_t y) { (void)f; (void)l; (void)x; (void)y; }\n'
@@ -1517,11 +1528,11 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         'W uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
         'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
         'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
-        'W void native_adreno_scanout_released(void) {}\n'
+        'F void native_adreno_scanout_released(void) {}\n'
         'W _Bool native_dpu_ubwc_ready(void) { return 0; }\n'
         'W void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) { (void)slot; (void)pa; }\n'
-        'W _Bool native_dpu_retain_ubwc_companion(uint64_t pa, void **out, uint32_t *a, uint32_t *b, uint64_t *c) { (void)pa; (void)out; (void)a; (void)b; (void)c; return 0; }\n'
-        'W _Bool native_dpu_ubwc_companion_matches(uint64_t pa, const void *desc, _Bool active) { (void)pa; (void)desc; (void)active; return 0; }\n'
+        'F _Bool native_dpu_retain_ubwc_companion(uint64_t pa, void **out, uint32_t *a, uint32_t *b, uint64_t *c) { (void)pa; (void)out; (void)a; (void)b; (void)c; return 0; }\n'
+        'F _Bool native_dpu_ubwc_companion_matches(uint64_t pa, const void *desc, _Bool active) { (void)pa; (void)desc; (void)active; return 0; }\n'
         'W void sheng_display_standby_notify(_Bool off) { (void)off; }\n'
         'W void sheng_display_standby_wait_awake(void) {}\n'
         'F int native_legacy_relbufinfo_notify_dispatch(void *d, uint32_t s, uint64_t t1, uint64_t t2) { (void)d; (void)s; (void)t1; (void)t2; return 0; }\n'
