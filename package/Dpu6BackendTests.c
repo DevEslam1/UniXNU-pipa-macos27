@@ -149,10 +149,74 @@ static void test_xr10_and_intf_format(void) {
     CHECK(dpu6_validate_xr10_surface(DPU6_FMT_BGRA8, 1u, 1800u, 2880u, 7424u, bytes) == 0);
 }
 
+typedef struct mock_rw_dpu6 {
+    uint32_t regs[0x8000 / 4];
+    uint32_t writes;
+} mock_rw_dpu6_t;
+
+static void mock_rw_wr32(void *ctx, uint32_t off, uint32_t val) {
+    mock_rw_dpu6_t *m = (mock_rw_dpu6_t *)ctx;
+    if (off + 4u <= sizeof(m->regs)) m->regs[off / 4u] = val;
+    m->writes++;
+}
+
+static uint32_t mock_rw_rd32(void *ctx, uint32_t off) {
+    mock_rw_dpu6_t *m = (mock_rw_dpu6_t *)ctx;
+    return (off + 4u <= sizeof(m->regs)) ? m->regs[off / 4u] : 0u;
+}
+
+static void test_ubwc4_present_and_clear(void) {
+    CHECK(DPU6_SSPP_SRC_OP_MODE == 0x038u);
+    CHECK(DPU6_SSPP_FETCH_CONFIG == 0x048u);
+    CHECK(DPU6_FETCH_CONFIG_SM8250 == 0x000c0087u);
+
+    dpu6_ubwc_info_t u = { 1u, 4u, 16u, 6u, 1u, 131072u, 7424u, 128u, 131072u + 7424u * 2880u };
+    CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000000ULL) == 1);
+    CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000010ULL) == 0);
+    CHECK(dpu6_ubwc4_validate_addr(&u, 0xfffff000ULL) == 0);
+
+    mock_rw_dpu6_t m;
+    memset(&m, 0, sizeof(m));
+    m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] = 0x000237ffu;
+    m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] = 0x000237ffu;
+    m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] = 0x00000010u;
+    m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] = 0x00000010u;
+
+    dpu6_guard_state_t g = { 1u, 1u, 0u, 0u };
+    dpu6_mmio_ops_t ops_nord = { mock_rw_wr32, &m, NULL };
+    CHECK(dpu6_present_ubwc4(&g, &ops_nord, 0xc0000000ULL, 1800u, 2880u, &u) == -22);
+    CHECK(m.writes == 0u);
+
+    dpu6_mmio_ops_t ops = { mock_rw_wr32, &m, mock_rw_rd32 };
+    CHECK(dpu6_present_ubwc4(&g, &ops, 0xc0000000ULL, 1800u, 2880u, &u) == 0);
+    CHECK(m.writes == 17u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000011u);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000011u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_FETCH_CONFIG) / 4u] == 0x000c0087u);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_FETCH_CONFIG) / 4u] == 0x000c0087u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL) / 4u] == (1u << 30));
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC0_ADDR) / 4u] == 0xc0020000u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC2_ADDR) / 4u] == 0xc0000000u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE0) / 4u] == 7424u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE1) / 4u] == 128u);
+    CHECK(m.regs[DPU6_CTL0_FLUSH / 4u] == DPU6_CTL_FLUSH_DUAL_VIG);
+
+    CHECK(dpu6_clear_ubwc_ctrl(&g, &ops) == 0);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x000237ffu);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x000237ffu);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000010u);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000010u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL) / 4u] == 0u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE1) / 4u] == 0u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC2_ADDR) / 4u] == 0u);
+}
+
 static void test_clock_guard_and_present(void) {
     mock_dpu6_t m;
     memset(&m, 0, sizeof(m));
-    dpu6_mmio_ops_t ops = { mock_wr32, &m };
+    dpu6_mmio_ops_t ops = { mock_wr32, &m, NULL };
     dpu6_guard_state_t g;
     memset(&g, 0, sizeof(g));
 
@@ -278,20 +342,7 @@ int main(void) {
     test_smmu_cb4_map();
     test_smmu_cb4_l3_slots_and_latch();
     test_ubwc4_validation();
-    /* UBWC 4.0 address bounds & UBWC->linear VIG static-ctrl clear */
-    {
-        dpu6_ubwc_info_t u = { 1u, 4u, 16u, 6u, 1u, 131072u, 7424u, 128u, 131072u + 7424u * 2880u };
-        CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000000ULL) == 1);
-        CHECK(dpu6_ubwc4_validate_addr(&u, 0xc0000010ULL) == 0); /* not 4 KiB aligned */
-        CHECK(dpu6_ubwc4_validate_addr(&u, 0xfffff000ULL) == 0); /* fb_pa + total_bytes wraps 32-bit */
-        mock_dpu6_t m; memset(&m, 0, sizeof(m));
-        dpu6_guard_state_t g = { 1u, 1u, 0u, 0u };
-        dpu6_mmio_ops_t ops = { mock_wr32, &m };
-        CHECK(dpu6_clear_ubwc_ctrl(&g, &ops) == 0);
-        CHECK(m.count == 2u);
-        CHECK(m.offs[0] == DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL && m.vals[0] == 0u);
-        CHECK(m.offs[1] == DPU6_VIG1_OFF + DPU6_SSPP_UBWC_STATIC_CTRL && m.vals[1] == 0u);
-    }
+    test_ubwc4_present_and_clear();
     test_xr10_and_intf_format();
     test_clock_guard_and_present();
     printf("PASS: Dpu6BackendTests (all checks passed)\n");

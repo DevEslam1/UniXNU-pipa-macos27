@@ -149,6 +149,8 @@ struct DisplayCtx {
     IOLock *lock;
     pipa_disp_state_t state;
     PipaDisplayService *service;
+    uint32_t last_intf_fmt;
+    bool last_was_ubwc;
     bool mdss_mapped;
     bool started;
 };
@@ -677,6 +679,15 @@ static void dpu6_mmio_wr32(void *ctx, uint32_t off, uint32_t val) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+static uint32_t dpu6_mmio_rd32(void *ctx, uint32_t off) {
+    Region *dpu = static_cast<Region *>(ctx);
+    if (!dpu || !dpu->va || (uint64_t)off + 4ULL > dpu->len) return 0u;
+    volatile uint32_t *reg = reinterpret_cast<volatile uint32_t *>(dpu->va + off);
+    uint32_t val = *reg;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return val;
+}
+
 // Preflight validator (does not touch MMIO; safe to call before programming SSPP/CTL).
 extern "C" int pipa_display_dpu6_preflight_scanout(uint64_t fb_pa, uint32_t width, uint32_t height,
                                                    uint32_t stride, uint32_t fourcc,
@@ -713,7 +724,7 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     PE_parse_boot_argn("dpu-xr10", &xr10_arg, sizeof(xr10_arg));
 
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
-    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu };
+    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
 
     int ten_bit = (fourcc == DPU6_FMT_XR10 && xr10_arg != 0u) ? 1 : 0;
     if (ten_bit && !dpu6_validate_xr10_surface(fourcc, 1u, width, height, stride,
@@ -722,40 +733,27 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     }
 
     if (gDisp.lock) IOLockLock(gDisp.lock);
-    static uint32_t sLastIntfFmt = 0xffffffffu;
-    static bool sLastWasUbwc = false;
     int rc = 0;
-    if (ten_bit || (sLastIntfFmt != 0xffffffffu && sLastIntfFmt != dpu6_select_intf_panel_format(0))) {
+    if (ten_bit || (gDisp.last_intf_fmt != 0u && gDisp.last_intf_fmt != dpu6_select_intf_panel_format(0))) {
         uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
-        if (intf_fmt != sLastIntfFmt) {
+        if (intf_fmt != gDisp.last_intf_fmt) {
             rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
             if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
-            if (rc == 0) sLastIntfFmt = intf_fmt;
+            if (rc == 0) gDisp.last_intf_fmt = intf_fmt;
         }
     }
 
     if (rc == 0 && ubwc && ubwc->active) {
-        if (ubwc_arg < 2u || !dpu6_ubwc4_validate(ubwc, width, height)) {
+        if (ubwc_arg < 2u) {
             rc = -22;
-        } else if (!dpu6_ubwc4_validate_addr(ubwc, fb_pa)) {
-            rc = -75;
         } else {
-            uint64_t pixel_pa = fb_pa + ubwc->pixel_offset;
-            const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
-            for (int p = 0; p < 2 && rc == 0; ++p) {
-                rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_YSTRIDE0, ubwc->pixel_pitch);
-                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_YSTRIDE1, ubwc->flag_pitch);
-                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC0_ADDR, (uint32_t)pixel_pa);
-                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC2_ADDR, (uint32_t)fb_pa);
-                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, DPU6_UBWC4_RGB_STATIC_CTRL);
-            }
-            if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
-            if (rc == 0) sLastWasUbwc = true;
+            rc = dpu6_present_ubwc4(&guard, &mmio, fb_pa, width, height, ubwc);
+            if (rc == 0) gDisp.last_was_ubwc = true;
         }
     } else if (rc == 0) {
-        if (sLastWasUbwc) {
+        if (gDisp.last_was_ubwc) {
             rc = dpu6_clear_ubwc_ctrl(&guard, &mmio);
-            if (rc == 0) sLastWasUbwc = false;
+            if (rc == 0) gDisp.last_was_ubwc = false;
         }
         if (rc == 0) rc = dpu6_present_linear(&guard, &mmio, fb_pa, width, height, stride, 0);
     }
@@ -835,9 +833,11 @@ extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) {
 }
 
 extern "C" bool native_dpu_ubwc_ready(void) {
-    unsigned ubwc_arg = 0u;
+    unsigned ubwc_arg = 0u, scanout_arg = 0u;
     PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
-    return (ubwc_arg >= 2u) && gDisp.mdss_mapped && gDisp.state.clocks_safe &&
+    PE_parse_boot_argn("dpu-scanout", &scanout_arg, sizeof(scanout_arg));
+    return (ubwc_arg >= 2u) && (scanout_arg >= 2u) &&
+           gDisp.started && gDisp.mdss_mapped && gDisp.state.clocks_safe &&
            (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u);
 }
 
@@ -997,7 +997,7 @@ bool dpu6BackendStart(void *, uint32_t width, uint32_t height, uint32_t hz) {
 void dpu6BackendStop(void *) {
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return;
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
-    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu };
+    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
     if (gDisp.lock) IOLockLock(gDisp.lock);
     (void)dpu6_present_linear(&guard, &mmio, DPU6_BOOT_FB_PA, DPU6_PANEL_WIDTH,
                               DPU6_PANEL_HEIGHT, DPU6_BOOT_FB_STRIDE, 0);

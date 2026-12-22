@@ -275,7 +275,18 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
 // failure that would leave the render server with nothing to draw against: sent stops, age grows, wants stays 1.
 extern "C" unsigned native_legacy_vsync_state(uint64_t *,uint64_t *,unsigned *);
 extern "C" void pipa_dpu_vblank_telemetry(uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern "C" unsigned native_legacy_prepare_brief(char *out,unsigned cap) {
+    if(&native_legacy_formats!=nullptr) {
+        return snprintf(out,cap,
+            "prep c=%u f=%u r=%u ma=%u w=%llums | vs %uHz sent=%llu | fmt bgra=%u ubwc=%u rgha=%u ref=%u(0x%x) p=%u/%u/%u/%u/%u",
+            native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
+            (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],
+            native_legacy_formats[0],native_legacy_formats[1],native_legacy_formats[2],
+            native_legacy_formats[3],native_legacy_formats[4],
+            native_legacy_formats[5],native_legacy_formats[6],native_legacy_formats[7],
+            native_legacy_formats[8],native_legacy_formats[9]);
+    }
     return snprintf(out,cap,"prep c=%u f=%u r=%u ma=%u w=%llums | vs %uHz sent=%llu arms=%llu idle=%llu late=%llu",
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
         (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],

@@ -1423,6 +1423,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'W volatile uint32_t native_legacy_gpu_last_status = 0;\n'
             'W volatile uint64_t native_legacy_early_retires = 0;\n'
             'W volatile uint64_t native_legacy_early_failures = 0;\n'
+            'W volatile uint32_t native_legacy_formats[10];\n'
             'F unsigned native_legacy_swap_pacing(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
             'F unsigned native_legacy_prepare_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
             'F unsigned native_legacy_vsync_brief(char *out, unsigned cap) { (void)out; (void)cap; return 0; }\n'
