@@ -41,7 +41,13 @@ volatile uint32_t gPatcherReady   = 0u;
 volatile uint32_t gPatcherEnabled    = 0u;
 volatile uint32_t gStandaloneEnabled = 0u;
 volatile uint32_t gBatchEnabled      = 0u;
+volatile uint32_t gCsRelaxEnabled    = 0u;
 volatile uint32_t gFipsPassed        = 0u;
+volatile uint32_t gFaultPar          = 0u;
+volatile uint32_t gFaultBounds       = 0u;
+volatile uint32_t gFaultCs           = 0u;
+volatile uint32_t gFaultAlias        = 0u;
+volatile uint32_t gStandalonePatched = 0u;
 swpac_patcher_stats_t gStats = {};
 
 // Lock-free hardware VA -> PA translation via ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1`.
@@ -60,11 +66,19 @@ int xnuVaToPa(void *, uint64_t va, int is_el1, uint64_t *pa_out) {
                          : [par] "=&r"(par) : [va] "r"(va) : "memory");
     }
     __asm__ volatile("msr daif, %[daif]" :: [daif] "r"(daif) : "memory");
+    if ((par & SWPAC_PAR_FAULT_BIT) != 0ULL ||
+        (((par >> SWPAC_PAR_ATTR_SHIFT) & 0xffu) & SWPAC_PAR_ATTR_NORMAL_MASK) == 0u) {
+        __atomic_fetch_add(&gFaultPar, 1u, __ATOMIC_RELAXED);
+        return SWPAC_PATCH_ERR_FAULT;
+    }
     int rc = swpac_par_to_pa(par, va, gPhysBase, gPhysSize, pa_out);
     if (rc != SWPAC_PATCH_OK) {
+        __atomic_fetch_add(&gFaultBounds, 1u, __ATOMIC_RELAXED);
         return rc;
     }
-    if (!is_el1 && &pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(*pa_out)) {
+    if (!is_el1 && __atomic_load_n(&gCsRelaxEnabled, __ATOMIC_ACQUIRE) == 0u &&
+        &pipa_swpac_pa_is_cs_ready != nullptr && !pipa_swpac_pa_is_cs_ready(*pa_out)) {
+        __atomic_fetch_add(&gFaultCs, 1u, __ATOMIC_RELAXED);
         return SWPAC_PATCH_ERR_FAULT;
     }
     return SWPAC_PATCH_OK;
@@ -78,10 +92,15 @@ int xnuVaToPa(void *, uint64_t va, int is_el1, uint64_t *pa_out) {
 
 uint32_t *xnuPaToAlias(void *, uint64_t pa) {
     if (gPhysSize != 0ULL && (pa < gPhysBase || (pa + 4ULL) > gPhysBase + gPhysSize)) {
+        __atomic_fetch_add(&gFaultBounds, 1u, __ATOMIC_RELAXED);
         return nullptr;
     }
     uintptr_t kv = phystokv(pa);
-    return kv ? reinterpret_cast<uint32_t *>(kv) : nullptr;
+    if (!kv) {
+        __atomic_fetch_add(&gFaultAlias, 1u, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    return reinterpret_cast<uint32_t *>(kv);
 }
 
 int xnuCasU32(void *, uint32_t *alias, uint32_t *expected, uint32_t desired) {
@@ -181,12 +200,12 @@ static bool isSafeStandaloneUiProcess(void) {
 
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "en=%u tot=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ps=%u ref(m=%u op=%u r=%u c=%u f=%u)",
-             gPatcherEnabled, gStats.patched_total,
+             "en=%u tot=%u ui=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ref(op=%u c=%u f=%u[%u/%u/%u/%u])",
+             gPatcherEnabled, gStats.patched_total, gStandalonePatched,
              gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
-             gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr, gStats.patched_pstate,
-             gStats.refused_mode, gStats.refused_opcode, gStats.refused_range,
-             gStats.refused_cas, gStats.refused_fault);
+             gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr,
+             gStats.refused_opcode, gStats.refused_cas, gStats.refused_fault,
+             gFaultPar, gFaultBounds, gFaultCs, gFaultAlias);
 }
 
 }  // namespace
@@ -207,6 +226,9 @@ extern "C" void pipa_swpac_patcher_init(void) {
     uint32_t batch = 0u;
     PE_parse_boot_argn("sw-pac-batch", &batch, sizeof(batch));
     __atomic_store_n(&gBatchEnabled, batch ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t csRelax = 0u;
+    PE_parse_boot_argn("sw-pac-cs-relax", &csRelax, sizeof(csRelax));
+    __atomic_store_n(&gCsRelaxEnabled, csRelax ? 1u : 0u, __ATOMIC_RELEASE);
     mirrorStatsToTelemetry();
     formatRow();
     __atomic_store_n(&gPatcherReady, 1u, __ATOMIC_RELEASE);
@@ -282,7 +304,12 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         : swpac_patcher_apply(enabled, va, orig_insn, is_el1, canonical_mode, &ops, &delta);
 
     // Accumulate lock-free atomic counters so concurrent EL0/EL1 traps on SMP never lose counts.
-    if (delta.patched_total)   __atomic_fetch_add(&gStats.patched_total,   delta.patched_total,   __ATOMIC_RELAXED);
+    if (delta.patched_total) {
+        __atomic_fetch_add(&gStats.patched_total, delta.patched_total, __ATOMIC_RELAXED);
+        if (allowStandalone) {
+            __atomic_fetch_add(&gStandalonePatched, delta.patched_total, __ATOMIC_RELAXED);
+        }
+    }
     if (delta.patched_el0)     __atomic_fetch_add(&gStats.patched_el0,     delta.patched_el0,     __ATOMIC_RELAXED);
     if (delta.patched_el1)     __atomic_fetch_add(&gStats.patched_el1,     delta.patched_el1,     __ATOMIC_RELAXED);
     if (delta.already_patched) __atomic_fetch_add(&gStats.already_patched, delta.already_patched, __ATOMIC_RELAXED);
