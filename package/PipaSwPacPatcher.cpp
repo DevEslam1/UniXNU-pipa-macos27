@@ -38,7 +38,7 @@ namespace {
 volatile uint32_t gPatcherClaimed = 0u;
 volatile uint32_t gPatcherReady   = 0u;
 volatile uint32_t gPatcherEnabled    = 0u;
-volatile uint32_t gStandaloneEnabled = 1u;
+volatile uint32_t gStandaloneEnabled = 0u;
 volatile uint32_t gBatchEnabled      = 0u;
 volatile uint32_t gFipsPassed        = 0u;
 swpac_patcher_stats_t gStats = {};
@@ -162,7 +162,7 @@ extern "C" void pipa_swpac_patcher_init(void) {
     if (PE_parse_boot_argn("sw-pac-rewrite", &rewrite, sizeof(rewrite)) && rewrite != 0u) {
         __atomic_store_n(&gPatcherEnabled, 1u, __ATOMIC_RELEASE);
     }
-    uint32_t standalone = 1u;
+    uint32_t standalone = 0u;
     PE_parse_boot_argn("sw-pac-standalone", &standalone, sizeof(standalone));
     __atomic_store_n(&gStandaloneEnabled, standalone ? 1u : 0u, __ATOMIC_RELEASE);
     uint32_t batch = 0u;
@@ -201,9 +201,10 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         }
     }
 
-    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x280000000)
-    // and standalone 64-bit Mach-O executables [0x100000000, 0x180000000) (safe under
-    // 08-decmpfs-swpac-verify-clean.patch + pipa_swpac_pa_is_cs_ready(); opt-out sw-pac-standalone=0).
+    // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x280000000).
+    // Keep standalone 64-bit Mach-O executables [0x100000000, 0x180000000) strictly opt-in
+    // via sw-pac-standalone=1: hardware testing (boot_id=1b7f472b) confirmed standalone runtime
+    // patching triggers the launchd exit status 0x1 spawn loop even with single-instruction patching.
     int allowStandalone = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE) ? 1 : 0;
     if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {
         return SWPAC_PATCH_ERR_DISABLED;
@@ -218,10 +219,9 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
     };
 
     swpac_patcher_stats_t delta = {};
-    // Single-instruction trap-once patching is safe on both shared cache and standalone executables
-    // (08-decmpfs-swpac-verify-clean.patch + pipa_swpac_pa_is_cs_ready()). Keep page-batch scanning
-    // strictly opt-in via sw-pac-batch=1 because linear page scanning can rewrite embedded literal
-    // pool words and broke launchd/xpcproxy (exit status 0x1 loop in LOG.BIN v28).
+    // Keep single-instruction trap-once patching by default. Keep page-batch scanning strictly
+    // opt-in via sw-pac-batch=1 because linear page scanning can rewrite embedded literal pool
+    // words and broke launchd/xpcproxy (exit status 0x1 loop in LOG.BIN v28).
     int allowBatch = (!is_el1 && __atomic_load_n(&gBatchEnabled, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
     int rc = allowBatch
         ? swpac_patcher_apply_page_batch(enabled, va, orig_insn, 0, canonical_mode, &ops, &delta)

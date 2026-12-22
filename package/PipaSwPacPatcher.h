@@ -5,8 +5,8 @@
 // Boot argument:
 //   sw-pac-rewrite=<0|1>    0 = disabled (default / safe measurement baseline);
 //                           1 = enable trap-once in-place rewrite in canonical mode (`sw-pac=canonical`).
-//   sw-pac-standalone=<0|1> 1 = allow single-instruction EL0 patching on standalone Mach-O
-//                           [0x100000000, 0x180000000) (default); 0 = shared cache only.
+//   sw-pac-standalone=<0|1> 0 = shared cache only (default, safe; standalone runtime patching
+//                           triggers launchd exit status 0x1 loop); 1 = opt-in standalone Mach-O.
 //   sw-pac-batch=<0|1>      0 = single-instruction trap-once patching (default, safe);
 //                           1 = experimental EL0 4 KiB page-batch scanning (opt-in only).
 //
