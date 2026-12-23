@@ -262,6 +262,42 @@ extern "C" void pipa_swpac_patcher_init(void) {
     __atomic_store_n(&gPatcherReady, 1u, __ATOMIC_RELEASE);
 }
 
+extern "C" int pipa_swpac_atomic_read_el0_insn(uint64_t va, uint32_t *out_insn) {
+#if defined(__aarch64__)
+    if (!out_insn || (va & 3ULL) != 0ULL) return -1;
+    uint64_t daif = 0ULL;
+    uint64_t par  = 1ULL;
+    __asm__ volatile("mrs %[daif], daif\n\tmsr daifset, #3"
+                     : [daif] "=r"(daif) :: "memory");
+    __asm__ volatile("at s1e0r, %[va]\n\tisb\n\tmrs %[par], par_el1"
+                     : [par] "=&r"(par) : [va] "r"(va) : "memory");
+    __asm__ volatile("msr daif, %[daif]" :: [daif] "r"(daif) : "memory");
+    if ((par & SWPAC_PAR_FAULT_BIT) != 0ULL ||
+        (((par >> SWPAC_PAR_ATTR_SHIFT) & 0xffu) & SWPAC_PAR_ATTR_NORMAL_MASK) == 0u) {
+        return -1;
+    }
+    uint64_t pa = 0ULL;
+    if (swpac_par_to_pa(par, va, 0ULL, 0ULL, &pa) != SWPAC_PATCH_OK) return -1;
+    bool inDram = false;
+    if (&pmap_valid_page != nullptr) {
+        inDram = (pmap_valid_page(static_cast<uint32_t>(pa >> 12)) != 0);
+    } else if (&vm_first_phys != nullptr && &vm_last_phys != nullptr && vm_last_phys > vm_first_phys) {
+        inDram = (pa >= vm_first_phys && (pa + 4ULL) <= vm_last_phys);
+    } else if (gPhysSize != 0ULL) {
+        inDram = (pa >= gPhysBase && (pa + 4ULL) <= gPhysBase + gPhysSize);
+    }
+    if (!inDram) return -1;
+    uintptr_t kv = phystokv(pa);
+    if (!kv) return -1;
+    *out_insn = __atomic_load_n(reinterpret_cast<const volatile uint32_t *>(kv), __ATOMIC_ACQUIRE);
+    return 0;
+#else
+    (void)va;
+    (void)out_insn;
+    return -1;
+#endif
+}
+
 extern "C" int pipa_swpac_patcher_is_enabled(void) {
     if (__atomic_load_n(&gPatcherReady, __ATOMIC_ACQUIRE) == 0u) {
         pipa_swpac_patcher_init();

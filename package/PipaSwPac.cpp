@@ -38,6 +38,7 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int copyin(const uint64_t user_addr, void *kernel_addr, size_t nbytes);
 #endif
 uint64_t kvtophys(uint64_t addr);
+extern int pipa_swpac_atomic_read_el0_insn(uint64_t va, uint32_t *out_insn) __attribute__((weak_import));
 extern uint64_t native_pac_keys[11] __attribute__((weak_import));
 }
 
@@ -270,10 +271,27 @@ struct TrapMemCtx {
 int safeRead32(uint64_t va, int isEl1, uint32_t *outInsn) {
     if ((va & 3ULL) != 0ULL) return -1;
     if (!isEl1) {
-        return copyin(va, outInsn, sizeof(*outInsn)) == 0 ? 0 : -1;
+        // Prefer single-copy atomic 32-bit load via AT S1E0R + phystokv so concurrent
+        // SMP Tier-2 xnuCasU32() rewrites can never produce a byte/halfword torn word.
+        if (&pipa_swpac_atomic_read_el0_insn != nullptr &&
+            pipa_swpac_atomic_read_el0_insn(va, outInsn) == 0) {
+            return 0;
+        }
+        uint32_t w1 = 0U, w2 = 0U;
+        if (copyin(va, &w1, sizeof(w1)) != 0) return -1;
+        // Page is now resident; re-read atomically (or confirm stable word) to defeat torn copyin.
+        if (&pipa_swpac_atomic_read_el0_insn != nullptr &&
+            pipa_swpac_atomic_read_el0_insn(va, outInsn) == 0) {
+            return 0;
+        }
+        if (copyin(va, &w2, sizeof(w2)) == 0 && w2 != w1) {
+            w1 = w2;
+        }
+        *outInsn = w1;
+        return 0;
     }
     if (kvtophys(va) == 0ULL) return -1;
-    *outInsn = *reinterpret_cast<const volatile uint32_t *>(static_cast<uintptr_t>(va));
+    *outInsn = __atomic_load_n(reinterpret_cast<const volatile uint32_t *>(static_cast<uintptr_t>(va)), __ATOMIC_ACQUIRE);
     return 0;
 }
 

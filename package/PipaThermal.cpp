@@ -298,6 +298,10 @@ void thermalThread(void *, wait_result_t) {
         uint32_t cmpTargets[THM_EPSS_DOMAINS];
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
             cmpTargets[d] = hasPrevTarget ? prevTargetKhz[d] : gGov.target_khz[d];
+            if (!hasPrevTarget && gLmhFeedbackEnabled &&
+                gGov.lmh_cap_khz[d] > 0u && cmpTargets[d] > gGov.lmh_cap_khz[d]) {
+                cmpTargets[d] = gGov.lmh_cap_khz[d];
+            }
             gGov.lmh_throttled[d] = (!prevReprobing[d] &&
                                      gGov.actual_khz[d] > 0u &&
                                      gGov.actual_khz[d] + 50000u < cmpTargets[d]) ? 1 : 0;

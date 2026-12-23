@@ -33,6 +33,11 @@ int pipa_swpac_patcher_is_enabled(void);
 // Returns 0 on successful atomic rewrite + D/I-cache sync, or negative errno on refusal.
 int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn, int is_el1, int canonical_mode);
 
+// Single-copy atomic 32-bit EL0 instruction fetch via AT S1E0R + phystokv + LDAR.
+// Eliminates byte/halfword torn reads when copyin() races with concurrent SMP xnuCasU32().
+// Returns 0 on success, -1 if VA is unmapped/non-DRAM (caller should fall back to copyin).
+int pipa_swpac_atomic_read_el0_insn(uint64_t va, uint32_t *out_insn);
+
 // Diagnostic telemetry consumed by BootRamoops.c / PipaSwPac (weak_import).
 // Index layout:
 //   [0]=patched_total, [1]=patched_el0, [2]=patched_el1, [3]=refused_mode,
