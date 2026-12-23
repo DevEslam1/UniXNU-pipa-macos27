@@ -402,10 +402,13 @@ int runStage1(void) {
         return -1;
     }
     uint32_t gccAhb = rd32(gCam.gcc.va, GCC_CAMERA_AHB_CBCR);
-    uint32_t titanGdsc = rd32(gCam.camcc.va, CAMCC_TITAN_TOP_GDSCR);
+    uint32_t titanGdsc = 0u;
+    // Only touch CAMCC / CCI MMIO in Stage 1 when GCC_CAMERA_AHB is already clocked on (prevents SError/bus hang).
+    if ((gccAhb & CAMCC_CBCR_CLK_OFF) == 0u) {
+        titanGdsc = rd32(gCam.camcc.va, CAMCC_TITAN_TOP_GDSCR);
+    }
     gCam.titanGdscBefore = titanGdsc;
 
-    // Only touch CCI MMIO in Stage 1 if both GCC_CAMERA_AHB and TITAN_TOP_GDSC are already active.
     if (((gccAhb & CAMCC_CBCR_CLK_OFF) == 0u) && (titanGdsc & CAMCC_GDSCR_PWR_ON)) {
         if (mapRegion(CAM_CCI0_PHYS, CAM_CCI_SIZE, gCam.cci0)) {
             gCam.cci0Ver = rd32(gCam.cci0.va, CCI_HW_VERSION);

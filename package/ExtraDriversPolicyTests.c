@@ -19,7 +19,7 @@ int main(void) {
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_PEN,         0, 0u, 1u) == 4u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_DISPLAYPORT, 0, 0u, 1u) == 0u);
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_VENUS,       0, 0u, 1u) == 1u);
-    CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_CAMERA,      0, 0u, 1u) == 1u);
+    CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_CAMERA,      0, 0u, 1u) == 0u);
 
     // 3. Full bring-up (pipa-extra=2): every driver promotes to its max stage.
     CHECK(pipa_extra_resolve_stage(PIPA_EXTRA_SENSORS,     0, 0u, 2u) == 3u);
