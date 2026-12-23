@@ -552,35 +552,44 @@ static inline int dpu6_present_linear(dpu6_guard_state_t *g, const dpu6_mmio_ops
 }
 
 // Complete SM8250 DPU v6.0 UBWC 4.0 dual-pipe scanout presenter (Linux dpu_hw_sspp.c:219-345).
-static inline int dpu6_present_ubwc4(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops,
-                                     uint64_t fb_pa, uint32_t width, uint32_t height,
-                                     const dpu6_ubwc_info_t *u) {
+// When already_ubwc != 0, takes the minimal fast-flip path (stride + addr + CTL0_FLUSH only)
+// to avoid redundant per-frame RMW churn on mode/QoS/unpack registers at 120 Hz.
+static inline int dpu6_present_ubwc4_ex(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops,
+                                        uint64_t fb_pa, uint32_t width, uint32_t height,
+                                        const dpu6_ubwc_info_t *u, int already_ubwc,
+                                        int has_unpack, uint32_t unpack0, uint32_t unpack1) {
     if (!dpu6_guard_ready(g)) {
         if (g) g->writes_blocked++;
         return -13;
     }
-    if (!ops || !ops->wr32 || !ops->rd32) return -22;
+    if (!ops || !ops->wr32 || (!already_ubwc && !ops->rd32)) return -22;
     if (!dpu6_ubwc4_validate(u, width, height)) return -22;
     if (!dpu6_ubwc4_validate_addr(u, fb_pa)) return -75;
 
     uint64_t pixel_pa = fb_pa + (uint64_t)u->pixel_offset;
     uint32_t fetch_cfg = DPU6_FETCH_CONFIG_HBB(u->highest_bank_bit);
     const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
+    const uint32_t unpacks[2] = { unpack0, unpack1 };
     int rc = 0;
     for (int p = 0; p < 2 && rc == 0; ++p) {
-        uint32_t fmt = 0u, op = 0u;
-        rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, &fmt);
-        if (rc == 0) rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, &op);
-        if (rc == 0) {
-            fmt = (fmt & ~DPU6_SRC_FMT_FETCH_MASK) | DPU6_SRC_FMT_FETCH_UBWC;
-            op |= (DPU6_OP_BWC_EN | DPU6_OP_PE_OVERRIDE);
-            rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, fmt);
+        if (!already_ubwc) {
+            uint32_t fmt = 0u, op = 0u;
+            rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, &fmt);
+            if (rc == 0) rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, &op);
+            if (rc == 0 && has_unpack) {
+                rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_UNPACK_PATTERN, unpacks[p]);
+            }
+            if (rc == 0) {
+                fmt = (fmt & ~DPU6_SRC_FMT_FETCH_MASK) | DPU6_SRC_FMT_FETCH_UBWC;
+                op |= (DPU6_OP_BWC_EN | DPU6_OP_PE_OVERRIDE);
+                rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, fmt);
+            }
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op);
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_DANGER_LUT, DPU6_UBWC_DANGER_LUT);
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SAFE_LUT, DPU6_UBWC_SAFE_LUT);
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_FETCH_CONFIG, fetch_cfg);
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, DPU6_UBWC4_RGB_STATIC_CTRL);
         }
-        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op);
-        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_DANGER_LUT, DPU6_UBWC_DANGER_LUT);
-        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SAFE_LUT, DPU6_UBWC_SAFE_LUT);
-        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_FETCH_CONFIG, fetch_cfg);
-        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, DPU6_UBWC4_RGB_STATIC_CTRL);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_YSTRIDE0, u->pixel_pitch);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_YSTRIDE1, u->flag_pitch);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC0_ADDR, (uint32_t)pixel_pa);
@@ -588,6 +597,12 @@ static inline int dpu6_present_ubwc4(dpu6_guard_state_t *g, const dpu6_mmio_ops_
     }
     if (rc == 0) rc = dpu6_guarded_wr32(g, ops, DPU6_CTL0_FLUSH, DPU6_CTL_FLUSH_DUAL_VIG);
     return rc;
+}
+
+static inline int dpu6_present_ubwc4(dpu6_guard_state_t *g, const dpu6_mmio_ops_t *ops,
+                                     uint64_t fb_pa, uint32_t width, uint32_t height,
+                                     const dpu6_ubwc_info_t *u) {
+    return dpu6_present_ubwc4_ex(g, ops, fb_pa, width, height, u, 0, 0, 0u, 0u);
 }
 
 // Fully clears UBWC 4.0 state on both VIG pipes when transitioning back to linear scanout.

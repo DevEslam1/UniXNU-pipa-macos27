@@ -763,13 +763,12 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
                     gDisp.saved_linear_unpack_valid = true;
                 }
             }
-            if (!gDisp.last_was_ubwc && gDisp.saved_linear_unpack_valid) {
-                for (int p = 0; p < 2 && rc == 0; ++p) {
-                    rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_UNPACK_PATTERN,
-                                           dpu6_swap_rb_unpack(gDisp.saved_linear_unpack[p]));
-                }
-            }
-            if (rc == 0) rc = dpu6_present_ubwc4(&guard, &mmio, fb_pa, width, height, ubwc);
+            const uint32_t u0 = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(gDisp.saved_linear_unpack[0]) : 0u;
+            const uint32_t u1 = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(gDisp.saved_linear_unpack[1]) : 0u;
+            if (rc == 0) rc = dpu6_present_ubwc4_ex(&guard, &mmio, fb_pa, width, height, ubwc,
+                                                    gDisp.last_was_ubwc ? 1 : 0,
+                                                    gDisp.saved_linear_unpack_valid ? 1 : 0,
+                                                    u0, u1);
             if (rc == 0) {
                 if (!gDisp.last_was_ubwc) __atomic_fetch_add(&gUbwcModeFlips, 1u, __ATOMIC_RELAXED);
                 gDisp.last_was_ubwc = true;
@@ -1001,7 +1000,12 @@ extern "C" void pipa_dpu_clear_ubwc_companion_by_desc(const IOMemoryDescriptor *
         }
     }
     IOLockUnlock(gUbwcCompLock);
-    if (release_count) __atomic_fetch_add(&gDiagClearsByDesc, release_count, __ATOMIC_RELAXED);
+    if (release_count) {
+        __atomic_fetch_add(&gDiagClearsByDesc, release_count, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&gDiagClearLogged, 1u, __ATOMIC_RELAXED) < 4u) {
+            IOLog("PipaDisplay: UBWC4 companion cleared by_desc count=%u\n", release_count);
+        }
+    }
     for (unsigned i = 0; i < release_count; ++i) {
         if (to_release[i]) to_release[i]->release();
     }
