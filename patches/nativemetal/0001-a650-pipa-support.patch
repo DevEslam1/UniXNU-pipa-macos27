@@ -266,7 +266,7 @@ diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/
 index ad89251..6665fed 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,380 @@ public:
+@@ -332,11 +332,391 @@ public:
          }();
          return sDisabled;
      }
@@ -510,6 +510,15 @@ index ad89251..6665fed 100644
 +    uint8_t  a650_emitted_flag_mrts_ = 0u;
 +    uint64_t a650_mrt_flag_addr_[8] = {};
 +
++    inline void a650_reset_mrt_ubwc_state() {
++        a650_rb_render_cntl_base_ = 0u;
++        a650_rb_render_cntl_seen_ = false;
++        a650_mrt_tile63_mask_ = 0u;
++        a650_mrt_flag_nz_mask_ = 0u;
++        a650_emitted_flag_mrts_ = 0u;
++        for (uint32_t i = 0u; i < 8u; ++i) a650_mrt_flag_addr_[i] = 0ULL;
++    }
++
 +    static inline bool a650_is_mrt_ubwc_tracked_reg(uint32_t reg) {
 +        if (reg == 0x8801u) return true;
 +        if (reg >= 0x8822u && reg <= 0x885au && ((reg - 0x8822u) % 8u) == 0u) return true;
@@ -531,12 +540,14 @@ index ad89251..6665fed 100644
 +        if (orig_reg >= 0x8822u && orig_reg <= 0x885au && ((orig_reg - 0x8822u) % 8u) == 0u) {
 +            const uint32_t i = (orig_reg - 0x8822u) / 8u;
 +            const bool is_tile63 = (((val >> 8u) & 3u) == 3u);
++            // Clear any stale flag address from a prior pass on this MRT slot before
++            // this pass's RB_MRT_FLAG_ADDR(i) write (if UBWC-enabled) arrives.
++            a650_mrt_flag_nz_mask_ = static_cast<uint8_t>(a650_mrt_flag_nz_mask_ & ~(1u << i));
++            a650_mrt_flag_addr_[i] = 0ULL;
 +            if (is_tile63) {
 +                a650_mrt_tile63_mask_ = static_cast<uint8_t>(a650_mrt_tile63_mask_ | (1u << i));
 +            } else {
 +                a650_mrt_tile63_mask_ = static_cast<uint8_t>(a650_mrt_tile63_mask_ & ~(1u << i));
-+                a650_mrt_flag_nz_mask_ = static_cast<uint8_t>(a650_mrt_flag_nz_mask_ & ~(1u << i));
-+                a650_mrt_flag_addr_[i] = 0ULL;
 +            }
 +            const uint8_t desired = static_cast<uint8_t>(a650_mrt_tile63_mask_ & a650_mrt_flag_nz_mask_);
 +            if (a650_rb_render_cntl_seen_ && desired != a650_emitted_flag_mrts_) {
@@ -647,7 +658,7 @@ index ad89251..6665fed 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +721,178 @@ public:
+@@ -352,35 +732,178 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -833,7 +844,7 @@ index ad89251..6665fed 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +1064,34 @@ public:
+@@ -552,8 +1075,34 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -870,7 +881,7 @@ index ad89251..6665fed 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1222,7 @@ public:
+@@ -684,6 +1233,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -954,8 +965,11 @@ diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
 index b62dcef..922aa09 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -421,7 +421,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
+@@ -421,7 +421,10 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
      }
++    if (is_a650()) {
++        a650_reset_mrt_ubwc_state();
++    }
      if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
          batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
 -        if (is_final_segment && !is_a750() && !fast_sync_disabled() && !fast_submit_end_disabled()) {
@@ -963,7 +977,7 @@ index b62dcef..922aa09 100644
              NmEmitStatus st = emit_a740_submit_end_sync();
              if (st != NM_EMIT_OK) return st;
          } else {
-@@ -872,6 +872,69 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
+@@ -872,6 +875,69 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
      if (!segment_open_ || batch_.segments.empty()) {
          return NM_EMIT_ERR_INVALID_ARGUMENT;
      }
@@ -1033,7 +1047,7 @@ index b62dcef..922aa09 100644
      const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
      auto &seg = batch_.segments.back();
      if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
-@@ -1019,7 +1082,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+@@ -1019,7 +1085,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
  }
  
  NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
@@ -1042,7 +1056,7 @@ index b62dcef..922aa09 100644
          return emit_a740_barrier(true, true, true);
      }
      const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
-@@ -1150,7 +1213,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
+@@ -1150,7 +1216,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
      }();
      NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
      if (st != NM_EMIT_OK) return st;
@@ -1051,7 +1065,7 @@ index b62dcef..922aa09 100644
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
          if (st != NM_EMIT_OK) return st;
          st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-@@ -1206,7 +1269,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
+@@ -1206,7 +1272,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
      }();
      NmEmitStatus st = emit_ev(CCU_CLEAN_DEPTH);
      if (st != NM_EMIT_OK) return st;
@@ -1060,7 +1074,7 @@ index b62dcef..922aa09 100644
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
          if (st != NM_EMIT_OK) return st;
          st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-@@ -1263,7 +1326,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
+@@ -1263,7 +1329,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
          const char *e = getenv("NATIVE_METAL_SPLIT_ALL_BARRIERS");
          return e && e[0] != '\0' && e[0] != '0';
      }();
@@ -1069,17 +1083,20 @@ index b62dcef..922aa09 100644
      if (split_clr_sync) {
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
          if (st != NM_EMIT_OK) return st;
-@@ -1557,7 +1620,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
-     const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
-     const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+@@ -1557,7 +1623,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+-    const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
+-    const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
++    const bool heap_ok_for_sp = (is_a750() || is_a650()) ? !dirty_ccu_or_blit : ccu_ok_for_sp;
++    const bool tex_ccu_ok_for_sp = (is_a750() || is_a650()) ? !dirty_ccu_or_blit : ccu_ok_for_sp;
      const bool cs_to_cs_buf =
 -        fast_sync &&
 +        fast_sync && !is_a650() &&
          sp_buffer_stages &&
          !is_indirect_read &&
          ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) &&
-@@ -1738,7 +1801,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
-                 ? ((src_has_shader || (is_a750() && want_ccu_clean)) &&
+@@ -1738,7 +1804,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+-                ? ((src_has_shader || (is_a750() && want_ccu_clean)) &&
++                ? ((src_has_shader || ((is_a750() || is_a650()) && want_ccu_clean)) &&
                     (has_dirty_uche || (exact_dirty_domains_disabled() && ((resource_hints & 1u) != 0u))))
                  : (has_dirty_uche || (exact_dirty_domains_disabled() && ((resource_hints & 1u) != 0u)))))) ||
 -         (is_a750() && uche_inv_needed && has_dirty_uche));
@@ -1087,7 +1104,7 @@ index b62dcef..922aa09 100644
      if (log_fast_sync_enabled()) {
          record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, want_ccu_clean, want_uche_clean, false);
      }
-@@ -1755,7 +1818,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1755,7 +1821,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      const bool want_ccu_inv = !indirect_read_only && (want_ccu_inv_color || want_ccu_inv_depth);
      const bool want_uche_inv =
          !indirect_read_only &&
@@ -1096,7 +1113,7 @@ index b62dcef..922aa09 100644
          (did_clean || !barrier_uche_invalidated_);
      if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
          return maybe_emit_bv_wait_for_br(dst_stages);
-@@ -1851,7 +1914,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1851,7 +1917,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
          const bool split_clean_inv =
              sSplitAllBarriers
                  ? (did_clean && need_inv)
@@ -1105,7 +1122,7 @@ index b62dcef..922aa09 100644
          if (split_clean_inv) {
              NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
              if (st != NM_EMIT_OK) return st;
-@@ -2025,7 +2088,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+@@ -2025,7 +2091,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
              return e && e[0] != '\0' && e[0] != '0';
          }();
          const bool split_clean_inv =
@@ -1114,7 +1131,7 @@ index b62dcef..922aa09 100644
  
          NmEmitStatus st = NM_EMIT_OK;
          if (clean_color) {
-@@ -2084,7 +2147,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+@@ -2084,7 +2150,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
      if (st != NM_EMIT_OK) return st;
      st = emit_ev(CCU_RESOLVE_CLEAN);
      if (st != NM_EMIT_OK) return st;
@@ -1123,7 +1140,7 @@ index b62dcef..922aa09 100644
          st = emit_ev(CACHE_CLEAN);
          if (st != NM_EMIT_OK) return st;
      }
-@@ -2103,7 +2166,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+@@ -2103,7 +2169,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
      if (st != NM_EMIT_OK) return st;
      dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_CP_MEM_WRITE);
      ccu_color_multi_mrt_or_layered_ = false;
@@ -1132,7 +1149,7 @@ index b62dcef..922aa09 100644
          dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
          barrier_uche_flushed_ = true;
      }
-@@ -2129,7 +2192,7 @@ NmEmitStatus IbWriter::emit_a740_safe_uche_invalidate() {
+@@ -2129,7 +2195,7 @@ NmEmitStatus IbWriter::emit_a740_safe_uche_invalidate() {
          const uint32_t w0 = static_cast<uint32_t>(ev0.value);
          return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
      };
@@ -1141,7 +1158,7 @@ index b62dcef..922aa09 100644
          NmEmitStatus st = emit_ev(CACHE_CLEAN);
          if (st != NM_EMIT_OK) return st;
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-@@ -2336,7 +2399,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2336,7 +2402,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
      //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
      const bool fast_prologue =
@@ -1150,7 +1167,7 @@ index b62dcef..922aa09 100644
          (batch_.segments.size() == 1u);
      NmEmitStatus st = NM_EMIT_OK;
      if (!fast_prologue) {
-@@ -2401,6 +2464,66 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2401,6 +2467,66 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
          return static_cast<uint32_t>(strtoul(e, nullptr, 0));
      }();
@@ -1217,7 +1234,7 @@ index b62dcef..922aa09 100644
      const struct fd_reg_pair static_pkt4[] = {
          RB_CCU_CNTL(
              A7XX,
-@@ -2443,32 +2566,63 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2443,32 +2569,63 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          RB_BIN_FOVEAT(A7XX, .dword = 0u),
          RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
      };
@@ -1301,7 +1318,7 @@ index b62dcef..922aa09 100644
      const uint32_t bicubic_weights[5] = {
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0x00000000u).value),
          static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 1, .dword = 0x3fe05ff4u).value),
-@@ -2478,6 +2632,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2478,6 +2635,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
      };
      st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A7XX, 0, .dword = 0u).reg, bicubic_weights, 5);
      if (st != NM_EMIT_OK) return st;
@@ -1309,7 +1326,7 @@ index b62dcef..922aa09 100644
  
      // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
      //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
-@@ -2552,14 +2707,48 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2552,14 +2710,48 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          GRAS_SU_POLY_OFFSET_OFFSET(A7XX, .dword = 0u),
          GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(A7XX, .dword = 0u),
      };
@@ -1364,7 +1381,7 @@ index b62dcef..922aa09 100644
      // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
      for (uint32_t i = 0; i < 32u; ++i) {
          st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
-@@ -2862,7 +3051,25 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+@@ -2862,7 +3054,25 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
      };
      NmEmitStatus st = emit_context_reg_bunch(bunch, 20);
      if (st != NM_EMIT_OK) return st;
