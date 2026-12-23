@@ -2020,7 +2020,7 @@ index 662199a..893fcbf 100644
 +            let a650_ib2_ok = (d.chip_id != native_metal_schema::ADRENO650_CHIP_ID)
 +                || (a650_gmem_enabled()
 +                    && *A650_GMEM_IB2_ENABLED.get_or_init(|| {
-+                        std::env::var("NATIVE_METAL_A650_GMEM_IB2").as_deref() != Ok("0")
++                        std::env::var("NATIVE_METAL_A650_GMEM_IB2").as_deref() == Ok("1")
 +                    }));
 +            let enable_ib2 = a650_ib2_ok
 +                && *GMEM_IB2_ENABLED.get_or_init(|| {

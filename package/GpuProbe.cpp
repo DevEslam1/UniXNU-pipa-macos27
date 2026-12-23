@@ -685,7 +685,15 @@ void hwInit() {
     // buffers now lie at 32 MiB and up, outside that window (drivers/Adreno650 NativeAdrenoGpuContext.h). With the window
     // moved to 16 MiB instead (as on UniXNU-sheng and UniXNU-tb128fu) every shader access still ended in UCHE_OOB_ACCESS
     // (2026-10-24: Turnip's check filled a buffer but its compute shader wrote nothing and its triangle drew nothing).
-    if (gUcheGmem16M) {gw64(0xE0B, 0x1000000); gw64(0xE0D, 0x1000000 + 0x120000 - 1);}
+    if (gUcheGmem16M) {
+        gw64(0xE0B, 0x1000000);
+        gw64(0xE0D, 0x1000000 + 0x120000 - 1);
+    } else {
+        // Program the 1152 KiB UCHE GMEM window [0x0, 0x11ffff] matching kDeviceInfo.gmem_base=0 so
+        // TPL1/UCHE GMEM reads route to on-chip GMEM instead of faulting in SMMU CB0 at far=0x0.
+        gw64(0xE0B, 0x0);
+        gw64(0xE0D, 0x120000 - 1);
+    }
     gw(0xE18, 0x804); gw(0xE17, 0x4);                                   // UCHE_FILTER_CNTL, UCHE_CACHE_WAYS
     gw(0x8C2, 0x02000140); gw(0x8C1, 0x8040362c);                       // CP_ROQ_THRESHOLDS_2/_1 (a640/a650 family)
     gw(0x8C3, 128);                                                     // CP_MEM_POOL_SIZE
