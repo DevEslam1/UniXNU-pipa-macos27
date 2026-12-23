@@ -122,6 +122,12 @@ enum swpac_op {
     SWPAC_OP_RMIF,
     SWPAC_OP_SETF8,
     SWPAC_OP_SETF16,
+    // ARMv8.5 FEAT_FlagM2
+    SWPAC_OP_AXFLAG,
+    SWPAC_OP_XAFLAG,
+    // ARMv8.5 FEAT_FRINTTS (scalar & AdvSIMD vector FRINT32Z/X, FRINT64Z/X)
+    SWPAC_OP_FRINTTS_SCALAR,
+    SWPAC_OP_FRINTTS_VEC,
     // ARMv8.4/v8.5 DIT, SSBS & SB (Speculation Barrier)
     SWPAC_OP_MRS_DIT,
     SWPAC_OP_MSR_DIT_REG,
@@ -165,9 +171,9 @@ struct swpac_decoded {
 static inline int swpac_may_be_emulated(uint32_t insn) {
     static const uint64_t kTop8Mask[4] = {
         /* 0x00..0x3F: 0x1E (FJCVTZS), 0x2E/0x2F (FCMA Q=0), 0x38 (LDAPRB), 0x3A (SETF8/16) */
-        (1ULL << 0x1EU) | (1ULL << 0x2EU) | (1ULL << 0x2FU) | (1ULL << 0x19U) | (1ULL << 0x38U) | (1ULL << 0x3AU),
+        (1ULL << 0x0EU) | (1ULL << 0x1EU) | (1ULL << 0x2EU) | (1ULL << 0x2FU) | (1ULL << 0x19U) | (1ULL << 0x38U) | (1ULL << 0x3AU),
         /* 0x40..0x7F: 0x6E/0x6F (FCMA Q=1), 0x78 (LDAPRH) */
-        (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x59U - 0x40U)) | (1ULL << (0x78U - 0x40U)),
+        (1ULL << (0x4EU - 0x40U)) | (1ULL << (0x6EU - 0x40U)) | (1ULL << (0x6FU - 0x40U)) | (1ULL << (0x59U - 0x40U)) | (1ULL << (0x78U - 0x40U)),
         /* 0x80..0xBF: 0x9A (PACGA), 0xB8 (LDAPR32), 0xBA (RMIF) */
         (1ULL << (0x9AU - 0x80U)) | (1ULL << (0x99U - 0x80U)) | (1ULL << (0xB8U - 0x80U)) | (1ULL << (0xBAU - 0x80U)),
         /* 0xC0..0xFF: 0xCE (SHA3/SHA512), 0xD5 (CFINV/DIT/SSBS), 0xD6/0xD7 (PAC br/ret), 0xDA (1-src PAC), 0xF8 (LDRAA/LDAPR64) */
@@ -342,6 +348,8 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     // ---- Rare Tier: DIT/SSBS, FlagM, FJCVTZS, FCMA ----
     case 0xD5U: {
         if (insn == 0xD500401FU)                   { d.op = SWPAC_OP_CFINV;        return d; }
+        if (insn == 0xD500405FU)                   { d.op = SWPAC_OP_AXFLAG;       return d; }
+        if (insn == 0xD500403FU)                   { d.op = SWPAC_OP_XAFLAG;       return d; }
         if ((insn & 0xFFFFFFE0U) == 0xD53B42A0U)   { d.op = SWPAC_OP_MRS_DIT;      return d; }
         if ((insn & 0xFFFFFFE0U) == 0xD51B42A0U)   { d.op = SWPAC_OP_MSR_DIT_REG;  return d; }
         if ((insn & 0xFFFFF0FFU) == 0xD503405FU)   { d.op = SWPAC_OP_MSR_DIT_IMM;  d.aux0 = (uint8_t)((insn >> 8) & 0xFU); return d; }
@@ -355,6 +363,15 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
     case 0x1EU: {
         if ((insn & 0xFFFFFC00U) == 0x1E7E0000U) {
             d.op = SWPAC_OP_FJCVTZS;
+            return d;
+        }
+        // FEAT_FRINTTS scalar: FRINT32Z/X, FRINT64Z/X (ftype=00 S, 01 D)
+        if ((insn & 0xFFBCFC00U) == 0x1E284000U) {
+            d.op   = SWPAC_OP_FRINTTS_SCALAR;
+            d.aux0 = (uint8_t)((insn >> 22) & 1U); // sz: 0=f32, 1=f64
+            d.aux1 = (uint8_t)((insn >> 17) & 1U); // is64: 0=32-bit int, 1=64-bit int
+            d.aux2 = (uint8_t)((insn >> 16) & 1U); // exact: 0=Z (toward zero), 1=X (FPCR.RMode)
+            return d;
         }
         return d;
     }
@@ -374,8 +391,23 @@ static inline struct swpac_decoded swpac_decode(uint32_t insn) {
         return d;
     }
 
+    case 0x0EU:
+    case 0x4EU:
     case 0x2EU:
     case 0x6EU: {
+        // FEAT_FRINTTS vector: FRINT32Z/X, FRINT64Z/X (0 Q U 01110 0 sz 10000 1111 op 10 Rn Rd)
+        if ((insn & 0x9FBFEC00U) == 0x0E21E800U) {
+            uint8_t q  = (uint8_t)((insn >> 30) & 1U);
+            uint8_t sz = (uint8_t)((insn >> 22) & 1U);
+            if (!(q == 0U && sz == 1U)) {
+                d.op   = SWPAC_OP_FRINTTS_VEC;
+                d.aux0 = sz;                           // 0=f32, 1=f64
+                d.aux1 = (uint8_t)((insn >> 12) & 1U); // is64: 0=32-bit int, 1=64-bit int
+                d.aux2 = (uint8_t)((insn >> 29) & 1U); // exact: 0=Z, 1=X
+                d.aux3 = q;                            // 0=2S (64-bit), 1=4S/2D (128-bit)
+            }
+            return d;
+        }
         if ((insn & 0xBF20EC00U) == 0x2E00E400U) {
             uint8_t q  = (uint8_t)((insn >> 30) & 1U);
             uint8_t sz = (uint8_t)((insn >> 22) & 3U);
@@ -501,6 +533,10 @@ static inline int swpac_op_patchable(enum swpac_op op) {
     case SWPAC_OP_RMIF:
     case SWPAC_OP_SETF8:
     case SWPAC_OP_SETF16:
+    case SWPAC_OP_AXFLAG:
+    case SWPAC_OP_XAFLAG:
+    case SWPAC_OP_FRINTTS_SCALAR:
+    case SWPAC_OP_FRINTTS_VEC:
     case SWPAC_OP_EOR3:
     case SWPAC_OP_BCAX:
     case SWPAC_OP_RAX1:
@@ -1195,6 +1231,94 @@ static inline int swpac_exec_neon_crypto_direct(uint64_t q[32][2], const struct 
 }
 
 // ---- Architectural CPU State & Full Emulator ----
+// Pure-integer IEEE-754 FEAT_FRINTTS (FRINT32Z/X, FRINT64Z/X) helpers (zero hardware FP instructions).
+// Per ARMv8.5-A ARM: NaN, +/-Inf, or rounded values outside [-2^(N-1), 2^(N-1)-1] return -2^(N-1).
+static inline uint64_t swpac_frintts_f64(uint64_t bits, uint8_t is64, uint8_t exact, uint8_t rmode) {
+    const uint64_t sign = bits >> 63;
+    const uint32_t exp  = (uint32_t)((bits >> 52) & 0x7FFU);
+    const uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+    const uint64_t oor  = is64 ? 0xC3E0000000000000ULL : 0xC1E0000000000000ULL; // -2^63 / -2^31
+    if (exp == 0x7FFU) return oor;
+    if (exp == 0U && frac == 0ULL) return bits; // preserve +/-0.0
+    const int e   = (int)exp - 1023;
+    const int lim = is64 ? 63 : 31;
+    const uint8_t rm = exact ? (rmode & 3U) : 3U; // 0=RN, 1=RP, 2=RM, 3=RZ
+    if (e >= lim) {
+        if (sign == 1ULL && e == lim && frac == 0ULL) return bits; // exact -2^(N-1) is in range
+        return oor;
+    }
+    if (e < 0) {
+        int inc = 0;
+        if (rm == 1U) inc = (sign == 0ULL);
+        else if (rm == 2U) inc = (sign == 1ULL);
+        else if (rm == 0U) inc = (e == -1 && frac != 0ULL); // tie at 0.5 rounds to even (0)
+        return inc ? ((sign << 63) | 0x3FF0000000000000ULL) : (sign << 63);
+    }
+    if (e >= 52) return bits; // already exact integer and e < lim
+    const unsigned fbits = (unsigned)(52 - e);
+    const uint64_t fmask = (1ULL << fbits) - 1ULL;
+    const uint64_t rem   = frac & fmask;
+    if (rem == 0ULL) return bits;
+    int inc = 0;
+    if (rm == 1U) inc = (sign == 0ULL);
+    else if (rm == 2U) inc = (sign == 1ULL);
+    else if (rm == 0U) {
+        const uint64_t half    = 1ULL << (fbits - 1U);
+        const uint64_t lsb_odd = (e == 0) ? 1ULL : ((frac >> fbits) & 1ULL);
+        inc = (rem > half) || (rem == half && lsb_odd != 0ULL);
+    }
+    uint64_t t = bits & ~fmask;
+    if (inc) {
+        t += (1ULL << fbits);
+        const uint32_t new_exp = (uint32_t)((t >> 52) & 0x7FFU);
+        if (sign == 0ULL && (int)new_exp >= (1023 + lim)) return oor;
+    }
+    return t;
+}
+
+static inline uint32_t swpac_frintts_f32(uint32_t bits, uint8_t is64, uint8_t exact, uint8_t rmode) {
+    const uint32_t sign = bits >> 31;
+    const uint32_t exp  = (bits >> 23) & 0xFFU;
+    const uint32_t frac = bits & 0x007FFFFFU;
+    const uint32_t oor  = is64 ? 0xDF000000U : 0xCF000000U; // -2^63 / -2^31
+    if (exp == 0xFFU) return oor;
+    if (exp == 0U && frac == 0U) return bits; // preserve +/-0.0f
+    const int e   = (int)exp - 127;
+    const int lim = is64 ? 63 : 31;
+    const uint8_t rm = exact ? (rmode & 3U) : 3U;
+    if (e >= lim) {
+        if (sign == 1U && e == lim && frac == 0U) return bits;
+        return oor;
+    }
+    if (e < 0) {
+        int inc = 0;
+        if (rm == 1U) inc = (sign == 0U);
+        else if (rm == 2U) inc = (sign == 1U);
+        else if (rm == 0U) inc = (e == -1 && frac != 0U);
+        return inc ? ((sign << 31) | 0x3F800000U) : (sign << 31);
+    }
+    if (e >= 23) return bits; // already exact integer and e < lim
+    const unsigned fbits = (unsigned)(23 - e);
+    const uint32_t fmask = (1U << fbits) - 1U;
+    const uint32_t rem   = frac & fmask;
+    if (rem == 0U) return bits;
+    int inc = 0;
+    if (rm == 1U) inc = (sign == 0U);
+    else if (rm == 2U) inc = (sign == 1U);
+    else if (rm == 0U) {
+        const uint32_t half    = 1U << (fbits - 1U);
+        const uint32_t lsb_odd = (e == 0) ? 1U : ((frac >> fbits) & 1U);
+        inc = (rem > half) || (rem == half && lsb_odd != 0U);
+    }
+    uint32_t t = bits & ~fmask;
+    if (inc) {
+        t += (1U << fbits);
+        const uint32_t new_exp = (t >> 23) & 0xFFU;
+        if (sign == 0U && (int)new_exp >= (127 + lim)) return oor;
+    }
+    return t;
+}
+
 struct swpac_cpu_state {
     uint64_t x[31];     // X0..X30 (X30 = LR)
     uint64_t sp;        // SP_EL0 or SP_EL1
@@ -1202,6 +1326,7 @@ struct swpac_cpu_state {
     uint32_t cpsr;      // SPSR_EL1 (NZCV + DIT bit 24 + SSBS bit 12)
     uint8_t  is_el1;    // 0 = EL0, 1 = EL1
     uint64_t elr_nested;// For EL1 ERETAA/ERETAB emulation target (saved ELR)
+    uint32_t fpcr;      // Saved FPCR (RMode in bits [23:22]) for FEAT_FRINTTS
 };
 
 struct swpac_mem_ops {
@@ -1564,6 +1689,84 @@ static inline void swpac_emulate_decoded(struct swpac_cpu_state *st,
         st->pc += 4ULL;
         res->status = SWPAC_RES_OK;
         return;
+
+    case SWPAC_OP_AXFLAG: {
+        const uint32_t z_in = (st->cpsr & SWPAC_PSR_Z_BIT) ? 1U : 0U;
+        const uint32_t c_in = (st->cpsr & SWPAC_PSR_C_BIT) ? 1U : 0U;
+        const uint32_t v_in = (st->cpsr & SWPAC_PSR_V_BIT) ? 1U : 0U;
+        const uint32_t z_out = z_in | v_in;
+        const uint32_t c_out = c_in & (v_in ^ 1U);
+        const uint32_t nzcv = SWPAC_PSR_N_BIT | SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT;
+        st->cpsr = (st->cpsr & ~nzcv)
+                 | (z_out ? SWPAC_PSR_Z_BIT : 0U)
+                 | (c_out ? SWPAC_PSR_C_BIT : 0U);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
+
+    case SWPAC_OP_XAFLAG: {
+        const uint32_t z_in = (st->cpsr & SWPAC_PSR_Z_BIT) ? 1U : 0U;
+        const uint32_t c_in = (st->cpsr & SWPAC_PSR_C_BIT) ? 1U : 0U;
+        const uint32_t n_out = (c_in ^ 1U) & (z_in ^ 1U);
+        const uint32_t z_out = z_in & c_in;
+        const uint32_t c_out = c_in | z_in;
+        const uint32_t v_out = (c_in ^ 1U) & z_in;
+        const uint32_t nzcv = SWPAC_PSR_N_BIT | SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT;
+        st->cpsr = (st->cpsr & ~nzcv)
+                 | (n_out ? SWPAC_PSR_N_BIT : 0U)
+                 | (z_out ? SWPAC_PSR_Z_BIT : 0U)
+                 | (c_out ? SWPAC_PSR_C_BIT : 0U)
+                 | (v_out ? SWPAC_PSR_V_BIT : 0U);
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
+
+    case SWPAC_OP_FRINTTS_SCALAR:
+    case SWPAC_OP_FRINTTS_VEC: {
+        if (!mem || !mem->read_vec128 || !mem->write_vec128) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        uint64_t vn[2] = {0ULL, 0ULL}, vd[2] = {0ULL, 0ULL};
+        if (mem->read_vec128(mem->ctx, d.rn, vn) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        const uint8_t rmode = (uint8_t)((st->fpcr >> 22) & 3U);
+        if (d.op == SWPAC_OP_FRINTTS_SCALAR) {
+            if (d.aux0 == 0U) {
+                vd[0] = (uint64_t)swpac_frintts_f32((uint32_t)vn[0], d.aux1, d.aux2, rmode);
+            } else {
+                vd[0] = swpac_frintts_f64(vn[0], d.aux1, d.aux2, rmode);
+            }
+            vd[1] = 0ULL;
+        } else if (d.aux0 == 0U) {
+            // Vector f32: 2S (Q=0) or 4S (Q=1)
+            const uint32_t r0 = swpac_frintts_f32((uint32_t)(vn[0] & 0xFFFFFFFFULL), d.aux1, d.aux2, rmode);
+            const uint32_t r1 = swpac_frintts_f32((uint32_t)(vn[0] >> 32), d.aux1, d.aux2, rmode);
+            vd[0] = (uint64_t)r0 | ((uint64_t)r1 << 32);
+            if (d.aux3) {
+                const uint32_t r2 = swpac_frintts_f32((uint32_t)(vn[1] & 0xFFFFFFFFULL), d.aux1, d.aux2, rmode);
+                const uint32_t r3 = swpac_frintts_f32((uint32_t)(vn[1] >> 32), d.aux1, d.aux2, rmode);
+                vd[1] = (uint64_t)r2 | ((uint64_t)r3 << 32);
+            } else {
+                vd[1] = 0ULL;
+            }
+        } else {
+            // Vector f64: 2D (Q=1)
+            vd[0] = swpac_frintts_f64(vn[0], d.aux1, d.aux2, rmode);
+            vd[1] = swpac_frintts_f64(vn[1], d.aux1, d.aux2, rmode);
+        }
+        if (mem->write_vec128(mem->ctx, d.rd, vd) != 0) {
+            res->status = SWPAC_RES_FP_FAULT;
+            return;
+        }
+        st->pc += 4ULL;
+        res->status = SWPAC_RES_OK;
+        return;
+    }
 
     case SWPAC_OP_RMIF: {
         uint64_t val = swpac_read_gpr_xzr(st, d.rn);

@@ -70,6 +70,19 @@ volatile uint64_t pipa_swpac_fjcvtzs;
 volatile uint64_t pipa_swpac_ldapr;
 volatile uint64_t pipa_swpac_fcma;
 volatile uint64_t pipa_swpac_flagm;
+volatile uint64_t pipa_swpac_frintts;
+static volatile uint32_t gUnhandledEl0LogCount;
+
+static inline void logUnhandledEl0Undef(uint64_t pc, uint32_t insn, uint64_t esr, int is_el1) {
+    if (is_el1) return;
+    // Skip deliberate software traps (UDF #imm16 = 0x0000xxxx, BRK #imm16 = 0xD4200000..0xD43FFFE0)
+    if ((insn & 0xFFFF0000U) == 0x00000000U || (insn & 0xFFE0001FU) == 0xD4200000U) return;
+    uint32_t n = __atomic_fetch_add(&gUnhandledEl0LogCount, 1U, __ATOMIC_RELAXED);
+    if (n < 16U) {
+        IOLog("PipaSwPac: unhandled el0 undef #%u pc=0x%llx insn=0x%08x esr=0x%llx\n",
+              n + 1U, static_cast<unsigned long long>(pc), insn, static_cast<unsigned long long>(esr));
+    }
+}
 volatile uint64_t pipa_swpac_pstate;
 volatile uint64_t pipa_swpac_sha3;
 volatile uint64_t pipa_swpac_mem_faults;
@@ -351,6 +364,7 @@ void PipaSwPac::publishTelemetry(void) {
     setProperty("LRCPCEmulated", static_cast<uint64_t>(pipa_swpac_ldapr), 64);
     setProperty("FCMAEmulated", static_cast<uint64_t>(pipa_swpac_fcma), 64);
     setProperty("FlagMEmulated", static_cast<uint64_t>(pipa_swpac_flagm), 64);
+    setProperty("FRINTTSEmulated", static_cast<uint64_t>(pipa_swpac_frintts), 64);
     setProperty("PstateEmulated", static_cast<uint64_t>(pipa_swpac_pstate), 64);
     setProperty("SHA3Emulated", static_cast<uint64_t>(pipa_swpac_sha3), 64);
     setProperty("MemoryFaults", static_cast<uint64_t>(pipa_swpac_mem_faults), 64);
@@ -393,6 +407,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) logUnhandledEl0Undef(pc, insn, esr, is_el1);
         return 0;
     }
 
@@ -404,6 +419,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) logUnhandledEl0Undef(pc, insn, esr, is_el1);
         return 0;
     }
     if (__builtin_expect(d.priv_el1 && !is_el1, 0)) return 0;
@@ -475,6 +491,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     st.cpsr       = ss->cpsr;
     st.is_el1     = is_el1 ? 1U : 0U;
     st.elr_nested = ss->pc;
+    st.fpcr       = ns ? ns->fpcr : 0U;
 
     TrapMemCtx mctx = { is_el1, ns };
     struct swpac_mem_ops mops = { &mctx, trapRead64, trapReadFp64, trapReadMem, trapReadVec128, trapWriteVec128, trapWriteMem };
@@ -523,7 +540,13 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
     case SWPAC_OP_RMIF:
     case SWPAC_OP_SETF8:
     case SWPAC_OP_SETF16:
+    case SWPAC_OP_AXFLAG:
+    case SWPAC_OP_XAFLAG:
         incRelaxed(&pipa_swpac_flagm);
+        break;
+    case SWPAC_OP_FRINTTS_SCALAR:
+    case SWPAC_OP_FRINTTS_VEC:
+        incRelaxed(&pipa_swpac_frintts);
         break;
     case SWPAC_OP_MRS_DIT:
     case SWPAC_OP_MSR_DIT_REG:

@@ -440,7 +440,7 @@ static void test_fast_path_prefilter_and_throughput(void) {
             assert(swpac_decode((b << 24) | 0xBFC000U).op == SWPAC_OP_NONE);
         }
     }
-    assert(active_top8 == 21U);
+    assert(active_top8 == 23U);
 
     // Every emulated instruction family must pass swpac_may_be_emulated() == 1.
     const uint32_t all_valid[] = {
@@ -680,6 +680,98 @@ static void test_sha3_and_sha512_crypto(void) {
     assert((H0[6] + gh[0]) == 0x454d4423643ce80eULL && (H0[7] + gh[1]) == 0x2a9ac94fa54ca49fULL);
 }
 
+
+static void test_flagm2_and_frintts_armv85(void) {
+    struct mock_env env;
+    memset(&env, 0, sizeof(env));
+    struct swpac_mem_ops mops = { &env, mock_read64, mock_read_fp64, mock_read_mem, mock_read_vec128, mock_write_vec128, NULL };
+    struct swpac_config ccfg = make_cfg(SWPAC_MODE_CANONICAL);
+    struct swpac_cpu_state st;
+    struct swpac_exec_result res;
+    const uint32_t NZCV = SWPAC_PSR_N_BIT | SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT;
+
+    // 1. FEAT_FlagM2: AXFLAG (0xD500405F) & XAFLAG (0xD500403F) across all 4 FP comparison outcomes
+    const uint32_t arm_fp[4] = {
+        SWPAC_PSR_N_BIT,                                       // LT: (1,0,0,0)
+        SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT,                     // EQ: (0,1,1,0)
+        SWPAC_PSR_C_BIT,                                       // GT: (0,0,1,0)
+        SWPAC_PSR_C_BIT | SWPAC_PSR_V_BIT,                     // UN: (0,0,1,1)
+    };
+    const uint32_t x86_fp[4] = {
+        0U,                                                    // LT: (0,0,0,0)
+        SWPAC_PSR_Z_BIT | SWPAC_PSR_C_BIT,                     // EQ: (0,1,1,0)
+        SWPAC_PSR_C_BIT,                                       // GT: (0,0,1,0)
+        SWPAC_PSR_Z_BIT,                                       // UN: (0,1,0,0)
+    };
+    for (int i = 0; i < 4; ++i) {
+        memset(&st, 0, sizeof(st));
+        st.pc = 0x1000ULL;
+        st.cpsr = arm_fp[i];
+        swpac_emulate(&st, 0xD500405FU, &ccfg, &mops, &res);
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_AXFLAG && st.pc == 0x1004ULL);
+        assert((st.cpsr & NZCV) == x86_fp[i]);
+        swpac_emulate(&st, 0xD500403FU, &ccfg, &mops, &res);
+        assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_XAFLAG && st.pc == 0x1008ULL);
+        assert((st.cpsr & NZCV) == arm_fp[i]);
+    }
+
+    // 2. FEAT_FRINTTS scalar f64: FRINT32Z (0x1E684000), FRINT32X (0x1E694000), FRINT64Z (0x1E6A4000), FRINT64X (0x1E6B4000)
+    // Helper encodings for Rn=v1, Rd=v0: insn | (1 << 5) | 0
+    memset(&st, 0, sizeof(st));
+    st.pc = 0x2000ULL;
+    // +2.5 -> FRINT32Z = +2.0 (0x4000000000000000), FRINT32X(RN) = +2.0, +3.5 -> FRINT32X(RN) = +4.0 (0x4010000000000000)
+    env.v[1][0] = 0x4004000000000000ULL; // +2.5
+    env.v[1][1] = 0xDEADBEEFCAFEBABEULL;
+    swpac_emulate(&st, 0x1E684020U, &ccfg, &mops, &res); // frint32z d0, d1
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_FRINTTS_SCALAR);
+    assert(env.v[0][0] == 0x4000000000000000ULL && env.v[0][1] == 0ULL);
+
+    env.v[1][0] = 0x400C000000000000ULL; // +3.5
+    st.fpcr = 0U; // RN (tie to even -> +4.0)
+    swpac_emulate(&st, 0x1E694020U, &ccfg, &mops, &res); // frint32x d0, d1
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0x4010000000000000ULL);
+
+    // Out-of-range +2^31 (0x41E0000000000000) -> FRINT32Z returns -2^31 (0xC1E0000000000000), FRINT64Z preserves +2^31
+    env.v[1][0] = 0x41E0000000000000ULL;
+    swpac_emulate(&st, 0x1E684020U, &ccfg, &mops, &res); // frint32z d0, d1
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0xC1E0000000000000ULL);
+    swpac_emulate(&st, 0x1E6A4020U, &ccfg, &mops, &res); // frint64z d0, d1
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0x41E0000000000000ULL);
+
+    // Exact -2^31 (0xC1E0000000000000) is in range; NaN (0x7FF8000000000000) -> -2^31 / -2^63
+    env.v[1][0] = 0x7FF8000000000000ULL;
+    swpac_emulate(&st, 0x1E6B4020U, &ccfg, &mops, &res); // frint64x d0, d1
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0xC3E0000000000000ULL);
+
+    // Negative zero preserved (-0.25 -> -0.0 under FRINT32Z)
+    env.v[1][0] = 0xBFD0000000000000ULL; // -0.25
+    swpac_emulate(&st, 0x1E684020U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0x8000000000000000ULL);
+
+    // 3. FEAT_FRINTTS scalar f32: frint32z s0, s1 (0x1E284020)
+    env.v[1][0] = 0xC0700000ULL; // -3.75f
+    swpac_emulate(&st, 0x1E284020U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && env.v[0][0] == 0xC0400000ULL && env.v[0][1] == 0ULL); // -3.0f
+
+    // 4. FEAT_FRINTTS vector 2S (Q=0, U=0, sz=0, op=0): frint32z v0.2s, v1.2s (0x0E21E820)
+    env.v[1][0] = 0x40300000ULL | (0x4F000000ULL << 32); // [+2.75f, +2^31f (OOR)]
+    env.v[1][1] = 0x1122334455667788ULL;
+    swpac_emulate(&st, 0x0E21E820U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_FRINTTS_VEC);
+    assert((uint32_t)env.v[0][0] == 0x40000000U); // +2.0f
+    assert((uint32_t)(env.v[0][0] >> 32) == 0xCF000000U); // -2^31f
+    assert(env.v[0][1] == 0ULL); // Q=0 zeroes upper 64 bits
+
+    // 5. FEAT_FRINTTS vector 2D (Q=1, U=1, sz=1, op=1): frint64x v0.2d, v1.2d (0x6E61F820)
+    st.fpcr = (1U << 22); // RP (+inf)
+    env.v[1][0] = 0x3FF4000000000000ULL; // +1.25 -> +2.0
+    env.v[1][1] = 0xBFF4000000000000ULL; // -1.25 -> -1.0
+    swpac_emulate(&st, 0x6E61F820U, &ccfg, &mops, &res);
+    assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_FRINTTS_VEC);
+    assert(env.v[0][0] == 0x4000000000000000ULL);
+    assert(env.v[0][1] == 0xBFF0000000000000ULL);
+}
+
 int main(void) {
     test_decoder_exhaustive();
     test_pac_qarma_ldraa_and_fjcvtzs();
@@ -688,6 +780,7 @@ int main(void) {
     test_fcma_pure_integer_ieee754();
     test_fast_path_prefilter_and_throughput();
     test_sha3_and_sha512_crypto();
+    test_flagm2_and_frintts_armv85();
     printf("PASS: pipa SW-PAC Tier 3 emulator (PAC/QARMA + FJCVTZS + LRCPC + FCMA + FlagM + DIT/SSBS + SHA3/SHA512 + fast-path)\n");
     return 0;
 }
