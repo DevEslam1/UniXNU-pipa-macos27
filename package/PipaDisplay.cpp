@@ -891,6 +891,15 @@ volatile uint32_t gFlipPendingLatch = 0u;
 volatile uint32_t gFlipSameFcBlocks = 0u;
 volatile uint32_t gUbwcErrCount = 0u;
 volatile uint32_t gUbwcErrLogged = 0u;
+volatile uint32_t gDiagPresentTotal = 0u;
+volatile uint32_t gDiagPresentUbwc = 0u;
+volatile uint32_t gDiagPresentLin = 0u;
+volatile uint32_t gDiagCompNotes = 0u;
+volatile uint32_t gDiagCompClears = 0u;
+volatile uint32_t gDiagPollCalls = 0u;
+volatile uint32_t gDiagPollFlushBusy = 0u;
+volatile uint32_t gDiagUnderruns = 0u;
+volatile uint32_t gDiagIovaMask = 0u;
 }  // namespace
 
 extern "C" void pipa_dpu_note_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor *comp_desc,
@@ -934,6 +943,7 @@ extern "C" void pipa_dpu_note_ubwc_companion(uint64_t anchor_pa, IOMemoryDescrip
     IOLockUnlock(gUbwcCompLock);
 
     if (old_desc) old_desc->release();
+    __atomic_fetch_add(&gDiagCompNotes, 1u, __ATOMIC_RELAXED);
     if (__atomic_exchange_n(&gUbwcCompPairedLogged, 1u, __ATOMIC_RELAXED) == 0u) {
         IOLog("PipaDisplay: UBWC4 companion paired anchor=0x%llx off=%u pitch=%u fpitch=%u bytes=%u\n",
               (unsigned long long)anchor_pa, pixel_offset, pixel_pitch, flag_pitch, total_bytes);
@@ -956,7 +966,10 @@ extern "C" void pipa_dpu_clear_ubwc_companion(uint64_t anchor_pa) {
         }
     }
     IOLockUnlock(gUbwcCompLock);
-    if (old_desc) old_desc->release();
+    if (old_desc) {
+        __atomic_fetch_add(&gDiagCompClears, 1u, __ATOMIC_RELAXED);
+        old_desc->release();
+    }
 }
 
 extern "C" void pipa_dpu_clear_ubwc_companion_by_desc(const IOMemoryDescriptor *comp_desc) {
@@ -1311,6 +1324,47 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
         __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
         if (outLatchHint) *outLatchHint = mach_absolute_time();
+
+        const uint32_t n = __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
+        if (l.ubwc.active) __atomic_fetch_add(&gDiagPresentUbwc, 1u, __ATOMIC_RELAXED);
+        else __atomic_fetch_add(&gDiagPresentLin, 1u, __ATOMIC_RELAXED);
+
+        uint32_t slotBit = (1u << 4);
+        if (iova >= DPU6_VA_SLOT_WINDOW_LO && iova < DPU6_VA_SLOT_WINDOW_HI) {
+            const uint32_t slotIdx = static_cast<uint32_t>((iova - DPU6_VA_SLOT_WINDOW_LO) / DPU6_SLOT_STRIDE_BYTES);
+            if (slotIdx < 4u) slotBit = (1u << slotIdx);
+        }
+        __atomic_fetch_or(&gDiagIovaMask, slotBit, __ATOMIC_RELAXED);
+
+        uint32_t intr_st = 0u;
+        if (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe) {
+            intr_st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
+            if (intr_st & DISP_DPU_INTR_INTF1_UNDERRUN) {
+                __atomic_fetch_add(&gDiagUnderruns, 1u, __ATOMIC_RELAXED);
+                *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
+            }
+        }
+        if (n == 10u || n == 60u || n == 200u || n == 400u) {
+            const uint32_t cdp = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
+                ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u) : 0u;
+            const uint32_t qos = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
+                ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x74u) : 0u;
+            IOLog("PipaDisplay: UBWC4 runtime diag n=%u ubwc=%u lin=%u flips=%u maps=%u notes=%u clears=%u poll=%u/%u/%u underrun=%u intr=0x%08x cdp=0x%08x qos=0x%08x iovas=0x%x err=%u\n",
+                  n,
+                  __atomic_load_n(&gDiagPresentUbwc, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagPresentLin, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gUbwcModeFlips, __ATOMIC_RELAXED),
+                  gDpu6Smmu.mapCount,
+                  __atomic_load_n(&gDiagCompNotes, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagCompClears, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagPollCalls, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagPollFlushBusy, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gFlipSameFcBlocks, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagUnderruns, __ATOMIC_RELAXED),
+                  intr_st, cdp, qos,
+                  __atomic_load_n(&gDiagIovaMask, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gUbwcErrCount, __ATOMIC_RELAXED));
+        }
     }
     return rc == 0;
 }
@@ -1326,10 +1380,14 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
     const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
     const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
     __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_fetch_add(&gDiagPollCalls, 1u, __ATOMIC_RELAXED);
     const bool flush_done = dpu6_ctl_flush_latched(flush) != 0;
     const bool pending = __atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u;
     const uint32_t start_fc = __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE);
-    if (!flush_done) return false;
+    if (!flush_done) {
+        __atomic_fetch_add(&gDiagPollFlushBusy, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
     if (pending && fc == start_fc) {
         __atomic_fetch_add(&gFlipSameFcBlocks, 1u, __ATOMIC_RELAXED);
         return false;
