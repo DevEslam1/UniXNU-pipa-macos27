@@ -1464,6 +1464,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     IODelay(1);
     r[3] = gpuRead(0x210);
     hwInit();
+    ucheRow();
     gIrqRepeat = 0; gIrqMasked = 0; gIrqLast = 0;
     gw64(0x830, gNb[0].iova);              // CP_SQE_INSTR_BASE
     IOReturn status = ring->restart(completed);

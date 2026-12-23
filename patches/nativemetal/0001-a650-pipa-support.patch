@@ -263,10 +263,10 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..9581573 100644
+index ad89251..d87bb49 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,389 @@ public:
+@@ -332,11 +332,425 @@ public:
          }();
          return sDisabled;
      }
@@ -343,6 +343,8 @@ index ad89251..9581573 100644
 +            case 0xb2ceu: return 0xb4ceu; // SP_PS_UNKNOWN_B4CE
 +            case 0xb2cfu: return 0xb4cfu; // SP_PS_UNKNOWN_B4CF
 +            case 0xb2d0u: return 0xb4d0u; // SP_PS_UNKNOWN_B4D0
++            // A7XX RB_CCU_CACHE_CNTL -> A6XX RB_CCU_CNTL
++            case 0x88e5u: return 0x8e07u;
 +            // A7XX-only registers (no A6XX equivalent -> drop on A650):
 +            case 0x8007u: // GRAS_LRZ_CB_CNTL
 +            case 0x8008u: // GRAS_BIN_FOVEAT
@@ -350,7 +352,6 @@ index ad89251..9581573 100644
 +            case 0x8111u: // GRAS_LRZ_DEPTH_CLEAR
 +            case 0x8113u: // GRAS_LRZ_DEPTH_BUFFER_INFO
 +            case 0x8116u: // GRAS_SU_RENDER_CNTL
-+            case 0x88e5u: return 0x8e07u; // A7XX RB_CCU_CACHE_CNTL -> A6XX RB_CCU_CNTL
 +            case 0x8812u: // RB_BUFFER_CNTL
 +            case 0x88e4u: // RB_CLEAR_TARGET
 +            case 0x88f5u: // RB_BIN_FOVEAT
@@ -445,11 +446,11 @@ index ad89251..9581573 100644
 +            }
 +            return v;
 +        case 0x88e5u: { // A7XX RB_CCU_CACHE_CNTL -> A6XX RB_CCU_CNTL (0x8e07)
-+            // A7XX RB_CCU_CACHE_CNTL packs COLOR_CACHE_SIZE at [22:21], DEPTH_CACHE_SIZE at [11:10],
-+            // and CONCURRENT_RESOLVE at bit 2 (CCU_CACHE_SIZE_QUARTER == 2u).
++            // A7XX RB_CCU_CACHE_CNTL packs COLOR_CACHE_SIZE at [22:21] and DEPTH_CACHE_SIZE at [11:10].
++            // Bit 2 is COLOR_OFFSET_HI (also set on SYSMEM layouts >= 0x200000), NOT CONCURRENT_RESOLVE.
 +            const uint32_t c_sz = (v >> 21u) & 3u;
 +            const uint32_t d_sz = (v >> 10u) & 3u;
-+            const bool is_gmem_ccu = (c_sz == 2u) || (d_sz == 2u) || ((v & 4u) != 0u) || ((v & 7u) == 2u);
++            const bool is_gmem_ccu = (c_sz == 2u) || (d_sz == 2u);
 +            return is_gmem_ccu ? 0x8a400804u : 0x780c0000u;
 +        }
 +        case 0x8e07u: // RB_CCU_CNTL: A7XX packs color_offset=0; A650 requires valid CCU GMEM carveout
@@ -475,6 +476,16 @@ index ad89251..9581573 100644
 +            return v & 0x0000000Fu;
 +        case 0x8881u: // RB_STENCIL_BUFFER_INFO: drop A7XX-only tilemode [3:2]
 +            return v & 0x00000003u;
++        case 0xa800u: // SP_VS_CNTL_0: defensively clear A7XX-only EARLYPREAMBLE (bit 21)
++            return v & ~(1u << 21u);
++        case 0xa980u: // SP_PS_CNTL_0: defensively clear A7XX-only EARLYPREAMBLE (bit 28)
++            return v & ~(1u << 28u);
++        case 0xa9b0u: // SP_CS_CNTL_0: defensively clear A7XX-only EARLYPREAMBLE (bit 23)
++            return v & ~(1u << 23u);
++        case 0xa9b1u: // SP_CS_CNTL_1: clamp A7XX-only CONSTLEN_512 (3) -> CONSTLEN_256 (2) in [11:10]
++            return (((v >> 10u) & 3u) == 3u) ? ((v & ~(3u << 10u)) | (2u << 10u)) : v;
++        case 0xa9cdu: // SP_CS_CONST_CONFIG: strip A7XX-only READ_IMM_SHARED_CONSTS (bit 9)
++            return v & ~(1u << 9u);
 +        case 0xa99eu: // SP_PS_INITIAL_TEX_LOAD_CNTL: drop A7XX-only constslotid4coord [24:16]
 +            return v & ~0x01FF0000u;
 +        case 0xa99fu: // SP_PS_INITIAL_TEX_LOAD_CMD[0..3] (NOT 0xa982..0xa985 which are SP_PS_PC_OFF/SP_PS_BASE!)
@@ -508,6 +519,9 @@ index ad89251..9581573 100644
 +    uint8_t  a650_mrt_tile63_mask_ = 0u;
 +    uint8_t  a650_mrt_flag_nz_mask_ = 0u;
 +    uint8_t  a650_emitted_flag_mrts_ = 0u;
++    bool     a650_depth_flag_nz_ = false;
++    bool     a650_emitted_flag_depth_ = false;
++    uint64_t a650_depth_flag_addr_ = 0ULL;
 +    uint64_t a650_mrt_flag_addr_[8] = {};
 +
 +    inline void a650_reset_mrt_ubwc_state() {
@@ -516,11 +530,14 @@ index ad89251..9581573 100644
 +        a650_mrt_tile63_mask_ = 0u;
 +        a650_mrt_flag_nz_mask_ = 0u;
 +        a650_emitted_flag_mrts_ = 0u;
++        a650_depth_flag_nz_ = false;
++        a650_emitted_flag_depth_ = false;
++        a650_depth_flag_addr_ = 0ULL;
 +        for (uint32_t i = 0u; i < 8u; ++i) a650_mrt_flag_addr_[i] = 0ULL;
 +    }
 +
 +    static inline bool a650_is_mrt_ubwc_tracked_reg(uint32_t reg) {
-+        if (reg == 0x8801u) return true;
++        if (reg == 0x8801u || reg == 0x8900u || reg == 0x8901u) return true;
 +        if (reg >= 0x8822u && reg <= 0x885au && ((reg - 0x8822u) % 8u) == 0u) return true;
 +        if (reg >= 0x8903u && reg <= 0x891au) {
 +            const uint32_t off = (reg - 0x8903u) % 3u;
@@ -532,10 +549,25 @@ index ad89251..9581573 100644
 +    inline uint32_t a650_track_reg_write(uint32_t orig_reg, uint32_t val, bool &need_flag_mrts_sync) {
 +        if (orig_reg == 0x8801u) {
 +            const uint8_t cur_flags = static_cast<uint8_t>(a650_mrt_tile63_mask_ & a650_mrt_flag_nz_mask_);
-+            a650_rb_render_cntl_base_ = val & ~0x00FF0000u;
++            a650_rb_render_cntl_base_ = val & ~(0x00FF0000u | (1u << 14u));
 +            a650_rb_render_cntl_seen_ = true;
 +            a650_emitted_flag_mrts_ = cur_flags;
-+            return a650_rb_render_cntl_base_ | (static_cast<uint32_t>(cur_flags) << 16u);
++            a650_emitted_flag_depth_ = a650_depth_flag_nz_;
++            return a650_rb_render_cntl_base_ |
++                   (static_cast<uint32_t>(cur_flags) << 16u) |
++                   (a650_depth_flag_nz_ ? (1u << 14u) : 0u);
++        }
++        if (orig_reg == 0x8900u || orig_reg == 0x8901u) {
++            if (orig_reg == 0x8900u) {
++                a650_depth_flag_addr_ = (a650_depth_flag_addr_ & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(val);
++            } else {
++                a650_depth_flag_addr_ = (a650_depth_flag_addr_ & 0x00000000FFFFFFFFULL) | (static_cast<uint64_t>(val) << 32u);
++            }
++            a650_depth_flag_nz_ = (a650_depth_flag_addr_ != 0ULL);
++            if (a650_rb_render_cntl_seen_ && a650_depth_flag_nz_ != a650_emitted_flag_depth_) {
++                need_flag_mrts_sync = true;
++            }
++            return val;
 +        }
 +        if (orig_reg >= 0x8822u && orig_reg <= 0x885au && ((orig_reg - 0x8822u) % 8u) == 0u) {
 +            const uint32_t i = (orig_reg - 0x8822u) / 8u;
@@ -580,15 +612,19 @@ index ad89251..9581573 100644
 +    inline NmEmitStatus a650_emit_flag_mrts_sync_if_needed(bool need_sync) {
 +        if (!need_sync || !a650_rb_render_cntl_seen_) return NM_EMIT_OK;
 +        const uint8_t desired = static_cast<uint8_t>(a650_mrt_tile63_mask_ & a650_mrt_flag_nz_mask_);
-+        if (desired == a650_emitted_flag_mrts_) return NM_EMIT_OK;
++        const bool desired_d = a650_depth_flag_nz_;
++        if (desired == a650_emitted_flag_mrts_ && desired_d == a650_emitted_flag_depth_) return NM_EMIT_OK;
 +        break_sds_coalesce();
 +        const NmEmitStatus st = claim_ib1_words(2u);
 +        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
 +        const size_t need = batch_.words.size() + 2u;
 +        if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
 +        batch_.words.push_back(pm4_pkt4_hdr(0x8801u, 1u));
-+        batch_.words.push_back(a650_rb_render_cntl_base_ | (static_cast<uint32_t>(desired) << 16u));
++        batch_.words.push_back(a650_rb_render_cntl_base_ |
++                               (static_cast<uint32_t>(desired) << 16u) |
++                               (desired_d ? (1u << 14u) : 0u));
 +        a650_emitted_flag_mrts_ = desired;
++        a650_emitted_flag_depth_ = desired_d;
 +        last_pkt_was_wfi_ = false;
 +        return NM_EMIT_OK;
 +    }
@@ -656,7 +692,7 @@ index ad89251..9581573 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +730,178 @@ public:
+@@ -352,35 +766,194 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -757,17 +793,30 @@ index ad89251..9581573 100644
 +                }
 +                const uint32_t ev = payload[0] & 0xFFu;
 +                const bool write_en = (count >= 4u) && ((payload[0] & (1u << 27)) != 0u);
-+                if (ev == 0x29u || ev == 0x3Fu ||
++                // Drop A7XX-only events with no A6XX equivalent (CCU_END_RESOLVE_GROUP 0x1F,
++                // LRZ_CLEAR 0x25, LRZ_CACHE_INVALIDATE 0x28, LRZ_Q_CACHE_INVALIDATE 0x29).
++                if (ev == 0x1Fu || ev == 0x25u || ev == 0x28u || ev == 0x29u || ev == 0x3Fu ||
 +                    (!write_en && ev == 0x01u)) {
 +                    return NM_EMIT_OK;
 +                }
-+                // On A6XX (A650), 1-dword non-write events MUST emit count=1 (0x70460001), NEVER count=4
-+                // (0x70460004), otherwise SQE writes a 64-bit timestamp to payload[1..2]==0 -> SMMU fault & hang!
-+                if (!write_en && (ev == 0x1Eu || ev == 0x1Fu || ev == 0x33u)) {
-+                    const uint32_t mapped_ev =
-+                        (ev == 0x1Eu) ? 0x18u : // A650_EVT_PC_CCU_INV_DEPTH
-+                        (ev == 0x1Fu) ? 0x19u : // A650_EVT_PC_CCU_INV_COLOR
-+                                        0x31u;  // A650_EVT_CACHE_INVALIDATE
++                // Preserve 64-bit slot address for A6XX ZPASS_DONE (0x15) occlusion queries.
++                if (ev == 0x15u && count >= 3u && (payload[1] != 0u || payload[2] != 0u)) {
++                    break_sds_coalesce();
++                    const NmEmitStatus st = claim_ib1_words(4u);
++                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++                    const size_t need = batch_.words.size() + 4u;
++                    if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
++                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 3u));
++                    batch_.words.push_back(0x15u | (payload[0] & 0x80000000u));
++                    batch_.words.push_back(payload[1]);
++                    batch_.words.push_back(payload[2]);
++                    last_pkt_was_wfi_ = false;
++                    return NM_EMIT_OK;
++                }
++                // On A6XX (A650), CCU_RESOLVE (0x1E) is identical on A6XX & A7XX (never alias to
++                // PC_CCU_INVALIDATE_DEPTH 0x18). A7XX CACHE_INVALIDATE7 (0x33) -> A6XX 0x31.
++                if (!write_en && (ev == 0x1Eu || ev == 0x33u)) {
++                    const uint32_t mapped_ev = (ev == 0x1Eu) ? 0x1Eu : 0x31u;
 +                    break_sds_coalesce();
 +                    const NmEmitStatus st = claim_ib1_words(2u);
 +                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
@@ -780,14 +829,17 @@ index ad89251..9581573 100644
 +                }
 +                // On A650 (A6XX), 1-dword CACHE_FLUSH (0x06) does NOT flush CCU color/depth to DRAM!
 +                // Must emit real 4-dword PC_CCU_FLUSH_COLOR_TS (0x1d) / PC_CCU_FLUSH_DEPTH_TS (0x1c) /
-+                // CACHE_FLUSH_TS (0x04) writing to our 4 KiB scratch page + CP_WAIT_MEM_WRITES.
-+                if (!write_en && limits_.vsc_bo_va != 0ULL &&
-+                    (ev == 0x20u || ev == 0x21u || ev == 0x28u || ev == 0x32u || ev == 0x35u ||
++                // PC_CCU_RESOLVE_TS (0x1a) / CACHE_FLUSH_TS (0x04) writing to scratch page + WAIT_MEM_WRITES.
++                if (!write_en &&
++                    (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u ||
 +                     ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au || ev == 0x1Cu || ev == 0x1Du)) {
++                    constexpr uint64_t kA650EventTsScratchVa = 0x02202F80ULL;
 +                    const uint64_t ts_base =
-+                        (limits_.vsc_bo_bytes > 4096ULL)
-+                            ? (limits_.vsc_bo_va + limits_.vsc_bo_bytes - 64ULL)
-+                            : limits_.vsc_bo_va;
++                        (limits_.vsc_bo_va != 0ULL)
++                            ? ((limits_.vsc_bo_bytes > 4096ULL)
++                                   ? (limits_.vsc_bo_va + limits_.vsc_bo_bytes - 64ULL)
++                                   : limits_.vsc_bo_va)
++                            : kA650EventTsScratchVa;
 +                    uint32_t ts_ev = 0x04u; // CACHE_FLUSH_TS
 +                    uint64_t ts_va = ts_base + 0x20ULL;
 +                    if (ev == 0x21u || ev == 0x1Du) {
@@ -796,7 +848,7 @@ index ad89251..9581573 100644
 +                    } else if (ev == 0x20u || ev == 0x1Cu) {
 +                        ts_ev = 0x1Cu; // PC_CCU_FLUSH_DEPTH_TS
 +                        ts_va = ts_base + 0x10ULL;
-+                    } else if (ev == 0x1Au || ev == 0x28u) {
++                    } else if (ev == 0x1Au || ev == 0x35u) {
 +                        ts_ev = 0x1Au; // PC_CCU_RESOLVE_TS
 +                        ts_va = ts_base + 0x30ULL;
 +                    }
@@ -815,13 +867,13 @@ index ad89251..9581573 100644
 +                    last_pkt_was_wfi_ = false;
 +                    return NM_EMIT_OK;
 +                }
-+                // Any remaining !write_en CP_EVENT_WRITE7 (including when vsc_bo_va == 0) MUST emit
-+                // count=1 (0x70460001), never count=4 with NULL address payload[1..2]==0.
++                // Any remaining !write_en CP_EVENT_WRITE7 MUST emit count=1 (0x70460001).
++                // Map A7XX CACHE_CLEAN (0x31) -> A6XX CACHE_FLUSH (0x06), never verbatim CACHE_INVALIDATE.
 +                if (!write_en && count > 1u) {
 +                    uint32_t mapped_ev = ev;
 +                    if (ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au ||
 +                        ev == 0x1Cu || ev == 0x1Du || ev == 0x20u || ev == 0x21u ||
-+                        ev == 0x28u || ev == 0x32u || ev == 0x35u) {
++                        ev == 0x31u || ev == 0x32u || ev == 0x35u) {
 +                        mapped_ev = 0x06u; // A6XX CACHE_FLUSH (1-dword non-TS)
 +                    }
 +                    break_sds_coalesce();
@@ -842,7 +894,7 @@ index ad89251..9581573 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -546,14 +1067,71 @@ public:
+@@ -546,14 +1119,71 @@ public:
                      break;
              }
          }
@@ -921,7 +973,7 @@ index ad89251..9581573 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1262,7 @@ public:
+@@ -684,6 +1314,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -930,10 +982,20 @@ index ad89251..9581573 100644
      // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
      // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index daae07a..8f36326 100644
+index daae07a..6f999c0 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -500,7 +500,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+@@ -362,6 +362,9 @@ static_assert(2u * (kProfPcN + kProfVfdN + kProfVpcN + kProfTseN + kProfRbN) + 2
+ static_assert(kProfCtrDwords == NM_PM4_PROF_CTR_DWORDS, "profile counter layout");
+ 
+ NmEmitStatus emit_prof_ctr_select(IbWriter &writer) {
++    if (writer.is_a650()) {
++        return NM_EMIT_OK;
++    }
+     NmEmitStatus st = writer.ensure_budget(64u, 0u, 0u, 0u);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+@@ -500,7 +503,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan *gmem_plan,
                                 uint32_t fb_fetch_mask,
                                 std::vector<uint32_t> &out_words,
@@ -943,7 +1005,7 @@ index daae07a..8f36326 100644
      out_words.clear();
      out_num_tex = 0u;
      if (fb_fetch_mask == 0u || rp.color_count == 0u) {
-@@ -545,7 +546,10 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+@@ -545,7 +549,10 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                  g_pm4_last_tag = "fb_gmem_pitch";
                  return false;
              }
@@ -955,7 +1017,7 @@ index daae07a..8f36326 100644
              tp.width = rp.render_width;
              tp.height = rp.render_height;
              tp.depth_or_layers = 1u;
-@@ -598,6 +602,9 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+@@ -598,6 +605,9 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                  dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
              }
              dst[3] = 0u;
@@ -965,7 +1027,7 @@ index daae07a..8f36326 100644
          }
      }
      out_num_tex = num_tex;
-@@ -3984,6 +3991,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3984,6 +3994,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
                      const uint32_t gmem_end_ci = facts.end;
                      uint64_t pending_fb_probe_sig = 0ULL;
@@ -982,7 +1044,7 @@ index daae07a..8f36326 100644
                      if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                          // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                          // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
-@@ -4469,11 +4486,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4469,11 +4489,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          int32_t gmem_lrz_reuse_slot = -1;
                          uint8_t gmem_lrz_init_prev_dir = 0u;
                          const bool gmem_lrz_tile_ok =
@@ -996,7 +1058,7 @@ index daae07a..8f36326 100644
                          if (!sDisableLrzGmem &&
                              !raster_order_feedback &&
                              (rp.sample_count <= 1u) &&
-@@ -5811,8 +5829,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -5811,8 +5832,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          bool fb_fetch_gmem_unsupported = false;
                          if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                              const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
@@ -1009,7 +1071,7 @@ index daae07a..8f36326 100644
                                  fb_fetch_gmem_unsupported = true;
                              } else {
                                  add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
-@@ -6393,8 +6414,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6393,8 +6417,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              // pack GMEM FB-fetch descriptors now so GMEM executes cleanly.
                              if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                  const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
@@ -1022,7 +1084,7 @@ index daae07a..8f36326 100644
                                      return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                  }
                                  add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
-@@ -7519,6 +7543,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -7519,6 +7546,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          return e && e[0] != '\0' && e[0] != '0';
                      }();
                      const bool lrz_pass_env_ok =
@@ -1070,7 +1132,7 @@ index 54bd9d0..6168c37 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..8d80d46 100644
+index b62dcef..ddb1dab 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -419,9 +419,12 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
@@ -1294,9 +1356,9 @@ index b62dcef..8d80d46 100644
 +        const struct fd_reg_pair a650_static[] = {
 +            RB_CCU_CNTL(A6XX, .dword = 0x780c0000u),
 +            A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
-+            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000000u),
++            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000724u),
 +            A6XX_SP_DBG_ECO_CNTL(.dword = 0x01000000u),
-+            A6XX_SP_CHICKEN_BITS(.dword = 0x00001400u),
++            A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = 0x10001400u),
 +            A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
 +            A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
 +            PC_MODE_CNTL(A6XX, .dword = 0x0000001fu),
@@ -1497,6 +1559,24 @@ index b62dcef..8d80d46 100644
      // Zero VFD_VERTEX_BUFFER[0..31].SIZE to prevent fetching inherited stale VFD bases (fd6_emit.cc:1017).
      for (uint32_t i = 0; i < 32u; ++i) {
          st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+@@ -2730,7 +2922,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
+     if (state.constlen_vec4s > 256) {
+-        ram_mode = CONSTLEN_512;
++        ram_mode = is_a650() ? CONSTLEN_256 : CONSTLEN_512;
+     } else if (state.constlen_vec4s > 192) {
+         ram_mode = CONSTLEN_256;
+     } else if (state.constlen_vec4s > 128) {
+@@ -2750,7 +2942,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+         A7XX,
+         .constlen = state.constlen_vec4s,
+         .enabled = true,
+-        .read_imm_shared_consts = true,
++        .read_imm_shared_consts = !is_a650(),
+     );
+     const auto cs_config = A6XX_SP_CS_CONFIG(
+         .bindless_tex = state.bindless_tex,
 @@ -2862,7 +3054,25 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
      };
      NmEmitStatus st = emit_context_reg_bunch(bunch, 20);
