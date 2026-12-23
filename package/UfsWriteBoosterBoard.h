@@ -96,6 +96,27 @@ static inline void ufs_wb_select_policy(const struct ufs_wb_caps *caps,
     out->enable_hibern8_flush = 1;
 }
 
+// 0215-scsi-ufs-qcom-auto-hibern8-clk-gating-collision.patch:
+// When HW auto-hibern8 and SW clock-gating are both enabled, disable auto-hibern8 to prevent collision.
+#define UFS_CAP_HIBERN8_WITH_CLK_GATING     (1u << 1)
+#define UFS_QUIRK_BROKEN_AUTO_HIBERN8       (1u << 10)
+
+static inline uint32_t ufs_qcom_apply_hibern8_quirks(uint32_t caps, uint32_t quirks) {
+    if ((caps & UFS_CAP_HIBERN8_WITH_CLK_GATING) != 0u) {
+        quirks |= UFS_QUIRK_BROKEN_AUTO_HIBERN8;
+    }
+    return quirks;
+}
+
+// 0214-scsi-ufs-qcom-balance-irq-on-host-reset-error.patch:
+// On host reset error exit, re-enable IRQ if it was disabled for the reset sequence.
+static inline int ufs_qcom_reset_exit_irq(int reenable_intr, int irq_disabled_depth) {
+    if (reenable_intr && irq_disabled_depth > 0) {
+        return irq_disabled_depth - 1;
+    }
+    return irq_disabled_depth;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -112,6 +112,21 @@ static inline uint32_t pen_pin_cfg(unsigned pull, unsigned func, unsigned drive_
     return (pull & 3u) | ((func & 15u) << 2) | ((drive_code & 7u) << 6) | (output_enable ? PEN_TLMM_OE : 0u);
 }
 
+// TLMM summary interrupt (shared GIC SPI 208 -> INTID 240, falling-edge non-threaded per Linux patch 0102).
+#define PEN_TLMM_SUMMARY_INTID      240u
+#define PEN_GPIO_INTR_CFG_OFF       0x08u
+#define PEN_GPIO_INTR_STATUS_OFF    0x0cu
+#define PEN_TLMM_INTR_ENABLE        (1u << 0)
+#define PEN_TLMM_INTR_POL_HIGH      (1u << 1)
+#define PEN_TLMM_INTR_DET_FALLING   (2u << 2)
+#define PEN_TLMM_INTR_RAW_EN        (1u << 4)
+#define PEN_TLMM_INTR_TARGET_APSS   (3u << 5)
+
+static inline uint32_t pen_tlmm_intr_cfg_falling(void) {
+    return PEN_TLMM_INTR_ENABLE | PEN_TLMM_INTR_POL_HIGH | PEN_TLMM_INTR_DET_FALLING |
+           PEN_TLMM_INTR_RAW_EN | PEN_TLMM_INTR_TARGET_APSS;
+}
+
 // ============================================================================================================================
 // 4. GENI I2C Registers & 19.2 MHz TCXO 400 kHz Timing (i2c-qcom-geni.c)
 // ============================================================================================================================

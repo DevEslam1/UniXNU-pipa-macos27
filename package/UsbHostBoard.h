@@ -991,10 +991,24 @@ static inline int usbh_xhci_trb_cache_op(uint32_t dci, uint32_t trb_w2, uint32_t
     return 1;
 }
 
+// 0179-phy-qcom-qmp-combo-hold-USB3-in-reset-in-SAFE-and-fo.patch:
+// In DP-only and SAFE modes, skip USB3 power-on/off (common clocks still serve USB2).
+enum usbh_qmp_mode {
+    USBH_QMP_MODE_SEL_USB = 0,
+    USBH_QMP_MODE_SEL_DP_ONLY = 1,
+    USBH_QMP_MODE_SEL_SAFE = 2,
+};
+
+static inline int usbh_qmp_should_skip_usb3(enum usbh_qmp_mode mode) {
+    return (mode == USBH_QMP_MODE_SEL_DP_ONLY || mode == USBH_QMP_MODE_SEL_SAFE) ? 1 : 0;
+}
+
 // Live Type-C CC1<->CC2 orientation switch (matches Linux v6.6 qmp_combo_typec_switch_set):
 // SM8250 QMP v4 only latches DP_COM_TYPEC_CTRL during a full QMP COM/PCS reset + re-init.
 // Pulse GUSB3PIPECTL0.PHYSOFTRST and release it BEFORE polling PCS_STATUS1.PHYSTATUS,
 // because holding PHYSOFTRST=1 across usbh_init_qmp_usb3 keeps PHYSTATUS busy (-345).
+// 0177: Do not drop the shared pipe clock on power-on timeout; common init/exit owns it.
+// 0178: Guard orientation/mode transitions with prepare/complete semantics outside phy_mutex.
 static inline int usbh_reinit_qmp_orientation(const struct usbh_io *io, enum usbh_orientation orient) {
     if (usbh_rmw(io, USBH_WIN_DWC3_GLOBALS, USBH_DWC3_GUSB3PIPECTL0,
                  USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST, USBH_DWC3_GUSB3PIPECTL_PHYSOFTRST)) return -346;

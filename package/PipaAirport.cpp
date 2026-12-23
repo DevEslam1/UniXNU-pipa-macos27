@@ -363,8 +363,12 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
 }
 unsigned gResultsShown;
 unsigned gResultLines;   // scan result lines in this boot's log; unlike gResultsShown it never starts again
-// The regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one), else "XX".
+char gCachedCountry[3];
+// The regulatory country: cached host override (kCountryCode SET) if valid, else 802.11d Country element (id 7) of the strongest AP, else "XX".
 void country(char cc[3]) {
+  if (gCachedCountry[0] >= 'A' && gCachedCountry[0] <= 'Z' && gCachedCountry[1] >= 'A' && gCachedCountry[1] <= 'Z') {
+    cc[0] = gCachedCountry[0]; cc[1] = gCachedCountry[1]; cc[2] = 0; return;
+  }
   cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0; int best = -200; nw_bss_info b;
   for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
     if (nw_wifi_bss_get(i, &b) || b.signal_dbm <= best) continue;
@@ -523,7 +527,25 @@ int apple80211(bool set, apple80211req &rq) {
     case kDisassociate: case kDeauth: log(6, "PipaAirport: leave"); disconnect_user(); return 0;
     case kPowerSave: return 0;
     case kScanCacheClear: memset(&gAir, 0, sizeof gAir); return 0;
-    case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+    case kCountryCode: {
+      char in[4] = {};
+      if (rq.req_len >= 2 && rq.req_data) {
+        if (copy_in(rq, in, sizeof in)) return EFAULT;
+      } else if (rq.req_kernel && !rq.req_data) {
+        in[0] = static_cast<char>(rq.req_val & 0xff);
+        in[1] = static_cast<char>((rq.req_val >> 8) & 0xff);
+      }
+      auto up = [](char c) -> char { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c; };
+      const char c0 = up(in[0]), c1 = up(in[1]);
+      if (c0 >= 'A' && c0 <= 'Z' && c1 >= 'A' && c1 <= 'Z') {
+        gCachedCountry[0] = c0; gCachedCountry[1] = c1; gCachedCountry[2] = 0;
+        log(6, "PipaAirport: countryCode cached %c%c", c0, c1);
+      } else if (in[0] == 0 && in[1] == 0) {
+        gCachedCountry[0] = 0; gCachedCountry[1] = 0; gCachedCountry[2] = 0;
+      }
+      return 0;
+    }
+    case kLocale: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: {
       if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) post_event(kEvScanDone, nullptr, 0);
       return 0;
@@ -598,16 +620,47 @@ int apple80211(bool set, apple80211req &rq) {
     return answer_bytes(rq, cc, 3);
   }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
-  case kSupportedChannels: case kHwSupportedChannels: {
-    out.chans.version = 1; unsigned n = 0;
+  case kSupportedChannels: case kHwSupportedChannels: case kChannelsInfo: {
     // 2.4 GHz ch 1-13 (includes ETSI/EG ch 12-13) + 5 GHz UNII-1 (36-48), UNII-2A (52-64), UNII-2C (100-144), UNII-3 (149-165).
-    static const uint16_t known[] = {
+    static const uint16_t kSupportedFreqs[] = {
       2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
       5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
       5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
       5745, 5765, 5785, 5805, 5825
     };
-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
+    const unsigned kChanCount = static_cast<unsigned>(sizeof(kSupportedFreqs) / sizeof(kSupportedFreqs[0]));
+    if (type == kChannelsInfo) {
+      native_channels_info *info = static_cast<native_channels_info *>(IOMallocData(sizeof(native_channels_info)));
+      if (!info) return ENOMEM;
+      memset(info, 0, sizeof(native_channels_info));
+      struct FreeInfo { native_channels_info *p; ~FreeInfo() { IOFreeData(p, sizeof(native_channels_info)); } } freeInfo{info};
+      char cc[3];
+      country(cc);
+      info->country[0] = static_cast<uint8_t>(cc[0]);
+      info->country[1] = static_cast<uint8_t>(cc[1]);
+      info->country[2] = static_cast<uint8_t>(cc[2]);
+      info->count = static_cast<uint16_t>(kChanCount);
+      for (unsigned i = 0; i < kChanCount; ++i) {
+        const uint16_t f = kSupportedFreqs[i];
+        channel ch{};
+        fill_channel(ch, f);
+        const bool is5g = (f >= 4900);
+        const bool isDfs = (f >= 5260 && f <= 5720);
+        // Apple80211/Broadcom chanspec band bits: 0x1000 (2.4 GHz), 0x2000 (5 GHz), low byte channel number.
+        info->channel_spec[i] = static_cast<uint16_t>((ch.channel & 0xffu) | (is5g ? 0x2000u : 0x1000u));
+        info->channel[i] = static_cast<uint8_t>(ch.channel);
+        info->indoor[i] = 0;
+        info->dfs[i] = isDfs ? 1 : 0;
+        info->passive[i] = isDfs ? 1 : 0;
+        info->supports_40mhz[i] = (is5g || (f >= 2412 && f <= 2462)) ? 1 : 0;
+        info->supports_80mhz[i] = (is5g && f <= 5805) ? 1 : 0;
+        info->fw_channel_spec[i] = ch.flags | 0x80u;
+        info->channel_bitmap[i] = 1u;
+      }
+      return copy_out(rq, info, sizeof(native_channels_info));
+    }
+    out.chans.version = 1; unsigned n = 0;
+    for (uint16_t f : kSupportedFreqs) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n;
 #ifdef PIPA_AIRPORT_VERBOSE_DIAG
     static unsigned chanLogged;
@@ -620,10 +673,6 @@ int apple80211(bool set, apple80211req &rq) {
     }
 #endif
     return copy_out(rq, &out.chans, sizeof out.chans); }
-  case kChannelsInfo: {
-    const uint32_t hdr[4] = { 1, 0, 0, 0 };
-    return copy_out(rq, hdr, sizeof hdr);
-  }
   case kScanResult: {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
     nw_bss_info b; const int count = nw_wifi_bss_count();

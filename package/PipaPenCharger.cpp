@@ -14,6 +14,7 @@
 #ifndef PIPA_PEN_NO_HID_DEVICE
 #include <IOKit/hid/IOHIDDevice.h>
 #endif
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -27,6 +28,15 @@ extern "C" {
 #include "PenChargerBoard.h"
 #include "ExtraDriversPolicy.h"
 #include "PipaPenCharger.h"
+
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
+#ifdef PIPA_PEN_HAVE_MACOS27_ABI
+#include <mach/kmod.h>
+extern kmod_info_t g_kernel_kmod_info;
+void pipa_pen_static_init(void) __asm__("__GLOBAL__sub_I_PipaPenCharger.cpp");
+#endif
 
 char native_pen_rows[4][120];
 volatile uint32_t native_pen_stage_req;
@@ -148,6 +158,7 @@ OSDefineMetaClassAndStructors(PipaPenChargerService, IOService)
 struct PenState {
     Region gcc, tlmm, se;
     PipaPenChargerService *svc = nullptr;
+    IOLock *i2cLock = nullptr;
 #ifndef PIPA_PEN_NO_HID_DEVICE
     PipaStylusHid *volatile stylusHid = nullptr;
 #endif
@@ -158,6 +169,9 @@ struct PenState {
     unsigned fullSocCnt = 0;
     unsigned misalignCnt = 0;
     bool stylusWasInRange = false;
+    bool irqAttached = false;
+    volatile uint32_t irqWake = 0;
+    volatile uint32_t irqCount = 0;
 };
 
 PenState gPen;
@@ -237,14 +251,37 @@ int geniI2cRead(uintptr_t se, uint8_t addr7, uint8_t *rx, size_t len) {
 // NuVolta RX1665 uses 16-bit big-endian register addresses (nu1665.c:56-60 reg_bits=16, val_bits=8).
 int rx1665WriteReg(uintptr_t se, uint16_t reg, uint8_t val) {
     uint8_t buf[3] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xffu), val };
-    return geniI2cWrite(se, PEN_I2C_ADDR, buf, sizeof buf, 0);
+    if (gPen.i2cLock) IOLockLock(gPen.i2cLock);
+    int rc = geniI2cWrite(se, PEN_I2C_ADDR, buf, sizeof buf, 0);
+    if (gPen.i2cLock) IOLockUnlock(gPen.i2cLock);
+    return rc;
 }
 
 int rx1665ReadBuf(uintptr_t se, uint16_t reg, uint8_t *out, size_t len) {
     uint8_t addr[2] = { static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xffu) };
+    if (gPen.i2cLock) IOLockLock(gPen.i2cLock);
     int rc = geniI2cWrite(se, PEN_I2C_ADDR, addr, sizeof addr, 1);
-    if (rc != 0) return rc;
-    return geniI2cRead(se, PEN_I2C_ADDR, out, len);
+    if (rc == 0) rc = geniI2cRead(se, PEN_I2C_ADDR, out, len);
+    if (gPen.i2cLock) IOLockUnlock(gPen.i2cLock);
+    return rc;
+}
+
+int penCheckTlmmIrq(void) {
+    if (!gPen.tlmm.va) return 0;
+    const uint32_t stOff = pen_tlmm_ctl_off(PEN_GPIO_RX_IRQ) + PEN_GPIO_INTR_STATUS_OFF;
+    const uint32_t st = rd32(gPen.tlmm.va, stOff);
+    if (st & 1u) {
+        wr32(gPen.tlmm.va, stOff, 0u);
+        __atomic_fetch_add(&gPen.irqCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPen.irqWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gPen.irqWake);
+        return 1;
+    }
+    return 0;
+}
+
+void penTlmmSpiHandler(void *) {
+    (void)penCheckTlmmIrq();
 }
 
 void setReverseChargeHw(uintptr_t tlmm, uintptr_t se, bool enable) {
@@ -354,6 +391,12 @@ void penThread(void *, wait_result_t) {
 
     gPen.fwRev = rd32(gPen.se.va, PEN_GENI_FW_REVISION_RO);
     geniI2cInit(gPen.se.va);
+    gPen.i2cLock = IOLockAlloc();
+    if (!gPen.i2cLock) {
+        native_pen_error = -12;
+        formatRows("stage2-lock-failed");
+        return;
+    }
     native_pen_stage_done = PEN_STAGE_BUS_INIT;
     formatRows("stage2-i2c8-ready");
     if (req < PEN_STAGE_IDENTIFY) return;
@@ -376,6 +419,13 @@ void penThread(void *, wait_result_t) {
     if (req < PEN_STAGE_ACTIVE) return;
 
     // Stage 4: publish PipaPenChargerService + PipaStylusHid and run Hall3/Hall4 charging supervisor.
+#ifdef PIPA_PEN_HAVE_MACOS27_ABI
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (modHandle) {
+        pipa_pen_static_init();
+        (void)OSMetaClass::postModLoad(modHandle);
+    }
+#endif
     IOService *plat = IOService::getPlatform();
     PipaPenChargerService *svc = new PipaPenChargerService;
     if (svc && svc->init() && plat && svc->attach(plat) && svc->start(plat)) {
@@ -395,6 +445,20 @@ void penThread(void *, wait_result_t) {
         hid->release();
     }
 #endif
+
+    // Configure falling-edge non-threaded TLMM IRQ on PEN_GPIO_RX_IRQ (GPIO 113 NORTH, Linux patch 0102).
+    wr32(gPen.tlmm.va, pen_tlmm_ctl_off(PEN_GPIO_RX_IRQ) + PEN_GPIO_INTR_STATUS_OFF, 0u);
+    wr32(gPen.tlmm.va, pen_tlmm_ctl_off(PEN_GPIO_RX_IRQ) + PEN_GPIO_INTR_CFG_OFF, pen_tlmm_intr_cfg_falling());
+    if (&armcpu_spi_attach != nullptr) {
+        uint32_t rb = 0;
+        uint64_t router = 0;
+        IOReturn irc = armcpu_spi_attach(PEN_TLMM_SUMMARY_INTID, false, penTlmmSpiHandler, nullptr, &rb, &router);
+        // kIOReturnExclusiveAccess means TouchProbe owns INTID 240 and fans out to pipa_pen_on_tlmm_irq().
+        if (irc == kIOReturnSuccess || irc == kIOReturnExclusiveAccess) {
+            gPen.irqAttached = true;
+            if (irc == kIOReturnSuccess && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(PEN_TLMM_SUMMARY_INTID, false);
+        }
+    }
 
     native_pen_stage_done = PEN_STAGE_ACTIVE;
     formatRows("stage4-running");
@@ -422,7 +486,15 @@ void penThread(void *, wait_result_t) {
 
         if (gPen.svc) gPen.svc->publishTelemetry(attached, fsm.chg_active != 0, gPen.telem, gPen.fw);
         formatRows(fsm.chg_active ? "stage4-charging" : (attached ? "stage4-docked" : "stage4-idle"));
-        IOSleep(1000u);
+        if (gPen.irqAttached) {
+            uint64_t deadline;
+            clock_interval_to_deadline(1000u, kMillisecondScale, &deadline);
+            assert_wait_deadline((event_t)&gPen.irqWake, THREAD_UNINT, deadline);
+            if (__atomic_exchange_n(&gPen.irqWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+            thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(1000u);
+        }
     }
 }
 
@@ -469,4 +541,8 @@ extern "C" void pipa_pen_handle_touch_frame(const uint8_t *touch_data, size_t le
         native_stylus_reports = native_stylus_reports + 1u;
     }
 #endif
+}
+
+extern "C" int pipa_pen_on_tlmm_irq(void) {
+    return penCheckTlmmIrq();
 }

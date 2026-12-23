@@ -148,6 +148,10 @@ int main(void) {
     pen[13] ^= 0x01u;
     CHECK(nvt_parse_stylus(touch, sizeof touch, &sr) == -1);
 
-    puts("PASS: pipa pen charger & stylus (i2c8/QUP1-SE0, TLMM tiles, RX1665 FW/SRAM/Hall, NT36532 WGP HID)");
+    // 7. Verify falling-edge TLMM IRQ config for PEN_GPIO_RX_IRQ (GPIO 113 NORTH, patch 0102).
+    CHECK(PEN_TLMM_SUMMARY_INTID == 240u);
+    CHECK(pen_tlmm_intr_cfg_falling() == (1u | 2u | (2u << 2) | (1u << 4) | (3u << 5)));
+
+    puts("PASS: pipa pen charger & stylus (i2c8/QUP1-SE0, TLMM tiles/IRQ, RX1665 FW/SRAM/Hall, NT36532 WGP HID)");
     return 0;
 }

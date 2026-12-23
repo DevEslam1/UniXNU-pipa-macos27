@@ -1034,4 +1034,134 @@ static inline uint32_t bt_serial_update_rx_state(uint32_t state, uint32_t rx_cou
     return state;
 }
 
+// Qualcomm IBS sleep/wake state machine, ACL/A2DP TX headroom, baud selection, and IRQ storm guard.
+#define BT_IBS_IDLE_SLEEP_MS      500u
+#define BT_IBS_WAKE_RETRY_MS      20u
+#define BT_IBS_WAKE_MAX_TRIES     10u
+#define BT_ACL_TX_HEADROOM_MIN    128u
+#define BT_IRQ_STORM_MAX_PER_SEC  20000u
+
+enum bt_ibs_state {
+    BT_IBS_ASLEEP = 0,
+    BT_IBS_WAKING = 1,
+    BT_IBS_AWAKE  = 2,
+};
+
+struct bt_ibs_sm {
+    enum bt_ibs_state state;
+    uint8_t  asked_wake;
+    uint8_t  answer_wake;
+    uint8_t  wake_tries;
+    uint8_t  pad;
+    uint64_t last_activity_ms;
+    uint64_t wake_sent_ms;
+    uint32_t sleep_sent_count;
+    uint32_t wake_sent_count;
+    uint32_t wake_ack_count;
+    uint32_t wake_timeout_count;
+};
+
+static inline void bt_ibs_init(struct bt_ibs_sm *sm, uint64_t now_ms) {
+    if (!sm) return;
+    sm->state = BT_IBS_ASLEEP;
+    sm->asked_wake = 0u;
+    sm->answer_wake = 0u;
+    sm->wake_tries = 0u;
+    sm->pad = 0u;
+    sm->last_activity_ms = now_ms;
+    sm->wake_sent_ms = 0u;
+    sm->sleep_sent_count = 0u;
+    sm->wake_sent_count = 0u;
+    sm->wake_ack_count = 0u;
+    sm->wake_timeout_count = 0u;
+}
+
+static inline void bt_ibs_reset(struct bt_ibs_sm *sm, uint64_t now_ms) {
+    if (!sm) return;
+    sm->state = BT_IBS_ASLEEP;
+    sm->asked_wake = 0u;
+    sm->answer_wake = 0u;
+    sm->wake_tries = 0u;
+    sm->last_activity_ms = now_ms;
+    sm->wake_sent_ms = 0u;
+}
+
+static inline void bt_ibs_record_activity(struct bt_ibs_sm *sm, uint64_t now_ms) {
+    if (!sm) return;
+    sm->last_activity_ms = now_ms;
+}
+
+static inline void bt_ibs_on_rx(struct bt_ibs_sm *sm, unsigned saw_bits, uint64_t now_ms) {
+    if (!sm) return;
+    if (saw_bits & BT_IBS_SAW_WAKE) {
+        sm->answer_wake = 1u;
+        sm->last_activity_ms = now_ms;
+    }
+    if (saw_bits & BT_IBS_SAW_ACK) {
+        sm->state = BT_IBS_AWAKE;
+        sm->asked_wake = 0u;
+        sm->wake_tries = 0u;
+        sm->wake_ack_count++;
+        sm->last_activity_ms = now_ms;
+    }
+}
+
+// Returns 1 when idle timeout elapsed while awake and safe to send 0xFE SLEEP_IND.
+static inline int bt_ibs_should_send_sleep(const struct bt_ibs_sm *sm, int active, int tx_pending,
+                                           int between_pkts, uint64_t now_ms, uint32_t idle_ms) {
+    if (!sm || !active || tx_pending || !between_pkts) return 0;
+    if (sm->state != BT_IBS_AWAKE || sm->answer_wake) return 0;
+    if (idle_ms == 0u) idle_ms = BT_IBS_IDLE_SLEEP_MS;
+    return (now_ms >= sm->last_activity_ms && (now_ms - sm->last_activity_ms) >= idle_ms) ? 1 : 0;
+}
+
+static inline void bt_ibs_note_sleep_sent(struct bt_ibs_sm *sm, uint64_t now_ms) {
+    if (!sm) return;
+    sm->state = BT_IBS_ASLEEP;
+    sm->asked_wake = 0u;
+    sm->wake_tries = 0u;
+    sm->sleep_sent_count++;
+    sm->last_activity_ms = now_ms;
+}
+
+// Returns 0 = no action/wait, 1 = transmit 0xFD WAKE_IND, 2 = retry budget exhausted (proceed awake).
+static inline int bt_ibs_next_tx_action(struct bt_ibs_sm *sm, int tx_pending, uint64_t now_ms) {
+    if (!sm || !tx_pending || sm->state == BT_IBS_AWAKE) return 0;
+    if (!sm->asked_wake || (now_ms >= sm->wake_sent_ms && (now_ms - sm->wake_sent_ms) > BT_IBS_WAKE_RETRY_MS)) {
+        if (sm->wake_tries >= BT_IBS_WAKE_MAX_TRIES) {
+            sm->state = BT_IBS_AWAKE;
+            sm->asked_wake = 0u;
+            sm->wake_timeout_count++;
+            sm->last_activity_ms = now_ms;
+            return 2;
+        }
+        sm->state = BT_IBS_WAKING;
+        sm->asked_wake = 1u;
+        sm->wake_sent_ms = now_ms;
+        sm->wake_tries++;
+        sm->wake_sent_count++;
+        return 1;
+    }
+    return 0;
+}
+
+// Verify sufficient TX headroom for A2DP/ACL bursts without overflowing the UART FIFO.
+static inline int bt_acl_has_tx_headroom(uint32_t free_bytes, uint32_t pending_bytes, uint32_t pkt_len) {
+    if (free_bytes < BT_ACL_TX_HEADROOM_MIN) return 0;
+    if (pending_bytes > free_bytes) return 0;
+    return (free_bytes - pending_bytes) >= pkt_len ? 1 : 0;
+}
+
+// Select validated operating baud: allows optional 3.2 Mbps (3200000) otherwise defaults to 3.0 Mbps (BT_OPER_BAUD).
+static inline uint32_t bt_select_oper_baud(uint32_t requested_baud) {
+    return (requested_baud == 3200000u) ? 3200000u : BT_OPER_BAUD;
+}
+
+// Returns 1 if observed IRQ rate exceeds max_per_sec over window_ms (storm guard fallback to polling).
+static inline int bt_irq_storm_tripped(uint32_t count_in_window, uint32_t window_ms, uint32_t max_per_sec) {
+    if (window_ms == 0u || max_per_sec == 0u) return 0;
+    uint64_t scaled = (uint64_t)count_in_window * 1000ULL;
+    return (scaled > (uint64_t)max_per_sec * (uint64_t)window_ms) ? 1 : 0;
+}
+
 #endif

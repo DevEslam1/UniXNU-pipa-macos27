@@ -54,6 +54,7 @@ volatile int32_t  pipa_audio_volume_db_tenths = -240;
 volatile uint32_t pipa_audio_muted = 1u;
 volatile uint32_t pipa_audio_silence_automute = 1u;
 volatile uint32_t pipa_audio_peak_sample;
+volatile uint32_t pipa_audio_iv2ch_active;
 volatile int pipa_audio_error;
 
 namespace {
@@ -83,6 +84,8 @@ struct AudioState {
     AmpRuntime amps[AUD_AMP_COUNT];
     bool hwReady = false;
     bool streaming = false;
+    bool iv2chActive = false;
+    bool allowFullScale = false;
     unsigned volumePct = 50u;
     int32_t volumeDbTenths = -240;
     bool useDbCurve = false;
@@ -275,7 +278,8 @@ int configureAmpLocked(unsigned idx) {
     (void)awWriteReg16Locked(d, AW_REG_ID, AW_SOFT_RESET_VAL);
     IOSleep(2);
 
-    uint16_t safeVol = aw_percent_to_vol_reg(gAud.volumePct, AW_VOL_SAFE_CAP_STEPS);
+    uint32_t minCap = aw_safe_cap_steps(gAud.iv2chActive ? 1 : 0, gAud.allowFullScale ? 1 : 0);
+    uint16_t safeVol = aw_percent_to_vol_reg(gAud.volumePct, minCap);
     bool usedAcf = false;
 
     if (&pipa_audio_acf_fw != nullptr && &pipa_audio_acf_size != nullptr && pipa_audio_acf_size >= AW_ACF_HDR_SIZE) {
@@ -291,6 +295,12 @@ int configureAmpLocked(unsigned idx) {
                     val = static_cast<uint16_t>(val | AW_SYSCTRL_HMUTE | AW_SYSCTRL_PWDN | AW_SYSCTRL_AMPPD);
                 } else if (addr == AW_REG_SYSCTRL2) {
                     val = static_cast<uint16_t>((val & ~AW_VOL_MASK) | safeVol);
+                } else if (gAud.iv2chActive && addr == AW_REG_I2SCTRL1) {
+                    val = aw_iv2ch_i2sctrl1(d.channel);
+                } else if (gAud.iv2chActive && addr == AW_REG_I2SCTRL2) {
+                    val = aw_iv2ch_i2sctrl2(d.channel);
+                } else if (gAud.iv2chActive && addr == AW_REG_I2SCTRL3) {
+                    val = aw_iv2ch_i2sctrl3(d.channel);
                 }
                 int rc = awWriteReg16Locked(d, static_cast<uint8_t>(addr), val);
                 if (rc) return rc;
@@ -305,7 +315,8 @@ int configureAmpLocked(unsigned idx) {
             if (kFallbackRegs[i].reg == AW_REG_SYSCTRL2) {
                 val = safeVol;
             } else if (kFallbackRegs[i].reg >= AW_REG_I2SCTRL1 && kFallbackRegs[i].reg <= AW_REG_I2SCTRL3 && d.index < 4u) {
-                val = kAwStockI2sCtrl[d.index][kFallbackRegs[i].reg - AW_REG_I2SCTRL1];
+                unsigned k = kFallbackRegs[i].reg - AW_REG_I2SCTRL1;
+                val = gAud.iv2chActive ? kAwIv2chI2sCtrl[d.index][k] : kAwStockI2sCtrl[d.index][k];
             }
             int rc = awWriteReg16Locked(d, kFallbackRegs[i].reg, val);
             if (rc) return rc;
@@ -327,9 +338,10 @@ int configureAmpLocked(unsigned idx) {
 }
 
 int applyGainAndMuteAllLocked(void) {
+    uint32_t minCap = aw_safe_cap_steps(gAud.iv2chActive ? 1 : 0, gAud.allowFullScale ? 1 : 0);
     uint16_t volReg = gAud.useDbCurve
-        ? aw_db_tenths_to_vol_reg(gAud.volumeDbTenths, AW_VOL_SAFE_CAP_STEPS)
-        : aw_percent_to_vol_reg(gAud.volumePct, AW_VOL_SAFE_CAP_STEPS);
+        ? aw_db_tenths_to_vol_reg(gAud.volumeDbTenths, minCap)
+        : aw_percent_to_vol_reg(gAud.volumePct, minCap);
     int lastErr = 0;
     uint32_t activeCount = 0u;
     bool silentMute = gAud.streaming && (gAud.pcmGuard.auto_muted != 0u);
@@ -355,6 +367,7 @@ int applyGainAndMuteAllLocked(void) {
     pipa_audio_muted = gAud.muted ? 1u : 0u;
     pipa_audio_silence_automute = gAud.pcmGuard.auto_muted;
     pipa_audio_peak_sample = gAud.pcmGuard.peak_abs;
+    pipa_audio_iv2ch_active = gAud.iv2chActive ? 1u : 0u;
     return lastErr;
 }
 
@@ -737,12 +750,45 @@ extern "C" int pipa_audio_amps(const char *verb, uint32_t steps) {
     else if (!strncmp(verb, "status", 6)) rc = amplifiersLocked("status", 0, 0, -1);
     else if (!strncmp(verb, "off", 3)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("off", 0, kAmpOff, AW_VOL_MUTE_STEPS);}
     else if (!strncmp(verb, "clock", 5)) {gAmpSteps = 0; gAmpPhase = kAmpIdle; rc = amplifiersLocked("clock", AW_SYSCTRL_PWDN, AW_SYSCTRL_HMUTE | AW_SYSCTRL_AMPPD, AW_VOL_MUTE_STEPS);}
-    else if (!strncmp(verb, "on", 2) && steps >= AW_VOL_SAFE_CAP_STEPS && steps <= AW_VOL_MUTE_STEPS) {
+    else if (!strncmp(verb, "on", 2) &&
+             steps >= aw_safe_cap_steps(gAud.iv2chActive ? 1 : 0, gAud.allowFullScale ? 1 : 0) &&
+             steps <= AW_VOL_MUTE_STEPS) {
         gAmpSteps = steps;      // takes effect when the line starts (pipa_audio_line)
         rc = 0;
     }
     IOLockUnlock(gAud.lock);
     return rc > 0 ? rc : rc ? EIO : 0;
+}
+
+extern "C" int pipa_audio_set_iv2ch_active(int active) {
+    if (!gAud.lock || !gAud.hwReady) {
+        pipa_audio_iv2ch_active = active ? 1u : 0u;
+        return 0;
+    }
+    IOLockLock(gAud.lock);
+    const bool want = (active != 0);
+    int rc = 0;
+    if (gAud.iv2chActive != want) {
+        gAud.iv2chActive = want;
+        for (unsigned i = 0; i < AUD_AMP_COUNT; ++i) {
+            if (!gAud.amps[i].configured) continue;
+            const struct aud_amp_desc &d = kPipaAmps[i];
+            if (d.index >= 4u) continue;
+            const uint16_t r1 = want ? aw_iv2ch_i2sctrl1(d.channel) : kAwStockI2sCtrl[d.index][0];
+            const uint16_t r2 = want ? aw_iv2ch_i2sctrl2(d.channel) : kAwStockI2sCtrl[d.index][1];
+            const uint16_t r3 = want ? aw_iv2ch_i2sctrl3(d.channel) : kAwStockI2sCtrl[d.index][2];
+            int wrc = awWriteReg16Locked(d, AW_REG_I2SCTRL1, r1);
+            if (!wrc) wrc = awWriteReg16Locked(d, AW_REG_I2SCTRL2, r2);
+            if (!wrc) wrc = awWriteReg16Locked(d, AW_REG_I2SCTRL3, r3);
+            if (wrc) rc = wrc;
+        }
+        int grc = applyGainAndMuteAllLocked();
+        if (!rc) rc = grc;
+    } else {
+        pipa_audio_iv2ch_active = want ? 1u : 0u;
+    }
+    IOLockUnlock(gAud.lock);
+    return rc;
 }
 // From PipaSound: after the line's clock started, and before it stops. Does nothing until "amp on".
 // Two of the four amplifiers lock only 0.6 to 1.9 s after the line starts (perf46), so the output is not switched on here:
@@ -789,6 +835,12 @@ extern "C" void pipa_audio_line_poll(uint64_t now) {
 
 static void amplifierStages(uint32_t stage) {
     pipa_audio_stage_req = stage;
+    uint32_t iv2chArg = 0u, fullArg = 0u;
+    (void)PE_parse_boot_argn("pipa-audio-iv2ch", &iv2chArg, sizeof iv2chArg);
+    (void)PE_parse_boot_argn("pipa-audio-full", &fullArg, sizeof fullArg);
+    gAud.iv2chActive = (iv2chArg != 0u);
+    gAud.allowFullScale = (fullArg != 0u);
+    pipa_audio_iv2ch_active = gAud.iv2chActive ? 1u : 0u;
     gAud.lock = IOLockAlloc();
     if (!gAud.lock) {
         pipa_audio_error = -1;

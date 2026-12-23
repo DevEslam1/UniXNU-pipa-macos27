@@ -117,6 +117,22 @@ static inline uint32_t kbd_pin_cfg(unsigned pull, unsigned func, unsigned drive_
     return (pull & 3u) | ((func & 15u) << 2) | ((drive_code & 7u) << 6) | (output_enable ? KBD_TLMM_OE : 0u);
 }
 
+// TLMM summary interrupt (shared GIC SPI 208 -> INTID 240, matches TouchBoard.h & SensorsSleepBoard.h).
+#define KBD_TLMM_SUMMARY_INTID      240u
+#define KBD_GPIO_INTR_CFG_OFF       0x8u
+#define KBD_GPIO_INTR_STATUS_OFF    0xcu
+#define KBD_TLMM_CFG_RISE_IRQ       0x77u           // INTR_ENABLE | POLARITY=high | DETECT=rising | RAW_STATUS | TARGET=apps
+#define KBD_TLMM_CFG_BOTH_EDGE_IRQ  0x7fu           // INTR_ENABLE | POLARITY=high | DETECT=dual-edge | RAW_STATUS | TARGET=apps
+#define KBD_SLEEP_TIMEOUT_MS        20000u          // nanosic_803 patch 0240: park MCU after 20s idle
+
+static inline uint32_t kbd_tlmm_intr_cfg_rising(void) {
+    return KBD_TLMM_CFG_RISE_IRQ;
+}
+
+static inline uint32_t kbd_tlmm_intr_cfg_both_edges(void) {
+    return KBD_TLMM_CFG_BOTH_EDGE_IRQ;
+}
+
 // ============================================================================================================================
 // 4. GENI I2C Registers & 19.2 MHz TCXO Timing (i2c-qcom-geni.c, matches BacklightBoard.h)
 // ============================================================================================================================
@@ -246,6 +262,18 @@ static inline void kbd_build_caps_led_cmd(uint8_t out[KBD_NANOSIC_WRITE_LEN], in
     out[0] = 0x32u; out[1] = 0x00u; out[2] = 0x4eu; out[3] = 0x31u;
     out[4] = 0x80u; out[5] = 0x38u; out[6] = 0x26u; out[7] = 0x01u;
     out[8] = enable ? 1u : 0u;
+    uint8_t sum = 0u;
+    for (unsigned i = 2u; i < 9u; ++i) sum = (uint8_t)(sum + out[i]);
+    out[9] = sum;
+}
+
+// Build the 66-byte Nanosic 803 screen/power state command (patch 0240):
+// {0x32, 0x00, 0x4e, 0x31, 0x80, 0x38, 0x25, 0x01, on} with byte-sum checksum of bytes 2..8 at out[9].
+static inline void kbd_build_screen_state_cmd(uint8_t out[KBD_NANOSIC_WRITE_LEN], int on) {
+    __builtin_memset(out, 0, KBD_NANOSIC_WRITE_LEN);
+    out[0] = 0x32u; out[1] = 0x00u; out[2] = 0x4eu; out[3] = 0x31u;
+    out[4] = 0x80u; out[5] = 0x38u; out[6] = 0x25u; out[7] = 0x01u;
+    out[8] = on ? 1u : 0u;
     uint8_t sum = 0u;
     for (unsigned i = 2u; i < 9u; ++i) sum = (uint8_t)(sum + out[i]);
     out[9] = sum;

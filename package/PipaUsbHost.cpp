@@ -762,8 +762,27 @@ bool PipaUsbHostNub::start(IOService *provider) {
     return true;
 }
 
+static volatile uint32_t gUsbPmSuspended = 0u;
+static volatile uint32_t gUsbRuntimeSuspended = 0u;
+
 IOReturn PipaUsbHostNub::setPowerState(unsigned long powerStateOrdinal, IOService *) {
-    IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(%lu)\n", powerStateOrdinal);
+    const bool wantOn = (powerStateOrdinal != 0ul);
+    if (!wantOn) {
+        __atomic_store_n(&gUsbPmSuspended, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUsbRuntimeSuspended, 1u, __ATOMIC_RELEASE);
+        IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(0) suspended\n");
+        return kIOPMAckImplied;
+    }
+    // 0232-usb-dwc3-qcom-legacy-skip-resume-when-already-runtime-suspended.patch:
+    // If already runtime-suspended, clear pm_suspended and skip redundant clock/DDR re-enable.
+    if (__atomic_load_n(&gUsbRuntimeSuspended, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gUsbPmSuspended, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUsbRuntimeSuspended, 0u, __ATOMIC_RELEASE);
+        IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(1) fast-resume from runtime suspend\n");
+        return kIOPMAckImplied;
+    }
+    __atomic_store_n(&gUsbPmSuspended, 0u, __ATOMIC_RELEASE);
+    IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(%lu) resumed\n", powerStateOrdinal);
     return kIOPMAckImplied;
 }
 
@@ -854,8 +873,12 @@ IOReturn PipaUsbHostNub::disableInterrupt(int source) {
 
 [[maybe_unused]] static void secondaryIrqWorker(void *, wait_result_t) {
     for (;;) {
+        if (__atomic_load_n(&gUsbPmSuspended, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(250u);
+            continue;
+        }
         const bool connected = PipaUsbHostNub::pollSecondary();
-        IOSleep(connected ? 1u : 50u);
+        IOSleep(connected ? 1u : 100u);
     }
 }
 

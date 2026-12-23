@@ -53,6 +53,31 @@ int main(void) {
     CHECK(!p.error && p.reuse && p.slot == 7);
     // XNU's memory on pipa ends at 0x980000000 + 0x80000000: inside the 36-bit width; beyond it is refused.
     CHECK(smmu_plan_bypass(&io, TB_QUP_SMMU_SID, 1ULL << 36, 0x1000).error);
-    puts("PASS: pipa touch board (TLMM tiles, clocks, SMMU pass-through on the tablet's SMMU)");
+    // Panel-maker detection via GPIO 30 NORTH (0019/0020): LOW = CSOT 0x36, HIGH = Tianma 0x42.
+    CHECK(TB_GPIO_PANEL_ID == 30u);
+    CHECK(tb_panel_maker_from_gpio30(0u) == TB_PANEL_MAKER_CSOT);
+    CHECK(tb_panel_maker_from_gpio30(1u) == TB_PANEL_MAKER_TIANMA);
+    // Runtime FW selection falls back cleanly to Tianma when CSOT blob is absent.
+    {
+        static const uint8_t tm_fw[4] = {1, 2, 3, 4};
+        static const uint8_t csot_fw[4] = {5, 6, 7, 8};
+        const uint8_t *sel = NULL;
+        uint32_t sz = 0;
+        int is_csot = 0;
+        CHECK(tb_select_fw_blob(TB_PANEL_MAKER_CSOT, tm_fw, sizeof tm_fw, NULL, 0, &sel, &sz, &is_csot) == 0 &&
+              sel == tm_fw && sz == sizeof tm_fw && is_csot == 0);
+        CHECK(tb_select_fw_blob(TB_PANEL_MAKER_CSOT, tm_fw, sizeof tm_fw, csot_fw, sizeof csot_fw, &sel, &sz, &is_csot) == 0 &&
+              sel == csot_fw && sz == sizeof csot_fw && is_csot == 1);
+        CHECK(tb_select_fw_blob(TB_PANEL_MAKER_TIANMA, tm_fw, sizeof tm_fw, csot_fw, sizeof csot_fw, &sel, &sz, &is_csot) == 0 &&
+              sel == tm_fw && sz == sizeof tm_fw && is_csot == 0);
+    }
+    // Rate-limited IRQ recovery exponential backoff capped at TB_TLMM_IRQ_RECOVER_MAX_MS.
+    CHECK(tb_irq_recover_delay_ms(0u) == 5000u);
+    CHECK(tb_irq_recover_delay_ms(1u) == 10000u);
+    CHECK(tb_irq_recover_delay_ms(2u) == 20000u);
+    CHECK(tb_irq_recover_delay_ms(3u) == 40000u);
+    CHECK(tb_irq_recover_delay_ms(4u) == TB_TLMM_IRQ_RECOVER_MAX_MS);
+    CHECK(tb_irq_recover_delay_ms(10u) == TB_TLMM_IRQ_RECOVER_MAX_MS);
+    puts("PASS: pipa touch board (TLMM tiles, clocks, SMMU pass-through, panel-ID FW select, IRQ recovery)");
     return 0;
 }

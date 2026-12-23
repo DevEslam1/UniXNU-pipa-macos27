@@ -34,6 +34,10 @@ void pipa_pen_charger_probe(void);
 // Safe no-op if pipa-pen < 4 or no pen packet is present.
 void pipa_pen_handle_touch_frame(const uint8_t *touch_data, size_t len, uint32_t abs_x_max, uint32_t abs_y_max);
 
+// Shared TLMM summary IRQ (INTID 240) fan-out hook invoked by TouchProbe when sharing the interrupt line.
+// Returns 1 if PEN_GPIO_RX_IRQ (GPIO 113 NORTH) was latched and cleared, 0 otherwise.
+int pipa_pen_on_tlmm_irq(void);
+
 #ifdef __cplusplus
 }
 #endif

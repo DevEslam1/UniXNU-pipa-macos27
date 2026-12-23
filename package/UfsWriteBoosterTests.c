@@ -38,6 +38,15 @@ int main(void) {
     assert(ufs_wb_parse_dev_desc(desc, sizeof(desc), &caps) == 0);
     assert(caps.supported == 0);
 
+    // 0215: HW auto-hibern8 + SW clk-gating collision sets BROKEN_AUTO_HIBERN8 quirk.
+    assert((ufs_qcom_apply_hibern8_quirks(UFS_CAP_HIBERN8_WITH_CLK_GATING, 0u) & UFS_QUIRK_BROKEN_AUTO_HIBERN8) != 0u);
+    assert((ufs_qcom_apply_hibern8_quirks(0u, 0u) & UFS_QUIRK_BROKEN_AUTO_HIBERN8) == 0u);
+
+    // 0214: Host reset error exit balances IRQ disable depth when reenable_intr is set.
+    assert(ufs_qcom_reset_exit_irq(1, 1) == 0);
+    assert(ufs_qcom_reset_exit_irq(0, 1) == 1);
+    assert(ufs_qcom_reset_exit_irq(1, 0) == 0);
+
     puts("PASS: UfsWriteBoosterTests");
     return 0;
 }

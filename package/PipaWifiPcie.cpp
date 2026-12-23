@@ -2180,3 +2180,64 @@ extern "C" void pipa_wifi_stop(void) {
     __atomic_store_n(&gWifi.stopRequested, 1u, __ATOMIC_RELEASE);
     signalWorkerWake();
 }
+
+namespace {
+struct wpb_pm_state gWifiPm;
+} // namespace
+
+#ifdef __clang__
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+extern "C" int pipa_wifi_ep_d3cold_enabled(void) {
+    unsigned enabled = 1u;
+    PE_parse_boot_argn("pipa-wifi-ep-d3cold", &enabled, sizeof enabled);
+    return enabled ? 1 : 0;
+}
+
+extern "C" int pipa_wifi_suspend(void) {
+    if (!gWifi.ready) return 0;
+    const int epOnly = pipa_wifi_ep_d3cold_enabled();
+    const uint32_t rcCaps = (WPB_PCI_EXP_TYPE_RC_PORT << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+    const uint32_t epCaps = (WPB_PCI_EXP_TYPE_ENDPOINT << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+    const int veto = wpb_pci_can_veto_d3cold(epCaps, epOnly) && !wpb_pci_can_veto_d3cold(rcCaps, epOnly);
+    gWifiPm.d3cold_vetoed = static_cast<uint32_t>(veto);
+    gWifiPm.suspended = 1u;
+    gWifiPm.suspend_count++;
+    gWifi.linkUp = false;
+    if (&pipa_eth_set_link) pipa_eth_set_link(0, 0ULL);
+    IOLog("PipaWifiPcie: suspend (ep_d3cold=%d veto=%d count=%u)\n",
+          epOnly, veto, gWifiPm.suspend_count);
+    return 0;
+}
+
+extern "C" int pipa_wifi_resume(void) {
+    if (!gWifi.ready) return 0;
+    gWifiPm.suspended = 0u;
+    gWifiPm.resume_count++;
+    if (gWifi.dbi.va) {
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_STATUS, 0xffffffffu);
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_MASK, 0u);
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_ENABLE, 0xffffffffu);
+    }
+    signalWorkerWake();
+    IOLog("PipaWifiPcie: resume (count=%u)\n", gWifiPm.resume_count);
+    return 0;
+}
+
+extern "C" int pipa_wifi_recover(void) {
+    if (!gWifi.ready || !gWifi.running) return -ENODEV;
+    gWifiPm.recover_count++;
+    gWifi.linkUp = false;
+    if (&pipa_eth_set_link) pipa_eth_set_link(0, 0ULL);
+    if (gWifi.dbi.va) {
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_STATUS, 0xffffffffu);
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_MASK, 0u);
+        wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_ENABLE, 0xffffffffu);
+    }
+    signalWorkerWake();
+    IOLog("PipaWifiPcie: ath11k recovery triggered (#%u)\n", gWifiPm.recover_count);
+    return 0;
+}
+#ifdef __clang__
+#pragma clang attribute pop
+#endif

@@ -31,6 +31,9 @@ extern "C" {
 #include "PipaKeyboard.h"
 
 extern uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 #ifdef PIPA_KBD_HAVE_MACOS27_HID_ABI
 extern kmod_info_t g_kernel_kmod_info;
 kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
@@ -44,6 +47,7 @@ volatile int native_kbd_error;
 volatile uint32_t native_kbd_packets;
 volatile uint32_t native_kbd_key_reports;
 volatile uint32_t native_kbd_tp_reports;
+volatile uint32_t native_kbd_status_wakes;
 }
 
 namespace {
@@ -199,7 +203,14 @@ struct KbdState {
     uint8_t verRsp[16] = {};
     uint32_t vregsVoted = 0;
     bool busReady = false;
+    bool irqAttached = false;
+    volatile bool powerOn = true;
+    bool mcuAsleep = false;
     uint8_t coverEnabled = 1u;
+    volatile uint32_t irqWake = 0;
+    volatile uint32_t statusWake = 0;
+    volatile uint32_t irqCount = 0;
+    uint64_t lastActivityMs = 0;
     kbd_tp_tracker tp = {};
 };
 
@@ -387,6 +398,46 @@ void resetAndWakeNanosic(uintptr_t tlmm) {
     }
 }
 
+void wakeNanosicIfNeeded(uintptr_t tlmm) {
+    if (!gKbd.mcuAsleep || !tlmm) return;
+    // Patch 0240: keep regulators powered across suspend; toggle active-low sleep GPIO (155) HIGH to wake.
+    wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_SLEEP), KBD_TLMM_IO_OUT);
+    IOSleep(25u);
+    gKbd.mcuAsleep = false;
+    gKbd.lastActivityMs = nowMs();
+}
+
+void sleepNanosic(uintptr_t tlmm) {
+    if (gKbd.mcuAsleep || !tlmm) return;
+    // Patch 0240: park MCU via active-low sleep GPIO (155 = LOW) without cutting pogo/LDO rails.
+    wr32(tlmm, kbd_tlmm_io_off(KBD_GPIO_SLEEP), 0u);
+    gKbd.mcuAsleep = true;
+}
+
+int kbdCheckTlmmIrq(void) {
+    if (!gKbd.tlmm.va) return 0;
+    const uint32_t irqOff = kbd_tlmm_ctl_off(KBD_GPIO_IRQ) + KBD_GPIO_INTR_STATUS_OFF;
+    const uint32_t stOff  = kbd_tlmm_ctl_off(KBD_GPIO_STATUS) + KBD_GPIO_INTR_STATUS_OFF;
+    const uint32_t irqSt  = rd32(gKbd.tlmm.va, irqOff);
+    const uint32_t stSt   = rd32(gKbd.tlmm.va, stOff);
+    if (irqSt & 1u) wr32(gKbd.tlmm.va, irqOff, 0u);
+    if (stSt & 1u) {
+        wr32(gKbd.tlmm.va, stOff, 0u);
+        if (!gKbd.powerOn) __atomic_store_n(&gKbd.statusWake, 1u, __ATOMIC_RELEASE);
+    }
+    if ((irqSt | stSt) & 1u) {
+        __atomic_fetch_add(&gKbd.irqCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gKbd.irqWake, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gKbd.irqWake);
+        return 1;
+    }
+    return 0;
+}
+
+void kbdTlmmSpiHandler(void *) {
+    (void)kbdCheckTlmmIrq();
+}
+
 void emitReport(const uint8_t *bytes, size_t len) {
     if (gKbd.hid) gKbd.hid->dispatchReport(bytes, len);
     pipa_kbd_report_sink_fn sink = gSink;
@@ -519,9 +570,27 @@ void kbdThread(void *, wait_result_t) {
     native_kbd_stage_done = KBD_STAGE_ACTIVE;
     formatRows("stage4-running");
 
+    // Configure TLMM rising-edge IRQ on KBD_GPIO_IRQ (100 NORTH) and KBD_GPIO_STATUS (46 SOUTH, patch 0241).
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_STATUS), kbd_pin_cfg(KBD_PULL_NONE, KBD_FUNC_GPIO, KBD_DRIVE_2MA, 0));
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_IRQ) + KBD_GPIO_INTR_STATUS_OFF, 0u);
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_STATUS) + KBD_GPIO_INTR_STATUS_OFF, 0u);
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_IRQ) + KBD_GPIO_INTR_CFG_OFF, kbd_tlmm_intr_cfg_rising());
+    wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_STATUS) + KBD_GPIO_INTR_CFG_OFF, kbd_tlmm_intr_cfg_rising());
+    if (&armcpu_spi_attach != nullptr) {
+        uint32_t rb = 0;
+        uint64_t router = 0;
+        IOReturn irc = armcpu_spi_attach(KBD_TLMM_SUMMARY_INTID, false, kbdTlmmSpiHandler, nullptr, &rb, &router);
+        // kIOReturnExclusiveAccess means TouchProbe owns INTID 240 and fans out to pipa_kbd_on_tlmm_irq().
+        if (irc == kIOReturnSuccess || irc == kIOReturnExclusiveAccess) {
+            gKbd.irqAttached = true;
+            if (irc == kIOReturnSuccess && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(KBD_TLMM_SUMMARY_INTID, false);
+        }
+    }
+
     // Publish initial Keyboard Power (0x07/0x66) state from Hall sensors (unixnu.com/porting/input §6).
     gKbd.hallN = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_N)) & KBD_TLMM_IO_IN;
     gKbd.hallS = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_S)) & KBD_TLMM_IO_IN;
+    gKbd.statusPin = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_STATUS)) & KBD_TLMM_IO_IN;
     gKbd.coverEnabled = static_cast<uint8_t>(kbd_cover_enabled(gKbd.hallN, gKbd.hallS));
     if (gKbd.hid) gKbd.hid->coverEnabled = gKbd.coverEnabled;
     {
@@ -530,9 +599,23 @@ void kbdThread(void *, wait_result_t) {
     }
 
     uint64_t lastTpMs = 0;
+    gKbd.lastActivityMs = nowMs();
     bool tpActive = false;
     uint32_t prevIrq = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN;
+    uint32_t prevStatus = gKbd.statusPin;
     for (;;) {
+        // Patch 0240/0241: KBD_GPIO_STATUS (GPIO 46 SOUTH, IRQ_TYPE_EDGE_RISING) is a wake IRQ while panel is off.
+        uint32_t statusNow = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_STATUS)) & KBD_TLMM_IO_IN;
+        bool statusRising = (statusNow && !prevStatus);
+        prevStatus = statusNow;
+        gKbd.statusPin = statusNow;
+        if (__atomic_exchange_n(&gKbd.statusWake, 0u, __ATOMIC_ACQ_REL) || (statusRising && !gKbd.powerOn)) {
+            native_kbd_status_wakes = native_kbd_status_wakes + 1u;
+            // Report wake activity via Keyboard Power / Consumer wake pulse (matches 0240 KEY_WAKEUP).
+            kbd_hid_power_report pr = { 2u, gKbd.coverEnabled };
+            emitReport(reinterpret_cast<const uint8_t *>(&pr), sizeof pr);
+        }
+
         // Gate keyboard & touchpad input on Hall lid/folio sensors and notify KeyboardEnabled changes.
         uint32_t hallN = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_N)) & KBD_TLMM_IO_IN;
         uint32_t hallS = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_HALL_S)) & KBD_TLMM_IO_IN;
@@ -566,7 +649,9 @@ void kbdThread(void *, wait_result_t) {
         }
 
         uint32_t irqNow = rd32(gKbd.tlmm.va, kbd_tlmm_io_off(KBD_GPIO_IRQ)) & KBD_TLMM_IO_IN;
-        if (irqNow && !prevIrq) {
+        if (gKbd.powerOn && irqNow && !prevIrq) {
+            wakeNanosicIfNeeded(gKbd.tlmm.va);
+            gKbd.lastActivityMs = nowMs();
             uint8_t pkt[KBD_NANOSIC_READ_LEN] = {};
             if (nanosicReadPacket(KBD_I2C_ADDR, pkt) == 0) {
                 native_kbd_packets = native_kbd_packets + 1u;
@@ -616,7 +701,22 @@ void kbdThread(void *, wait_result_t) {
 #endif
             tpActive = false;
         }
-        IOSleep(4u);
+
+        // Patch 0240: park MCU after 20s inactivity without cutting regulators.
+        if (gKbd.powerOn && !gKbd.mcuAsleep && !tpActive && (nowMs() - gKbd.lastActivityMs) >= KBD_SLEEP_TIMEOUT_MS) {
+            sleepNanosic(gKbd.tlmm.va);
+        }
+
+        if (gKbd.irqAttached) {
+            uint64_t deadline;
+            unsigned waitMs = tpActive ? 4u : 50u;
+            clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+            assert_wait_deadline((event_t)&gKbd.irqWake, THREAD_UNINT, deadline);
+            if (__atomic_exchange_n(&gKbd.irqWake, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
+            thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IOSleep(4u);
+        }
     }
 }
 
@@ -648,7 +748,29 @@ extern "C" void native_keyboard_set_sink(pipa_kbd_report_sink_fn sink, void *ctx
 
 extern "C" int pipa_keyboard_set_caps_led(int enable) {
     if (!gKbd.busReady) return -19;
+    wakeNanosicIfNeeded(gKbd.tlmm.va);
     uint8_t cmd[KBD_NANOSIC_WRITE_LEN];
     kbd_build_caps_led_cmd(cmd, enable);
     return nanosicWritePacket(KBD_I2C_ADDR, cmd);
+}
+
+extern "C" int pipa_kbd_on_tlmm_irq(void) {
+    return kbdCheckTlmmIrq();
+}
+
+extern "C" int pipa_kbd_set_power(int on) {
+    gKbd.powerOn = (on != 0);
+    if (!gKbd.busReady) return 0;
+    if (on) {
+        wakeNanosicIfNeeded(gKbd.tlmm.va);
+        uint8_t cmd[KBD_NANOSIC_WRITE_LEN];
+        kbd_build_screen_state_cmd(cmd, 1);
+        return nanosicWritePacket(KBD_I2C_ADDR, cmd);
+    } else {
+        uint8_t cmd[KBD_NANOSIC_WRITE_LEN];
+        kbd_build_screen_state_cmd(cmd, 0);
+        int rc = nanosicWritePacket(KBD_I2C_ADDR, cmd);
+        sleepNanosic(gKbd.tlmm.va);
+        return rc;
+    }
 }

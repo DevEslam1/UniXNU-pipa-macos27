@@ -157,6 +157,33 @@ static const uint16_t kAwStockI2sCtrl[4][3] = {
     { 0x38E8u, 0x3333u, 0x00F7u },
 };
 
+// IV2CH TDM8s feedback mode (linux-pipa-patches 0235-ASoC-codecs-aw88261-enable-Pipa-IV2CH-TDM-feedback-slots.patch):
+// CFSEL=3 (IV sense), slot-parity CHSEL, TX_SLOTVLD = 2 * slot_num so current+voltage occupy consecutive TDM slots
+// (0/1, 2/3, 4/5, 6/7) while playback RX remains on slots 0..3.
+#define AW_I2SCTRL1_IV_BASE         0x30E8u
+#define AW_I2SCTRL2_TDM8S_IV2CH     0x5000u
+#define AW_I2SCTRL3_IV2CH_BASE      0x00FEu
+
+static inline uint16_t aw_iv2ch_i2sctrl1(uint32_t slot_num) {
+    return (uint16_t)(AW_I2SCTRL1_IV_BASE | ((slot_num & 1u) ? 0x0800u : 0x0400u));
+}
+
+static inline uint16_t aw_iv2ch_i2sctrl2(uint32_t slot_num) {
+    uint32_t s = slot_num & 3u;
+    return (uint16_t)(AW_I2SCTRL2_TDM8S_IV2CH | ((s * 2u) << 8) | (s << 4) | s);
+}
+
+static inline uint16_t aw_iv2ch_i2sctrl3(uint32_t slot_num) {
+    return (uint16_t)(AW_I2SCTRL3_IV2CH_BASE | (slot_num & 1u));
+}
+
+static const uint16_t kAwIv2chI2sCtrl[4][3] = {
+    { 0x34E8u, 0x5000u, 0x00FEu },
+    { 0x38E8u, 0x5211u, 0x00FFu },
+    { 0x34E8u, 0x5422u, 0x00FEu },
+    { 0x38E8u, 0x5633u, 0x00FFu },
+};
+
 static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
     { 0u, 1u, 0x36u, 0u, 1u, 144u, 129u, "aw88261_pr" }, // top-right (landscape)
     { 1u, 1u, 0x37u, 1u, 1u,  62u,  67u, "aw88261_sl" }, // bottom-right (landscape)
@@ -192,6 +219,12 @@ static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
 #define AW_SYSST_UVLS           (1u << 14)      // under-voltage
 #define AW_SYSST_PLL_CHECK      (AW_SYSST_CLKS | AW_SYSST_PLLS)
 
+// Pipa IIS status check (linux-pipa-patches 0086-ASoC-aw88261-restore-Pipa-codec-quirks.patch):
+// PLLS (bit 0) asserted and NOCLKS (bit 5) clear.
+static inline int aw_pipa_iis_ok(uint16_t sysst) {
+    return ((sysst & AW_SYSST_PLLS) != 0u && (sysst & AW_SYSST_NOCLKS) == 0u) ? 1 : 0;
+}
+
 // SYSCTRL (0x04) bits (aw88261.h lines 197-247).
 #define AW_SYSCTRL_PWDN         (1u << 0)       // 1 = power down, 0 = working
 #define AW_SYSCTRL_AMPPD        (1u << 1)       // 1 = amp power down, 0 = working
@@ -206,7 +239,14 @@ static const struct aud_amp_desc kPipaAmps[AUD_AMP_COUNT] = {
 #define AW_VOL_6DB_SHIFT        6u
 #define AW_VOL_STEP_PER_6DB     48u             // 6 * 8 = 48 eighth-dB steps
 #define AW_VOL_MUTE_STEPS       720u            // 90 dB * 8 = 720 eighth-dB steps (AW88261_MUTE_VOL)
-#define AW_VOL_SAFE_CAP_STEPS   96u             // -12.0 dB safe initial attenuation cap
+#define AW_VOL_SAFE_CAP_STEPS   96u             // -12.0 dB safe default attenuation cap (no IV2CH feedback)
+#define AW_VOL_IV2CH_CAP_STEPS  24u             // -3.0 dB safe ceiling when IV2CH feedback is active
+#define AW_VOL_IV2CH_FULL_STEPS 0u              // 0.0 dB ceiling when IV2CH active and full scale requested
+
+static inline uint32_t aw_safe_cap_steps(int iv2ch_active, int allow_full) {
+    if (!iv2ch_active) return AW_VOL_SAFE_CAP_STEPS;
+    return allow_full ? AW_VOL_IV2CH_FULL_STEPS : AW_VOL_IV2CH_CAP_STEPS;
+}
 
 // Awinic ACF v1.0.0 binary container constants (verified against pipa_firmware/misc/aw882xx_acf.bin).
 #define AW_ACF_MAGIC_ID         0x0A15F908u

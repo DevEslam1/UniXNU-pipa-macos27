@@ -23,6 +23,7 @@ extern volatile int native_kbd_error;
 extern volatile uint32_t native_kbd_packets;
 extern volatile uint32_t native_kbd_key_reports;
 extern volatile uint32_t native_kbd_tp_reports;
+extern volatile uint32_t native_kbd_status_wakes;
 
 // Entry point invoked from board late boot when `pipa-kbd=<1..4>` is present.
 void pipa_keyboard_probe(void);
@@ -34,6 +35,13 @@ void native_keyboard_set_sink(pipa_kbd_report_sink_fn sink, void *ctx);
 
 // Update keyboard Caps Lock LED over i2c2@0x4c (no-op unless Stage >= 3 completed).
 int pipa_keyboard_set_caps_led(int enable);
+
+// Shared TLMM summary IRQ (INTID 240) fan-out hook invoked by TouchProbe when sharing the interrupt line.
+// Returns 1 if a Nanosic IRQ or status-line edge was latched and cleared, 0 otherwise.
+int pipa_kbd_on_tlmm_irq(void);
+
+// Suspend/resume power hook matching Linux patch 0240 (keeps regulators powered across suspend).
+int pipa_kbd_set_power(int on);
 
 #ifdef __cplusplus
 }

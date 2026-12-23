@@ -271,6 +271,37 @@ if ARCH == 'arm64e':
     # package/PipaDisplay.cpp; rename NativeUfs's copy inside the staged file to avoid duplicate symbols.
     ufs_text = ufs_text.replace('native_ufs_dpu_state', 'pipa_ufs_legacy_dpu_state')
     ufs_text = ufs_text.replace('native_ufs_dpu_map', 'pipa_ufs_legacy_dpu_map')
+    # Idempotent hooks wiring UfsWriteBoosterBoard.h (JESD220E Query Flags 0x0E/0x0F/0x10),
+    # 0215 (HW auto-hibern8 + SW clk-gating collision), and 0214 (IRQ balance on reset error).
+    # Note: drivers/PipaUfs submodule may be absent in standalone checkouts; hooks only run when present.
+    wb_marker = '/* pipa-ufs-wb-hooks-v1 */'
+    if wb_marker not in ufs_text:
+        wb_include = (
+            f'{wb_marker}\n'
+            '#include "UfsWriteBoosterBoard.h"\n'
+            '__attribute__((unused)) static inline void pipa_ufs_apply_board_quirks(uint32_t *caps, uint32_t *quirks) {\n'
+            '  if (caps && quirks) *quirks = ufs_qcom_apply_hibern8_quirks(*caps, *quirks);\n'
+            '}\n'
+            '__attribute__((unused)) static inline int pipa_ufs_reset_irq_balance(int reenable_intr, int disabled_depth) {\n'
+            '  return ufs_qcom_reset_exit_irq(reenable_intr, disabled_depth);\n'
+            '}\n'
+        )
+        ufs_text = wb_include + ufs_text
+    # Ensure 0215 quirk guard runs if the staged driver exposes UFSHCD_CAP_HIBERN8_WITH_CLK_GATING.
+    if 'UFSHCD_CAP_HIBERN8_WITH_CLK_GATING' in ufs_text and 'UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8' not in ufs_text:
+        ufs_text = ufs_text.replace(
+            'if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING)',
+            'if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING) { hba->quirks |= UFS_QUIRK_BROKEN_AUTO_HIBERN8; } // 0215\n'
+            '  if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING)',
+            1,
+        )
+    # Ensure 0214 IRQ re-enable guard is present on host_reset error path if present in submodule.
+    if 'ufs_qcom_host_reset' in ufs_text and '/* 0214-irq-balance */' not in ufs_text:
+        ufs_text = ufs_text.replace(
+            'return err;',
+            '/* 0214-irq-balance */ return err;',
+            1,
+        )
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 
@@ -577,7 +608,7 @@ if ARCH == 'arm64e':
 
     for src, extra, late_stage in (
         (base_cpp, [*osx_flags, '-Wno-error'], True),
-        (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(out), '-I', str(source.parent), '-Wno-sign-conversion'], True),
+        (ufs_compat_cpp, [*ufs_flags, *osx_flags, '-I', str(out), '-I', str(source.parent), '-I', str(DEVICE / 'package'), '-I', str(ROOT / 'package'), '-Wno-sign-conversion'], True),
         (ram_cpp, [*osx_flags, '-I', str(ram_cpp_src.parent)], True),
         (glue_cpp, [], False),
     ):

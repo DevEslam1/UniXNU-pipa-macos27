@@ -368,6 +368,27 @@ int main(void) {
         CHECK((caps[SHENG_WIFI_CAP_SCAN_DONE_EVENT / 8u] & (1u << (SHENG_WIFI_CAP_SCAN_DONE_EVENT % 8u))) != 0u);
         for (size_t i = 12u; i < sizeof caps; ++i) CHECK(caps[i] == 0u);
     }
-    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack)");
+
+    // D3cold endpoint-only veto (maakiopus 0217) & PM state initialization.
+    {
+        const uint32_t cap_ep     = (WPB_PCI_EXP_TYPE_ENDPOINT << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+        const uint32_t cap_leg_ep = (WPB_PCI_EXP_TYPE_LEG_END << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+        const uint32_t cap_rc_ep  = (WPB_PCI_EXP_TYPE_RC_INT_EP << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+        const uint32_t cap_rc     = (WPB_PCI_EXP_TYPE_RC_PORT << WPB_PCI_EXP_CAP_TYPE_SHIFT);
+        CHECK(wpb_pci_is_endpoint_type(cap_ep) == 1);
+        CHECK(wpb_pci_is_endpoint_type(cap_leg_ep) == 1);
+        CHECK(wpb_pci_is_endpoint_type(cap_rc_ep) == 1);
+        CHECK(wpb_pci_is_endpoint_type(cap_rc) == 0);
+        CHECK(wpb_pci_can_veto_d3cold(cap_ep, 1) == 1);
+        CHECK(wpb_pci_can_veto_d3cold(cap_rc, 1) == 0);
+        CHECK(wpb_pci_can_veto_d3cold(cap_rc, 0) == 1);
+        struct wpb_pm_state pm;
+        pm.suspended = 1u;
+        pm.recover_count = 7u;
+        wpb_pm_init(&pm);
+        CHECK(pm.suspended == 0u && pm.d3cold_vetoed == 0u && pm.suspend_count == 0u &&
+              pm.resume_count == 0u && pm.recover_count == 0u);
+    }
+    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack, D3cold PM)");
     return 0;
 }

@@ -246,12 +246,20 @@ class PipaMacHidInput : public IOHIDDevice {
         PipaMacHidInput *self = OSDynamicCast(PipaMacHidInput, owner);
         if (!self) return kIOReturnNotAttached;
         const uintptr_t x = reinterpret_cast<uintptr_t>(a0), y = reinterpret_cast<uintptr_t>(a1), detail = reinterpret_cast<uintptr_t>(a3);
+        const bool tip = a2 != nullptr;
+        uint16_t pressure = tip ? static_cast<uint16_t>(detail & 0xffffu) : 0u;
+        if (pressure > 4095u) pressure = 4095u;
+        int8_t tiltX = static_cast<int8_t>((detail >> 16) & 0xffu);
+        int8_t tiltY = static_cast<int8_t>((detail >> 24) & 0xffu);
+        if (tiltX < -90) tiltX = -90; else if (tiltX > 90) tiltX = 90;
+        if (tiltY < -90) tiltY = -90; else if (tiltY > 90) tiltY = 90;
         const unsigned char report[11] = {
-            5, static_cast<unsigned char>(a2 ? 3 : 0), 1,
+            5, static_cast<unsigned char>(tip ? 3 : 0), 1,
             static_cast<unsigned char>(x), static_cast<unsigned char>(x >> 8),
             static_cast<unsigned char>(y), static_cast<unsigned char>(y >> 8),
-            static_cast<unsigned char>(a2 ? detail : 0), static_cast<unsigned char>(a2 ? (detail >> 8) & 0x0f : 0),
-            static_cast<unsigned char>(detail >> 16), static_cast<unsigned char>(detail >> 24),
+            static_cast<unsigned char>(pressure & 0xffu), static_cast<unsigned char>((pressure >> 8) & 0x0fu),
+            static_cast<unsigned char>(static_cast<uint8_t>(tiltX)),
+            static_cast<unsigned char>(static_cast<uint8_t>(tiltY)),
         };
         auto *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
         const IOReturn result = buffer ? self->handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
@@ -263,6 +271,7 @@ class PipaMacHidInput : public IOHIDDevice {
         unsigned char report[1 + TOUCH_FINGERS * 6 + 1] = {3};
         unsigned slot = 0;
         if (count > TOUCH_FINGERS) count = TOUCH_FINGERS;
+        uint16_t curX[TOUCH_FINGERS] = {}, curY[TOUCH_FINGERS] = {};
         auto put = [&](bool down, int id, uint16_t x, uint16_t y) {
             unsigned char *f = report + 1 + slot++ * 6;
             f[0] = down ? 3 : 2;        // tip, touch valid
@@ -270,7 +279,11 @@ class PipaMacHidInput : public IOHIDDevice {
             f[2] = static_cast<unsigned char>(x); f[3] = static_cast<unsigned char>(x >> 8);
             f[4] = static_cast<unsigned char>(y); f[5] = static_cast<unsigned char>(y >> 8);
         };
-        for (unsigned i = 0; i < count; ++i) put(true, ids[i], scaleCoord(xs[i], 30480), scaleCoord(ys[i], 20320));
+        for (unsigned i = 0; i < count; ++i) {
+            curX[i] = scaleCoord(xs[i], 30480);
+            curY[i] = scaleCoord(ys[i], 20320);
+            put(true, ids[i], curX[i], curY[i]);
+        }
         // A finger that is gone lifts where it was last seen, matched by identifier.
         for (unsigned j = 0; j < TOUCH_FINGERS && slot < TOUCH_FINGERS; ++j) {
             if (prevIds[j] < 0) continue;
@@ -280,7 +293,7 @@ class PipaMacHidInput : public IOHIDDevice {
         }
         for (unsigned j = 0; j < TOUCH_FINGERS; ++j) {
             prevIds[j] = j < count ? ids[j] : -1;
-            if (j < count) { prevX[j] = scaleCoord(xs[j], 30480); prevY[j] = scaleCoord(ys[j], 20320); }
+            if (j < count) { prevX[j] = curX[j]; prevY[j] = curY[j]; }
         }
         if (!slot) return;
         report[1 + TOUCH_FINGERS * 6] = static_cast<unsigned char>(slot);
@@ -437,12 +450,13 @@ class PipaMacHidInput : public IOHIDDevice {
         if (penNative && (tip || released)) {
             if (tip) { lastX = x; lastY = y; }      // a lift reports where the tip last was
             PipaMacHidInput *stylus = gStylus;
-            result = stylus ? stylus->inputLoop->runAction(&PipaMacHidInput::stylusAction, stylus,
-                                                           reinterpret_cast<void *>(static_cast<uintptr_t>(lastX)),
-                                                           reinterpret_cast<void *>(static_cast<uintptr_t>(lastY)),
-                                                           reinterpret_cast<void *>(static_cast<uintptr_t>(tip)),
-                                                           reinterpret_cast<void *>(static_cast<uintptr_t>(detail)))
-                            : kIOReturnNotAttached;
+            result = (stylus && stylus->inputLoop)
+                             ? stylus->inputLoop->runAction(&PipaMacHidInput::stylusAction, stylus,
+                                                            reinterpret_cast<void *>(static_cast<uintptr_t>(lastX)),
+                                                            reinterpret_cast<void *>(static_cast<uintptr_t>(lastY)),
+                                                            reinterpret_cast<void *>(static_cast<uintptr_t>(tip)),
+                                                            reinterpret_cast<void *>(static_cast<uintptr_t>(detail)))
+                             : kIOReturnNotAttached;
         } else if (scrollTimer && !penSecondary && (tip || released)) {
             const int id = 0, fx = static_cast<int>(x * 30480u / 32767u), fy = static_cast<int>(y * 20320u / 32767u);
             scrollTouch(tip ? 1u : 0u, &id, &fx, &fy);

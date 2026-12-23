@@ -1128,6 +1128,42 @@ static inline int wpb_netstack_wlan_uc_refuse(struct wpb_netstack_state *st) {
     return -1;
 }
 
+// ============================================================================================================================
+// 11. PCIe D3cold endpoint-only veto (maakiopus 0217-PCI-host-common-let-only-endpoints-veto-d3cold.patch) & PM state tracking
+// ============================================================================================================================
+#define WPB_PCI_EXP_CAP_TYPE_SHIFT  4u
+#define WPB_PCI_EXP_CAP_TYPE_MASK   0xfu
+#define WPB_PCI_EXP_TYPE_ENDPOINT   0u
+#define WPB_PCI_EXP_TYPE_LEG_END    1u
+#define WPB_PCI_EXP_TYPE_RC_PORT    4u
+#define WPB_PCI_EXP_TYPE_RC_INT_EP  9u
+
+static inline int wpb_pci_is_endpoint_type(uint32_t pcie_exp_caps) {
+    uint32_t t = (pcie_exp_caps >> WPB_PCI_EXP_CAP_TYPE_SHIFT) & WPB_PCI_EXP_CAP_TYPE_MASK;
+    return (t == WPB_PCI_EXP_TYPE_ENDPOINT ||
+            t == WPB_PCI_EXP_TYPE_LEG_END ||
+            t == WPB_PCI_EXP_TYPE_RC_INT_EP) ? 1 : 0;
+}
+
+// Return 1 if the device is allowed to veto D3cold. When endpoint_only != 0 (default matching maakiopus 0217),
+// root ports and bridges cannot veto D3cold so the host controller stays in D0 without blocking endpoint sleep.
+static inline int wpb_pci_can_veto_d3cold(uint32_t pcie_exp_caps, int endpoint_only) {
+    if (!endpoint_only) return 1;
+    return wpb_pci_is_endpoint_type(pcie_exp_caps);
+}
+
+struct wpb_pm_state {
+    uint32_t suspended;
+    uint32_t d3cold_vetoed;
+    uint32_t suspend_count;
+    uint32_t resume_count;
+    uint32_t recover_count;
+};
+
+static inline void wpb_pm_init(struct wpb_pm_state *pm) {
+    if (pm) __builtin_memset(pm, 0, sizeof *pm);
+}
+
 #ifdef __cplusplus
 }
 #endif

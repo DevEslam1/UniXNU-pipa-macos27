@@ -51,7 +51,12 @@
 #define TB_GPIO_STRIDE 0x1000
 #define TB_GPIO_SPI_FIRST 8                   // DTS qupv3_se4_spi_active: gpio8/9/10 (data and clock), ts_cs_active: gpio11; all NORTH
 #define TB_GPIO_SPI_CS 11
+#define TB_GPIO_PANEL_ID 30                   // Panel maker strap (NORTH): CSOT 0x36 LOW vs Tianma 0x42 HIGH (0019/0020)
 #define TB_GPIO_IRQ 39                        // DTS novatek,irq-gpio = <&tlmm 39 0x2001> (rising edge); SOUTH
+// Panel maker codes matching linux-pipa-patches 0019/0020 display_maker readback.
+#define TB_PANEL_MAKER_UNKNOWN 0x00u
+#define TB_PANEL_MAKER_CSOT    0x36u
+#define TB_PANEL_MAKER_TIANMA  0x42u
 // SM8250 TLMM summary interrupt: SPI 208 (GIC INTID 240, level-high). pinctrl-sm8250.c intr_cfg bits:
 // enable 0, polarity 1, detection 3:2 (1 = rising edge), raw status 4, target 7:5 (3 = KPSS/APSS); intr_status bit 0.
 #define TB_TLMM_SUMMARY_SPI 208u
@@ -65,6 +70,10 @@
 #define TB_TLMM_INTR_TARGET_KPSS (3u << 5)
 #define TB_TLMM_CFG_RISE_POLL (TB_TLMM_INTR_RAW_EN | TB_TLMM_INTR_DECT_RISE | TB_TLMM_INTR_POL_HIGH)
 #define TB_TLMM_CFG_RISE_IRQ (TB_TLMM_INTR_TARGET_KPSS | TB_TLMM_CFG_RISE_POLL | TB_TLMM_INTR_ENABLE)
+// Shared TLMM IRQ storm-guard threshold and rate-limited recovery backoff (do not permanently downgrade to polling).
+#define TB_TLMM_IRQ_UNOWNED_MAX 16u
+#define TB_TLMM_IRQ_RECOVER_BASE_MS 5000u
+#define TB_TLMM_IRQ_RECOVER_MAX_MS 60000u
 #define TB_FUNC_QUP4 1                        // pinctrl-sm8250.c PINGROUP(8..11, NORTH, qup4, ...): function slot 1
 #define TB_DRIVE_6MA 2                        // DTS drive-strength = <6>, bias-disable
 // The vendor driver sets SPI_MODE_0 (nt36xxx nvt_ts_probe); DTS spi-max-frequency = <9600000> (elish runs its panel at 19.2 MHz).
@@ -76,6 +85,50 @@ static inline uint32_t tb_pin_cfg(unsigned func, unsigned drive_code) {return (f
 static inline uint32_t tb_tlmm_tile(unsigned gpio) {return gpio==TB_GPIO_IRQ?TB_TILE_SOUTH:TB_TILE_NORTH;}   // the pins used here
 static inline uint32_t tb_tlmm_ctl(unsigned gpio) {return tb_tlmm_tile(gpio)+(uint32_t)gpio*TB_GPIO_STRIDE;}
 static inline uint32_t tb_tlmm_io(unsigned gpio) {return tb_tlmm_ctl(gpio)+4;}
+
+// Decode panel maker from TLMM GPIO 30 IO register (bit 0: LOW = CSOT 0x36, HIGH = Tianma 0x42).
+static inline uint8_t tb_panel_maker_from_gpio30(uint32_t io_reg) {
+    return (io_reg & 1u) ? TB_PANEL_MAKER_TIANMA : TB_PANEL_MAKER_CSOT;
+}
+
+// Select touch firmware blob by panel maker, keeping safe fallback to built-in Tianma blob when CSOT blob is absent.
+static inline int tb_select_fw_blob(uint8_t maker,
+                                    const uint8_t *tm_data, uint32_t tm_size,
+                                    const uint8_t *csot_data, uint32_t csot_size,
+                                    const uint8_t **out_data, uint32_t *out_size,
+                                    int *out_is_csot) {
+    if (!out_data || !out_size) return -22;
+    *out_data = 0;
+    *out_size = 0;
+    if (out_is_csot) *out_is_csot = 0;
+    if (maker == TB_PANEL_MAKER_CSOT && csot_data && csot_size > 0u) {
+        *out_data = csot_data;
+        *out_size = csot_size;
+        if (out_is_csot) *out_is_csot = 1;
+        return 0;
+    }
+    if (tm_data && tm_size > 0u) {
+        *out_data = tm_data;
+        *out_size = tm_size;
+        return 0;
+    }
+    if (csot_data && csot_size > 0u) {
+        *out_data = csot_data;
+        *out_size = csot_size;
+        if (out_is_csot) *out_is_csot = 1;
+        return 0;
+    }
+    return -2;
+}
+
+// Compute exponential backoff interval (ms) for recovering shared TLMM IRQ after storm-guard fallback.
+static inline uint32_t tb_irq_recover_delay_ms(unsigned retries) {
+    uint32_t d = TB_TLMM_IRQ_RECOVER_BASE_MS;
+    for (unsigned i = 0; i < retries && d < TB_TLMM_IRQ_RECOVER_MAX_MS; ++i) {
+        d = (d > TB_TLMM_IRQ_RECOVER_MAX_MS / 2u) ? TB_TLMM_IRQ_RECOVER_MAX_MS : (d * 2u);
+    }
+    return d;
+}
 
 // Source clock rates by RCG source-select value (gcc_parent_map_0: 0 = TCXO, 1 = GPLL0 main, 6 = GPLL0 even). GPLL0 main is
 // 600 MHz and even 300 MHz (the frequency table: 32 MHz = even * 8 / 75).

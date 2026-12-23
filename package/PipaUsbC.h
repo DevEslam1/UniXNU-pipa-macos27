@@ -23,6 +23,8 @@ int pipa_usbc_set_dp_altmode(int enable);
 int pipa_usbc_get_orientation(void);
 // Returns current Type-C data role (0 = none, 1 = host/DFP, 2 = device/UFP, 3 = audio accessory).
 int pipa_usbc_get_role(void);
+// 0209: Recheck CC and VBUS state after resume (PM8150B Type-C IRQs are not s2idle wakeups).
+int pipa_usbc_recheck_port(void);
 
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_usbc_row[160];

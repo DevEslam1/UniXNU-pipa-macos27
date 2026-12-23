@@ -39,6 +39,12 @@ void native_wifi_probe(void);
 // following the UniXNU porting teardown order (stop submissions -> stop worker -> release resources).
 void pipa_wifi_stop(void);
 
+// Power management hooks and D3cold endpoint-only veto policy (maakiopus 0217).
+int pipa_wifi_ep_d3cold_enabled(void);
+int pipa_wifi_suspend(void);
+int pipa_wifi_resume(void);
+int pipa_wifi_recover(void);
+
 // Publish IOService:/IOResources/IONetworkStack stand-in (if not already present) so configd's InterfaceNamer
 // marks Plugin:InterfaceNamer="*QUIET*" immediately instead of stalling 5 minutes on "*TIMEOUT*".
 void pipa_wifi_publish_netstack(void);

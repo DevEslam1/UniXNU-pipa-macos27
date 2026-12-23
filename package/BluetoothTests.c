@@ -357,6 +357,43 @@ int main(void) {
         CHECK(bt_hci_num_completed_pkts(cc_ok, sizeof cc_ok) == 0u);
     }
 
-    puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI)");
+    // 12. Verify IBS sleep/wake state machine, ACL/A2DP headroom, baud selection, and IRQ storm guard.
+    {
+        struct bt_ibs_sm sm;
+        bt_ibs_init(&sm, 1000u);
+        CHECK(sm.state == BT_IBS_ASLEEP);
+        CHECK(bt_ibs_next_tx_action(&sm, 1, 1000u) == 1 && sm.state == BT_IBS_WAKING && sm.wake_tries == 1u);
+        CHECK(bt_ibs_next_tx_action(&sm, 1, 1010u) == 0); // within retry window
+        CHECK(bt_ibs_next_tx_action(&sm, 1, 1025u) == 1 && sm.wake_tries == 2u);
+        bt_ibs_on_rx(&sm, BT_IBS_SAW_ACK, 1030u);
+        CHECK(sm.state == BT_IBS_AWAKE && sm.wake_ack_count == 1u && sm.wake_tries == 0u);
+        CHECK(bt_ibs_should_send_sleep(&sm, 1, 0, 1, 1400u, BT_IBS_IDLE_SLEEP_MS) == 0);
+        CHECK(bt_ibs_should_send_sleep(&sm, 1, 1, 1, 1600u, BT_IBS_IDLE_SLEEP_MS) == 0);
+        CHECK(bt_ibs_should_send_sleep(&sm, 1, 0, 0, 1600u, BT_IBS_IDLE_SLEEP_MS) == 0);
+        CHECK(bt_ibs_should_send_sleep(&sm, 1, 0, 1, 1600u, BT_IBS_IDLE_SLEEP_MS) == 1);
+        bt_ibs_note_sleep_sent(&sm, 1600u);
+        CHECK(sm.state == BT_IBS_ASLEEP && sm.sleep_sent_count == 1u);
+
+        // Retry exhaustion forces awake to avoid permanent TX stall.
+        uint64_t t = 2000u;
+        for (unsigned i = 0; i < BT_IBS_WAKE_MAX_TRIES; ++i) {
+            CHECK(bt_ibs_next_tx_action(&sm, 1, t) == 1);
+            t += 25u;
+        }
+        CHECK(bt_ibs_next_tx_action(&sm, 1, t) == 2 && sm.state == BT_IBS_AWAKE && sm.wake_timeout_count == 1u);
+
+        CHECK(bt_acl_has_tx_headroom(512u, 100u, 256u) == 1);
+        CHECK(bt_acl_has_tx_headroom(64u, 0u, 16u) == 0);
+        CHECK(bt_acl_has_tx_headroom(256u, 200u, 64u) == 0);
+
+        CHECK(bt_select_oper_baud(3000000u) == 3000000u);
+        CHECK(bt_select_oper_baud(3200000u) == 3200000u);
+        CHECK(bt_select_oper_baud(999999u) == BT_OPER_BAUD);
+
+        CHECK(bt_irq_storm_tripped(500u, 1000u, BT_IRQ_STORM_MAX_PER_SEC) == 0);
+        CHECK(bt_irq_storm_tripped(25000u, 1000u, BT_IRQ_STORM_MAX_PER_SEC) == 1);
+    }
+
+    puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI, IBS/headroom/storm guard)");
     return 0;
 }

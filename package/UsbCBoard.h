@@ -464,4 +464,34 @@ static inline int usbc_absorb_detach_glitch(int was_attached, const struct usbc_
     return 0;
 }
 
+// 0182-usb-typec-qcom-program-the-CC-mode-in-set_cc.patch:
+// Map requested Type-C role mode to PM8150B TYPEC_MODE_CFG (0x44), including DISABLE for CC_OPEN.
+static inline uint8_t usbc_cc_mode_for_role(enum usbc_data_role role) {
+    switch (role) {
+        case USBC_DATA_HOST:   return USBC_TC_MODE_SRC_ONLY;
+        case USBC_DATA_DEVICE: return USBC_TC_MODE_SNK_ONLY;
+        default:               return USBC_TC_MODE_DISABLE;
+    }
+}
+
+static inline int usbc_set_cc_mode(const struct usbc_io *io, enum usbc_data_role role) {
+    if (!io || !io->spmi_write8) return -1;
+    return io->spmi_write8(io->cookie, USBC_SPMI_PPID_TYPEC, USBC_TC_MODE_CFG, usbc_cc_mode_for_role(role));
+}
+
+// 0183-usb-typec-qcom-hold-orientation-and-defer-the-VBUS-c.patch:
+// Hold CC orientation only during PR_SWAP via TYPEC_CCOUT_CONTROL_REG (0x45), clear on open/toggle.
+#define USBC_TC_CCOUT_CONTROL           0x45u
+static inline int usbc_should_defer_vsafe0v(int has_ext_vbus_switch, int role_applied) {
+    return (has_ext_vbus_switch && !role_applied) ? 1 : 0;
+}
+
+// 0204-arm64-dts-qcom-pipa-wire-VBUS-regulator-to-Type-C-co.patch:
+// Control PM8150B DCDC OTG VBUS boost regulator (PPID 0x211, CMD_OTG = 0x40).
+static inline int usbc_vbus_source_enable(const struct usbc_io *io, int enable) {
+    if (!io || !io->spmi_write8) return -1;
+    return io->spmi_write8(io->cookie, USBC_SPMI_PPID_DCDC, USBC_DCDC_CMD_OTG,
+                           enable ? USBC_DCDC_OTG_EN : 0x00u);
+}
+
 #endif  // PIPA_USBC_BOARD_H

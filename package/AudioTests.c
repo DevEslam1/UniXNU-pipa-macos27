@@ -144,6 +144,21 @@ int main(void) {
         const uint8_t ours[20] = {0x50, 2}, dsp[52] = {0x80, 2};
         CHECK(apr_header_bytes(ours, 20) == 20u && apr_header_bytes(dsp, 52) == 32u && !apr_header_bytes(dsp, 20));
     }
+    // 7. IV2CH TDM8s feedback (patch 0235), Pipa SYSST check (patch 0086), and IV-gated volume cap.
+    for (unsigned s = 0; s < 4u; ++s) {
+        CHECK(aw_iv2ch_i2sctrl1(s) == kAwIv2chI2sCtrl[s][0]);
+        CHECK(aw_iv2ch_i2sctrl2(s) == kAwIv2chI2sCtrl[s][1]);
+        CHECK(aw_iv2ch_i2sctrl3(s) == kAwIv2chI2sCtrl[s][2]);
+        for (unsigned t = s + 1u; t < 4u; ++t) CHECK(kAwIv2chI2sCtrl[s][1] != kAwIv2chI2sCtrl[t][1]);
+    }
+    CHECK(aw_pipa_iis_ok(AW_SYSST_PLLS) == 1);
+    CHECK(aw_pipa_iis_ok(AW_SYSST_PLLS | AW_SYSST_NOCLKS) == 0);
+    CHECK(aw_pipa_iis_ok(0u) == 0);
+    CHECK(aw_safe_cap_steps(0, 0) == AW_VOL_SAFE_CAP_STEPS);
+    CHECK(aw_safe_cap_steps(0, 1) == AW_VOL_SAFE_CAP_STEPS);
+    CHECK(aw_safe_cap_steps(1, 0) == AW_VOL_IV2CH_CAP_STEPS);
+    CHECK(aw_safe_cap_steps(1, 1) == AW_VOL_IV2CH_FULL_STEPS);
+
     puts("PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8, 48dB HAL & silence guard)");
     return 0;
 }

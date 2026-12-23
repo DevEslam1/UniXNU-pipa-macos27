@@ -24,6 +24,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "AudioBoard.h"
 #include "PipaApr.h"
 #include "PipaAudio.h"
 #include "PipaWcd9380.h"
@@ -64,11 +65,13 @@ constexpr uint32_t kTxBufOffset = 32768u;  // Upper 32 KiB of the 64 KiB mapped 
 static_assert((kTxBufOffset % 64u) == 0u && (kInPeriodBytes % 64u) == 0u,
               "Microphone capture slots must align to 64-byte Hexagon cache lines");
 constexpr uint32_t kLead = 30u * kPeriod, kKeepMs = 5000u;
-constexpr uint32_t kAmpSafeCapSteps = 96u; // -12.0 dB (matches AudioBoard.h kAmpSafeCapSteps)
+[[maybe_unused]] constexpr uint32_t kAmpSafeCapSteps = 96u; // -12.0 dB (matches AudioBoard.h AW_VOL_SAFE_CAP_STEPS)
+constexpr uint32_t kMaxClockRecoveries = 3u;
 
 // SM8250 QDSP6 APR service IDs, ports, sessions, and opcodes (verified against Linux mainline q6afe.c / q6asm.c / q6adm.c).
 constexpr uint8_t  kCore = 3, kAfe = 4, kAsm = 7, kAdm = 8;
 constexpr uint16_t kRxPort = 0x9020;       // AFE_PORT_ID_TERTIARY_TDM_RX_0 (quad AW88261)
+constexpr uint16_t kTxIvPort = 0x9021;     // AFE_PORT_ID_TERTIARY_TDM_TX_0 (0236: 8-ch IV2CH feedback)
 constexpr uint16_t kTxPort = 0xB037;       // AFE_PORT_ID_TX_CODEC_DMA_TX_3 (WCD9380 SoundWire TX)
 constexpr uint16_t kRxSession = (1u << 8) | 1u;
 constexpr uint16_t kTxSession = (2u << 8) | 1u;
@@ -98,6 +101,12 @@ uint64_t gOutNext, gOutDone, gOutFirst;
 uint32_t gOutInFlight;
 int64_t  gBaseLead;
 uint64_t gOutLastDone;
+uint32_t gOutClockRecoveries;
+
+// IV2CH feedback (TERTIARY_TDM_TX_0, patch 0236) state
+bool gIvFeedbackEnabled;
+bool gIvFeedbackRunning;
+bool gAllowFullScale;
 
 // Capture (TX) state
 bool gInRunning;
@@ -241,6 +250,36 @@ void stopRxLine() {
     const uint16_t port[2] = {kRxPort, 0};
     (void)command("rx line stop", kAfe, 0x100e6, port, 4, 0, 0);
     (void)rxClock(0);
+}
+
+// 0236: AFE_PORT_ID_TERTIARY_TDM_TX_0 (0x9021) 8-ch S16_LE speaker IV2CH feedback capture.
+// Uses sync_mode=1, sync_src=1, data_out=0, invert_sync=0, data_delay=1, slot_mask=0xff.
+bool startIvFeedbackLine() {
+    if (!gIvFeedbackEnabled || gIvFeedbackRunning) return gIvFeedbackRunning;
+    struct __attribute__((packed)) {
+        uint32_t version, channels, rate, bits;
+        uint16_t format, mode, source, slots, output, invert, delay, width;
+        uint32_t mask;
+    } tdm = {1u, 8u, kRate, 16u, 0u, 1u, 1u, 8u, 0u, 0u, 1u, 32u, 0xffu};
+    struct __attribute__((packed)) {
+        uint32_t version; uint16_t channels, bits; uint32_t align; uint16_t offset[8];
+    } map = {1u, 8u, 16u, 0u, {}};
+    for (unsigned i = 0; i < 8u; ++i) map.offset[i] = static_cast<uint16_t>(2u * i);
+    const uint16_t port[2] = {kTxIvPort, 0};
+    const bool ok = portParameter(kTxIvPort, "iv tx line format", 0x1020c, 0x1029d, &tdm, sizeof tdm) &&
+                    portParameter(kTxIvPort, "iv tx slot map", 0x1028a, 0x10297, &map, sizeof map) &&
+                    command("iv tx line start", kAfe, 0x100e5, port, 4, 0, 0);
+    gIvFeedbackRunning = ok;
+    (void)pipa_audio_set_iv2ch_active(ok ? 1 : 0);
+    IOLog("PipaSound: IV2CH TERT_TDM_TX_0 (0x9021) 8-ch start=%d\n", ok ? 1 : 0);
+    return ok;
+}
+void stopIvFeedbackLine() {
+    if (!gIvFeedbackRunning) return;
+    const uint16_t port[2] = {kTxIvPort, 0};
+    (void)command("iv tx line stop", kAfe, 0x100e6, port, 4, 0, 0);
+    gIvFeedbackRunning = false;
+    (void)pipa_audio_set_iv2ch_active(0);
 }
 
 // WCD9380 TX capture over AFE_PORT_ID_TX_CODEC_DMA_TX_3 (0xB037), 48 kHz mono 16-bit LPCM.
@@ -500,10 +539,12 @@ bool startOutput() {
     fillOut();
     __atomic_or_fetch(&gCtl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     IOLog("PipaSound: [audio-io] playing (48 kHz stereo -> AW88261 TDM)\n");
+    if (gIvFeedbackEnabled) (void)startIvFeedbackLine();
     if (pipa_audio_amps("check", 0) != 0) {
         // Recover quad AW88261 smart amps if they dropped out after sleep or ADSP reset.
+        const uint32_t cap = aw_safe_cap_steps(gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0);
         (void)pipa_audio_amps("setup", 0);
-        (void)pipa_audio_amps("on", kAmpSafeCapSteps);
+        (void)pipa_audio_amps("on", cap);
     }
     pipa_audio_line(1);
     return true;
@@ -512,6 +553,7 @@ void stopOutput() {
     const uint64_t played = gOutDone - gOutFirst;
     gOutRunning = false;
     pipa_audio_line(0);
+    stopIvFeedbackLine();
     closeRxStream();
     stopRxLine();
     gOutInFlight = 0;
@@ -591,19 +633,25 @@ void soundThread(void *, wait_result_t) {
     IOLog("PipaSound: service %d (ABI v%u, %s)\n", native_audio_service[0], SHENG_AUDIO_VERSION,
           micReady ? "full-duplex" : "output-only, mic gated");
 
-    uint32_t adspStage = 0, audioStage = 0;
+    uint32_t adspStage = 0, audioStage = 0, iv2chArg = 0, fullArg = 0;
     (void)PE_parse_boot_argn("adsp", &adspStage, sizeof adspStage);
     (void)PE_parse_boot_argn("audio", &audioStage, sizeof audioStage);
+    (void)PE_parse_boot_argn("pipa-audio-iv2ch", &iv2chArg, sizeof iv2chArg);
+    (void)PE_parse_boot_argn("pipa-audio-full", &fullArg, sizeof fullArg);
+    gIvFeedbackEnabled = (iv2chArg != 0u);
+    gAllowFullScale = (fullArg != 0u);
 
     // Verification hook matching https://unixnu.com/porting/audio Section 5: audio=4 runs direct capture self-test.
     if (audioStage == 4u) runDirectCaptureTest();
 
-    // adsp=4 or audio>=12: arm AW88261 speakers at safe -12 dB ceiling (macOS HAL slider scales 0..-72 dB smoothly).
+    // adsp=4 or audio>=12: arm AW88261 speakers at safe -12 dB ceiling unless IV2CH feedback is active.
     if (adspStage >= 4u || audioStage >= 12u) {
+        const uint32_t cap = aw_safe_cap_steps(gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0);
         const int setup = pipa_audio_amps("setup", 0), check = setup ? setup : pipa_audio_amps("check", 0);
-        const int armed = setup ? setup : pipa_audio_amps("on", kAmpSafeCapSteps);
+        const int armed = setup ? setup : pipa_audio_amps("on", cap);
         if (check) IOLog("PipaSound: amplifier check %d\n", check);
-        IOLog("PipaSound: speakers automatic at -12 dB (%u steps): %d\n", kAmpSafeCapSteps, armed);
+        IOLog("PipaSound: speakers automatic at %u steps (iv2ch=%d full=%d): %d\n",
+              cap, gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0, armed);
     }
 
     uint64_t outStopAsked = 0, outRetry = 0, inStopAsked = 0, inRetry = 0;
@@ -614,7 +662,7 @@ void soundThread(void *, wait_result_t) {
             if (!gOutRunning && nowMs() >= outRetry && !startOutput()) outRetry = nowMs() + 5000;
         } else if (gOutRunning) {
             if (!outStopAsked) outStopAsked = nowMs();
-            else if (nowMs() - outStopAsked >= kKeepMs) {outStopAsked = 0; stopOutput();}
+            else if (nowMs() - outStopAsked >= kKeepMs) {outStopAsked = 0; gOutClockRecoveries = 0; stopOutput();}
         }
 
         if (want & ShengAudioInputRunning) {
@@ -626,10 +674,16 @@ void soundThread(void *, wait_result_t) {
         }
 
         if (gOutRunning && nowMs() - gOutLastDone > 2000) {
-            IOLog("PipaSound: [audio-io] DSP stopped taking output samples\n");
+            IOLog("PipaSound: [audio-io] DSP stopped taking output samples (recovery %u/%u)\n",
+                  gOutClockRecoveries + 1u, kMaxClockRecoveries);
             recordFault(12, 0, 0, 0);
             stopOutput();
-            outRetry = nowMs() + 2000;
+            if (pipa_sound_line.sync_mode == 1u && gOutClockRecoveries < kMaxClockRecoveries) {
+                ++gOutClockRecoveries;
+                outRetry = nowMs() + 500u;
+            } else {
+                outRetry = nowMs() + 2000u;
+            }
         }
         if (gInRunning && nowMs() - gInLastDone > 2000) {
             IOLog("PipaSound: [mic] DSP stopped delivering capture samples\n");

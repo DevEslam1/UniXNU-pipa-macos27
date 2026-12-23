@@ -348,16 +348,17 @@ enum usbc_mux_mode resolveMuxMode() {
 
 int syncFsa4480Locked() {
     if (!gUsbC.fsaReady) return -1;
-    enum usbc_mux_mode prev = gUsbC.muxMode;
+    static int lastWcdMode = -1;
     enum usbc_mux_mode target = resolveMuxMode();
     struct usbc_io io = { &gUsbC, cbI2cRead8, cbI2cWrite8, cbSpmiRead8, cbSpmiWrite8, cbDelayUs };
     int rc = fsa4480_apply_mode(&io, &gUsbC.fsaCurEnable, target, gUsbC.port.orientation);
     if (rc == 0) {
         gUsbC.muxMode = target;
-        if (pipa_wcd9380_notify_usb_audio && (target == USBC_MUX_AUDIO_ACC || prev == USBC_MUX_AUDIO_ACC)) {
-            int wcdMode = (target == USBC_MUX_AUDIO_ACC)
-                              ? (gUsbC.port.orientation == USBC_ORIENT_REVERSE ? 2 : 1)
-                              : 0;
+        int wcdMode = (target == USBC_MUX_AUDIO_ACC)
+                          ? (gUsbC.port.orientation == USBC_ORIENT_REVERSE ? 2 : 1)
+                          : 0;
+        if (pipa_wcd9380_notify_usb_audio && wcdMode != lastWcdMode) {
+            lastWcdMode = wcdMode;
             (void)pipa_wcd9380_notify_usb_audio(wcdMode);
         }
     }
@@ -547,6 +548,23 @@ extern "C" int pipa_usbc_get_orientation(void) {
 
 extern "C" int pipa_usbc_get_role(void) {
     return static_cast<int>(gUsbC.port.data_role);
+}
+
+extern "C" int pipa_usbc_recheck_port(void) {
+    if (!gUsbC.lock || !gUsbC.spmi.ready) return -1;
+    IOLockLock(gUsbC.lock);
+    readTypecPort(gUsbC.port);
+    int rc = gUsbC.fsaReady ? syncFsa4480Locked() : 0;
+    struct usbc_io io = { &gUsbC, cbI2cRead8, cbI2cWrite8, cbSpmiRead8, cbSpmiWrite8, cbDelayUs };
+    (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
+    int curVbus = gUsbC.port.vbus_present;
+    int sinkMa = gUsbC.port.advertised_sink_ma;
+    updateRow();
+    if (gUsbC.svc) gUsbC.svc->publish(gUsbC.port, gUsbC.fsaId, gUsbC.muxMode, gUsbC.fsaCurEnable, gUsbC.pdEnReg);
+    IOLockUnlock(gUsbC.lock);
+    if (pipa_usb_host_notify_vbus) pipa_usb_host_notify_vbus(curVbus);
+    if (pipa_fastcharge_notify_vbus) pipa_fastcharge_notify_vbus(curVbus, sinkMa);
+    return rc;
 }
 
 extern "C" void pipa_usbc_probe(void) {

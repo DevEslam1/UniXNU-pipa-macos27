@@ -647,10 +647,13 @@ void btGeniSpiHandler(void *) {
     ttyWake(nullptr);
 }
 
+volatile uint32_t gTtySuspend; // 1 = suspended (send IBS sleep if active), 0 = resumed
+
 void btConfigureSmmuAndIrq(void) {
-    unsigned useIrq = 0u;
+    unsigned useIrq = 1u;
     PE_parse_boot_argn("pipa-bt-irq", &useIrq, sizeof useIrq);
     if (!useIrq) {
+        IOLog("PipaBluetooth: GENI SE6 IRQ disabled by pipa-bt-irq=0; using polling\n");
         return;
     }
     Region smmu;
@@ -678,8 +681,26 @@ void btConfigureSmmuAndIrq(void) {
             if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(BT_SE_INTID, false);
             IOLog("PipaBluetooth: attached GENI SE6 SPI %u (intid=%u smmu=%u)\n",
                   BT_SE_GIC_SPI, BT_SE_INTID, gBt.smmuBypassed ? 1u : 0u);
+        } else {
+            gBt.irqAttached = false;
+            IOLog("PipaBluetooth: GENI SE6 SPI attach failed (0x%x); falling back to polling\n", rc);
         }
+    } else {
+        gBt.irqAttached = false;
+        IOLog("PipaBluetooth: GENI SE6 SPI unavailable; falling back to polling\n");
     }
+}
+
+extern "C" int pipa_bt_suspend(void) {
+    __atomic_store_n(&gTtySuspend, 1u, __ATOMIC_RELEASE);
+    ttyWake(nullptr);
+    return 0;
+}
+
+extern "C" int pipa_bt_resume(void) {
+    __atomic_store_n(&gTtySuspend, 0u, __ATOMIC_RELEASE);
+    ttyWake(nullptr);
+    return 0;
 }
 int ttyPower(void *, bool on) {
     __atomic_store_n(&gTtyPower, on ? 1u : 2u, __ATOMIC_RELEASE);
@@ -999,15 +1020,41 @@ void btTtyThread(void *, int) {
     static uint8_t rx[4096], tx[4096];
     static bt_h4_walk rxWalk;
     static HciTraceState hciTrace;
-    bool answerWake = false, hostAwake = false, askedWake = false, wasActive = false;
-    uint64_t wakeAt = 0;
-    unsigned wakeTries = 0;
+    struct bt_ibs_sm ibs;
+    uint64_t nowMs = 0, stormWinMs = 0;
+    uint32_t stormIrqBase = 0;
+    bool wasActive = false;
     size_t held = 0;
     unsigned quiet = 0;
+    unsigned ibsIdleMs = BT_IBS_IDLE_SLEEP_MS;
+    PE_parse_boot_argn("pipa-bt-ibs-ms", &ibsIdleMs, sizeof ibsIdleMs);
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
+    nowMs /= 1000000ull;
+    bt_ibs_init(&ibs, nowMs);
+    stormWinMs = nowMs;
+    stormIrqBase = __atomic_load_n(&gBt.irqCount, __ATOMIC_RELAXED);
     const int error = gBt.controllerReady ? 0 : EIO;
     qbt_transport_boot_result(error, "htbtfw20", gBt.currentBaud);
     for (;;) {
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
+        nowMs /= 1000000ull;
+        if (gBt.irqAttached && nowMs >= stormWinMs && (nowMs - stormWinMs) >= 1000u) {
+            const uint32_t irqNow = __atomic_load_n(&gBt.irqCount, __ATOMIC_RELAXED);
+            const uint32_t delta = irqNow - stormIrqBase;
+            const uint32_t winMs = static_cast<uint32_t>(nowMs - stormWinMs);
+            if (bt_irq_storm_tripped(delta, winMs, BT_IRQ_STORM_MAX_PER_SEC)) {
+                IOLog("PipaBluetooth: GENI SE6 IRQ storm (%u in %u ms); falling back to polling\n", delta, winMs);
+                IOLockLock(gBt.lock);
+                if (gBt.se.va) wr32(gBt.se.va, BT_GENI_SE_IRQ_EN, 0u);
+                IOLockUnlock(gBt.lock);
+                if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(BT_SE_INTID, true);
+                gBt.irqAttached = false;
+            }
+            stormIrqBase = irqNow;
+            stormWinMs = nowMs;
+        }
         const bool active = qbt_transport_active();
+        const bool suspended = (__atomic_load_n(&gTtySuspend, __ATOMIC_ACQUIRE) != 0u);
         if (__atomic_exchange_n(&gTtyPower, 0u, __ATOMIC_ACQ_REL)) { // the controller stays on: a start answers what the bring-up gave
             if (!active) {
                 held = 0;
@@ -1022,9 +1069,7 @@ void btTtyThread(void *, int) {
                 hciTrace.cmdHave = 0u;
                 hciTrace.inTxAcl = false;
                 hciTrace.txAclHave = 0u;
-                hostAwake = false;
-                askedWake = false;
-                wakeTries = 0;
+                bt_ibs_reset(&ibs, nowMs);
             }
             qbt_transport_power_result(true, error, "htbtfw20", gBt.currentBaud);
         }
@@ -1042,7 +1087,7 @@ void btTtyThread(void *, int) {
             hciTrace.cmdHave = 0u;
             hciTrace.inTxAcl = false;
             hciTrace.txAclHave = 0u;
-            if (!active) answerWake = false;
+            if (!active) bt_ibs_reset(&ibs, nowMs);
         }
         bool moved = false;
         IOLockLock(gBt.lock);
@@ -1060,40 +1105,37 @@ void btTtyThread(void *, int) {
         }
         unsigned saw = 0;
         const size_t kept = bt_h4_pass(&rxWalk, rx + held, got, &saw);
-        if (active && kept) traceRxBytes(&hciTrace, rx + held, kept);
+        if (active && kept) {
+            traceRxBytes(&hciTrace, rx + held, kept);
+            bt_ibs_record_activity(&ibs, nowMs);
+        }
         held += kept;
-        if (saw & BT_IBS_SAW_WAKE) {answerWake = true; gTtyIbs[0] = gTtyIbs[0] + 1u;}
+        if (saw & BT_IBS_SAW_WAKE) gTtyIbs[0] = gTtyIbs[0] + 1u;
         if (saw & BT_IBS_SAW_SLEEP) gTtyIbs[1] = gTtyIbs[1] + 1u;
         if (saw & BT_IBS_SAW_ACK) {
             gTtyIbs[2] = gTtyIbs[2] + 1u;
-            if (!hostAwake) IOLog("PipaBluetooth: the controller answered our wake byte (try %u)\n", wakeTries);
-            hostAwake = true;
+            if (ibs.state != BT_IBS_AWAKE) IOLog("PipaBluetooth: the controller answered our wake byte (try %u)\n", ibs.wake_tries);
         }
-        if (answerWake && bt_h4_between(&hciTrace.txCmdWalk)) {   // never inside a packet of ours
+        bt_ibs_on_rx(&ibs, saw, nowMs);
+        if (ibs.answer_wake && bt_h4_between(&hciTrace.txCmdWalk)) {   // never inside a packet of ours
             const uint8_t ack = BT_IBS_WAKE_ACK;
             IOLockLock(gBt.lock);
             (void)uartWriteLocked(&ack, 1u);
             IOLockUnlock(gBt.lock);
-            answerWake = false;
+            ibs.answer_wake = 0u;
             moved = true;
         }
-        if (!hostAwake && qbt_transport_tx_pending()) {
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-            if (!askedWake || ns - wakeAt > 20000000ull) {
-                if (wakeTries == 10u) {
-                    gTtyIbs[3] = gTtyIbs[3] + 1u;
-                    IOLog("PipaBluetooth: no answer to our wake byte, sending anyway\n");
-                    hostAwake = true;
-                } else {
-                    const uint8_t wake = BT_IBS_WAKE_IND;
-                    IOLockLock(gBt.lock);
-                    (void)uartWriteLocked(&wake, 1u);
-                    IOLockUnlock(gBt.lock);
-                    askedWake = true;
-                    wakeAt = ns;
-                    ++wakeTries;
-                }
+        const uint32_t txPending = suspended ? 0u : qbt_transport_tx_pending();
+        if (ibs.state != BT_IBS_AWAKE && txPending) {
+            const int act = bt_ibs_next_tx_action(&ibs, 1, nowMs);
+            if (act == 2) {
+                gTtyIbs[3] = gTtyIbs[3] + 1u;
+                IOLog("PipaBluetooth: no answer to our wake byte, sending anyway\n");
+            } else if (act == 1) {
+                const uint8_t wake = BT_IBS_WAKE_IND;
+                IOLockLock(gBt.lock);
+                (void)uartWriteLocked(&wake, 1u);
+                IOLockUnlock(gBt.lock);
             }
         }
         gTtyRx = gTtyRx + got;
@@ -1105,21 +1147,33 @@ void btTtyThread(void *, int) {
                 if (taken) {
                     held -= taken;
                     memmove(rx, rx + taken, held);
+                    bt_ibs_record_activity(&ibs, nowMs);
                     moved = true;
                 }
             }
         }
-        if (const uint32_t n = (active && hostAwake) ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
+        const bool canTx = active && !suspended && ibs.state == BT_IBS_AWAKE &&
+                           bt_acl_has_tx_headroom(static_cast<uint32_t>(sizeof tx), 0u, BT_ACL_TX_HEADROOM_MIN);
+        if (const uint32_t n = canTx ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
             traceTxBytes(&hciTrace, tx, n);
             IOLockLock(gBt.lock);
             const int rc = uartWriteLocked(tx, n);
             IOLockUnlock(gBt.lock);
             gTtyTx = gTtyTx + n;
+            bt_ibs_record_activity(&ibs, nowMs);
             if (rc) {
                 gTtyTxErrors = gTtyTxErrors + 1u;
                 if (gTtyTxErrors <= 8u) IOLog("PipaBluetooth: UART write of %u bytes failed: %d\n", n, rc);
             }
             moved = true;
+        } else if (bt_ibs_should_send_sleep(&ibs, active ? 1 : 0, txPending ? 1 : 0,
+                                            bt_h4_between(&hciTrace.txCmdWalk) ? 1 : 0,
+                                            nowMs, suspended ? 1u : ibsIdleMs)) {
+            const uint8_t sleepByte = BT_IBS_SLEEP_IND;
+            IOLockLock(gBt.lock);
+            (void)uartWriteLocked(&sleepByte, 1u);
+            IOLockUnlock(gBt.lock);
+            bt_ibs_note_sleep_sent(&ibs, nowMs);
         }
         pipa_bt_rx_bytes = static_cast<uint32_t>(gTtyRx);
         pipa_bt_tx_bytes = static_cast<uint32_t>(gTtyTx);
@@ -1230,16 +1284,19 @@ void btBringupThread(void *arg, int waitResult) {
         IOLog("PipaBluetooth: addon firmware: patch %zu bytes, NVM %zu bytes\n", patchSize, nvmFwSize);
     }
     if (gBt.ver.fw_rom_ver == 0x20u && patchFw && patchSize > 4u) {
+        unsigned reqBaud = BT_OPER_BAUD;
+        PE_parse_boot_argn("pipa-bt-baud", &reqBaud, sizeof reqBaud);
+        const uint32_t operBaud = bt_select_oper_baud(reqBaud);
         // Switch to operating baud before large TLV upload (Linux hci_qca.c qca_set_baudrate).
         (void)uartDrainRxNowLocked(rx, sizeof rx);
-        cmdLen = bt_build_qca_set_baud(cmd, sizeof cmd, BT_OPER_BAUD);
+        cmdLen = bt_build_qca_set_baud(cmd, sizeof cmd, operBaud);
         if (cmdLen && uartWriteLocked(cmd, cmdLen) == 0) {
             int baudGot = uartReadLocked(rx, sizeof rx, 250u);
             logHexBytes("QCA set_baud rx", rx, baudGot);
             IOSleep(25);
             // One character per RX word here as well: the polled FIFO can hold the ends of two packets, and the status register gives
             // the valid bytes of the last word only.
-            if (geniUartConfigure(gBt.se.va, BT_OPER_BAUD, true, false, true) == 0) {
+            if (geniUartConfigure(gBt.se.va, operBaud, true, false, true) == 0) {
                 if (downloadTlvBlobLocked(patchFw, patchSize, "rampatch") == 0) {
                     gBt.patchLoaded = true;
                 }
@@ -1257,9 +1314,9 @@ void btBringupThread(void *arg, int waitResult) {
                 int lpoPatched = bt_patch_qca_nvm_sleep_clk(nvmCopy, nvmSize);
                 int coexPatched = bt_patch_qca_nvm_coex(nvmCopy, nvmSize);
                 uint8_t nvmBaud = 0;
-                int uartPatched = bt_patch_qca_nvm_uart(nvmCopy, nvmSize, BT_OPER_BAUD, &nvmBaud);
+                int uartPatched = bt_patch_qca_nvm_uart(nvmCopy, nvmSize, operBaud, &nvmBaud);
                 IOLog("PipaBluetooth: NVM tag2=%d tag27=%d tag28=%d coex=%d tag17=%d (%u->%d)\n",
-                      bdPatched, ibsPatched, lpoPatched, coexPatched, uartPatched, nvmBaud, bt_qca_baud_code(BT_OPER_BAUD));
+                      bdPatched, ibsPatched, lpoPatched, coexPatched, uartPatched, nvmBaud, bt_qca_baud_code(operBaud));
                 nvmSrc = nvmCopy;
             }
             if (downloadTlvBlobLocked(nvmSrc, nvmSize, "nvm") == 0) {

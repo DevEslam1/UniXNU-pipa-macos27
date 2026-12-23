@@ -149,5 +149,16 @@ int main(void) {
         CHECK(tr.fingers[2].flags == (KBD_HID_TP_TIP_SWITCH | KBD_HID_TP_CONFIDENCE));
         CHECK(tr.fingers[2].x == KBD_NANOSIC_TP_MAX_X && tr.fingers[2].y == KBD_NANOSIC_TP_MAX_Y);
     }
+    {
+        // Verify TLMM IRQ constants and patch 0240/0241 screen-state command checksum.
+        CHECK(KBD_TLMM_SUMMARY_INTID == 240u && KBD_SLEEP_TIMEOUT_MS == 20000u);
+        CHECK(kbd_tlmm_intr_cfg_rising() == 0x77u && kbd_tlmm_intr_cfg_both_edges() == 0x7fu);
+        uint8_t sc[KBD_NANOSIC_WRITE_LEN];
+        kbd_build_screen_state_cmd(sc, 1);
+        // Checksum of bytes 2..8: 0x4e + 0x31 + 0x80 + 0x38 + 0x25 + 0x01 + 0x01 = 0x15e -> 0x5e
+        CHECK(sc[0] == 0x32u && sc[6] == 0x25u && sc[8] == 0x01u && sc[9] == 0x5eu);
+        kbd_build_screen_state_cmd(sc, 0);
+        CHECK(sc[8] == 0x00u && sc[9] == 0x5du);
+    }
     return 0;
 }

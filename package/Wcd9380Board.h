@@ -4,8 +4,9 @@
 //
 // Hardware topology:
 //   - Codec: Qualcomm WCD9380 (`qcom,wcd9380-codec`), reset TLMM GPIO 32 (SOUTH, active-low).
-//     Provides internal quad analog microphones (AMIC1..4 -> ADC1..4 -> TX SWR_ADC0..3, AMIC5 -> MIC BIAS4,
-//     all MICBIAS1..4 at 2750 mV) and analog USB-C headphone/headset playback + MBHC jack/button detection
+//     Provides internal quad analog microphones (0059: AMIC1->MIC BIAS1, AMIC2->MIC BIAS2,
+//     AMIC3 & AMIC4->MIC BIAS3, AMIC5->MIC BIAS4; all MICBIAS1..4 at 2750 mV) and analog USB-C
+//     headphone/headset playback + MBHC jack/button detection
 //     (paired externally with FSA4480 USB-C SBU/audio switch at i2c15:0x42 via decoupled callback).
 //   - SoundWire RX master (`swr1` @ 0x03210000, GIC_SPI 298, `qcom,soundwire-v1.5.1`, 5 dout ports):
 //     WCD9380 RX slave `sdw20217010d00` @ (0, 4), ports <1 2 3 4 5>, RX_CODEC_DMA_RX_0 (DAI 113).

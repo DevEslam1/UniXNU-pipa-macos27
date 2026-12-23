@@ -41,6 +41,11 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
+#ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
+#include <mach/kmod.h>
+extern kmod_info_t g_kernel_kmod_info;
+void pipa_sensors_static_init(void) __asm__("__GLOBAL__sub_I_PipaSensorsSleep.cpp");
+#endif
 }
 
 char pipa_sensors_row[128];
@@ -401,6 +406,13 @@ extern "C" void pipa_sensors_probe(void) {
     if (stage < 3u) return;
 
     // Stage 3: publish IOKit PipaSensors service.
+#ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (modHandle) {
+        pipa_sensors_static_init();
+        (void)OSMetaClass::postModLoad(modHandle);
+    }
+#endif
     PipaSensors *svc = new PipaSensors;
     IOService *parent = IOService::getResourceService();
     if (svc && parent && svc->init() && svc->attach(parent) && svc->start(parent)) {

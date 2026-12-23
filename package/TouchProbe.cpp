@@ -35,6 +35,8 @@ extern "C" {
 #include "SmmuBypass.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
+extern const uint8_t native_touch_firmware_csot[1] __attribute__((weak)) = {0};
+extern const uint32_t native_touch_firmware_csot_size __attribute__((weak)) = 0u;
 // The finger set (TouchState.cpp) and its consumer's notification.
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
@@ -47,6 +49,8 @@ char native_touch_trace[8][120];
 volatile uint32_t native_touch_loop_step;
 volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_step, native_touch_frames,
     native_touch_valid, native_touch_contacts;
+volatile uint8_t native_touch_panel_maker;
+volatile uint32_t native_touch_irq_recoveries;
 volatile int native_touch_error;
 volatile int native_touch_last_x = -1, native_touch_last_y = -1;
 // Finished strokes as published: a ring of {start ms, duration ms, first x, first y, last x, last y, reports} in HID units, and the
@@ -107,10 +111,12 @@ void ioWr(void *ctx, uint32_t reg, uint32_t value) {wr32(reinterpret_cast<uintpt
 void ioDelayUs(void *, unsigned us) {IODelay(us);}
 
 struct Session {
-    Region gccLow, gccQup, gccCore, gccVote, tlmmIrq, tlmmSpi, wrapper, se, smmu;
+    Region gccLow, gccQup, gccCore, gccVote, tlmmIrq, tlmmSpi, tlmmPanelId, wrapper, se, smmu;
     IOBufferMemoryDescriptor *dmaMem;
     uint64_t dmaPhys;
     int smmuSlot, smmuBank, smmuErr;
+    uint8_t panelMaker;
+    int fwIsCsot;
     // First transfers as seen on the wire, and the identification result per SPI mode tried.
     unsigned traceN;
     uint32_t traceLen[8];
@@ -380,6 +386,13 @@ bool snapshot(Session &s) {
     }
     for (unsigned i = 0; i < 4; ++i) v[9 + i] = rd32(s.tlmmSpi.va, i * TB_GPIO_STRIDE);
     v[13] = rd32(s.tlmmIrq.va, 4);
+    if (!s.panelMaker && mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(TB_GPIO_PANEL_ID), 0x1000, s.tlmmPanelId)) {
+        const uint32_t idIo = rd32(s.tlmmPanelId.va, 4);
+        s.panelMaker = tb_panel_maker_from_gpio30(idIo);
+        native_touch_panel_maker = s.panelMaker;
+        IOLog("TouchProbe: panel maker gpio30 io=%08x -> 0x%02x (%s)\n",
+              idIo, s.panelMaker, s.panelMaker == TB_PANEL_MAKER_CSOT ? "CSOT" : "Tianma");
+    }
     return true;
 }
 
@@ -484,20 +497,31 @@ bool configureClock(Session &s, unsigned hz) {
 
 // The attention line: GPIO39 rising-edge detector (TouchBoard.h). When SM8250 TLMM summary IRQ (INTID 240)
 // is available and pipa-touch-irq != 0, touchIrq clears only GPIO39's INTR_STATUS and wakes touchThread immediately.
-// If another GPIO asserts the shared level-high summary line repeatedly, touchIrq masks INTID 240 and falls back to polling.
+// Shared TLMM summary INTID 240 is fanned out to Hall, Keyboard, and Pen IRQ handlers before counting an IRQ as unowned.
+// If unowned IRQs still trip the storm guard, touchIrq masks INTID 240 and falls back to polling temporarily;
+// touchThread later attempts rate-limited recovery back to IRQ mode with exponential backoff.
 struct IrqState {
     uintptr_t tlmmIrqVa;
     volatile uint32_t pending;
     volatile uint32_t fallback;
     uint32_t unowned;
+    uint32_t cleanIrqs;
+    uint32_t recoverRetries;
+    uint32_t fallbackAtMs;
+    bool irqAttached;
 };
 IrqState gIrq;
+static volatile bool gPanelOn = true;
+static volatile bool gShuttingDown = false;
+static Session *volatile gActiveSession = nullptr;
 
 extern "C" int pipa_sensors_on_tlmm_irq(void) __attribute__((weak_import));
+extern "C" int pipa_kbd_on_tlmm_irq(void) __attribute__((weak_import));
+extern "C" int pipa_pen_on_tlmm_irq(void) __attribute__((weak_import));
 
 void touchIrq(void *) {
     bool handled = false;
-    if (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u) {
+    if (!gShuttingDown && gPanelOn && (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u)) {
         wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS, 0);
         __atomic_store_n(&gIrq.pending, 1u, __ATOMIC_RELEASE);
         thread_wakeup(static_cast<event_t>(&gIrq));
@@ -506,11 +530,24 @@ void touchIrq(void *) {
     if (&pipa_sensors_on_tlmm_irq != nullptr && pipa_sensors_on_tlmm_irq()) {
         handled = true;
     }
+    if (&pipa_kbd_on_tlmm_irq != nullptr && pipa_kbd_on_tlmm_irq()) {
+        handled = true;
+    }
+    if (&pipa_pen_on_tlmm_irq != nullptr && pipa_pen_on_tlmm_irq()) {
+        handled = true;
+    }
     if (handled) {
         gIrq.unowned = 0;
-    } else if (++gIrq.unowned >= 16u) {
+        if (++gIrq.cleanIrqs >= 64u) {
+            gIrq.cleanIrqs = 0;
+            gIrq.recoverRetries = 0;
+        }
+    } else if (++gIrq.unowned >= TB_TLMM_IRQ_UNOWNED_MAX) {
+        gIrq.unowned = 0;
+        gIrq.cleanIrqs = 0;
         if (&armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
         wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_CFG, TB_TLMM_CFG_RISE_POLL);
+        gIrq.fallbackAtMs = touchMs();
         __atomic_store_n(&gIrq.fallback, 1u, __ATOMIC_RELEASE);
         thread_wakeup(static_cast<event_t>(&gIrq));
     }
@@ -527,14 +564,14 @@ bool attention(Session &s) {
     return true;
 }
 bool attachAttentionIrq(Session &s) {
-    // Default ON for low-latency IRQ-driven touch (shares TLMM summary INTID 240 with Hall lid); override via pipa-touch-irq=0.
+    // Default ON for low-latency IRQ-driven touch (shares TLMM summary INTID 240 with Hall/Keyboard/Pen); override via pipa-touch-irq=0.
     unsigned irqArg = 1;
     PE_parse_boot_argn("pipa-touch-irq", &irqArg, sizeof irqArg);
     if (!irqArg || &armcpu_spi_attach == nullptr || &armcpu_spi_mask == nullptr) {
         IOLog("TouchProbe: using polling mode (irqArg=%u)\n", irqArg);
         return false;
     }
-    gIrq = {s.tlmmIrq.va, 0, 0, 0};
+    gIrq = {s.tlmmIrq.va, 0, 0, 0, 0, 0, 0, false};
     armAttention(s, false);
     IOReturn rc = kIOReturnNotReady;
     for (unsigned tries = 0; tries < 20; ++tries) {
@@ -546,8 +583,25 @@ bool attachAttentionIrq(Session &s) {
         IOLog("TouchProbe: irq attach INTID %u failed (0x%x); falling back to polling\n", TB_TLMM_SUMMARY_INTID, static_cast<unsigned>(rc));
         return false;
     }
+    gIrq.irqAttached = true;
     armAttention(s, true);
     IOLog("TouchProbe: irq attached INTID %u cfg=%08x\n", TB_TLMM_SUMMARY_INTID, s.irqCfg);
+    return true;
+}
+bool tryRecoverAttentionIrq(Session &s) {
+    if (!gIrq.irqAttached || gShuttingDown || !gPanelOn) return false;
+    if (&armcpu_spi_mask == nullptr) return false;
+    const uint32_t waitMs = tb_irq_recover_delay_ms(gIrq.recoverRetries);
+    if ((touchMs() - gIrq.fallbackAtMs) < waitMs) return false;
+    ++gIrq.recoverRetries;
+    gIrq.unowned = 0;
+    __atomic_store_n(&gIrq.pending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gIrq.fallback, 0u, __ATOMIC_RELEASE);
+    armAttention(s, true);
+    (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, false);
+    native_touch_irq_recoveries = native_touch_irq_recoveries + 1u;
+    IOLog("TouchProbe: recovered shared TLMM INTID %u (attempt=%u backoff=%ums)\n",
+          TB_TLMM_SUMMARY_INTID, gIrq.recoverRetries, waitMs);
     return true;
 }
 }  // namespace
@@ -614,13 +668,24 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 3;
         rows(*s);
         if (stage < 4) break;
-        if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {fail(8, -2); break;}
+        const uint8_t *tmData = (&native_touch_firmware != nullptr) ? native_touch_firmware : nullptr;
+        const uint32_t tmSize = (&native_touch_firmware_size != nullptr) ? native_touch_firmware_size : 0u;
+        const uint8_t *csotData = native_touch_firmware_csot;
+        const uint32_t csotSize = native_touch_firmware_csot_size;
+        const uint8_t *fwData = nullptr;
+        uint32_t fwSize = 0u;
+        if (tb_select_fw_blob(s->panelMaker, tmData, tmSize, csotData, csotSize, &fwData, &fwSize, &s->fwIsCsot) != 0) {
+            fail(8, -2);
+            break;
+        }
+        IOLog("TouchProbe: selected %s firmware (%u bytes) for panel maker 0x%02x\n",
+              s->fwIsCsot ? "CSOT" : "Tianma-fallback", fwSize, s->panelMaker);
         mark(*s, 8);
         struct nvt_fw fw;
-        r = nvt_fw_parse(&fw, native_touch_firmware, native_touch_firmware_size);
+        r = nvt_fw_parse(&fw, fwData, fwSize);
         if (r) {fail(8, r); break;}
         s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
-        s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
+        s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(fwSize);
         mark(*s, 9);
         s->chip.reset_retries = 60;   // vendor: 10 polls of 10 ms; longer here to tell "slow" from "never"
         r = nvt_download_firmware(&s->chip, &fw);
@@ -631,6 +696,7 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 4;
         rows(*s);
         if (stage < 5) break;
+        gActiveSession = s;
         bool useIrq = attachAttentionIrq(*s);
         if (!useIrq) armAttention(*s, false);
         mark(*s, 11);
@@ -638,8 +704,23 @@ static void touchThread(void *, wait_result_t) {
         gAutoReady = true;
         uint8_t data[NVT_POINT_DATA_LEN] = {};
         unsigned sinceRead = 0, pass = 0, published = 0;
-        unsigned wdt = 0;
+        unsigned wdt = 0, busErrors = 0;
         for (;;) {
+            if (gShuttingDown) {
+                if (published) {publish(0, nullptr, s->info); published = 0;}
+                armAttention(*s, false);
+                if (gIrq.irqAttached && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
+                break;
+            }
+            if (!gPanelOn) {
+                if (published) {publish(0, nullptr, s->info); published = 0;}
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(250u, kMillisecondScale, &deadline);
+                assert_wait_deadline(static_cast<event_t>(&gIrq), THREAD_UNINT, deadline);
+                if (gPanelOn || gShuttingDown) clear_wait(current_thread(), THREAD_AWAKENED);
+                else thread_block(THREAD_CONTINUE_NULL);
+                continue;
+            }
             native_touch_loop_step = 1;
             bool fromIdle = false;
             if (useIrq) {
@@ -648,13 +729,14 @@ static void touchThread(void *, wait_result_t) {
                 assert_wait_deadline(static_cast<event_t>(&gIrq), THREAD_UNINT, deadline);
                 bool gotEdge = __atomic_exchange_n(&gIrq.pending, 0u, __ATOMIC_ACQUIRE) != 0 || attention(*s);
                 bool fellBack = __atomic_load_n(&gIrq.fallback, __ATOMIC_ACQUIRE) != 0;
-                if (gotEdge || fellBack) {
+                if (gotEdge || fellBack || !gPanelOn || gShuttingDown) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 } else {
                     thread_block(THREAD_CONTINUE_NULL);
                     gotEdge = __atomic_exchange_n(&gIrq.pending, 0u, __ATOMIC_ACQUIRE) != 0 || attention(*s);
                     fellBack = __atomic_load_n(&gIrq.fallback, __ATOMIC_ACQUIRE) != 0;
                 }
+                if (!gPanelOn || gShuttingDown) continue;
                 if (fellBack) {
                     useIrq = false;
                     s->irqCfg = rd32(s->tlmmIrq.va, TB_TLMM_INTR_CFG);
@@ -672,6 +754,10 @@ static void touchThread(void *, wait_result_t) {
                     fromIdle = true;
                 }
             } else {
+                if (gIrq.irqAttached && tryRecoverAttentionIrq(*s)) {
+                    useIrq = true;
+                    continue;
+                }
                 if (++pass % 250 == 0) rows(*s);
                 static unsigned sPollLogs = 0;
                 static bool sLoggedEdge = false, sLoggedOk = false, sLoggedHid = false;
@@ -708,11 +794,23 @@ static void touchThread(void *, wait_result_t) {
                 fail(11, NVT_ERR_BUS);
                 if (fromIdle && published) {
                     IOSleep(10);
-                    if (nvt_read_points(&s->chip, data)) {publish(0, nullptr, s->info); published = 0; continue;}
+                    if (nvt_read_points(&s->chip, data)) {publish(0, nullptr, s->info); published = 0;}
+                } else if (++busErrors >= 10u && gPanelOn && !gShuttingDown) {
+                    busErrors = 0;
+                    wdt = 0;
+                    native_touch_loop_step = 4;
+                    IOLog("TouchProbe: repeated SPI bus errors; re-initializing firmware\n");
+                    if (published) {publish(0, nullptr, s->info); published = 0;}
+                    if (!nvt_download_firmware(&s->chip, &fw)) {
+                        (void)nvt_start_reports(&s->chip, &s->info);
+                        armAttention(*s, useIrq);
+                    }
                 } else {
-                    IOSleep(8); continue;
+                    IOSleep(8);
                 }
+                continue;
             }
+            busErrors = 0;
             ++s->reads;
             for (unsigned q = 0; q < 24; ++q) s->last[q] = data[q];
             native_touch_loop_step = 3;
@@ -724,7 +822,10 @@ static void touchThread(void *, wait_result_t) {
                     wdt = 0;
                     native_touch_loop_step = 4;
                     if (published) {publish(0, nullptr, s->info); published = 0;}
-                    if (!nvt_download_firmware(&s->chip, &fw)) {(void)nvt_start_reports(&s->chip, &s->info); armAttention(*s, useIrq);}
+                    if (gPanelOn && !gShuttingDown && !nvt_download_firmware(&s->chip, &fw)) {
+                        (void)nvt_start_reports(&s->chip, &s->info);
+                        armAttention(*s, useIrq);
+                    }
                 }
                 continue;
             }
@@ -831,4 +932,42 @@ extern "C" int pipa_touch_play(int x0, int y0, int x1, int y1, int hold_ms, int 
     }
     publish(0, nullptr, gAutoInfo);
     return 0;
+}
+
+// Panel-follower suspend/resume API (linux-pipa-patches 0017/0018/0106):
+// Pauses SPI reads and disarms/masks GPIO39 IRQ during display blanking, then resumes cleanly on prepare.
+extern "C" void pipa_touch_set_panel_power(bool on) {
+    if (gShuttingDown) return;
+    if (gPanelOn == on) return;
+    gPanelOn = on;
+    __asm__ volatile("dmb ish" ::: "memory");
+    Session *s = gActiveSession;
+    if (s && s->tlmmIrq.va) {
+        if (!on) {
+            armAttention(*s, false);
+            if (gIrq.irqAttached && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
+            __atomic_store_n(&gIrq.pending, 0u, __ATOMIC_RELEASE);
+        } else {
+            const bool useIrq = gIrq.irqAttached && !__atomic_load_n(&gIrq.fallback, __ATOMIC_ACQUIRE);
+            armAttention(*s, useIrq);
+            if (useIrq && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, false);
+        }
+    }
+    thread_wakeup(static_cast<event_t>(&gIrq));
+    IOLog("TouchProbe: panel power %s\n", on ? "on" : "off");
+}
+
+// Stop panel-follower callbacks and quiesce touch thread at shutdown (linux-pipa-patches 0106).
+extern "C" void pipa_touch_shutdown(void) {
+    gShuttingDown = true;
+    gPanelOn = false;
+    __asm__ volatile("dmb ish" ::: "memory");
+    Session *s = gActiveSession;
+    if (s && s->tlmmIrq.va) {
+        armAttention(*s, false);
+    }
+    if (gIrq.irqAttached && &armcpu_spi_mask != nullptr) {
+        (void)armcpu_spi_mask(TB_TLMM_SUMMARY_INTID, true);
+    }
+    thread_wakeup(static_cast<event_t>(&gIrq));
 }

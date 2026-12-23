@@ -291,6 +291,7 @@ bool PipaEthernetController::start(IOService *provider) {
         memcpy(gEthMac, wifiMac, sizeof gEthMac);
     }
     setProperty("IOBuiltin", kOSBooleanTrue);
+    setProperty("IOPrimaryInterface", kOSBooleanTrue);
     updateMacProperty(gEthMac);
     // SystemConfiguration takes the interface for Wi-Fi by this property (IOObjectConformsTo reads it), as on a Mac.
     setProperty("IOClassNameOverride", "IO80211Controller");
@@ -311,6 +312,8 @@ bool PipaEthernetController::start(IOService *provider) {
         IOLog("PipaEthernet: attachInterface failed\n");
         return false;
     }
+    fIface->setProperty("IOBuiltin", kOSBooleanTrue);
+    fIface->setProperty("IOPrimaryInterface", kOSBooleanTrue);
     fIface->setProperty("IO80211InterfaceRole", "Infrastructure");
     // The daemons whose sandbox profiles allow the original Wi-Fi user client and that open this one (IOUserClient.cpp).
     fIface->setProperty("NativeSandboxGrantProcess",

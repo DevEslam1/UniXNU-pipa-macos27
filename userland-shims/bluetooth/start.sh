@@ -17,15 +17,23 @@ done
 # start it again when BlueTool came back later.
 ours() { /bin/launchctl print system/$1 2>/dev/null | /usr/bin/grep -q "path = $run/$1.plist"; }
 t=0
+ok=0
 while [ $t -lt 90 ]; do
+  missing=0
   for job in com.apple.BlueTool com.apple.bluetoothd; do
     ours $job && continue
+    missing=1
+    ok=0
     /bin/launchctl bootout system/$job 2>/dev/null
     if /bin/launchctl bootstrap system $run/$job.plist 2>/dev/null; then
       /bin/echo "bluetooth: $job loaded, check $t"
       [ $job = com.apple.BlueTool ] && ours com.apple.bluetoothd && /bin/launchctl kickstart -k system/com.apple.bluetoothd
     fi
   done
+  if [ $missing -eq 0 ]; then
+    ok=$((ok+1))
+    [ $ok -ge 5 ] && break
+  fi
   t=$((t+1)); /bin/sleep 2
 done
-/bin/echo "bluetooth: done, $(/bin/launchctl list | /usr/bin/grep -c -E 'com.apple.(BlueTool|bluetoothd)$') of 2 jobs"
+/bin/echo "bluetooth: done (checks=$t ok=$ok), $(/bin/launchctl list | /usr/bin/grep -c -E 'com.apple.(BlueTool|bluetoothd)$') of 2 jobs"

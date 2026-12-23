@@ -35,6 +35,8 @@ void pipa_bt_probe(void);
 int pipa_bt_h4_write(const uint8_t *data, size_t len);
 int pipa_bt_h4_read(uint8_t *buf, size_t cap, unsigned timeout_ms);
 int pipa_bt_reset_controller(void);
+int pipa_bt_suspend(void);
+int pipa_bt_resume(void);
 
 #ifdef __cplusplus
 }
