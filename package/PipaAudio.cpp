@@ -841,6 +841,8 @@ static void amplifierStages(uint32_t stage) {
     gAud.iv2chActive = (iv2chArg != 0u);
     gAud.allowFullScale = (fullArg != 0u);
     pipa_audio_iv2ch_active = gAud.iv2chActive ? 1u : 0u;
+    IOLog("PipaAudio: boot args stage=%u iv2ch=%u full=%u cap=%u steps\n",
+          stage, iv2chArg, fullArg, aw_safe_cap_steps(gAud.iv2chActive ? 1 : 0, gAud.allowFullScale ? 1 : 0));
     gAud.lock = IOLockAlloc();
     if (!gAud.lock) {
         pipa_audio_error = -1;

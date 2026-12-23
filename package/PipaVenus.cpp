@@ -883,6 +883,7 @@ extern "C" void pipa_venus_probe(void) {
     if (!gVenus.lock) {
         native_venus_error = -1;
         formatRow(0, "venus err=-1 lock alloc failed");
+        IOLog("PipaVenus: %s\n", native_venus_rows[0]);
         return;
     }
 
@@ -904,6 +905,7 @@ extern "C" void pipa_venus_probe(void) {
     formatRow(0, "venus s1 gcc=%x/%x cc=%d gdsc=%x/%x ver=%x",
               gVenus.snap.gcc_ahb, gVenus.snap.gcc_axi0, gVenus.snap.videocc_read,
               gVenus.snap.mvs0c_gdscr, gVenus.snap.mvs0_gdscr, gVenus.snap.hw_version);
+    IOLog("PipaVenus: %s\n", native_venus_rows[0]);
     native_venus_stage_done = 1u;
     if (stage < 2u) return;
 
@@ -952,6 +954,7 @@ extern "C" void pipa_venus_probe(void) {
         native_venus_error = -19; // ENODEV: venus.mbn not linked/registered (stage via extract-venus-firmware.py)
         formatRow(2, "venus s3 err=-19 no venus.mbn payload (pas=%u mem=%llx)",
                   VENUS_PAS_ID, static_cast<unsigned long long>(VENUS_FW_MEM_PHYS));
+        IOLog("PipaVenus: %s\n", native_venus_rows[2]);
         return;
     }
 
@@ -960,6 +963,7 @@ extern "C" void pipa_venus_probe(void) {
         native_venus_error = pilRc;
         formatRow(2, "venus s3 err=%d pil pas=%u ph=%u span=%x",
                   pilRc, VENUS_PAS_ID, gVenus.elfInfo.phnum, gVenus.elfInfo.load_span);
+        IOLog("PipaVenus: %s\n", native_venus_rows[2]);
         return;
     }
 
@@ -967,6 +971,7 @@ extern "C" void pipa_venus_probe(void) {
     if (hfiRc != 0) {
         native_venus_error = hfiRc;
         formatRow(2, "venus s3 err=%d pil=ok hfi_init failed da=%x", hfiRc, gVenus.ring.base_da);
+        IOLog("PipaVenus: %s\n", native_venus_rows[2]);
         return;
     }
 
@@ -975,6 +980,7 @@ extern "C" void pipa_venus_probe(void) {
     formatRow(2, "venus s3 ok pas=%u span=%x hfi_da=%x ver=%x irq=%s",
               VENUS_PAS_ID, gVenus.elfInfo.load_span, gVenus.ring.base_da, gVenus.hwVersion,
               irqOk ? "hw" : "poll");
+    IOLog("PipaVenus: %s\n", native_venus_rows[2]);
     native_venus_stage_done = 3u;
     if (stage < 4u) return;
 
@@ -987,6 +993,7 @@ extern "C" void pipa_venus_probe(void) {
     if (!svcMeta) {
         native_venus_error = -49;
         formatRow(3, "venus s4 err=-49 PipaVenusService OSMetaClass not registered");
+        IOLog("PipaVenus: %s\n", native_venus_rows[3]);
         return;
     }
 
@@ -1006,9 +1013,11 @@ extern "C" void pipa_venus_probe(void) {
     if (!gVenusService) {
         native_venus_error = -50;
         formatRow(3, "venus s4 err=-50 IOService publish failed");
+        IOLog("PipaVenus: %s\n", native_venus_rows[3]);
         return;
     }
     formatRow(3, "venus s4 ok svc=PipaVenusService codecs=H264,HEVC,VP9 irq=%u(%s)",
               VENUS_GIC_INTID, irqOk ? "hw" : "poll");
+    IOLog("PipaVenus: %s\n", native_venus_rows[3]);
     native_venus_stage_done = 4u;
 }

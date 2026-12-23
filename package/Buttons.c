@@ -13,6 +13,7 @@ extern int kernel_thread_start(void (*continuation)(void *, int), void *paramete
 extern void thread_deallocate(void *thread);
 extern void IOSleep(unsigned milliseconds);
 extern int snprintf(char *, unsigned long, const char *, ...);
+extern void IOLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
 #define SPMI_CORE 0x0C440000ull
 #define SPMI_OBSRVR 0x0E600000ull
@@ -70,11 +71,19 @@ static int read8(volatile uint32_t *observer, uint8_t address, uint8_t *value) {
 static void buttons_thread(void *parameter, int wait_result) {
     (void)parameter; (void)wait_result;
     volatile uint32_t *core = (volatile uint32_t *)(uintptr_t)ml_io_map(SPMI_CORE, 0x2000);
-    if (!core) {native_buttons_error = -1; return;}
+    if (!core) {native_buttons_error = -1; IOLog("Buttons: init failed err=-1 (spmi core map)\n"); return;}
     uint32_t version = core[0], apids = core[1] & 0x7FF;
-    if (version < 0x50000000u || version >= 0x70000000u || !apids || apids > SPMI_MAX_APIDS) {native_buttons_error = -2; return;}
+    if (version < 0x50000000u || version >= 0x70000000u || !apids || apids > SPMI_MAX_APIDS) {
+        native_buttons_error = -2;
+        IOLog("Buttons: init failed err=-2 (spmi ver=%08x apids=%u)\n", version, apids);
+        return;
+    }
     volatile uint32_t *pon = observer_for(core, apids, BTN_PON_PPID), *gpio = observer_for(core, apids, BTN_GPIO6_PPID);
-    if (!pon || !gpio) {native_buttons_error = pon ? -4 : -3; return;}
+    if (!pon || !gpio) {
+        native_buttons_error = pon ? -4 : -3;
+        IOLog("Buttons: init failed err=%d (pon=%d gpio6=%d)\n", native_buttons_error, pon ? 1 : 0, gpio ? 1 : 0);
+        return;
+    }
     // What the firmware left GPIO6 as: an input with the pull-up enabled reads 0x10 / mode 0 / pull 0 / enable 0x80.
     uint8_t type = 0, subtype = 0, mode = 0, pull = 0, enable = 0, pon_sts = 0, gpio_sts = 0;
     int rc = read8(gpio, BTN_GPIO_TYPE, &type) | read8(gpio, BTN_GPIO_SUBTYPE, &subtype) | read8(gpio, BTN_GPIO_MODE_CTL, &mode) |
@@ -84,6 +93,7 @@ static void buttons_thread(void *parameter, int wait_result) {
              "start rc%d gpio6 type%02x/%02x mode%02x pull%02x en%02x sts%02x pon sts%02x", rc, type, subtype, mode, pull, enable,
              gpio_sts, pon_sts);
     native_buttons_changes = 1;
+    IOLog("Buttons: %s\n", native_buttons_row);
     if (rc) {native_buttons_error = -5; return;}
     struct buttons_debounce d = {0, 0, 0};
     struct btn_classifier cls = {0, 0, 0, 0};
@@ -149,6 +159,12 @@ void native_buttons_probe(void) {
     if (started || !buttons_default_enabled(hasExplicit, explicitVal)) return;
     started = 1;
     void *thread = 0;
-    if (kernel_thread_start(buttons_thread, 0, &thread) == 0) thread_deallocate(thread);
-    else native_buttons_error = -12;
+    if (kernel_thread_start(buttons_thread, 0, &thread) == 0) {
+        thread_deallocate(thread);
+        IOLog("Buttons: enabled (%s), starting SPMI PM8150 PON+GPIO6 probe\n",
+              hasExplicit ? "explicit" : "default");
+    } else {
+        native_buttons_error = -12;
+        IOLog("Buttons: thread start failed err=-12\n");
+    }
 }

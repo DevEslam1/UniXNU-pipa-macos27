@@ -471,6 +471,13 @@ enum kbd_stage {
     KBD_STAGE_ACTIVE = 4            // Poll GPIO 100 IRQ + 75 ms TP lift timer -> publish IOHID / ShengHidInput reports
 };
 
+// Default ON at stage 4 (0 bytes in kernel_args) with explicit `pipa-kbd=0` kill-switch; clamped to 0..4.
+static inline uint32_t kbd_default_stage(int has_explicit, uint32_t explicit_stage) {
+    uint32_t stage = has_explicit ? explicit_stage : (uint32_t)KBD_STAGE_ACTIVE;
+    if (stage > (uint32_t)KBD_STAGE_ACTIVE) stage = (uint32_t)KBD_STAGE_ACTIVE;
+    return stage;
+}
+
 #ifdef __cplusplus
 }
 #endif

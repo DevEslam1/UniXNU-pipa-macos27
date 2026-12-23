@@ -160,5 +160,15 @@ int main(void) {
         kbd_build_screen_state_cmd(sc, 0);
         CHECK(sc[8] == 0x00u && sc[9] == 0x5du);
     }
+    {
+        // Verify default-ON (stage 4, 0 bytes in kernel_args), explicit pipa-kbd=0 kill-switch, and 0..4 clamping.
+        CHECK(kbd_default_stage(0, 0u) == (uint32_t)KBD_STAGE_ACTIVE);
+        CHECK(kbd_default_stage(1, 0u) == (uint32_t)KBD_STAGE_OFF);
+        CHECK(kbd_default_stage(1, 1u) == (uint32_t)KBD_STAGE_SNAPSHOT);
+        CHECK(kbd_default_stage(1, 2u) == (uint32_t)KBD_STAGE_POWER_BUS);
+        CHECK(kbd_default_stage(1, 3u) == (uint32_t)KBD_STAGE_IDENTIFY);
+        CHECK(kbd_default_stage(1, 4u) == (uint32_t)KBD_STAGE_ACTIVE);
+        CHECK(kbd_default_stage(1, 99u) == (uint32_t)KBD_STAGE_ACTIVE);
+    }
     return 0;
 }

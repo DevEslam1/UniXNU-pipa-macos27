@@ -149,6 +149,12 @@ int main(void) {
         CHECK(aw_iv2ch_i2sctrl1(s) == kAwIv2chI2sCtrl[s][0]);
         CHECK(aw_iv2ch_i2sctrl2(s) == kAwIv2chI2sCtrl[s][1]);
         CHECK(aw_iv2ch_i2sctrl3(s) == kAwIv2chI2sCtrl[s][2]);
+        // Verify TX_SLOTVLD = 2 * s (consecutive IV slot pairs 0/1, 2/3, 4/5, 6/7) and RX slots 0..3.
+        uint16_t r2 = aw_iv2ch_i2sctrl2(s);
+        CHECK(((r2 >> 12) & 0xFu) == 0x5u);
+        CHECK(((r2 >> 8) & 0xFu) == (s * 2u));
+        CHECK(((r2 >> 4) & 0xFu) == s);
+        CHECK((r2 & 0xFu) == s);
         for (unsigned t = s + 1u; t < 4u; ++t) CHECK(kAwIv2chI2sCtrl[s][1] != kAwIv2chI2sCtrl[t][1]);
     }
     CHECK(aw_pipa_iis_ok(AW_SYSST_PLLS) == 1);
@@ -158,6 +164,10 @@ int main(void) {
     CHECK(aw_safe_cap_steps(0, 1) == AW_VOL_SAFE_CAP_STEPS);
     CHECK(aw_safe_cap_steps(1, 0) == AW_VOL_IV2CH_CAP_STEPS);
     CHECK(aw_safe_cap_steps(1, 1) == AW_VOL_IV2CH_FULL_STEPS);
+    // Without IV2CH active, full-scale request must still clamp to -12.0 dB (96 steps = 0x0080).
+    CHECK(aw_db_tenths_to_vol_reg(0, aw_safe_cap_steps(0, 1)) == 0x0080u);
+    CHECK(aw_db_tenths_to_vol_reg(0, aw_safe_cap_steps(1, 0)) == aw_atten_steps_to_reg(AW_VOL_IV2CH_CAP_STEPS));
+    CHECK(aw_db_tenths_to_vol_reg(0, aw_safe_cap_steps(1, 1)) == 0x0000u);
 
     puts("PASS: pipa audio board (i2c1/i2c3 quad AW88261, TDM GPIO137 func3, LPASS/ADSP, ACF CRC-8, 48dB HAL & silence guard)");
     return 0;

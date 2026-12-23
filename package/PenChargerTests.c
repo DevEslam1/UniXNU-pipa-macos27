@@ -42,6 +42,13 @@ int main(void) {
     CHECK(rx1665_pen_attached(0, 1) == 1);
     CHECK(rx1665_pen_attached(1, 0) == 1);
     CHECK(rx1665_pen_attached(0, 0) == 1);
+    // Undocked RX1665 NACK (-5) is expected standby; docked NACK or non-NACK errors are real failures.
+    CHECK(pen_nack_is_expected_standby(1, 1, -5) == 1);
+    CHECK(pen_nack_is_expected_standby(1, 1, -110) == 0);
+    CHECK(pen_nack_is_expected_standby(1, 1, 0) == 0);
+    CHECK(pen_nack_is_expected_standby(0, 1, -5) == 0);
+    CHECK(pen_nack_is_expected_standby(1, 0, -5) == 0);
+    CHECK(pen_nack_is_expected_standby(0, 0, -5) == 0);
 
     // 3b. Verify reverse-charge supervisor FSM: misalignment latch, full-SOC latch, and unconditional detach reset.
     struct rx1665_chg_fsm fsm = { 0, 0u, 0u, 0xffu };

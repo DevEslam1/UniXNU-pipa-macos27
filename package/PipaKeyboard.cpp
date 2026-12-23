@@ -538,7 +538,7 @@ void kbdThread(void *, wait_result_t) {
     }
     if (rc != 0) {
         native_kbd_error = rc;
-        formatRows("stage3-version-nack");
+        formatRows("stage3-no-keyboard-attached");
         return;
     }
     memcpy(gKbd.verRsp, rsp, sizeof gKbd.verRsp);
@@ -722,20 +722,25 @@ void kbdThread(void *, wait_result_t) {
 
 } // namespace
 
-extern "C" void pipa_keyboard_probe(void) {
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    unsigned stage = KBD_STAGE_ACTIVE;
-#else
-    unsigned stage = 0u;
-#endif
-    PE_parse_boot_argn("pipa-kbd", &stage, sizeof stage);
-    if (stage < KBD_STAGE_SNAPSHOT || native_kbd_stage_req)
+extern "C" __attribute__((minsize)) void pipa_keyboard_probe(void) {
+    uint32_t explicitStage = 0u;
+    int hasExplicit = (PE_parse_boot_argn("pipa-kbd", &explicitStage, sizeof explicitStage) != 0);
+    uint32_t stage = kbd_default_stage(hasExplicit, explicitStage);
+    if (stage < KBD_STAGE_SNAPSHOT || native_kbd_stage_req) {
+        if (!native_kbd_stage_req && hasExplicit && stage == KBD_STAGE_OFF) {
+            IOLog("PipaKeyboard: disabled (pipa-kbd=0)\n");
+        }
         return;
-    if (stage > KBD_STAGE_ACTIVE) stage = KBD_STAGE_ACTIVE;
+    }
     native_kbd_stage_req = stage;
     thread_t thread = nullptr;
-    if (kernel_thread_start(kbdThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    else native_kbd_error = -12;
+    if (kernel_thread_start(kbdThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        IOLog("PipaKeyboard: starting stage=%u (%s)\n", stage, hasExplicit ? "explicit" : "default");
+    } else {
+        native_kbd_error = -12;
+        IOLog("PipaKeyboard: thread start failed err=-12\n");
+    }
 }
 
 extern "C" void native_keyboard_set_sink(pipa_kbd_report_sink_fn sink, void *ctx) {

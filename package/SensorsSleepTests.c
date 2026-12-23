@@ -205,6 +205,21 @@ int main(void) {
     CHECK(SENS_TLMM_SUMMARY_INTID == 240u);
     CHECK((sens_tlmm_intr_cfg_both_edges() & SENS_TLMM_INTR_DET_BOTH) == SENS_TLMM_INTR_DET_BOTH);
     CHECK((sens_tlmm_intr_cfg_both_edges() & SENS_TLMM_INTR_TARGET_APSS) == SENS_TLMM_INTR_TARGET_APSS);
+    // INTID 240 sharing contract: defer to TouchProbe iff (pipa-touch & 0xff) != 0 && pipa-touch-irq != 0.
+    {
+        const uint32_t touch_cases[][3] = {
+            { 1u,     1u, 1u }, // default ON
+            { 5u,     1u, 1u }, // stage 5 touch + IRQ on
+            { 10245u, 1u, 1u }, // scripted strokes + stage 5
+            { 0u,     1u, 0u }, // pipa-touch=0 -> PipaSensors may attach
+            { 5u,     0u, 0u }, // pipa-touch-irq=0 -> PipaSensors may attach
+            { 0u,     0u, 0u }, // both off -> PipaSensors may attach
+        };
+        for (size_t i = 0; i < sizeof(touch_cases) / sizeof(touch_cases[0]); ++i) {
+            uint32_t defer = (((touch_cases[i][0] & 0xffu) != 0u) && (touch_cases[i][1] != 0u)) ? 1u : 0u;
+            CHECK(defer == touch_cases[i][2]);
+        }
+    }
 
 
     // Dirty-gated telemetry caches for PipaSensors & PipaSleep

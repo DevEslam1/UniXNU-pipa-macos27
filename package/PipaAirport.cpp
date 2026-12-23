@@ -727,7 +727,9 @@ int handle(bool kernel, unsigned long cmd, apple80211req &rq) {
       lastAssocVal = rq.req_val;
     }
   }
-  if ((shown < 200 && type != kAssociateResult) || set || first || type == kAssociate || assocChanged || type == kDisassociate || e != 0) {
+  const bool quietEnoent = !set && e == ENOENT && (type == kSsid || type == kVirtualIfParent);
+  const bool errLog = (e != 0) && !quietEnoent;
+  if ((shown < 200 && type != kAssociateResult && !quietEnoent) || set || first || type == kAssociate || assocChanged || type == kDisassociate || errLog) {
     ++shown;
     log(6, "PipaAirport: %s %s type %d len %u val %d -> %d (len %u val %d)", kernel ? "uc" : "ioctl", set ? "set" : "get", type, len,
         val, e, rq.req_len, rq.req_val);

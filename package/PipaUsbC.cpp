@@ -410,6 +410,7 @@ void usbcThread(void *, wait_result_t) {
         !mapRegion(USBC_I2C15_BASE, USBC_I2C15_SIZE, gUsbC.i2c15)) {
         native_usbc_error = -10;
         updateRow();
+        IOLog("PipaUsbC: mmio map failed: %s\n", native_usbc_row);
         return;
     }
 
@@ -428,6 +429,7 @@ void usbcThread(void *, wait_result_t) {
     if (!enableI2c15Hardware()) {
         native_usbc_error = -20;
         updateRow();
+        IOLog("PipaUsbC: i2c15 init failed: %s\n", native_usbc_row);
         return;
     }
     uint8_t rawId = 0;
@@ -457,6 +459,7 @@ void usbcThread(void *, wait_result_t) {
     if (fsa4480_init_defaults(&io, &gUsbC.fsaCurEnable)) {
         native_usbc_error = -30;
         updateRow();
+        IOLog("PipaUsbC: fsa4480 init failed: %s\n", native_usbc_row);
         return;
     }
     gUsbC.fsaReady = true;
@@ -466,6 +469,7 @@ void usbcThread(void *, wait_result_t) {
     if (rc) {
         native_usbc_error = -31;
         updateRow();
+        IOLog("PipaUsbC: fsa4480 sync failed: %s\n", native_usbc_row);
         return;
     }
     native_usbc_stage_done = 3u;
@@ -482,6 +486,8 @@ void usbcThread(void *, wait_result_t) {
     }
     attachService();
     native_usbc_stage_done = 4u;
+    updateRow();
+    IOLog("PipaUsbC: stage 4 active: %s\n", native_usbc_row);
 
     int lastVbus = -1;
     uint8_t lastMisc = 0xFFu;
@@ -567,28 +573,28 @@ extern "C" int pipa_usbc_recheck_port(void) {
     return rc;
 }
 
-extern "C" void pipa_usbc_probe(void) {
+extern "C" __attribute__((minsize)) void pipa_usbc_probe(void) {
     static int started = 0;
     if (started) return;
 
-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    unsigned stage = 4u;
-#else
-    unsigned stage = 0u;
-#endif
-    PE_parse_boot_argn("pipa-usbc", &stage, sizeof(stage));
-    if (stage == 0u) return;
-    if (stage > 4u) stage = 4u;
+    uint32_t explicitStage = 0u;
+    int hasExplicit = (PE_parse_boot_argn("pipa-usbc", &explicitStage, sizeof(explicitStage)) != 0);
+    uint32_t stage = usbc_default_stage(hasExplicit, explicitStage);
+    if (stage == 0u) {
+        IOLog("PipaUsbC: disabled (pipa-usbc=0)\n");
+        return;
+    }
     started = 1;
 
     gUsbC.stageReq = stage;
     gUsbC.lock = IOLockAlloc();
-    IOLog("PipaUsbC: starting stage=%u\n", stage);
+    IOLog("PipaUsbC: starting stage=%u (%s)\n", stage, hasExplicit ? "explicit" : "default");
 
     thread_t th = nullptr;
     if (kernel_thread_start(usbcThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
     } else {
         native_usbc_error = -1;
+        IOLog("PipaUsbC: thread start failed err=-1\n");
     }
 }

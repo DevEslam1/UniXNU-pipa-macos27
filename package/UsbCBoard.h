@@ -494,4 +494,11 @@ static inline int usbc_vbus_source_enable(const struct usbc_io *io, int enable) 
                            enable ? USBC_DCDC_OTG_EN : 0x00u);
 }
 
+// Default ON at stage 4 (0 bytes in kernel_args) with explicit `pipa-usbc=0` kill-switch; clamped to 0..4.
+static inline uint32_t usbc_default_stage(int has_explicit, uint32_t explicit_stage) {
+    uint32_t stage = has_explicit ? explicit_stage : 4u;
+    if (stage > 4u) stage = 4u;
+    return stage;
+}
+
 #endif  // PIPA_USBC_BOARD_H

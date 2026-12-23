@@ -650,8 +650,8 @@ void soundThread(void *, wait_result_t) {
         const int setup = pipa_audio_amps("setup", 0), check = setup ? setup : pipa_audio_amps("check", 0);
         const int armed = setup ? setup : pipa_audio_amps("on", cap);
         if (check) IOLog("PipaSound: amplifier check %d\n", check);
-        IOLog("PipaSound: speakers automatic at %u steps (iv2ch=%d full=%d): %d\n",
-              cap, gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0, armed);
+        IOLog("PipaSound: speakers automatic at %u steps (iv2ch_en=%d iv2ch_run=%d full=%d): %d\n",
+              cap, gIvFeedbackEnabled ? 1 : 0, gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0, armed);
     }
 
     uint64_t outStopAsked = 0, outRetry = 0, inStopAsked = 0, inRetry = 0;

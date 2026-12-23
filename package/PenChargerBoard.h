@@ -270,6 +270,12 @@ static inline int rx1665_pen_attached(int hall3_gpio_level, int hall4_gpio_level
     return (hall3_gpio_level == 0 || hall4_gpio_level == 0) ? 1 : 0;
 }
 
+// When no pen is magnetically docked (hall3==1 && hall4==1), the NuVolta RX1665 may be unpowered or
+// asleep on i2c8; an I2C NACK (-5) in that state is expected standby rather than a fatal bring-up error.
+static inline int pen_nack_is_expected_standby(int hall3, int hall4, int err) {
+    return (!rx1665_pen_attached(hall3, hall4) && err == -5) ? 1 : 0;
+}
+
 // Pure reverse-charge supervisor state machine (handles attach, detach, full-SOC latch, and misalignment latch cleanly).
 struct rx1665_chg_fsm {
     int chg_active;

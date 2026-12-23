@@ -40,6 +40,7 @@ void IOSleep(unsigned milliseconds);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
+int pipa_touch_on_tlmm_irq(void) __attribute__((weak_import));
 const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
 #ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
 #include <mach/kmod.h>
@@ -194,6 +195,9 @@ int hallCheckTlmmIrq(void) {
 
 void hallTlmmSpiHandler(void *) {
     (void)hallCheckTlmmIrq();
+    if (&pipa_touch_on_tlmm_irq != nullptr) {
+        (void)pipa_touch_on_tlmm_irq();
+    }
 }
 
 void notifyRootDomainClamshell(bool closed) {
@@ -392,14 +396,29 @@ extern "C" void pipa_sensors_probe(void) {
     wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
     wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_CFG_OFF, intrCfg);
     wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_CFG_OFF, intrCfg);
-    if (&armcpu_spi_attach != nullptr) {
+    uint32_t touchArg = 1u;
+    uint32_t touchIrqArg = 1u;
+    (void)PE_parse_boot_argn("pipa-touch", &touchArg, sizeof touchArg);
+    (void)PE_parse_boot_argn("pipa-touch-irq", &touchIrqArg, sizeof touchIrqArg);
+    const bool touchOwnsTlmmIrq = ((touchArg & 0xffu) != 0u) && (touchIrqArg != 0u);
+    if (touchOwnsTlmmIrq) {
+        // TouchProbe owns INTID 240 exclusively and fans out to pipa_sensors_on_tlmm_irq().
+        gSens.hallIrqAttached = true;
+        IOLog("PipaSensors: deferring INTID %u to TouchProbe (shared via TouchProbe)\n",
+              SENS_TLMM_SUMMARY_INTID);
+    } else if (&armcpu_spi_attach != nullptr) {
         uint32_t rb = 0;
         uint64_t router = 0;
         IOReturn irc = armcpu_spi_attach(SENS_TLMM_SUMMARY_INTID, false, hallTlmmSpiHandler, nullptr, &rb, &router);
         // kIOReturnExclusiveAccess means TouchProbe owns INTID 240 and fans out to pipa_sensors_on_tlmm_irq().
         if (irc == kIOReturnSuccess || irc == kIOReturnExclusiveAccess) {
             gSens.hallIrqAttached = true;
-            if (irc == kIOReturnSuccess && &armcpu_spi_mask != nullptr) (void)armcpu_spi_mask(SENS_TLMM_SUMMARY_INTID, false);
+            if (irc == kIOReturnSuccess && &armcpu_spi_mask != nullptr) {
+                (void)armcpu_spi_mask(SENS_TLMM_SUMMARY_INTID, false);
+            } else if (irc == kIOReturnExclusiveAccess) {
+                IOLog("PipaSensors: INTID %u already owned (shared via TouchProbe)\n",
+                      SENS_TLMM_SUMMARY_INTID);
+            }
         }
     }
     if (gSens.ipcc.va) {
@@ -426,7 +445,7 @@ extern "C" void pipa_sensors_probe(void) {
     updateSensorsRow("hall-poll");
     if (stage < 3u) return;
 
-    // Stage 3: publish IOKit PipaSensors service.
+    // Stage 3: publish IOKit PipaSensors service (run macOS 27 static init if present, then guard OSMetaClass registration).
 #ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
     void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (modHandle) {
@@ -434,6 +453,14 @@ extern "C" void pipa_sensors_probe(void) {
         (void)OSMetaClass::postModLoad(modHandle);
     }
 #endif
+    const OSSymbol *sensName = OSSymbol::withCStringNoCopy("PipaSensors");
+    const OSMetaClass *sensMeta = sensName ? OSMetaClass::getMetaClassWithName(sensName) : nullptr;
+    if (sensName) sensName->release();
+    if (!sensMeta) {
+        pipa_sensors_error = -41;
+        updateSensorsRow("meta-missing");
+        return;
+    }
     PipaSensors *svc = new PipaSensors;
     IOService *parent = IOService::getResourceService();
     if (svc && parent && svc->init() && svc->attach(parent) && svc->start(parent)) {

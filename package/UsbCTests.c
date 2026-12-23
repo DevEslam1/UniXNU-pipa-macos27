@@ -172,6 +172,15 @@ int main(void) {
     struct usbc_port_state vbus_chg = usbc_decode_port_state(0x04u, 0u, 0u, USBC_USBIN_PLUGIN, 0u);
     CHECK(usbc_absorb_detach_glitch(1, &vbus_chg, &streak, 3u) == 0);
 
+    // 8. Verify default-ON (stage 4, 0 bytes in kernel_args), explicit pipa-usbc=0 kill-switch, and 0..4 clamping:
+    CHECK(usbc_default_stage(0, 0u) == 4u);
+    CHECK(usbc_default_stage(1, 0u) == 0u);
+    CHECK(usbc_default_stage(1, 1u) == 1u);
+    CHECK(usbc_default_stage(1, 2u) == 2u);
+    CHECK(usbc_default_stage(1, 3u) == 3u);
+    CHECK(usbc_default_stage(1, 4u) == 4u);
+    CHECK(usbc_default_stage(1, 99u) == 4u);
+
     puts("PASS: pipa USB-C (SM8250 i2c15, FSA4480 break-before-make mux/audio, PM8150B Type-C/PD PHY)");
     return 0;
 }

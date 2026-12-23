@@ -519,14 +519,19 @@ extern "C" int pipa_sensors_on_tlmm_irq(void) __attribute__((weak_import));
 extern "C" int pipa_kbd_on_tlmm_irq(void) __attribute__((weak_import));
 extern "C" int pipa_pen_on_tlmm_irq(void) __attribute__((weak_import));
 
-void touchIrq(void *) {
-    bool handled = false;
-    if (!gShuttingDown && gPanelOn && (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u)) {
+extern "C" int pipa_touch_on_tlmm_irq(void) {
+    if (gShuttingDown || !gPanelOn || !gIrq.tlmmIrqVa) return 0;
+    if (rd32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS) & 1u) {
         wr32(gIrq.tlmmIrqVa, TB_TLMM_INTR_STATUS, 0);
         __atomic_store_n(&gIrq.pending, 1u, __ATOMIC_RELEASE);
         thread_wakeup(static_cast<event_t>(&gIrq));
-        handled = true;
+        return 1;
     }
+    return 0;
+}
+
+void touchIrq(void *) {
+    bool handled = pipa_touch_on_tlmm_irq() != 0;
     if (&pipa_sensors_on_tlmm_irq != nullptr && pipa_sensors_on_tlmm_irq()) {
         handled = true;
     }

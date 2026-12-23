@@ -170,6 +170,7 @@ struct PenState {
     unsigned misalignCnt = 0;
     bool stylusWasInRange = false;
     bool irqAttached = false;
+    bool rx1665Ready = false;
     volatile uint32_t irqWake = 0;
     volatile uint32_t irqCount = 0;
 };
@@ -305,6 +306,17 @@ void setReverseChargeHw(uintptr_t tlmm, uintptr_t se, bool enable) {
     native_pen_charging = enable ? 1u : 0u;
 }
 
+__attribute__((minsize)) int probeRx1665Fw(uintptr_t se, rx1665_fw_info &fw) {
+    int rc = rx1665WriteReg(se, RX1665_REG_TRX_MODE_EN, RX1665_TRX_FW_QUERY);
+    if (rc == 0) {
+        IOSleep(100u);
+        uint8_t fwBuf[7] = {};
+        rc = rx1665ReadBuf(se, RX1665_REG_FW_STATUS_BASE, fwBuf, sizeof fwBuf);
+        if (rc == 0) rx1665_decode_fw_status(fwBuf, &fw);
+    }
+    return rc;
+}
+
 int pollTxTelemetry(uintptr_t se, rx1665_tx_telemetry &out) {
     // nu1665.c:1302-1322 tx_info_update: 0x0000 <- 0x88, 0x0060 <- 0x01, sleep 20 ms, read 64B from 0x1200.
     int rc = rx1665WriteReg(se, RX1665_REG_SRAM_PREP, RX1665_SRAM_PREP_MAGIC);
@@ -402,20 +414,23 @@ void penThread(void *, wait_result_t) {
     if (req < PEN_STAGE_IDENTIFY) return;
 
     // Stage 3: probe NuVolta RX1665 FW status (nu1665.c:4053-4083).
-    int rc = rx1665WriteReg(gPen.se.va, RX1665_REG_TRX_MODE_EN, RX1665_TRX_FW_QUERY);
+    int rc = probeRx1665Fw(gPen.se.va, gPen.fw);
     if (rc == 0) {
-        IOSleep(100u);
-        uint8_t fwBuf[7] = {};
-        rc = rx1665ReadBuf(gPen.se.va, RX1665_REG_FW_STATUS_BASE, fwBuf, sizeof fwBuf);
-        if (rc == 0) rx1665_decode_fw_status(fwBuf, &gPen.fw);
-    }
-    if (rc != 0) {
+        gPen.rx1665Ready = true;
+        native_pen_error = 0;
+        native_pen_stage_done = PEN_STAGE_IDENTIFY;
+        formatRows("stage3-rx1665-ok");
+    } else if (pen_nack_is_expected_standby(gPen.hall3, gPen.hall4, rc)) {
+        gPen.rx1665Ready = false;
+        native_pen_error = 0;
+        native_pen_stage_done = PEN_STAGE_IDENTIFY;
+        formatRows("stage3-rx1665-standby");
+        IOLog("PipaPenCharger: stage3-rx1665-standby (no pen docked)\n");
+    } else {
         native_pen_error = rc;
         formatRows("stage3-rx1665-nack");
         return;
     }
-    native_pen_stage_done = PEN_STAGE_IDENTIFY;
-    formatRows("stage3-rx1665-ok");
     if (req < PEN_STAGE_ACTIVE) return;
 
     // Stage 4: publish PipaPenChargerService + PipaStylusHid and run Hall3/Hall4 charging supervisor.
@@ -471,11 +486,30 @@ void penThread(void *, wait_result_t) {
         native_pen_attached = attached ? 1u : 0u;
 
         int dockAction = rx1665_chg_fsm_dock_step(&fsm, attached ? 1 : 0);
-        if (dockAction > 0) setReverseChargeHw(gPen.tlmm.va, gPen.se.va, true);
-        else if (dockAction < 0) setReverseChargeHw(gPen.tlmm.va, gPen.se.va, false);
+        if (attached && !gPen.rx1665Ready) {
+            wr32(gPen.tlmm.va, pen_tlmm_io_off(PEN_GPIO_REV_BOOST), PEN_TLMM_IO_OUT);
+            wr32(gPen.tlmm.va, pen_tlmm_io_off(PEN_GPIO_REV_CHG_OVP), PEN_TLMM_IO_OUT);
+            IOSleep(10u);
+            int prc = probeRx1665Fw(gPen.se.va, gPen.fw);
+            if (prc == 0) {
+                gPen.rx1665Ready = true;
+                native_pen_error = 0;
+                formatRows("stage4-rx1665-ok");
+                if (fsm.chg_active) setReverseChargeHw(gPen.tlmm.va, gPen.se.va, true);
+            } else {
+                native_pen_error = prc;
+                fsm.chg_active = 0;
+                wr32(gPen.tlmm.va, pen_tlmm_io_off(PEN_GPIO_REV_CHG_OVP), 0u);
+                wr32(gPen.tlmm.va, pen_tlmm_io_off(PEN_GPIO_REV_BOOST), 0u);
+                native_pen_charging = 0u;
+            }
+        } else {
+            if (dockAction > 0) setReverseChargeHw(gPen.tlmm.va, gPen.se.va, true);
+            else if (dockAction < 0) setReverseChargeHw(gPen.tlmm.va, gPen.se.va, false);
+        }
         if (!attached) native_pen_soc = 0xffu;
 
-        if (fsm.chg_active && pollTxTelemetry(gPen.se.va, gPen.telem) == 0) {
+        if (gPen.rx1665Ready && fsm.chg_active && pollTxTelemetry(gPen.se.va, gPen.telem) == 0) {
             if (rx1665_chg_fsm_telem_step(&fsm, &gPen.telem) < 0) {
                 setReverseChargeHw(gPen.tlmm.va, gPen.se.va, false);
             }
