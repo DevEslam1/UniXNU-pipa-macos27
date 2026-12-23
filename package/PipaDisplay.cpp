@@ -150,6 +150,8 @@ struct DisplayCtx {
     pipa_disp_state_t state;
     PipaDisplayService *service;
     uint32_t last_intf_fmt;
+    uint32_t saved_linear_unpack[2];
+    bool saved_linear_unpack_valid;
     bool last_was_ubwc;
     bool mdss_mapped;
     bool started;
@@ -747,12 +749,35 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
         if (ubwc_arg < 2u) {
             rc = -22;
         } else {
-            rc = dpu6_present_ubwc4(&guard, &mmio, fb_pa, width, height, ubwc);
+            const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
+            if (!gDisp.saved_linear_unpack_valid) {
+                uint32_t u0 = 0u, u1 = 0u;
+                if (dpu6_guarded_rd32(&guard, &mmio, pipes[0] + DPU6_SSPP_SRC_UNPACK_PATTERN, &u0) == 0 &&
+                    dpu6_guarded_rd32(&guard, &mmio, pipes[1] + DPU6_SSPP_SRC_UNPACK_PATTERN, &u1) == 0) {
+                    gDisp.saved_linear_unpack[0] = u0;
+                    gDisp.saved_linear_unpack[1] = u1;
+                    gDisp.saved_linear_unpack_valid = true;
+                }
+            }
+            if (gDisp.saved_linear_unpack_valid) {
+                for (int p = 0; p < 2 && rc == 0; ++p) {
+                    rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_UNPACK_PATTERN,
+                                           dpu6_swap_rb_unpack(gDisp.saved_linear_unpack[p]));
+                }
+            }
+            if (rc == 0) rc = dpu6_present_ubwc4(&guard, &mmio, fb_pa, width, height, ubwc);
             if (rc == 0) gDisp.last_was_ubwc = true;
         }
     } else if (rc == 0) {
         if (gDisp.last_was_ubwc) {
-            rc = dpu6_clear_ubwc_ctrl(&guard, &mmio);
+            const uint32_t pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
+            if (gDisp.saved_linear_unpack_valid) {
+                for (int p = 0; p < 2 && rc == 0; ++p) {
+                    rc = dpu6_guarded_wr32(&guard, &mmio, pipes[p] + DPU6_SSPP_SRC_UNPACK_PATTERN,
+                                           gDisp.saved_linear_unpack[p]);
+                }
+            }
+            if (rc == 0) rc = dpu6_clear_ubwc_ctrl(&guard, &mmio);
             if (rc == 0) gDisp.last_was_ubwc = false;
         }
         if (rc == 0) rc = dpu6_present_linear(&guard, &mmio, fb_pa, width, height, stride, 0);
@@ -1169,6 +1194,10 @@ void dpu6BackendStop(void *) {
     dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
     if (gDisp.lock) IOLockLock(gDisp.lock);
     if (gDisp.last_was_ubwc) {
+        if (gDisp.saved_linear_unpack_valid) {
+            (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG0_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[0]);
+            (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG1_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[1]);
+        }
         (void)dpu6_clear_ubwc_ctrl(&guard, &mmio);
         gDisp.last_was_ubwc = false;
     }
@@ -1231,8 +1260,10 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         u.total_bytes = l.ubwc.totalBytes;
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, &u);
         if (rc == 0 && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
-            IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u)\n",
-                  (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes);
+            uint32_t lin_u = gDisp.saved_linear_unpack_valid ? gDisp.saved_linear_unpack[0] : 0u;
+            uint32_t ubwc_u = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(lin_u) : 0u;
+            IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u unpack=%08x->%08x)\n",
+                  (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes, lin_u, ubwc_u);
         }
     } else {
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
@@ -1481,6 +1512,18 @@ void dpu6DirectScanoutInit(void) {
     // 6. Register SM8250 DPU v6.0 NativeDpuBackendOps BEFORE publishing native_ufs_dpu_state bit 31
     //    so NativeLegacyDisplay::startDirect() never falls back to SM8550 kCtlFlush (0x15018).
     if (native_dpu_ubwc_ready()) {
+        if (gDisp.mdss.va && gDisp.mdss_mapped && gDisp.state.clocks_safe) {
+            volatile uint32_t *m_stat = reinterpret_cast<volatile uint32_t *>(gDisp.mdss.va + DPU6_MDSS_UBWC_STATIC_OFF);
+            volatile uint32_t *m_ctrl = reinterpret_cast<volatile uint32_t *>(gDisp.mdss.va + DPU6_MDSS_UBWC_CTRL_2_OFF);
+            volatile uint32_t *m_pred = reinterpret_cast<volatile uint32_t *>(gDisp.mdss.va + DPU6_MDSS_UBWC_PRED_OFF);
+            const uint32_t prev_stat = *m_stat, prev_ctrl = *m_ctrl, prev_pred = *m_pred;
+            *m_stat = DPU6_MDSS_UBWC4_STATIC_SM8250;
+            *m_ctrl = DPU6_MDSS_UBWC4_CTRL_2_SM8250;
+            *m_pred = DPU6_MDSS_UBWC4_PRED_SM8250;
+            __asm__ volatile("dsb sy" ::: "memory");
+            IOLog("PipaDisplay: MDSS UBWC4 decoder configured (static=0x%x->0x%x ctrl2=%u->%u pred=%u->%u)\n",
+                  prev_stat, *m_stat, prev_ctrl, *m_ctrl, prev_pred, *m_pred);
+        }
         gPipaDpu6Ops.capabilities |= (DPU6_CAP_UBWC_DIRECT | DPU6_CAP_UBWC_COMPANION);
     }
     gDpu6Smmu.ready = true;

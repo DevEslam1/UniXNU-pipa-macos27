@@ -66,6 +66,17 @@ extern "C" {
 #define DPU6_SSPP_SAFE_LUT          0x064u
 #define DPU6_LINEAR_DANGER_LUT      0x000000ffu  // linux-pipa-patches 0213 (was 0xf; avoids FIFO underruns)
 #define DPU6_LINEAR_SAFE_LUT        0x0000fff0u  // SM8250 DPU 6.0 linear safe LUT
+#define DPU6_UBWC_DANGER_LUT        0x0000ffffu  // SM8250 DPU 6.0 macrotile/UBWC danger LUT (prevents underrun flicker)
+#define DPU6_UBWC_SAFE_LUT          0x0000fe00u  // SM8250 DPU 6.0 macrotile/UBWC safe LUT
+#define DPU6_SSPP_UBWC_ERR_STATUS   0x138u
+#define DPU6_MDSS_UBWC_STATIC_OFF   0x144u
+#define DPU6_MDSS_UBWC_CTRL_2_OFF   0x150u
+#define DPU6_MDSS_UBWC_PRED_OFF     0x154u
+// Linux msm_mdss.c msm_mdss_setup_ubwc_dec_40() for qcom,sm8250-mdss:
+//   (swizzle=6 & 7) | (ubwc_static=1 << 3) | ((hbb=16 - 13) << 4) | (macrotile=1 << 12) = 0x103E
+#define DPU6_MDSS_UBWC4_STATIC_SM8250  ((DPU6_UBWC_SWIZZLE & 7u) | (1u << 3) | (((DPU6_UBWC_HIGHEST_BANK_BIT - 13u) & 7u) << 4) | ((DPU6_UBWC_MACROTILE_MODE & 1u) << 12))
+#define DPU6_MDSS_UBWC4_CTRL_2_SM8250  1u
+#define DPU6_MDSS_UBWC4_PRED_SM8250    0u
 #define DPU6_SSPP_ADDR_ALIGN        16u
 #define DPU6_SSPP_MAX_STRIDE        0xffffu
 
@@ -564,6 +575,8 @@ static inline int dpu6_present_ubwc4(dpu6_guard_state_t *g, const dpu6_mmio_ops_
             rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, fmt);
         }
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op);
+        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_DANGER_LUT, DPU6_UBWC_DANGER_LUT);
+        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SAFE_LUT, DPU6_UBWC_SAFE_LUT);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_FETCH_CONFIG, fetch_cfg);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, DPU6_UBWC4_RGB_STATIC_CTRL);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_YSTRIDE0, u->pixel_pitch);
@@ -596,6 +609,19 @@ static inline int dpu6_clear_ubwc_ctrl(dpu6_guard_state_t *g, const dpu6_mmio_op
         }
     }
     return rc;
+}
+
+// Swaps C1 (Blue=1) and C2 (Red=2) in SSPP_SRC_UNPACK_PATTERN (0x034) so Adreno GPU
+// UBWC 4.0 WZYX (RGBA byte order) displays with accurate colors on BGRA8 scanout pipes.
+static inline uint32_t dpu6_swap_rb_unpack(uint32_t pat) {
+    uint32_t out = 0u;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        uint32_t c = (pat >> (i * 8u)) & 0xffu;
+        if (c == 1u) c = 2u;
+        else if (c == 2u) c = 1u;
+        out |= (c << (i * 8u));
+    }
+    return out;
 }
 
 #ifdef __cplusplus

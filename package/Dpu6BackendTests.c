@@ -189,7 +189,11 @@ static void test_ubwc4_present_and_clear(void) {
 
     dpu6_mmio_ops_t ops = { mock_rw_wr32, &m, mock_rw_rd32 };
     CHECK(dpu6_present_ubwc4(&g, &ops, 0xc0000000ULL, 1800u, 2880u, &u) == 0);
-    CHECK(m.writes == 17u);
+    CHECK(m.writes == 21u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_DANGER_LUT) / 4u] == DPU6_UBWC_DANGER_LUT);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SAFE_LUT) / 4u] == DPU6_UBWC_SAFE_LUT);
+    CHECK(dpu6_swap_rb_unpack(0x03020001u) == 0x03010002u);
+    CHECK(dpu6_swap_rb_unpack(0x03010002u) == 0x03020001u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
     CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000011u);
