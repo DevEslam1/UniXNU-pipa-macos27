@@ -1111,7 +1111,10 @@ bool gpuInterrupt() {
 // below the 2 GiB aperture, and the UBWC facts hw_init programs (highest bank bit 16; swizzle levels 2 and 3, as Linux's default
 // for every A6XX but the A610; eight-channel macrotiles: RBBM_NC_MODE_CNTL reads 1 at reset here (2026-10-24), and Linux's
 // ubwc_config for the SM8250 has macrotile_mode set; UBWC 4.0 of the SM8250).
-NativeAdrenoAbiDeviceInfo kDeviceInfo = {0x06050002u, 0x120000u, 0, 0x1fffffffff000ull, 0x20000000ull, 0x60000000ull,
+// Client VA window [64 MiB, 2 GiB) = 1984 MiB (0x7c000000): safely above the UCHE GMEM window
+// (0..0x11ffff or 16 MiB) and NativeAdreno's kernel buffers (32 MiB..), while staying inside the
+// 31-bit (2 GiB) GPU SMMU CB0 aperture (+448 MiB headroom for WindowServer + Dock/ControlCenter).
+NativeAdrenoAbiDeviceInfo kDeviceInfo = {0x06050002u, 0x120000u, 0, 0x1fffffffff000ull, 0x04000000ull, 0x7c000000ull,
                                          16, 6, 1, 4, NativeAdrenoDeviceClientIova, 0};
 NativeAdrenoSubmit *gSubmit;
 NativeAdrenoTimer *gTimer;
