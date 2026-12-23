@@ -375,6 +375,7 @@ kernel_args = [
   "ci-mps=0",
   "pipa-perf=1",
   "dpu-scanout=2",
+  "dpu-ubwc=2",
   "ca-fb-8bit=1",
   "sw-pac-cs-relax=1",
 ]
