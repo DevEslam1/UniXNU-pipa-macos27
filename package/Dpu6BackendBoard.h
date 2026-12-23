@@ -401,6 +401,14 @@ static inline int dpu6_ctl_flush_latched(uint32_t ctl_flush_reg) {
     return ((ctl_flush_reg & DPU6_CTL_FLUSH_DUAL_VIG) == 0u) ? 1 : 0;
 }
 
+// Returns 1 when a pending flip can defer MMIO polling until hardware VSync IRQ advances.
+static inline int dpu6_poll_defer_until_vsync_irq(unsigned flip_pending,
+                                                  unsigned vsync_irq_ready,
+                                                  uint32_t irq_now,
+                                                  uint32_t irq_at_flip) {
+    return (flip_pending != 0u && vsync_irq_ready != 0u && irq_now == irq_at_flip) ? 1 : 0;
+}
+
 // ============================================================================
 // 3. Strict UBWC 4.0 Surface Validation (Adreno 650 / SM8250)
 // ============================================================================

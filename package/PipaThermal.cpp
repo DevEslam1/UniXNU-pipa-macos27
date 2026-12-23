@@ -56,6 +56,7 @@ volatile uint32_t *gEpssL3 = nullptr;
 int gL3Valid = 0;
 int gL3WriteEnabled = 1;
 int gUtilDvfsEnabled = 1;
+int gLmhFeedbackEnabled = 1;
 }
 
 class PipaThermalService : public IOService {
@@ -287,10 +288,14 @@ void thermalThread(void *, wait_result_t) {
         }
         // Compare settled DOMAIN_STATE against the prior cycle's requested OPP
         // (eliminates false lmh=7 spikes on tier 1 -> 0 transitions and post-util-DVFS updates).
+        uint32_t cmpTargets[THM_EPSS_DOMAINS];
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
-            const uint32_t cmpTarget = hasPrevTarget ? prevTargetKhz[d] : gGov.target_khz[d];
+            cmpTargets[d] = hasPrevTarget ? prevTargetKhz[d] : gGov.target_khz[d];
             gGov.lmh_throttled[d] = (gGov.actual_khz[d] > 0u &&
-                                     gGov.actual_khz[d] + 50000u < cmpTarget) ? 1 : 0;
+                                     gGov.actual_khz[d] + 50000u < cmpTargets[d]) ? 1 : 0;
+        }
+        if (gLmhFeedbackEnabled) {
+            thm_lmh_feedback_step(&gGov, gLuts, cmpTargets);
         }
         applyEpssTargets(gGov);
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
@@ -371,14 +376,17 @@ extern "C" void pipa_thermal_probe(void) {
     unsigned eshedArg = 1u;
     unsigned l3EpssArg = 1u;
     unsigned utilDvfsArg = 1u;
+    unsigned lmhFbArg = 1u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
     int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;
     PE_parse_boot_argn("pipa-perf", &globalPerf, sizeof(globalPerf));
     PE_parse_boot_argn("cpufreq-e-shed", &eshedArg, sizeof(eshedArg));
     PE_parse_boot_argn("pipa-l3-epss", &l3EpssArg, sizeof(l3EpssArg));
     PE_parse_boot_argn("pipa-util-dvfs", &utilDvfsArg, sizeof(utilDvfsArg));
+    PE_parse_boot_argn("pipa-lmh-fb", &lmhFbArg, sizeof(lmhFbArg));
     gL3WriteEnabled = (l3EpssArg != 0u) ? 1 : 0;
     gUtilDvfsEnabled = (utilDvfsArg != 0u) ? 1 : 0;
+    gLmhFeedbackEnabled = (lmhFbArg != 0u) ? 1 : 0;
 
     thm_resolve_boot_config(modeArg, hasMode, perfArg, hasPerf, globalPerf, &gMode, &gProfile);
     if (gMode == 0u || gMode > 2u) return;

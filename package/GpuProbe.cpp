@@ -583,6 +583,8 @@ bool gpuContext() {
         const uint32_t bank0 = smmuBank0();
         actlr = smmuRead(bank0 + 0x4);
         smmuWrite(bank0 + 0x4, actlr & ~2u);
+        const uint32_t fsr0 = smmuRead(bank0 + 0x58);
+        if (fsr0 & 0xc00001feu) smmuWrite(bank0 + 0x58, fsr0);
         smmuWrite(bank0 + 0x618, 0);
         smmuWrite(bank0 + 0x7f0, 0);
         for (unsigned i = 0; i < 1000 && (smmuRead(bank0 + 0x7f4) & 1); ++i) IODelay(1);
@@ -771,6 +773,7 @@ extern "C" volatile uint64_t native_adreno_submit_phase[7] __attribute__((weak_i
 extern "C" volatile uint64_t native_adreno_cache_stats[5] __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_wc_distrusted __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_wc_audit[6] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_coherence[8] __attribute__((weak_import));
 void submitRow() {
     if (!&native_adreno_submit_phase) return;
     const uint64_t n = native_adreno_submit_phase[6];
@@ -784,13 +787,14 @@ void submitRow() {
     char line[sizeof native_gpu_rows[0]];
     uint64_t maintained_ns = 0;
     if (&native_adreno_cache_stats) absolutetime_to_nanoseconds(native_adreno_cache_stats[0], &maintained_ns);
-    snprintf(line, sizeof line, "SUBT n%llu us check %llu sweep %llu wc %llu pub %llu coh %llu ring %llu | mt %llu %lluMB %llums d%u r%u",
+    snprintf(line, sizeof line, "SUBT n%llu us check %llu sweep %llu wc %llu pub %llu coh %llu ring %llu | mt %llu %lluMB %llums d%u r%u c%u",
              (unsigned long long)n, (unsigned long long)us[0], (unsigned long long)us[1], (unsigned long long)us[2],
              (unsigned long long)us[3], (unsigned long long)us[4], (unsigned long long)us[5],
              &native_adreno_cache_stats ? (unsigned long long)native_adreno_cache_stats[3] : 0ull,
              &native_adreno_cache_stats ? (unsigned long long)(native_adreno_cache_stats[1] >> 20) : 0ull,
              (unsigned long long)(maintained_ns / 1000000), &native_adreno_wc_distrusted ? native_adreno_wc_distrusted : 0u,
-             &native_adreno_wc_audit ? native_adreno_wc_audit[5] : 0u);
+             &native_adreno_wc_audit ? native_adreno_wc_audit[5] : 0u,
+             &native_adreno_coherence ? native_adreno_coherence[0] : 0u);
     if (strncmp(line, native_gpu_rows[kRowTiling], sizeof line)) {
         strlcpy(native_gpu_rows[kRowTiling], line, sizeof native_gpu_rows[0]);
         changed();
@@ -1612,9 +1616,10 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
         uint32_t closed = 0;
         const uint32_t opened = native_adreno_publish_stats(&closed);
         char line[sizeof native_gpu_rows[0]];
+        const uint32_t unstick = &native_adreno_unstick ? native_adreno_unstick[0] : 0u;
         snprintf(line, sizeof line,
-            "LIVE irq%u last%x seen%x m%u | sub %u/%u t%u p%u | uc %u/%u | pool %u/%u/%u fb%u sc%u | busy %u lv%u",
-            gIrqCount, gIrqLast, gIrqSeen, gIrqMasked, st.submissions, st.completed, st.timeouts, st.poisoned_jobs, opened, closed,
+            "LIVE irq%u last%x seen%x m%u | sub %u/%u t%u u%u p%u | uc %u/%u | pool %u/%u/%u fb%u sc%u | busy %u lv%u",
+            gIrqCount, gIrqLast, gIrqSeen, gIrqMasked, st.submissions, st.completed, st.timeouts, unstick, st.poisoned_jobs, opened, closed,
             native_adreno_pool_stats[3], native_adreno_pool_stats[4], native_adreno_pool_stats[0], native_adreno_pool_stats[2],
             native_adreno_pool_stats[5], permille, gDcvs.cur_level);
         // The idle counters move on every fence wait: refresh the row only when the work itself changed.
@@ -1630,9 +1635,15 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
         // fault of its context bank.
         const uint32_t bank0 = smmuBank0();
         (void)gpuBankFaultEnd(0u);
-        snprintf(line, sizeof line, "FAULTS cr0 %x gfsr %x syn %x/%x/%x | cb0 fsr %x syn %x far %x%08x", smmuRead(0x0), smmuRead(0x48),
-                 smmuRead(0x50), smmuRead(0x54), smmuRead(0x58), smmuRead(bank0 + 0x58), smmuRead(bank0 + 0x68),
-                 smmuRead(bank0 + 0x64), smmuRead(bank0 + 0x60));
+        const uint32_t cb0_fsr = smmuRead(bank0 + 0x58);
+        if (cb0_fsr & 0xc00001feu) {
+            snprintf(line, sizeof line, "FAULTS cr0 %x gfsr %x syn %x/%x/%x | cb0 fsr %x syn %x far %x%08x",
+                     smmuRead(0x0), smmuRead(0x48), smmuRead(0x50), smmuRead(0x54), smmuRead(0x58),
+                     cb0_fsr, smmuRead(bank0 + 0x68), smmuRead(bank0 + 0x64), smmuRead(bank0 + 0x60));
+        } else {
+            snprintf(line, sizeof line, "FAULTS cr0 %x gfsr %x syn %x/%x/%x | cb0 fsr %x(ok)",
+                     smmuRead(0x0), smmuRead(0x48), smmuRead(0x50), smmuRead(0x54), smmuRead(0x58), cb0_fsr);
+        }
         if (strncmp(line, native_gpu_rows[kRowFaults], sizeof line)) {
             strlcpy(native_gpu_rows[kRowFaults], line, sizeof native_gpu_rows[0]);
             changed();

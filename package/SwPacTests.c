@@ -770,6 +770,12 @@ static void test_flagm2_and_frintts_armv85(void) {
     assert(res.status == SWPAC_RES_OK && res.op == SWPAC_OP_FRINTTS_VEC);
     assert(env.v[0][0] == 0x4000000000000000ULL);
     assert(env.v[0][1] == 0xBFF0000000000000ULL);
+
+    // 6. Guard unallocated Hints encoding with Rt != 31 (e.g. 0xD50320F1 observed in HostInferenceProvide):
+    // must NOT be blindly NOP'd until surrounding disassembly confirms x17 semantics.
+    assert(swpac_decode(0xD50320F1U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xD50320F0U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xD50320F2U).op == SWPAC_OP_NONE);
 }
 
 int main(void) {

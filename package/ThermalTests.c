@@ -473,6 +473,53 @@ int main(void) {
         CHECK(dgov.tier == THM_TIER_NOMINAL && dgov.cool_streak == 0u);
     }
 
+    // Closed-loop LMh feedback & d2 e-shed Phase 1 boundary tests
+    {
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 75000, 2u, 1) == 88u);
+        struct thm_governor_state lgov;
+        memset(&lgov, 0, sizeof(lgov));
+        lgov.tier = THM_TIER_NOMINAL;
+        lgov.profile = THM_PROFILE_TURBO;
+        for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+            lgov.target_row[d] = luts[d].count - 1u;
+            lgov.target_khz[d] = luts[d].max_khz;
+            lgov.actual_khz[d] = luts[d].max_khz;
+        }
+        uint32_t cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, luts[2].max_khz };
+        // 1. LMh attack: Prime actual clamped to 2841.6 MHz while cmp asks 3187.2 MHz
+        lgov.actual_khz[2] = 2841600u;
+        thm_lmh_feedback_step(&lgov, luts, cmp);
+        CHECK(lgov.lmh_cap_khz[2] == 2841600u);
+        CHECK(lgov.target_khz[2] <= 2841600u);
+        // 2. Garbage DOMAIN_STATE floor guard (19.2 MHz -> clamped to LUT min)
+        struct thm_governor_state fgov = lgov;
+        fgov.actual_khz[2] = 19200u;
+        thm_lmh_feedback_step(&fgov, luts, cmp);
+        CHECK(fgov.lmh_cap_khz[2] == luts[2].min_khz);
+        // 3. Gradual 1-row release after THM_LMH_RELEASE_SAMPLES unthrottled polls
+        uint32_t cap_before = lgov.lmh_cap_khz[2];
+        unsigned r_before = thm_epss_row_for_cap(&luts[2], cap_before);
+        lgov.actual_khz[2] = lgov.target_khz[2];
+        cmp[2] = lgov.target_khz[2];
+        for (unsigned k = 0; k < THM_LMH_RELEASE_SAMPLES - 1u; ++k) {
+            thm_lmh_feedback_step(&lgov, luts, cmp);
+            CHECK(lgov.lmh_cap_khz[2] == cap_before);
+        }
+        thm_lmh_feedback_step(&lgov, luts, cmp);
+        CHECK(lgov.lmh_cap_khz[2] == luts[2].freq_khz[r_before + 1u] ||
+              (r_before + 2u >= luts[2].count && lgov.lmh_cap_khz[2] == 0u));
+        // 4. CRITICAL dominance: 95 C hard clamp always forces row 0 regardless of lmh_cap_khz
+        struct thm_snapshot crit;
+        memset(&crit, 0, sizeof(crit));
+        crit.valid_count = 25;
+        crit.max_cpu_mc = 95000;
+        crit.max_soc_mc = 95000;
+        thm_governor_step_profile(&lgov, &crit, luts, NULL, THM_PROFILE_TURBO);
+        thm_lmh_feedback_step(&lgov, luts, cmp);
+        CHECK(lgov.tier == THM_TIER_CRITICAL);
+        CHECK(lgov.target_row[0] == 0u && lgov.target_row[1] == 0u && lgov.target_row[2] == 0u);
+    }
+
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + kIOPMOverTemp)");
     return 0;
 }

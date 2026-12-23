@@ -160,6 +160,25 @@ struct DisplayCtx {
 DisplayCtx gDisp = {};
 volatile bool gVsyncIrqAttached = false;
 volatile uint32_t gVsyncIrqCount = 0u;
+volatile uint32_t gFlipPendingLatch = 0u;
+volatile uint32_t gLastFlipVsyncIrq = 0u;
+volatile uint64_t gLastLatchConfirmAbs = 0ULL;
+static uint32_t gCachedDpuScanout = 0u;
+static uint32_t gCachedDpuUbwc = 0u;
+static uint32_t gCachedDpuXr10 = 0u;
+static volatile uint32_t gCachedDpuArgsLoaded = 0u;
+
+static inline void loadCachedDpuBootArgs(bool forceReload = false) {
+    if (!forceReload && __atomic_load_n(&gCachedDpuArgsLoaded, __ATOMIC_ACQUIRE) != 0u) return;
+    unsigned scanout = 0u, ubwc = 0u, xr10 = 0u;
+    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
+    PE_parse_boot_argn("dpu-ubwc", &ubwc, sizeof(ubwc));
+    PE_parse_boot_argn("dpu-xr10", &xr10, sizeof(xr10));
+    gCachedDpuScanout = scanout;
+    gCachedDpuUbwc = ubwc;
+    gCachedDpuXr10 = xr10;
+    __atomic_store_n(&gCachedDpuArgsLoaded, 1u, __ATOMIC_RELEASE);
+}
 volatile uint32_t gVsyncIrqStorm = 0u;
 volatile uint32_t gVblankWanted = 0u;
 volatile uint32_t gVblankFaulted = 0u;
@@ -192,7 +211,14 @@ void dispVsyncIrq(void *) {
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
         __asm__ volatile("dsb sy" ::: "memory");
         __atomic_store_n(&gLastVblankAbs, now, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&gVsyncIrqCount, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gVsyncIrqCount, 1u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u) {
+            const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+            if (dpu6_ctl_flush_latched(flush) != 0) {
+                __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
+                __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+            }
+        }
         gVsyncIrqStorm = 0u;
         thread_wakeup(event_t(&gVsyncIrqCount));
         void (*cb)(void *) = __atomic_load_n(&gVblankCb, __ATOMIC_ACQUIRE);
@@ -694,10 +720,10 @@ static uint32_t dpu6_mmio_rd32(void *ctx, uint32_t off) {
 extern "C" int pipa_display_dpu6_preflight_scanout(uint64_t fb_pa, uint32_t width, uint32_t height,
                                                    uint32_t stride, uint32_t fourcc,
                                                    int clocks_safe, int mdss_mapped) {
-    unsigned scanout_arg = 0u, ubwc_arg = 0u, xr10_arg = 0u;
-    PE_parse_boot_argn("dpu-scanout", &scanout_arg, sizeof(scanout_arg));
-    PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
-    PE_parse_boot_argn("dpu-xr10", &xr10_arg, sizeof(xr10_arg));
+    loadCachedDpuBootArgs();
+    const unsigned scanout_arg = gCachedDpuScanout;
+    const unsigned ubwc_arg = gCachedDpuUbwc;
+    const unsigned xr10_arg = gCachedDpuXr10;
     if (scanout_arg < 2u) return -1;
     if (!clocks_safe || !mdss_mapped) return -19;  // Refuse unguarded 0x0ae01000 access (zero SError)
     if (width == 0u || height == 0u || stride > DPU6_SSPP_MAX_STRIDE) return -22;
@@ -725,9 +751,9 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
                                                   gDisp.state.clocks_safe, gDisp.mdss_mapped);
     if (pre != 0) return pre;
 
-    unsigned ubwc_arg = 0u, xr10_arg = 0u;
-    PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
-    PE_parse_boot_argn("dpu-xr10", &xr10_arg, sizeof(xr10_arg));
+    loadCachedDpuBootArgs();
+    const unsigned ubwc_arg = gCachedDpuUbwc;
+    const unsigned xr10_arg = gCachedDpuXr10;
 
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
     dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
@@ -886,7 +912,6 @@ volatile uint32_t gUbwcCompActive = 0u;
 volatile uint32_t gUbwcCompPairedLogged = 0u;
 volatile uint32_t gUbwcPresentLogged = 0u;
 volatile uint32_t gLastFlipFrameCount = 0u;
-volatile uint32_t gFlipPendingLatch = 0u;
 volatile uint32_t gFlipSameFcBlocks = 0u;
 volatile uint32_t gUbwcErrCount = 0u;
 volatile uint32_t gUbwcErrLogged = 0u;
@@ -1074,9 +1099,9 @@ extern "C" bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa,
 }
 
 extern "C" bool native_dpu_ubwc_ready(void) {
-    unsigned ubwc_arg = 0u, scanout_arg = 0u;
-    PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
-    PE_parse_boot_argn("dpu-scanout", &scanout_arg, sizeof(scanout_arg));
+    loadCachedDpuBootArgs();
+    const unsigned ubwc_arg = gCachedDpuUbwc;
+    const unsigned scanout_arg = gCachedDpuScanout;
     return (ubwc_arg >= 2u) && (scanout_arg >= 2u) &&
            gDisp.started && gDisp.mdss_mapped && gDisp.state.clocks_safe &&
            (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u);
@@ -1308,6 +1333,7 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
             }
         }
     }
+    const uint32_t vsync_irq_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
     int rc = -22;
     if (l.ubwc.active) {
         dpu6_ubwc_info_t u = {};
@@ -1341,6 +1367,8 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
     }
     if (rc == 0) {
         __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
         if (outLatchHint) *outLatchHint = mach_absolute_time();
 
@@ -1399,23 +1427,40 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) {
         return true;  // Refuse unguarded 0x0ae01000 read (zero SError)
     }
-    const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
-    const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
-    __asm__ volatile("dsb sy" ::: "memory");
     __atomic_fetch_add(&gDiagPollCalls, 1u, __ATOMIC_RELAXED);
-    const bool flush_done = dpu6_ctl_flush_latched(flush) != 0;
     const bool pending = __atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u;
-    const uint32_t start_fc = __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE);
-    if (!flush_done) {
+    if (!pending) {
+        if (outConfirmAbs) {
+            const uint64_t confirm = __atomic_load_n(&gLastLatchConfirmAbs, __ATOMIC_ACQUIRE);
+            *outConfirmAbs = confirm ? confirm : mach_absolute_time();
+        }
+        return true;
+    }
+    const unsigned irq_ready = (gVsyncIrqAttached &&
+                                __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+    const uint32_t irq_now = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
+    const uint32_t irq_flip = __atomic_load_n(&gLastFlipVsyncIrq, __ATOMIC_ACQUIRE);
+    if (dpu6_poll_defer_until_vsync_irq(1u, irq_ready, irq_now, irq_flip) != 0) {
         __atomic_fetch_add(&gDiagPollFlushBusy, 1u, __ATOMIC_RELAXED);
         return false;
     }
-    if (pending && fc == start_fc) {
+    const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (dpu6_ctl_flush_latched(flush) == 0) {
+        __atomic_fetch_add(&gDiagPollFlushBusy, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t start_fc = __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE);
+    if (fc == start_fc) {
         __atomic_fetch_add(&gFlipSameFcBlocks, 1u, __ATOMIC_RELAXED);
         return false;
     }
+    const uint64_t now = mach_absolute_time();
+    __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
     __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
-    if (outConfirmAbs) *outConfirmAbs = mach_absolute_time();
+    if (outConfirmAbs) *outConfirmAbs = now;
     return true;
 }
 
@@ -1465,8 +1510,8 @@ NativeDpuBackendOps gPipaDpu6Ops = {
 #endif
 
 void dpu6DirectScanoutInit(void) {
-    unsigned scanout = 0u;
-    PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
+    loadCachedDpuBootArgs(true);
+    const unsigned scanout = gCachedDpuScanout;
     if (scanout < 2u) return;
 
 #if !PIPA_DPU6_HAS_SMMU_KIT || !PIPA_DPU6_HAS_BACKEND_ABI

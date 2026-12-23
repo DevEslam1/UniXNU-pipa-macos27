@@ -1781,7 +1781,8 @@ index a2e0ced..aea469f 100644
      if (singleSampleMode) {
 @@ -10425,6 +10485,32 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
  #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
- #define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
+-#define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
++#define NM_V2_ADVERTISE_EXTENDED_XR10 0
  #endif
 +
 +#if TARGET_OS_OSX

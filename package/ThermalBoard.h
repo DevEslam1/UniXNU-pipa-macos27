@@ -318,6 +318,8 @@ struct thm_governor_state {
     unsigned min_cool_samples;  // 0/1 = immediate step-down; >1 = require N consecutive cool polls before de-escalating
     unsigned cool_streak;
     uint8_t turbo_up_streak;
+    uint32_t lmh_cap_khz[THM_EPSS_DOMAINS];       // 0 = uncapped; closed-loop LMh ceiling
+    uint8_t lmh_cool_streak[THM_EPSS_DOMAINS];
 };
 
 // Summarize a 25-sensor TSENS snapshot into per-cluster / GPU / SoC maxima.
@@ -439,19 +441,19 @@ static inline unsigned thm_turbo_domain_pct_cap_eshed(enum thm_tier tier, int co
     if (tier >= THM_TIER_CRITICAL) return 30u;
     if (tier == THM_TIER_NOMINAL) return 100u;
 
-    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  72u,  92u,  90u };
+    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  72u,  92u,  88u };
     static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  50u,  76u,  80u };
     static const unsigned kPhase2End[THM_EPSS_DOMAINS]   = {  45u,  50u,  45u };
 
     if (control_temp_mc <= THM_ESHED_MID_MC) {
-        const int span1 = THM_ESHED_MID_MC - THM_TURBO_RAMP_START_MC;  // 13000 mC
+        const int span1 = THM_ESHED_MID_MC - THM_TURBO_RAMP_START_MC;  // 14000 mC
         int t_rel = control_temp_mc - THM_TURBO_RAMP_START_MC;
         if (t_rel < 0) t_rel = 0;
         if (t_rel > span1) t_rel = span1;
         unsigned drop = ((kPhase1Start[domain] - kPhase1End[domain]) * (unsigned)t_rel) / (unsigned)span1;
         return kPhase1Start[domain] - drop;
     } else {
-        const int span2 = THM_TURBO_RAMP_END_MC - THM_ESHED_MID_MC;    // 4000 mC
+        const int span2 = THM_TURBO_RAMP_END_MC - THM_ESHED_MID_MC;    // 5000 mC
         int t_rel = control_temp_mc - THM_ESHED_MID_MC;
         if (t_rel < 0) t_rel = 0;
         if (t_rel > span2) t_rel = span2;
@@ -556,6 +558,40 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
                                      const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
                                      const uint32_t domain_state_regs[THM_EPSS_DOMAINS]) {
     thm_governor_step_profile(gov, snap, luts, domain_state_regs, gov->profile);
+}
+
+// Closed-loop hardware LMh ceiling feedback: locks domain ceiling to observed DOMAIN_STATE
+// when SM8250 DCVSh/LMh clamps below cmp_target_khz, and steps up 1 LUT row after
+// THM_LMH_RELEASE_SAMPLES consecutive unthrottled polls. Never raises clocks above thermal caps.
+#define THM_LMH_RELEASE_SAMPLES 8u
+
+static inline void thm_lmh_feedback_step(struct thm_governor_state *gov,
+                                         const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                         const uint32_t cmp_target_khz[THM_EPSS_DOMAINS]) {
+    if (!gov || !luts || !cmp_target_khz || gov->tier >= THM_TIER_CRITICAL) return;
+    for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+        if (luts[d].count == 0u) continue;
+        uint32_t act = gov->actual_khz[d];
+        if (act > 0u && act + 50000u < cmp_target_khz[d]) {
+            uint32_t floor_act = (act < luts[d].min_khz) ? luts[d].min_khz : act;
+            if (gov->lmh_cap_khz[d] == 0u || floor_act < gov->lmh_cap_khz[d]) {
+                gov->lmh_cap_khz[d] = floor_act;
+            }
+            gov->lmh_cool_streak[d] = 0u;
+        } else if (gov->lmh_cap_khz[d] > 0u) {
+            if (++gov->lmh_cool_streak[d] >= THM_LMH_RELEASE_SAMPLES) {
+                gov->lmh_cool_streak[d] = 0u;
+                unsigned cur_r = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+                unsigned next_r = cur_r + 1u;
+                gov->lmh_cap_khz[d] = (next_r + 1u >= luts[d].count) ? 0u : luts[d].freq_khz[next_r];
+            }
+        }
+        if (gov->lmh_cap_khz[d] > 0u && gov->target_khz[d] > gov->lmh_cap_khz[d]) {
+            unsigned row = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+            gov->target_row[d] = row;
+            gov->target_khz[d] = luts[d].freq_khz[row];
+        }
+    }
 }
 
 // Sustained over-temperature guard for IOPMrootDomain kIOPMOverTemp signaling (LLM-Docs GPU_BOOT_ARGS_REFERENCE §5):
