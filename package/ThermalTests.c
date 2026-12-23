@@ -564,7 +564,50 @@ int main(void) {
         thm_lmh_feedback_step_ex(&bgov, luts, ceil_cmp, 50000);
         CHECK(bgov.lmh_cap_khz[2] != bcap);
 
-        // 8. Safety invariants untouched
+        // 8. Boot seed prevents guaranteed cold-boot Prime 3187 -> 2841 lmh=4 trip
+        struct thm_governor_state sgov;
+        memset(&sgov, 0, sizeof(sgov));
+        sgov.tier = THM_TIER_NOMINAL;
+        sgov.profile = THM_PROFILE_TURBO;
+        thm_lmh_seed_initial_caps(&sgov, luts);
+        CHECK(sgov.lmh_cap_khz[2] > 0u && sgov.lmh_cap_khz[2] <= THM_LMH_SEED_PRIME_CAP_KHZ);
+        CHECK(sgov.lmh_backoff_polls[2] == THM_LMH_RELEASE_SAMPLES);
+
+        // 9. Silent re-probe sets lmh_reprobing on release, doubles backoff on reject,
+        //    and resets hit_count/backoff when a re-probe succeeds (even if cap released to 0).
+        uint32_t seed_cap = sgov.lmh_cap_khz[2];
+        uint32_t seed_cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, seed_cap };
+        sgov.actual_khz[2] = seed_cap;
+        sgov.target_khz[2] = seed_cap;
+        for (unsigned k = 0; k < THM_LMH_RELEASE_SAMPLES; ++k) {
+            thm_lmh_feedback_step_ex(&sgov, luts, seed_cmp, 37000);
+        }
+        CHECK(sgov.lmh_reprobing[2] == 1u);
+        CHECK(sgov.lmh_last_cap_khz[2] == seed_cap);
+        uint32_t probe_cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, luts[2].max_khz };
+        sgov.actual_khz[2] = 2841600u;
+        sgov.target_khz[2] = luts[2].max_khz;
+        thm_lmh_feedback_step_ex(&sgov, luts, probe_cmp, 37000);
+        CHECK(sgov.lmh_reprobing[2] == 0u);
+        CHECK(sgov.lmh_cap_khz[2] == 2841600u);
+        CHECK(sgov.lmh_hit_count[2] == 1u);
+        CHECK(sgov.lmh_backoff_polls[2] == THM_LMH_RELEASE_SAMPLES);
+        // Second reject doubles backoff to 32
+        sgov.lmh_reprobing[2] = 1u;
+        thm_lmh_feedback_step_ex(&sgov, luts, probe_cmp, 37000);
+        CHECK(sgov.lmh_hit_count[2] == 2u);
+        CHECK(sgov.lmh_backoff_polls[2] == THM_LMH_RELEASE_SAMPLES * 2u);
+        // Succeeding probe with cap=0 resets hit_count & backoff cleanly
+        sgov.lmh_cap_khz[2] = 0u;
+        sgov.lmh_reprobing[2] = 1u;
+        sgov.actual_khz[2] = luts[2].max_khz;
+        sgov.target_khz[2] = luts[2].max_khz;
+        thm_lmh_feedback_step_ex(&sgov, luts, probe_cmp, 37000);
+        CHECK(sgov.lmh_reprobing[2] == 0u);
+        CHECK(sgov.lmh_hit_count[2] == 0u);
+        CHECK(sgov.lmh_backoff_polls[2] == THM_LMH_RELEASE_SAMPLES);
+
+        // 10. Safety invariants untouched
         CHECK(THM_TURBO_HARD_CLAMP_MC == 95000);
         CHECK(THM_OVERTEMP_SOC_MC == 108000);
     }

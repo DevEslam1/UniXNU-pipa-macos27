@@ -162,6 +162,7 @@ volatile bool gVsyncIrqAttached = false;
 volatile uint32_t gVsyncIrqCount = 0u;
 volatile uint32_t gLastFlipFrameCount = 0u;
 volatile uint32_t gFlipPendingLatch = 0u;
+volatile uint32_t gFlipIrqArmed = 0u;
 volatile uint32_t gLastFlipVsyncIrq = 0u;
 volatile uint64_t gLastLatchConfirmAbs = 0ULL;
 static uint32_t gCachedDpuScanout = 0u;
@@ -194,14 +195,18 @@ void vblankApplyHw(bool enable) {
     if (!gDisp.dpu.va || !gDisp.state.clocks_safe || !gDisp.mdss_mapped) return;
     uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
     if (enable) {
-        // Do not wipe a pending VSync edge when a flip is already awaiting latch.
-        if (__atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) == 0u) {
+        // Clear any stale INTF1_VSYNC edge unless a flip is pending AND fc already advanced.
+        const uint32_t pending = __atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE);
+        const uint32_t fc_now = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+        const uint32_t fc_flip = __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE);
+        if (dpu6_vblank_should_clear_on_arm(pending, fc_now, fc_flip) != 0) {
             *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
         }
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en | DISP_DPU_INTR_INTF1_VSYNC;
     } else {
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+        __atomic_store_n(&gFlipIrqArmed, 0u, __ATOMIC_RELEASE);
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -223,6 +228,14 @@ void dispVsyncIrq(void *) {
                 if (fc != __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE)) {
                     __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
                     __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+                    if (dpu6_should_disarm_vsync_after_latch(
+                            __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE),
+                            __atomic_load_n(&gFlipIrqArmed, __ATOMIC_ACQUIRE)) != 0) {
+                        const uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
+                        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        __atomic_store_n(&gFlipIrqArmed, 0u, __ATOMIC_RELEASE);
+                    }
                 }
             }
         }
@@ -1340,6 +1353,10 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         }
     }
     const uint32_t vsync_irq_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
     int rc = -22;
     if (l.ubwc.active) {
         dpu6_ubwc_info_t u = {};
@@ -1371,11 +1388,9 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
     } else {
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
     }
-    if (rc == 0) {
-        __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
+    if (rc != 0) {
+        __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+    } else {
         if (outLatchHint) *outLatchHint = mach_absolute_time();
 
         const uint32_t n = __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
@@ -1442,9 +1457,16 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
         }
         return true;
     }
-    const unsigned irq_ready = (gVsyncIrqAttached &&
-                                __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u &&
-                                __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+    const bool irq_avail = gVsyncIrqAttached &&
+                           (__atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u);
+    unsigned irq_armed = (__atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u ||
+                          __atomic_load_n(&gFlipIrqArmed, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+    if (irq_avail && irq_armed == 0u) {
+        __atomic_store_n(&gFlipIrqArmed, 1u, __ATOMIC_RELEASE);
+        vblankApplyHw(true);
+        irq_armed = 1u;
+    }
+    const unsigned irq_ready = (irq_avail && irq_armed != 0u) ? 1u : 0u;
     const uint32_t irq_now = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
     const uint32_t irq_flip = __atomic_load_n(&gLastFlipVsyncIrq, __ATOMIC_ACQUIRE);
     if (dpu6_poll_defer_until_vsync_irq(1u, irq_ready, irq_now, irq_flip) != 0) {

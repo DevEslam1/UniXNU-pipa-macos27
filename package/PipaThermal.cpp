@@ -262,6 +262,9 @@ void thermalThread(void *, wait_result_t) {
               maj1, min1, stp1, gTsens1Srot[THM_SROT_CTRL_OFF / 4u]);
     }
     readEpssLuts();
+    if (gLmhFeedbackEnabled) {
+        thm_lmh_seed_initial_caps(&gGov, gLuts);
+    }
     attachThermalService();
     IOLog("PipaThermal: util-dvfs enabled=%d mask_sym=%d\n",
           gUtilDvfsEnabled, (&pipa_cpu_active_mask != nullptr) ? 1 : 0);
@@ -271,6 +274,7 @@ void thermalThread(void *, wait_result_t) {
 
     enum thm_tier lastLoggedTier = THM_TIER_NOMINAL;
     uint32_t prevTargetKhz[THM_EPSS_DOMAINS] = {0u, 0u, 0u};
+    uint8_t prevReprobing[THM_EPSS_DOMAINS] = {0u, 0u, 0u};
     bool hasPrevTarget = false;
     uint32_t lastActiveMask = 0xFFu;
     for (;;) {
@@ -294,7 +298,8 @@ void thermalThread(void *, wait_result_t) {
         uint32_t cmpTargets[THM_EPSS_DOMAINS];
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
             cmpTargets[d] = hasPrevTarget ? prevTargetKhz[d] : gGov.target_khz[d];
-            gGov.lmh_throttled[d] = (gGov.actual_khz[d] > 0u &&
+            gGov.lmh_throttled[d] = (!prevReprobing[d] &&
+                                     gGov.actual_khz[d] > 0u &&
                                      gGov.actual_khz[d] + 50000u < cmpTargets[d]) ? 1 : 0;
         }
         if (gLmhFeedbackEnabled) {
@@ -303,6 +308,7 @@ void thermalThread(void *, wait_result_t) {
         applyEpssTargets(gGov);
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
             prevTargetKhz[d] = gGov.target_khz[d];
+            prevReprobing[d] = gGov.lmh_reprobing[d];
         }
         hasPrevTarget = true;
 

@@ -776,6 +776,24 @@ static void test_flagm2_and_frintts_armv85(void) {
     assert(swpac_decode(0xD50320F1U).op == SWPAC_OP_NONE);
     assert(swpac_decode(0xD50320F0U).op == SWPAC_OP_NONE);
     assert(swpac_decode(0xD50320F2U).op == SWPAC_OP_NONE);
+
+    // 7. Patch 43 unallocated opcodes must remain SWPAC_OP_NONE (never blindly NOP):
+    //    0xD61F0A11 (BRAA X16,X17 w/ Z=0), 0xD63F0910 (BLRAA X8,X16 w/ Z=0),
+    //    0xD5031A30 (SYS #3,C1,C10,#1,X16), 0xD5032030 (YIELD-like HINT w/ Rt=X16).
+    assert(swpac_decode(0xD61F0A11U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xD63F0910U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xD5031A30U).op == SWPAC_OP_NONE);
+    assert(swpac_decode(0xD5032030U).op == SWPAC_OP_NONE);
+
+    // 8. Non-zero-offset FEAT_LRCPC2 must stay Tier-3 (no wasted Tier-2 patch call),
+    //    while zero-offset LDAPUR/STLUR remain Tier-2 eligible via line 1429 guard.
+    assert(swpac_op_patchable(SWPAC_OP_LDAPUR) == 0);
+    assert(swpac_op_patchable(SWPAC_OP_STLUR) == 0);
+    st.x[0] = 0x1000ULL;
+    swpac_emulate(&st, 0xD9490000U, &ccfg, &mops, &res); // LDAPUR X0, [X0, #0x90]
+    assert(res.op == SWPAC_OP_LDAPUR && res.can_tier2_patch == 0U);
+    swpac_emulate(&st, 0xD9400000U, &ccfg, &mops, &res); // LDAPUR X0, [X0, #0]
+    assert(res.op == SWPAC_OP_LDAPUR && res.can_tier2_patch == 1U);
 }
 
 int main(void) {

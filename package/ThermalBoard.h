@@ -322,6 +322,8 @@ struct thm_governor_state {
     uint8_t lmh_cool_streak[THM_EPSS_DOMAINS];
     uint8_t lmh_hit_count[THM_EPSS_DOMAINS];      // consecutive LMh hits at ceiling for backoff
     uint16_t lmh_backoff_polls[THM_EPSS_DOMAINS]; // required unthrottled polls at cap before re-probe
+    uint8_t lmh_reprobing[THM_EPSS_DOMAINS];      // 1 during a planned silent re-probe poll
+    uint32_t lmh_last_cap_khz[THM_EPSS_DOMAINS];  // prior cap before re-probe
 };
 
 // Summarize a 25-sensor TSENS snapshot into per-cluster / GPU / SoC maxima.
@@ -569,6 +571,21 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
 #define THM_LMH_RELEASE_SAMPLES    16u
 #define THM_LMH_BACKOFF_MAX_POLLS  128u
 #define THM_LMH_REPROBE_MAX_MC     68000
+#define THM_LMH_SEED_PRIME_CAP_KHZ 2841600u
+
+// Seed Prime LMh cap on SM8250-AC (> 2.9 GHz LUT max) to avoid guaranteed cold-boot lmh=4
+// on the first poll; controlled silent re-probe still tests higher OPPs when cool.
+static inline void thm_lmh_seed_initial_caps(struct thm_governor_state *gov,
+                                             const struct thm_epss_lut luts[THM_EPSS_DOMAINS]) {
+    if (!gov || !luts) return;
+    if (luts[2].count > 0u && luts[2].max_khz > 2900000u && gov->lmh_cap_khz[2] == 0u) {
+        unsigned row = thm_epss_row_for_cap(&luts[2], THM_LMH_SEED_PRIME_CAP_KHZ);
+        if (luts[2].freq_khz[row] < luts[2].max_khz) {
+            gov->lmh_cap_khz[2] = luts[2].freq_khz[row];
+            gov->lmh_backoff_polls[2] = THM_LMH_RELEASE_SAMPLES;
+        }
+    }
+}
 
 static inline void thm_lmh_feedback_step_ex(struct thm_governor_state *gov,
                                             const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
@@ -589,23 +606,34 @@ static inline void thm_lmh_feedback_step_ex(struct thm_governor_state *gov,
             if (next_bo > THM_LMH_BACKOFF_MAX_POLLS) next_bo = THM_LMH_BACKOFF_MAX_POLLS;
             gov->lmh_backoff_polls[d] = (uint16_t)next_bo;
             gov->lmh_cool_streak[d] = 0u;
-        } else if (gov->lmh_cap_khz[d] > 0u) {
-            const unsigned cap_row = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
-            const int at_ceiling = (cmp_target_khz[d] >= luts[d].freq_khz[cap_row]);
-            const int cool_enough = (gov->tier == THM_TIER_NOMINAL &&
-                                     control_temp_mc < THM_LMH_REPROBE_MAX_MC);
-            if (at_ceiling && cool_enough) {
-                uint16_t need = gov->lmh_backoff_polls[d]
-                                    ? gov->lmh_backoff_polls[d]
-                                    : (uint16_t)THM_LMH_RELEASE_SAMPLES;
-                if (++gov->lmh_cool_streak[d] >= need) {
+            gov->lmh_reprobing[d] = 0u;
+        } else {
+            if (gov->lmh_reprobing[d] != 0u) {
+                // Re-probe succeeded without hardware LMh clamp: reset backoff state.
+                gov->lmh_reprobing[d] = 0u;
+                gov->lmh_hit_count[d] = 0u;
+                gov->lmh_backoff_polls[d] = THM_LMH_RELEASE_SAMPLES;
+            }
+            if (gov->lmh_cap_khz[d] > 0u) {
+                const unsigned cap_row = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+                const int at_ceiling = (cmp_target_khz[d] >= luts[d].freq_khz[cap_row]);
+                const int cool_enough = (gov->tier == THM_TIER_NOMINAL &&
+                                         control_temp_mc < THM_LMH_REPROBE_MAX_MC);
+                if (at_ceiling && cool_enough) {
+                    uint16_t need = gov->lmh_backoff_polls[d]
+                                        ? gov->lmh_backoff_polls[d]
+                                        : (uint16_t)THM_LMH_RELEASE_SAMPLES;
+                    if (++gov->lmh_cool_streak[d] >= need) {
+                        gov->lmh_last_cap_khz[d] = gov->lmh_cap_khz[d];
+                        gov->lmh_reprobing[d] = 1u;
+                        gov->lmh_cool_streak[d] = 0u;
+                        unsigned cur_r = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+                        unsigned next_r = cur_r + 1u;
+                        gov->lmh_cap_khz[d] = (next_r + 1u >= luts[d].count) ? 0u : luts[d].freq_khz[next_r];
+                    }
+                } else if (!cool_enough) {
                     gov->lmh_cool_streak[d] = 0u;
-                    unsigned cur_r = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
-                    unsigned next_r = cur_r + 1u;
-                    gov->lmh_cap_khz[d] = (next_r + 1u >= luts[d].count) ? 0u : luts[d].freq_khz[next_r];
                 }
-            } else if (!cool_enough) {
-                gov->lmh_cool_streak[d] = 0u;
             }
         }
         if (gov->lmh_cap_khz[d] > 0u && gov->target_khz[d] > gov->lmh_cap_khz[d]) {

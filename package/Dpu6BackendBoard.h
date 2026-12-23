@@ -409,6 +409,21 @@ static inline int dpu6_poll_defer_until_vsync_irq(unsigned flip_pending,
     return (flip_pending != 0u && vsync_irq_armed != 0u && irq_now == irq_at_flip) ? 1 : 0;
 }
 
+// Clear a pending INTF1_VSYNC edge on arm unless a flip is in flight AND
+// hardware frame counter has already advanced past fc_at_flip (genuine latch edge).
+static inline int dpu6_vblank_should_clear_on_arm(unsigned flip_pending,
+                                                  uint32_t fc_now,
+                                                  uint32_t fc_at_flip) {
+    if (flip_pending == 0u) return 1;
+    return (fc_now == fc_at_flip) ? 1 : 0;
+}
+
+// Disarm one-shot flip INTF1_VSYNC immediately after latch when no consumer wants continuous vblank.
+static inline int dpu6_should_disarm_vsync_after_latch(unsigned vblank_wanted,
+                                                       unsigned flip_irq_armed) {
+    return (vblank_wanted == 0u && flip_irq_armed != 0u) ? 1 : 0;
+}
+
 // ============================================================================
 // 3. Strict UBWC 4.0 Surface Validation (Adreno 650 / SM8250)
 // ============================================================================

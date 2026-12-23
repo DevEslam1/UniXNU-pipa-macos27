@@ -537,6 +537,8 @@ static inline int swpac_op_patchable(enum swpac_op op) {
     case SWPAC_OP_XAFLAG:
     case SWPAC_OP_FRINTTS_SCALAR:
     case SWPAC_OP_FRINTTS_VEC:
+    case SWPAC_OP_LDAPUR:
+    case SWPAC_OP_STLUR:
     case SWPAC_OP_EOR3:
     case SWPAC_OP_BCAX:
     case SWPAC_OP_RAX1:
