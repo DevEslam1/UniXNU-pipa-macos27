@@ -809,12 +809,15 @@ static inline int bt_hci_should_trace_cmd(uint16_t opcode) {
         case 0x040Cu: // Link_Key_Request_Negative_Reply
         case 0x0411u: // Authentication_Requested
         case 0x0413u: // Set_Connection_Encryption
+        case 0x0428u: // Setup_Synchronous_Connection
+        case 0x0429u: // Accept_Synchronous_Connection_Request
         case 0x042Bu: // IO_Capability_Request_Reply
         case 0x042Cu: // User_Confirmation_Request_Reply
         case 0x042Du: // User_Confirmation_Request_Negative_Reply
         case 0x042Eu: // User_Passkey_Request_Reply
         case 0x042Fu: // User_Passkey_Request_Negative_Reply
         case 0x0434u: // IO_Capability_Request_Negative_Reply
+        case 0x0C26u: // Write_Voice_Setting
         case 0x0803u: // Sniff_Mode
         case 0x0804u: // Exit_Sniff_Mode
         case 0x080Bu: // Switch_Role
@@ -851,6 +854,7 @@ static inline int bt_hci_should_trace_evt(const uint8_t *evt, size_t len) {
         case 0x14u: // Mode Change
         case 0x17u: // Link Key Request
         case 0x18u: // Link Key Notification
+        case 0x2Cu: // Synchronous Connection Complete (eSCO/SCO)
         case 0x31u: // IO Capability Request
         case 0x32u: // IO Capability Response
         case 0x33u: // User Confirmation Request
@@ -1162,6 +1166,132 @@ static inline int bt_irq_storm_tripped(uint32_t count_in_window, uint32_t window
     if (window_ms == 0u || max_per_sec == 0u) return 0;
     uint64_t scaled = (uint64_t)count_in_window * 1000ULL;
     return (scaled > (uint64_t)max_per_sec * (uint64_t)window_ms) ? 1 : 0;
+}
+
+// ============================================================================
+// HCI SCO/eSCO (0x03) Audio Framing, Handle Tracking, A2DP Pacing & Gated IBS
+// ============================================================================
+
+#define BT_HCI_OP_WRITE_VOICE_SETTING  0x0C26u
+#define BT_HCI_EVT_SYNC_CONN_COMPLETE  0x2Cu
+#define BT_HCI_EVT_DISCONN_COMPLETE    0x05u
+#define BT_SCO_MAX_PAYLOAD             255u
+#define BT_SCO_MAX_HANDLES             4u
+#define BT_A2DP_MIN_PACING_INTERVAL_MS 10u
+#define BT_IBS_SAFE_IDLE_SLEEP_MS      5000u
+
+struct bt_sco_hdr {
+    uint16_t handle;        // 12-bit connection handle (bits 11:0)
+    uint8_t  pkt_status;    // 2-bit packet status flag (bits 13:12)
+    uint8_t  data_len;      // 8-bit payload length (0..255)
+};
+
+// Build an H4 HCI Synchronous Data (SCO/eSCO, type 0x03) packet.
+static inline size_t bt_build_hci_sco_pkt(uint8_t *buf, size_t cap,
+                                          uint16_t handle, uint8_t pkt_status,
+                                          const uint8_t *payload, uint8_t len) {
+    size_t total = 4u + (size_t)len;
+    if (!buf || cap < total || (len > 0u && !payload)) return 0u;
+    uint16_t hfield = (uint16_t)((handle & 0x0FFFu) | (((uint16_t)(pkt_status & 0x03u)) << 12));
+    buf[0] = (uint8_t)BT_HCI_PKT_SCO;
+    buf[1] = (uint8_t)(hfield & 0xFFu);
+    buf[2] = (uint8_t)((hfield >> 8) & 0xFFu);
+    buf[3] = len;
+    for (uint8_t i = 0u; i < len; ++i) buf[4u + i] = payload[i];
+    return total;
+}
+
+// Parse H4 HCI SCO header (accepts with or without leading 0x03 H4 packet indicator).
+static inline int bt_parse_hci_sco_hdr(const uint8_t *buf, size_t len, struct bt_sco_hdr *out) {
+    if (!buf || !out || len < 3u) return -1;
+    size_t off = 0u;
+    if (buf[0] == BT_HCI_PKT_SCO) {
+        if (len < 4u) return -1;
+        off = 1u;
+    }
+    uint16_t hfield = (uint16_t)((uint16_t)buf[off] | ((uint16_t)buf[off + 1u] << 8));
+    out->handle     = (uint16_t)(hfield & 0x0FFFu);
+    out->pkt_status = (uint8_t)((hfield >> 12) & 0x03u);
+    out->data_len   = buf[off + 2u];
+    return 0;
+}
+
+struct bt_sco_state {
+    uint16_t voice_setting;
+    uint8_t  voice_setting_valid;
+    uint8_t  active_count;
+    uint16_t handles[BT_SCO_MAX_HANDLES];
+    uint32_t tx_pkts;
+    uint32_t rx_pkts;
+};
+
+static inline void bt_sco_init(struct bt_sco_state *st) {
+    if (!st) return;
+    st->voice_setting = 0x0060u;  // Default CVSD 16-bit linear (BT Core Spec default)
+    st->voice_setting_valid = 0u;
+    st->active_count = 0u;
+    for (unsigned i = 0u; i < BT_SCO_MAX_HANDLES; ++i) st->handles[i] = 0u;
+    st->tx_pkts = 0u;
+    st->rx_pkts = 0u;
+}
+
+static inline int bt_sco_has_active(const struct bt_sco_state *st) {
+    return (st && st->active_count > 0u) ? 1 : 0;
+}
+
+static inline void bt_sco_on_cmd(struct bt_sco_state *st, const uint8_t *cmd, size_t len) {
+    if (!st || !cmd || len < 5u) return;
+    uint16_t op = (uint16_t)((uint16_t)cmd[0] | ((uint16_t)cmd[1] << 8));
+    if (op == BT_HCI_OP_WRITE_VOICE_SETTING && cmd[2] >= 2u) {
+        st->voice_setting = (uint16_t)((uint16_t)cmd[3] | ((uint16_t)cmd[4] << 8));
+        st->voice_setting_valid = 1u;
+    }
+}
+
+static inline void bt_sco_on_evt(struct bt_sco_state *st, const uint8_t *evt, size_t len) {
+    if (!st || !evt || len < 5u) return;
+    uint8_t code = evt[0];
+    if (code == BT_HCI_EVT_SYNC_CONN_COMPLETE && len >= 5u && evt[2] == 0x00u) {
+        uint16_t h = (uint16_t)(((uint16_t)evt[3] | ((uint16_t)evt[4] << 8)) & 0x0FFFu);
+        for (unsigned i = 0u; i < st->active_count; ++i) {
+            if (st->handles[i] == h) return;
+        }
+        if (st->active_count < BT_SCO_MAX_HANDLES) {
+            st->handles[st->active_count++] = h;
+        }
+    } else if (code == BT_HCI_EVT_DISCONN_COMPLETE && len >= 5u && evt[2] == 0x00u) {
+        uint16_t h = (uint16_t)(((uint16_t)evt[3] | ((uint16_t)evt[4] << 8)) & 0x0FFFu);
+        for (unsigned i = 0u; i < st->active_count; ++i) {
+            if (st->handles[i] == h) {
+                st->handles[i] = st->handles[--st->active_count];
+                st->handles[st->active_count] = 0u;
+                return;
+            }
+        }
+    }
+}
+
+// A2DP ACL throughput pacing check: verifies both FIFO headroom and minimum burst interval.
+static inline int bt_a2dp_acl_can_burst(uint32_t free_bytes, uint32_t pending_bytes, uint32_t pkt_len,
+                                        uint64_t now_ms, uint64_t last_burst_ms, uint32_t min_interval_ms) {
+    if (!bt_acl_has_tx_headroom(free_bytes, pending_bytes, pkt_len)) return 0;
+    if (min_interval_ms == 0u || last_burst_ms == 0u) return 1;
+    return (now_ms >= last_burst_ms && (now_ms - last_burst_ms) >= min_interval_ms) ? 1 : 0;
+}
+
+// Opt-in gated IBS idle SLEEP_IND (0xFE): stays awake unless suspended OR (ibs_sleep_enabled &&
+// zero active ACL/SCO traffic && idle timeout elapsed). Defaults to BT_IBS_SAFE_IDLE_SLEEP_MS (5000 ms).
+static inline int bt_ibs_should_send_sleep_gated(const struct bt_ibs_sm *sm, int active, int suspended,
+                                                 int ibs_sleep_enabled, int sco_active, int acl_active,
+                                                 int tx_pending, int between_pkts,
+                                                 uint64_t now_ms, uint32_t idle_ms) {
+    if (!sm || !active || tx_pending || !between_pkts) return 0;
+    if (suspended) {
+        return bt_ibs_should_send_sleep(sm, active, tx_pending, between_pkts, now_ms, 1u);
+    }
+    if (!ibs_sleep_enabled || sco_active || acl_active) return 0;
+    if (idle_ms == 0u) idle_ms = BT_IBS_SAFE_IDLE_SLEEP_MS;
+    return bt_ibs_should_send_sleep(sm, active, tx_pending, between_pkts, now_ms, idle_ms);
 }
 
 #endif

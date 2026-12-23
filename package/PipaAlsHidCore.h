@@ -34,6 +34,12 @@ static inline uint32_t pipa_als_mlux_to_lux(uint32_t mlux)
     return rounded > PIPA_ALS_HID_MAX_LUX ? PIPA_ALS_HID_MAX_LUX : (uint32_t)rounded;
 }
 
+static inline uint32_t pipa_als_lux_to_mlux(uint32_t lux)
+{
+    if (lux > PIPA_ALS_HID_MAX_LUX) lux = PIPA_ALS_HID_MAX_LUX;
+    return lux * 1000u;
+}
+
 static inline uint32_t pipa_als_clamp_report_interval_us(uint32_t us)
 {
     if (us == 0u) return PIPA_ALS_HID_DEFAULT_INTERVAL_US;

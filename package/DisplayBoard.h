@@ -265,6 +265,29 @@ extern "C" {
 #define DISP_PHY_CMN_LANE_STATUS0       0x148u
 #define DISP_PHY_CMN_LANE_STATUS1       0x14cu
 
+// CMN_CTRL_0 bits (dsi_phy_7nm.xml; patches 0100/0185)
+#define DISP_PHY_CMN_CTRL_0_PLL_SHUTDOWNB   (1u << 5)
+#define DISP_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B  (1u << 6)
+
+// 7nm DSI PHY PLL register offsets relative to DISP_DSI_PHY_PLL_OFF (0x500; dsi_phy_7nm.xml)
+#define DISP_PHY_PLL_DEC_START          0x008u
+#define DISP_PHY_PLL_DIV_FRAC_START1    0x00cu
+#define DISP_PHY_PLL_DIV_FRAC_START2    0x010u
+#define DISP_PHY_PLL_DIV_FRAC_START3    0x014u
+#define DISP_PHY_PLL_SYSTEM_MUXES       0x028u
+#define DISP_PHY_PLL_LOCK_CFG           0x038u
+#define DISP_PHY_PLL_MUX_ENABLE         0xc0u  // patch 0185
+#define DISP_PHY_PLL_REF_HZ             19200000ULL
+#define DISP_PHY_PLL_VCO_DIV_DEFAULT    4u     // keeps 839/1007 MHz bitclk in 3.35..4.03 GHz VCO range
+
+// SM8250 DISP_CC_PLL1 (Lucid PLL) nominal rate & truncated div-by-7 MDP rate (patch 0199)
+#define DISP_CC_PLL1_NOMINAL_HZ         600000000u
+#define DISP_CC_MDP_DIV7_RATE_HZ        85714285u  // truncated from 85714286 to avoid spurious PLL1 retuning
+#define DISP_CC_PLL1_RETUNE_TOL_HZ      512u
+
+// Dual-DSI bonded command-sync trigger controller index (patch 0001: sync on DSI0, not DSI1)
+#define DISP_DSI_SYNC_TRIGGER_IDX       0u
+
 // Per-lane offsets relative to DISP_DSI_PHY_LANE_OFF (5 lanes x 0x80; dsi_phy_7nm.xml L63-71)
 #define DISP_PHY_LN_STRIDE              0x080u
 #define DISP_PHY_LN_CFG0                0x000u
@@ -715,6 +738,7 @@ typedef struct pipa_disp_state {
     uint32_t active_hz;
     uint32_t measured_hz;
     uint32_t active_vfp;
+    uint32_t active_bitclk_hz;
     uint64_t scanout_fb_pa;
     uint32_t scanout_width;
     uint32_t scanout_height;
@@ -725,6 +749,8 @@ typedef struct pipa_disp_state {
     uint8_t  handoff_active;   // 1 when UEFI continuous splash (INTF1/2 + DSI0/1 video) is already live
     uint8_t  dsc_enabled;
     uint8_t  perf_preset_120hz;
+    uint8_t  panel_blanked;    // 1 when panel is in DCS 0x28 Display Off + 0x10 Sleep In state
+    uint8_t  pll_bias_refcnt;  // bonded-mode PLL bias refcount (patches 0100/0184/0185)
     uint8_t  gpio_power_mask;  // bit0=dvdd_ldo, bit1=dvdd_buck, bit2=enp, bit3=enn, bit4=rst, bit5=hwen
 } pipa_disp_state_t;
 
@@ -788,7 +814,131 @@ static inline int pipa_disp_enable_gdsc(const pipa_disp_ops_t *ops) {
     return -110;
 }
 
-// Cold-init SM8250 7nm v4.1 D-PHY (dsi_phy_7nm.c L824-1065).
+// SM8250 DPU 6.0 DSC/PINGPONG pairing rule (patch 0190):
+// Pair DSC n only with PINGPONG n to avoid DSC_CTL mux kickoff timeouts.
+static inline int pipa_disp_dsc_pp_pair_valid(int dsc_idx, int pp_idx) {
+    return (dsc_idx >= 0 && pp_idx >= 0 && dsc_idx == pp_idx) ? 1 : 0;
+}
+
+// DISP_CC_PLL1 (Lucid PLL) spurious retune guard (patch 0199):
+// Truncating 600 MHz / 7 to 85,714,285 Hz avoids rounding up to 600,000,002 -> 600,000,292 Hz.
+static inline uint32_t pipa_disp_pll1_reconstruct_hz(uint32_t mdp_rate_hz, uint32_t div) {
+    if (div == 0u) return 0u;
+    return mdp_rate_hz * div;
+}
+
+static inline int pipa_disp_pll1_should_retune(uint32_t current_hz, uint32_t requested_hz) {
+    if (requested_hz == 0u) return 0;
+    uint32_t diff = (current_hz > requested_hz) ? (current_hz - requested_hz)
+                                                : (requested_hz - current_hz);
+    return (diff > DISP_CC_PLL1_RETUNE_TOL_HZ) ? 1 : 0;
+}
+
+// 7nm DSI PHY PLL fractional-N divider calculation (TCXO 19.2 MHz, 20-bit fraction).
+typedef struct pipa_disp_dsi_pll_cfg {
+    uint32_t bitclk_hz;
+    uint32_t vco_hz;
+    uint32_t vco_div;
+    uint32_t dec_start;
+    uint32_t frac_start;       // 20-bit fractional numerator (bits [19:0])
+    uint32_t byteclk_hz;
+    uint32_t actual_bitclk_hz;
+    uint8_t  div_frac_start1;  // frac[7:0]
+    uint8_t  div_frac_start2;  // frac[15:8]
+    uint8_t  div_frac_start3;  // frac[19:16]
+    uint8_t  pll_system_muxes; // 0xc0 when enabled (patch 0185)
+} pipa_disp_dsi_pll_cfg_t;
+
+static inline int pipa_disp_calc_dsi_pll_7nm(uint32_t bitclk_hz, pipa_disp_dsi_pll_cfg_t *out) {
+    if (!out || bitclk_hz == 0u) return -22;
+    uint32_t vco_div = DISP_PHY_PLL_VCO_DIV_DEFAULT;
+    uint64_t vco_hz = (uint64_t)bitclk_hz * (uint64_t)vco_div;
+    uint32_t dec_start = (uint32_t)(vco_hz / DISP_PHY_PLL_REF_HZ);
+    uint64_t rem = vco_hz % DISP_PHY_PLL_REF_HZ;
+    uint32_t frac_start = (uint32_t)((rem * (1ULL << 20) + (DISP_PHY_PLL_REF_HZ / 2ULL)) /
+                                     DISP_PHY_PLL_REF_HZ);
+    if (frac_start >= (1u << 20)) {
+        frac_start -= (1u << 20);
+        dec_start++;
+    }
+    uint64_t actual_vco = (uint64_t)dec_start * DISP_PHY_PLL_REF_HZ +
+                          ((uint64_t)frac_start * DISP_PHY_PLL_REF_HZ + (1ULL << 19)) / (1ULL << 20);
+
+    out->bitclk_hz        = bitclk_hz;
+    out->vco_hz           = (uint32_t)vco_hz;
+    out->vco_div          = vco_div;
+    out->dec_start        = dec_start;
+    out->frac_start       = frac_start;
+    out->byteclk_hz       = bitclk_hz / 8u;
+    out->actual_bitclk_hz = (uint32_t)(actual_vco / vco_div);
+    out->div_frac_start1  = (uint8_t)(frac_start & 0xffu);
+    out->div_frac_start2  = (uint8_t)((frac_start >> 8) & 0xffu);
+    out->div_frac_start3  = (uint8_t)((frac_start >> 16) & 0x0fu);
+    out->pll_system_muxes = DISP_PHY_PLL_MUX_ENABLE;
+    return 0;
+}
+
+// Keep digital top powered and PLL_SYSTEM_MUXES set while PLL/PHY users are active (patches 0100/0185).
+static inline void pipa_disp_pll_enable_bias(const pipa_disp_ops_t *ops, int phy_blk,
+                                             pipa_disp_state_t *st) {
+    if (st) st->pll_bias_refcnt++;
+    uint32_t ctrl0 = ops->rd32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0);
+    ctrl0 |= (DISP_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B | DISP_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0, ctrl0);
+    ops->wr32(ops->ctx, phy_blk, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_SYSTEM_MUXES,
+              DISP_PHY_PLL_MUX_ENABLE);
+}
+
+// Release PLL bias reference (patch 0184: called on lock timeout so retries never leak refs).
+static inline void pipa_disp_pll_disable_bias(const pipa_disp_ops_t *ops, int phy_blk,
+                                              pipa_disp_state_t *st) {
+    if (st && st->pll_bias_refcnt > 0u) st->pll_bias_refcnt--;
+    uint32_t ctrl0 = ops->rd32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0);
+    ctrl0 &= ~(DISP_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B | DISP_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
+    ops->wr32(ops->ctx, phy_blk, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_SYSTEM_MUXES, 0u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0, ctrl0);
+}
+
+// Program 7nm DSI PHY PLL dividers and wait for lock; on timeout release bias on slave then master (patch 0184).
+static inline int pipa_disp_program_dsi_pll_7nm(const pipa_disp_ops_t *ops, pipa_disp_state_t *st,
+                                                uint32_t bitclk_hz) {
+    pipa_disp_dsi_pll_cfg_t cfg;
+    int rc = pipa_disp_calc_dsi_pll_7nm(bitclk_hz, &cfg);
+    if (rc != 0) return rc;
+
+    pipa_disp_pll_enable_bias(ops, DISP_BLK_DSI0_PHY, st);
+    pipa_disp_pll_enable_bias(ops, DISP_BLK_DSI1_PHY, st);
+
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PLL_CNTRL, 0x00u);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_DEC_START, cfg.dec_start);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_DIV_FRAC_START1, cfg.div_frac_start1);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_DIV_FRAC_START2, cfg.div_frac_start2);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_DIV_FRAC_START3, cfg.div_frac_start3);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_SYSTEM_MUXES, cfg.pll_system_muxes);
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PLL_CNTRL, 0x01u);
+
+    uint32_t status = 0u;
+    for (int i = 0; i < 100; ++i) {
+        status = ops->rd32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PHY_STATUS);
+        if ((status & 1u) != 0u) break;
+        if (ops->udelay) ops->udelay(ops->ctx, 5u);
+    }
+    if ((status & 1u) == 0u) {
+        // Patch 0184: stop failed PLL and release slave then master bias refs.
+        ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_PLL_CNTRL, 0x00u);
+        pipa_disp_pll_disable_bias(ops, DISP_BLK_DSI1_PHY, st);
+        pipa_disp_pll_disable_bias(ops, DISP_BLK_DSI0_PHY, st);
+        return -110;  // ETIMEDOUT
+    }
+
+    // Re-enable resync FIFO on master and bonded slave after lock (patch 0184).
+    ops->wr32(ops->ctx, DISP_BLK_DSI0_PHY, DISP_PHY_CMN_RBUF_CTRL, 0x01u);
+    ops->wr32(ops->ctx, DISP_BLK_DSI1_PHY, DISP_PHY_CMN_RBUF_CTRL, 0x01u);
+    if (st) st->active_bitclk_hz = cfg.bitclk_hz;
+    return 0;
+}
+
+// Cold-init SM8250 7nm v4.1 D-PHY (dsi_phy_7nm.c L824-1065; patches 0100/0185).
 // MUST ONLY be called when handoff_active == 0 (never clobber a live UEFI continuous-splash PHY/PLL!).
 static inline uint32_t pipa_disp_init_phy_7nm(const pipa_disp_ops_t *ops, int phy_blk, int is_slave) {
     uint32_t status = 0u;
@@ -799,7 +949,10 @@ static inline uint32_t pipa_disp_init_phy_7nm(const pipa_disp_ops_t *ops, int ph
     }
 
     // De-assert digital + PLL power-down, hold PLL core reset, disable resync FIFO (dsi_phy_7nm.c L975-983)
-    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0, 0x60u);
+    ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_CTRL_0,
+              DISP_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B | DISP_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
+    ops->wr32(ops->ctx, phy_blk, DISP_DSI_PHY_PLL_OFF + DISP_PHY_PLL_SYSTEM_MUXES,
+              DISP_PHY_PLL_MUX_ENABLE);
     ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_PLL_CNTRL, 0x00u);
     ops->wr32(ops->ctx, phy_blk, DISP_PHY_CMN_RBUF_CTRL, 0x00u);
 
@@ -945,24 +1098,33 @@ static inline int pipa_disp_apply_mode(const pipa_disp_ops_t *ops, pipa_disp_sta
 }
 
 // Glitch-free DFPS refresh-rate switch during live UEFI continuous-splash handoff.
-// Only transitions between 60 / 90 / 120 Hz are allowed because they share the identical 120 Hz
-// line clock (374.64 kHz) and 839.1936 MHz DSI bitclock, varying only VFP porch length (no PHY/PLL
-// re-lock or video-engine reset). Returns -38 (-ENOSYS) if target_hz or active_hz requires a clock
-// change (e.g. 144 Hz).
+// Transitions between 60 / 90 / 120 Hz share the identical 120 Hz line clock (374.64 kHz)
+// and 839.1936 MHz DSI bitclock, varying only VFP porch length (no PHY/PLL re-lock or
+// video-engine reset). Transitions involving 144 Hz (1007.03232 MHz DSI bitclock) check
+// pipa_disp_pll1_should_retune() (patch 0199) and reprogram the 7nm DSI PHY PLL (patches
+// 0100/0184/0185) before updating VFP-dependent period/total registers and panel DCS commands.
 static inline int pipa_disp_apply_dfps_handoff(const pipa_disp_ops_t *ops, pipa_disp_state_t *st,
                                                uint32_t target_hz) {
     if (!ops || !ops->wr32 || !st) return -22;
     if (!st->clocks_safe) return -13;
     if (!st->handoff_active) return pipa_disp_apply_mode(ops, st, target_hz);
-    if (target_hz != 60u && target_hz != 90u && target_hz != 120u) return -38;
-    if (st->active_hz != 60u && st->active_hz != 90u && st->active_hz != 120u) return -38;
+    if (target_hz != 60u && target_hz != 90u && target_hz != 120u && target_hz != 144u) return -22;
     if (st->active_hz == target_hz) return 0;
 
     const pipa_disp_mode_t *m = pipa_disp_select_mode(target_hz);
+    const pipa_disp_mode_t *cur = pipa_disp_select_mode(st->active_hz ? st->active_hz : 120u);
+    const uint32_t cur_bitclk = st->active_bitclk_hz ? st->active_bitclk_hz : cur->dsi_bitclk_hz;
+    if (pipa_disp_pll1_should_retune(cur_bitclk, m->dsi_bitclk_hz)) {
+        if (!ops->rd32) return -22;
+        int prc = pipa_disp_program_dsi_pll_7nm(ops, st, m->dsi_bitclk_hz);
+        if (prc != 0) return prc;
+    }
+
     pipa_intf_timing_regs_t regs;
     pipa_disp_compute_link_regs(m, &regs);
 
-    // Update only VFP-dependent period/total registers on both links; leave PHYs/PLLs/DSC untouched.
+    // Update VFP-dependent period/total registers on both links; leave PHYs/PLLs/DSC untouched
+    // for 60/90/120 Hz switches.
     const uint32_t intf_bases[2] = { DISP_DPU_INTF1_OFF, DISP_DPU_INTF2_OFF };
     for (int i = 0; i < 2; ++i) {
         ops->wr32(ops->ctx, DISP_BLK_DPU, intf_bases[i] + DISP_INTF_VSYNC_PERIOD_F0,
@@ -987,8 +1149,45 @@ static inline int pipa_disp_apply_dfps_handoff(const pipa_disp_ops_t *ops, pipa_
 
     st->active_hz         = m->refresh_hz;
     st->active_vfp        = m->vfp;
+    st->active_bitclk_hz  = m->dsi_bitclk_hz;
     st->live_vsync_period = regs.vsync_period_f0;
     st->perf_preset_120hz = (m->refresh_hz == DISP_PERF_PRESET_HZ) ? 1u : 0u;
+    return 0;
+}
+
+// True NT36532 panel DCS sleep/blank sequence (Linux patches 0004 & 0005).
+// Blank: DCS 0x28 (Display Off) -> 20ms -> DCS 0x10 (Sleep In) -> 120ms.
+// Unblank: DCS 0x11 (Sleep Out) -> 70ms -> DCS 0x29 (Display On) -> 10ms.
+// Backlight is strictly controlled via external KTZ8866 (I2C11); NEVER sends DCS 0x51/0x53.
+static inline int pipa_disp_panel_blank(const pipa_disp_ops_t *ops, pipa_disp_state_t *st,
+                                        int blank) {
+    if (!ops || !st) return -22;
+    if (!st->clocks_safe) return -13;
+    const uint8_t want = blank ? 1u : 0u;
+    if (st->panel_blanked == want) return 0;
+
+    if (ops->send_dcs) {
+        if (blank) {
+            uint8_t disp_off[1] = { 0x28u };
+            int rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, disp_off, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 20000u);
+            uint8_t sleep_in[1] = { 0x10u };
+            rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, sleep_in, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 120000u);
+        } else {
+            uint8_t sleep_out[1] = { 0x11u };
+            int rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, sleep_out, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 70000u);
+            uint8_t disp_on[1] = { 0x29u };
+            rc = ops->send_dcs(ops->ctx, DISP_MIPI_DSI_DCS_SHORT_WRITE, disp_on, 1u);
+            if (rc != 0) return rc;
+            if (ops->udelay) ops->udelay(ops->ctx, 10000u);
+        }
+    }
+    st->panel_blanked = want;
     return 0;
 }
 

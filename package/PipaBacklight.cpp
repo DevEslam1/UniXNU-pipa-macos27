@@ -249,6 +249,16 @@ int applyHardwareLocked(uint32_t brightness, bool enable) {
     brightness = ktz_clamp_brightness(brightness);
     int rc;
     if (enable && brightness > 0) {
+        // Re-assert KTZ8866 HWEN (GPIO 139 WEST) on wake if suspend/firmware dropped it.
+        if (gBl.tlmmWest.va) {
+            uint32_t hwenIo = rd32(gBl.tlmmWest.va, 4u);
+            if (ktz_hwen_needs_reassert(hwenIo)) {
+                uint32_t hwenCfg = rd32(gBl.tlmmWest.va, 0u);
+                wr32(gBl.tlmmWest.va, 0u, hwenCfg | (1u << 9));   // GPIO_OE
+                wr32(gBl.tlmmWest.va, 4u, hwenIo | (1u << 1));    // GPIO_OUT=1
+                IODelay(2000u);
+            }
+        }
         // Write 11-bit brightness before asserting BL_EN bit 6 to avoid a brightness flash on wake.
         rc = ktzWriteRegLocked(KTZ_REG_BRT_LSB, ktz_encode_lsb(brightness));
         if (rc) return rc;
@@ -479,17 +489,12 @@ IOReturn PipaBacklight::setProperties(OSObject *properties) {
 extern "C" int pipa_backlight_set_brightness(uint32_t brightness) {
     if (!gBl.lock || !gBl.hwReady) return -31;
     IOLockLock(gBl.lock);
-    uint32_t clamped = ktz_clamp_visible_brightness(brightness, 1);
+    uint32_t clamped = ktz_clamp_visible_brightness(brightness, 0);
     int rc;
-    if (clamped == 0u) {
-        gBl.blanked = true;
-        rc = applyHardwareLocked(0u, false);
-    } else {
-        gBl.blanked = false;
-        gBl.dimmed = false;
-        gBl.activeBrightness = clamped;
-        rc = applyDisplayStateLocked();
-    }
+    gBl.blanked = false;
+    gBl.dimmed = false;
+    gBl.activeBrightness = clamped;
+    rc = applyDisplayStateLocked();
     updateRow("set");
     IOLockUnlock(gBl.lock);
     if (!rc && gService) gService->publishTelemetry();

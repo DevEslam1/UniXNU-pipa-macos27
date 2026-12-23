@@ -119,6 +119,10 @@ static uint32_t mock_rd32(void *vctx, int blk, uint32_t off) {
         if (off == DISP_DSI_VID_COMP_MODE_CTRL) return m->dsi_vid_comp[1];
         return 0u;
     }
+    if (blk == DISP_BLK_DSI0_PHY || blk == DISP_BLK_DSI1_PHY) {
+        if (off == DISP_PHY_CMN_PHY_STATUS) return 1u;
+        return 0u;
+    }
     return 0u;
 }
 
@@ -542,9 +546,10 @@ static void test_dfps_handoff_120hz_upgrade(void) {
     CHECK(m.dsi_total[0] == ((3121u << 16) | 447u) && m.dsi_total[1] == ((3121u << 16) | 447u));
     CHECK(m.last_b3 == 0x40u && m.last_b2 == 0x91u);
 
-    // 144 Hz requires a different bitclock so DFPS handoff must refuse with -38 (-ENOSYS).
-    CHECK(pipa_disp_apply_dfps_handoff(&ops, &st, 144u) == -38);
-    CHECK(st.active_hz == 120u);
+    // 144 Hz triggers 7nm DSI PHY PLL reprogramming (1007.03232 MHz) and updates mode cleanly.
+    CHECK(pipa_disp_apply_dfps_handoff(&ops, &st, 144u) == 0);
+    CHECK(st.active_hz == 144u && st.active_bitclk_hz == 1007032320u && m.phy_writes > 0u);
+    CHECK(st.pll_bias_refcnt == 2u);
 }
 
 static void test_dpu_vsync_irq_and_10bpc_pps(void) {
@@ -570,6 +575,75 @@ static void test_dpu_vsync_irq_and_10bpc_pps(void) {
     CHECK(pps10[41] == 0x0fu && pps10[42] == 0x0fu); // rc_quant_incr_limit0/1
 }
 
+typedef struct dcs_seq_log {
+    uint8_t  cmds[16];
+    uint32_t count;
+    uint32_t delay_us_total;
+    uint32_t bl_dcs_seen;
+} dcs_seq_log_t;
+
+static uint32_t seq_rd32_nolock(void *ctx, int blk, uint32_t off) {
+    (void)ctx; (void)blk; (void)off;
+    return 0u;  // PHY status bit 0 stays 0 to exercise lock-timeout bias release (patch 0184)
+}
+static void seq_wr32_noop(void *ctx, int blk, uint32_t off, uint32_t val) {
+    (void)ctx; (void)blk; (void)off; (void)val;
+}
+static void seq_udelay(void *ctx, uint32_t us) {
+    ((dcs_seq_log_t *)ctx)->delay_us_total += us;
+}
+static int seq_send_dcs(void *ctx, uint8_t dtype, const uint8_t *buf, size_t len) {
+    dcs_seq_log_t *log = (dcs_seq_log_t *)ctx;
+    (void)dtype;
+    if (len >= 1u) {
+        if (buf[0] == 0x51u || buf[0] == 0x53u) log->bl_dcs_seen++;
+        if (log->count < 16u) log->cmds[log->count++] = buf[0];
+    }
+    return 0;
+}
+
+static void test_144hz_pll1_bias_dsc_and_panel_blank(void) {
+    // 7nm DSI PHY PLL fractional-N divider math for 144 Hz (1007.03232 MHz) and 60/90/120 Hz (839.1936 MHz)
+    pipa_disp_dsi_pll_cfg_t cfg120, cfg144;
+    CHECK(pipa_disp_calc_dsi_pll_7nm(839193600u, &cfg120) == 0);
+    CHECK(pipa_disp_calc_dsi_pll_7nm(1007032320u, &cfg144) == 0);
+    CHECK(cfg120.pll_system_muxes == 0xc0u && cfg144.pll_system_muxes == 0xc0u);
+    CHECK(cfg144.actual_bitclk_hz >= 1007031320u && cfg144.actual_bitclk_hz <= 1007033320u);
+    CHECK(cfg120.actual_bitclk_hz >= 839192600u && cfg120.actual_bitclk_hz <= 839194600u);
+    CHECK(cfg144.dec_start > cfg120.dec_start);
+
+    // Patch 0199: DISP_CC_PLL1 spurious retune guard
+    uint32_t recon = pipa_disp_pll1_reconstruct_hz(DISP_CC_MDP_DIV7_RATE_HZ, 7u);
+    CHECK(pipa_disp_pll1_should_retune(DISP_CC_PLL1_NOMINAL_HZ, recon) == 0);
+    CHECK(pipa_disp_pll1_should_retune(839193600u, 1007032320u) == 1);
+    CHECK(pipa_disp_pll1_should_retune(839193600u, 839193600u) == 0);
+
+    // Patch 0190: SM8250 DPU 6.0 DSC/PINGPONG pairing
+    CHECK(pipa_disp_dsc_pp_pair_valid(0, 0) == 1);
+    CHECK(pipa_disp_dsc_pp_pair_valid(1, 1) == 1);
+    CHECK(pipa_disp_dsc_pp_pair_valid(0, 1) == 0);
+    CHECK(pipa_disp_dsc_pp_pair_valid(1, 0) == 0);
+
+    // Patch 0184: PLL lock timeout releases bias refs on slave then master (no leak)
+    dcs_seq_log_t log;
+    memset(&log, 0, sizeof(log));
+    pipa_disp_ops_t ops = { seq_rd32_nolock, seq_wr32_noop, seq_udelay, seq_send_dcs, NULL, &log };
+    pipa_disp_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.clocks_safe = 1u;
+    CHECK(pipa_disp_program_dsi_pll_7nm(&ops, &st, 1007032320u) == -110);
+    CHECK(st.pll_bias_refcnt == 0u);
+
+    // Patches 0004 & 0005: true NT36532 DCS sleep/blank sequence (0x28/0x10 -> 0x11/0x29), zero 0x51/0x53
+    CHECK(pipa_disp_panel_blank(&ops, &st, 1) == 0);
+    CHECK(st.panel_blanked == 1u && log.count == 2u && log.cmds[0] == 0x28u && log.cmds[1] == 0x10u);
+    CHECK(pipa_disp_panel_blank(&ops, &st, 1) == 0 && log.count == 2u);  // idempotent
+    CHECK(pipa_disp_panel_blank(&ops, &st, 0) == 0);
+    CHECK(st.panel_blanked == 0u && log.count == 4u && log.cmds[2] == 0x11u && log.cmds[3] == 0x29u);
+    CHECK(log.bl_dcs_seen == 0u);
+    CHECK(log.delay_us_total >= 220000u);
+}
+
 int main(void) {
     test_constants_and_tlmm();
     test_modes_dfps_and_dsc_pps();
@@ -579,6 +653,7 @@ int main(void) {
     test_dfps_handoff_120hz_upgrade();
     test_dsi6g_shift_and_handoff();
     test_dpu_vsync_irq_and_10bpc_pps();
-    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 120 Hz preset, zero-copy SSPP/CTL scanout, DSC v1.1 PPS, Dual-DSI 6G, handoff, SError guard)\n");
+    test_144hz_pll1_bias_dsc_and_panel_blank();
+    printf("DisplayTests: all tests passed (NT36532 60/90/120/144 Hz, 144 Hz PLL1, bias/DSC pairing, DCS sleep, DSC v1.1 PPS, SError guard)\n");
     return 0;
 }

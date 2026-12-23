@@ -769,6 +769,9 @@ struct HciTraceState {
     bool inTxAcl;
     uint8_t txAclBuf[9];
     uint8_t txAclHave;
+    bool inRxSco;
+    bool inTxSco;
+    struct bt_sco_state sco;
 };
 static inline uint16_t rdLe16(const uint8_t *p) {
     return static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8));
@@ -896,9 +899,12 @@ void traceTxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
             ts->cmdHave = 0u;
             ts->inTxAcl = (b == BT_HCI_PKT_ACL);
             ts->txAclHave = 0u;
+            ts->inTxSco = (b == BT_HCI_PKT_SCO);
+            if (ts->inTxSco) ++ts->sco.tx_pkts;
         } else if (ts->inCmd) {
             if (ts->cmdHave < sizeof ts->cmdBuf) ts->cmdBuf[ts->cmdHave++] = b;
             if (bt_h4_between(&ts->txCmdWalk)) {
+                bt_sco_on_cmd(&ts->sco, ts->cmdBuf, ts->cmdHave);
                 logTxCmd(ts);
                 ts->inCmd = false;
                 ts->cmdHave = 0u;
@@ -910,6 +916,8 @@ void traceTxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
                 ts->inTxAcl = false;
                 ts->txAclHave = 0u;
             }
+        } else if (ts->inTxSco && bt_h4_between(&ts->txCmdWalk)) {
+            ts->inTxSco = false;
         }
     }
 }
@@ -917,6 +925,7 @@ __attribute__((noinline))
 void logRxEvent(HciTraceState *ts) {
     const uint8_t *e = ts->evtBuf;
     const size_t len = ts->evtHave;
+    bt_sco_on_evt(&ts->sco, e, len);
     if (len >= 3u && e[0] == 0x13u) {
         ts->aclAckPkts += bt_hci_num_completed_pkts(e, len);
         return;
@@ -999,6 +1008,8 @@ void traceRxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
             ts->evtHave = 0u;
             ts->inRxAcl = (b == BT_HCI_PKT_ACL);
             ts->rxAclHave = 0u;
+            ts->inRxSco = (b == BT_HCI_PKT_SCO);
+            if (ts->inRxSco) ++ts->sco.rx_pkts;
         } else if (ts->inEvt) {
             if (ts->evtHave < sizeof ts->evtBuf) ts->evtBuf[ts->evtHave++] = b;
             if (bt_h4_between(&ts->rxEvtWalk)) {
@@ -1013,6 +1024,8 @@ void traceRxBytes(HciTraceState *ts, const uint8_t *data, size_t n) {
                 ts->inRxAcl = false;
                 ts->rxAclHave = 0u;
             }
+        } else if (ts->inRxSco && bt_h4_between(&ts->rxEvtWalk)) {
+            ts->inRxSco = false;
         }
     }
 }
@@ -1026,8 +1039,14 @@ void btTtyThread(void *, int) {
     bool wasActive = false;
     size_t held = 0;
     unsigned quiet = 0;
-    unsigned ibsIdleMs = BT_IBS_IDLE_SLEEP_MS;
-    PE_parse_boot_argn("pipa-bt-ibs-ms", &ibsIdleMs, sizeof ibsIdleMs);
+    unsigned ibsSleepArg = 0u;
+    PE_parse_boot_argn("pipa-bt-ibs-sleep", &ibsSleepArg, sizeof ibsSleepArg);
+    const int ibsSleepEnabled = (ibsSleepArg != 0u) ? 1 : 0;
+    unsigned ibsIdleMs = BT_IBS_SAFE_IDLE_SLEEP_MS;
+    if (PE_parse_boot_argn("pipa-bt-ibs-ms", &ibsIdleMs, sizeof ibsIdleMs) == 0 && !ibsSleepEnabled) {
+        ibsIdleMs = BT_IBS_IDLE_SLEEP_MS;
+    }
+    bt_sco_init(&hciTrace.sco);
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
     nowMs /= 1000000ull;
     bt_ibs_init(&ibs, nowMs);
@@ -1169,9 +1188,13 @@ void btTtyThread(void *, int) {
                 if (gTtyTxErrors <= 8u) IOLog("PipaBluetooth: UART write of %u bytes failed: %d\n", n, rc);
             }
             moved = true;
-        } else if (bt_ibs_should_send_sleep(&ibs, active ? 1 : 0, txPending ? 1 : 0,
-                                            bt_h4_between(&hciTrace.txCmdWalk) ? 1 : 0,
-                                            nowMs, suspended ? 1u : ibsIdleMs)) {
+        } else if (bt_ibs_should_send_sleep_gated(&ibs, active ? 1 : 0, suspended ? 1 : 0,
+                                                   ibsSleepEnabled,
+                                                   bt_sco_has_active(&hciTrace.sco),
+                                                   (hciTrace.inTxAcl || hciTrace.inRxAcl) ? 1 : 0,
+                                                   txPending ? 1 : 0,
+                                                   bt_h4_between(&hciTrace.txCmdWalk) ? 1 : 0,
+                                                   nowMs, suspended ? 1u : ibsIdleMs)) {
             const uint8_t sleepByte = BT_IBS_SLEEP_IND;
             IOLockLock(gBt.lock);
             (void)uartWriteLocked(&sleepByte, 1u);

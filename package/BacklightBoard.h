@@ -281,4 +281,10 @@ static inline uint32_t ktz_dim_brightness(uint32_t active) {
     return dim;
 }
 
+// TLMM GPIO_IN_OUT bit 1 (OUT = 1<<1) for KTZ8866 HWEN (GPIO 139 WEST).
+// Re-assert on wake if firmware/suspend dropped the output bit.
+static inline int ktz_hwen_needs_reassert(uint32_t gpio_io_val) {
+    return ((gpio_io_val & (1u << 1)) == 0u) ? 1 : 0;
+}
+
 #endif

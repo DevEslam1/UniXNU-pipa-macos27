@@ -392,6 +392,55 @@ int main(void) {
 
         CHECK(bt_irq_storm_tripped(500u, 1000u, BT_IRQ_STORM_MAX_PER_SEC) == 0);
         CHECK(bt_irq_storm_tripped(25000u, 1000u, BT_IRQ_STORM_MAX_PER_SEC) == 1);
+
+        // SCO (0x03) packet framing & header parse.
+        {
+            uint8_t payload[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+            uint8_t pkt[16];
+            size_t n = bt_build_hci_sco_pkt(pkt, sizeof pkt, 0x0105u, 0x02u, payload, 4u);
+            CHECK(n == 8u && pkt[0] == BT_HCI_PKT_SCO && pkt[3] == 4u);
+            struct bt_sco_hdr hdr = {0};
+            CHECK(bt_parse_hci_sco_hdr(pkt, n, &hdr) == 0);
+            CHECK(hdr.handle == 0x0105u && hdr.pkt_status == 0x02u && hdr.data_len == 4u);
+            CHECK(bt_parse_hci_sco_hdr(pkt + 1, n - 1u, &hdr) == 0);
+            CHECK(hdr.handle == 0x0105u && hdr.pkt_status == 0x02u && hdr.data_len == 4u);
+        }
+
+        // Write_Voice_Setting + eSCO handle tracking.
+        {
+            struct bt_sco_state sc;
+            bt_sco_init(&sc);
+            CHECK(bt_sco_has_active(&sc) == 0 && sc.voice_setting == 0x0060u);
+            uint8_t vs_cmd[5] = { 0x26u, 0x0Cu, 0x02u, 0x63u, 0x00u };
+            bt_sco_on_cmd(&sc, vs_cmd, sizeof vs_cmd);
+            CHECK(sc.voice_setting_valid == 1u && sc.voice_setting == 0x0063u);
+            uint8_t sync_evt[5] = { 0x2Cu, 0x11u, 0x00u, 0x42u, 0x00u };
+            bt_sco_on_evt(&sc, sync_evt, sizeof sync_evt);
+            CHECK(bt_sco_has_active(&sc) == 1 && sc.handles[0] == 0x0042u);
+            uint8_t disc_evt[5] = { 0x05u, 0x04u, 0x00u, 0x42u, 0x00u };
+            bt_sco_on_evt(&sc, disc_evt, sizeof disc_evt);
+            CHECK(bt_sco_has_active(&sc) == 0);
+            CHECK(bt_hci_should_trace_cmd(0x0C26u) == 1);
+            CHECK(bt_hci_should_trace_evt(sync_evt, sizeof sync_evt) == 1);
+        }
+
+        // A2DP ACL pacing check.
+        CHECK(bt_a2dp_acl_can_burst(512u, 0u, 256u, 1000u, 995u, BT_A2DP_MIN_PACING_INTERVAL_MS) == 0);
+        CHECK(bt_a2dp_acl_can_burst(512u, 0u, 256u, 1010u, 995u, BT_A2DP_MIN_PACING_INTERVAL_MS) == 1);
+        CHECK(bt_a2dp_acl_can_burst(64u, 0u, 16u, 2000u, 995u, BT_A2DP_MIN_PACING_INTERVAL_MS) == 0);
+
+        // Opt-in gated IBS safe idle sleep (default disabled unless suspended).
+        {
+            struct bt_ibs_sm g;
+            bt_ibs_init(&g, 0u);
+            g.state = BT_IBS_AWAKE;
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 0, 0, 0, 0, 1, 10000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 0);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 1, 0, 0, 1, 10000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 0);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, 1, 0, 1, 10000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 0);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, 0, 0, 1, 4000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 0);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, 0, 0, 1, 5000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 1);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 1, 0, 0, 0, 0, 1, 10u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 1);
+        }
     }
 
     puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI, IBS/headroom/storm guard)");

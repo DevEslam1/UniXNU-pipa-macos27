@@ -651,6 +651,27 @@ int main(void) {
             thm_aux_update_skin(&aux, 1, -50000);      // implausible -> invalid
             CHECK(aux.skin_valid == 0);
         }
+        // PM8150 / PM8150B SPMI Arbiter v5 & ADC5 register/math checks:
+        {
+            CHECK(THM_ADC5_PPID_PM8150 == 0x0031u);
+            CHECK(THM_ADC5_PPID_PM8150B == 0x0231u);
+            CHECK(thm_spmi_read_cmd(THM_ADC5_REG_STATUS1) == ((1u << 27) | (0x08u << 4)));
+            CHECK(thm_spmi_write_cmd(THM_ADC5_REG_CONV_REQ) == (0x47u << 4));
+            CHECK(thm_spmi_apid_is_ee0(0u) == 1);
+            CHECK(thm_spmi_apid_is_ee0(1u) == 0);
+            CHECK(thm_spmi_apid_is_ee0(8u) == 1); // only low 3 bits encode EE owner
+            // 25.0 C: v_uv ~ 596300 uV -> raw ~ (596300 * 16384) / 1875000 = 5210.
+            int32_t die25 = thm_adc5_die_temp_mc(5210u);
+            CHECK(die25 >= 24500 && die25 <= 25500);
+            // Mid-scale (0x2000) with 100k pull-up => R_ntc = 100k => 25.0 C.
+            CHECK(thm_adc5_ntc_r_ohm(0x2000u, 100000u) == 100000u);
+            CHECK(thm_adc5_ntc_temp_mc(0x2000u) == 25000);
+            // Open/short/zero rejected cleanly:
+            CHECK(thm_adc5_ntc_r_ohm(0u, 100000u) == 0u);
+            CHECK(thm_adc5_ntc_r_ohm(0x4000u, 100000u) == 0u);
+            CHECK(!thm_aux_plausible_mc(thm_adc5_ntc_temp_mc(0u)));
+            CHECK(!thm_aux_plausible_mc(thm_adc5_ntc_temp_mc(0x4000u)));
+        }
     }
 
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, IRQ 538-541, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + aux + kIOPMOverTemp)");

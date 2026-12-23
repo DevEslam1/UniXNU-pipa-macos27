@@ -58,6 +58,14 @@ int gL3Valid = 0;
 int gL3WriteEnabled = 1;
 int gUtilDvfsEnabled = 1;
 int gLmhFeedbackEnabled = 1;
+volatile uint32_t *gSpmiCore = nullptr;
+volatile uint32_t *gSpmiCnfg = nullptr;
+uint64_t gSpmiObsBase = 0ULL;
+uint64_t gSpmiChnlBase = 0ULL;
+int gPm8150AdcApid = -1;
+int gPm8150BAdcApid = -1;
+int gPm8150AdcOwned = 0;
+int gPm8150BAdcOwned = 0;
 }
 
 class PipaThermalService : public IOService {
@@ -176,6 +184,88 @@ bool mapHardware() {
     return gTsens0Tm != nullptr && gTsens1Tm != nullptr && gEpss[0] != nullptr && gEpss[1] != nullptr && gEpss[2] != nullptr;
 }
 
+__attribute__((minsize)) int findSpmiAdcApid(uint16_t ppid, int *outOwned) {
+    if (!gSpmiCore || !gSpmiCnfg) return -1;
+    for (unsigned apid = 0u; apid < THM_SPMI_MAX_APIDS; ++apid) {
+        uint32_t entry = gSpmiCore[(THM_SPMI_APID_MAP_OFF + apid * 4u) / 4u];
+        if (((entry >> 8) & 0xFFFu) == ppid) {
+            uint32_t own = gSpmiCnfg[(THM_SPMI_CNFG_OWNER_OFF + apid * 4u) / 4u];
+            if (outOwned) *outOwned = thm_spmi_apid_is_ee0(own);
+            return static_cast<int>(apid);
+        }
+    }
+    if (outOwned) *outOwned = 0;
+    return -1;
+}
+
+__attribute__((minsize)) int spmiReadByte(int apid, uint8_t reg, uint8_t *outVal) {
+    if (apid < 0 || !gSpmiObsBase || !outVal) return -1;
+    volatile uint32_t *obs = reinterpret_cast<volatile uint32_t *>(
+        static_cast<uintptr_t>(gSpmiObsBase + static_cast<uint64_t>(apid) * THM_SPMI_OBS_STRIDE));
+    obs[THM_SPMI_CMD_OFF / 4u] = thm_spmi_read_cmd(reg);
+    dsbBarrier();
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        uint32_t st = obs[THM_SPMI_STATUS_OFF / 4u];
+        if (st & THM_SPMI_STATUS_DONE) {
+            if (st & THM_SPMI_STATUS_ERR_MASK) return -2;
+            *outVal = static_cast<uint8_t>(obs[THM_SPMI_RDATA0_OFF / 4u] & 0xFFu);
+            return 0;
+        }
+    }
+    return -3;
+}
+
+__attribute__((minsize)) int spmiWriteByte(int apid, uint8_t reg, uint8_t val) {
+    if (apid < 0 || !gSpmiChnlBase) return -1;
+    volatile uint32_t *ch = reinterpret_cast<volatile uint32_t *>(
+        static_cast<uintptr_t>(gSpmiChnlBase + static_cast<uint64_t>(apid) * THM_SPMI_CHNL_STRIDE));
+    ch[THM_SPMI_WDATA0_OFF / 4u] = static_cast<uint32_t>(val);
+    ch[THM_SPMI_CMD_OFF / 4u] = thm_spmi_write_cmd(reg);
+    dsbBarrier();
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        uint32_t st = ch[THM_SPMI_STATUS_OFF / 4u];
+        if (st & THM_SPMI_STATUS_DONE) {
+            return (st & THM_SPMI_STATUS_ERR_MASK) ? -2 : 0;
+        }
+    }
+    return -3;
+}
+
+__attribute__((minsize)) int readAdc5ChannelRaw(int apid, int owned, uint8_t ch, uint16_t *outRaw) {
+    if (apid < 0 || !owned || !outRaw) return -1;
+    if (spmiWriteByte(apid, THM_ADC5_REG_EN_CTL1, THM_ADC5_EN_CTL1_EN) != 0) return -2;
+    if (spmiWriteByte(apid, THM_ADC5_REG_CH_SEL_CTL, ch) != 0) return -3;
+    if (spmiWriteByte(apid, THM_ADC5_REG_CONV_REQ, THM_ADC5_CONV_REQ_REQ) != 0) return -4;
+    for (unsigned i = 0u; i < 200u; ++i) {
+        uint8_t st = 0u;
+        if (spmiReadByte(apid, THM_ADC5_REG_STATUS1, &st) == 0 && (st & THM_ADC5_STATUS1_EOC)) {
+            uint8_t d0 = 0u, d1 = 0u;
+            if (spmiReadByte(apid, THM_ADC5_REG_DATA0, &d0) != 0) return -5;
+            if (spmiReadByte(apid, THM_ADC5_REG_DATA1, &d1) != 0) return -6;
+            *outRaw = static_cast<uint16_t>(static_cast<uint16_t>(d0) | (static_cast<uint16_t>(d1) << 8));
+            return 0;
+        }
+    }
+    return -7;
+}
+
+__attribute__((minsize)) void probeSpmiAdc5() {
+    gSpmiCore = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_SPMI_CORE_BASE, THM_SPMI_CORE_SIZE)));
+    gSpmiCnfg = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(ml_io_map(THM_SPMI_CNFG_BASE, THM_SPMI_CNFG_SIZE)));
+    if (!gSpmiCore || !gSpmiCnfg) return;
+    gPm8150AdcApid = findSpmiAdcApid(THM_ADC5_PPID_PM8150, &gPm8150AdcOwned);
+    gPm8150BAdcApid = findSpmiAdcApid(THM_ADC5_PPID_PM8150B, &gPm8150BAdcOwned);
+    if (gPm8150AdcApid >= 0 && gPm8150AdcOwned) {
+        gSpmiObsBase = ml_io_map(THM_SPMI_OBSRVR_BASE, static_cast<uint64_t>(THM_SPMI_MAX_APIDS) * THM_SPMI_OBS_STRIDE);
+        gSpmiChnlBase = ml_io_map(THM_SPMI_CHNLS_BASE, static_cast<uint64_t>(THM_SPMI_MAX_APIDS) * THM_SPMI_CHNL_STRIDE);
+    } else if (gPm8150BAdcApid >= 0 && gPm8150BAdcOwned) {
+        gSpmiObsBase = ml_io_map(THM_SPMI_OBSRVR_BASE, static_cast<uint64_t>(THM_SPMI_MAX_APIDS) * THM_SPMI_OBS_STRIDE);
+        gSpmiChnlBase = ml_io_map(THM_SPMI_CHNLS_BASE, static_cast<uint64_t>(THM_SPMI_MAX_APIDS) * THM_SPMI_CHNL_STRIDE);
+    }
+    IOLog("PipaThermal: ADC5 pm8150(apid=%d own=%d) pm8150b(apid=%d own=%d)\n",
+          gPm8150AdcApid, gPm8150AdcOwned, gPm8150BAdcApid, gPm8150BAdcOwned);
+}
+
 void readEpssLuts() {
     for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
         if (!gEpss[d]) continue;
@@ -289,6 +379,7 @@ void thermalThread(void *, wait_result_t) {
               maj1, min1, stp1, gTsens1Srot[THM_SROT_CTRL_OFF / 4u]);
     }
     checkTsensIrqReadiness();
+    probeSpmiAdc5();
     readEpssLuts();
     if (gLmhFeedbackEnabled) {
         thm_lmh_seed_initial_caps(&gGov, gLuts);
@@ -383,8 +474,40 @@ void thermalThread(void *, wait_result_t) {
         uint32_t pollMs = thm_poll_interval_ms(gProfile, gGov.tier, snap.max_soc_mc);
 
         int32_t battMc = (&native_battery_temp_mc) ? native_battery_temp_mc : 0;
-        thm_aux_update_pmic_die(&gAuxTherms, 0, 0);  // no direct SPMI ADC channel mapped yet -> safe invalid fallback
-        thm_aux_update_skin(&gAuxTherms, battMc != 0 ? 1 : 0, battMc);
+        int dieOk = 0;
+        int32_t dieMc = 0;
+        if (gPm8150BAdcApid >= 0 && gPm8150BAdcOwned) {
+            uint16_t raw = 0u;
+            if (readAdc5ChannelRaw(gPm8150BAdcApid, gPm8150BAdcOwned, THM_ADC5_CH_DIE_TEMP, &raw) == 0) {
+                dieMc = thm_adc5_die_temp_mc(raw);
+                dieOk = 1;
+            }
+        } else if (gPm8150AdcApid >= 0 && gPm8150AdcOwned) {
+            uint16_t raw = 0u;
+            if (readAdc5ChannelRaw(gPm8150AdcApid, gPm8150AdcOwned, THM_ADC5_CH_DIE_TEMP, &raw) == 0) {
+                dieMc = thm_adc5_die_temp_mc(raw);
+                dieOk = 1;
+            }
+        }
+        thm_aux_update_pmic_die(&gAuxTherms, dieOk, dieMc);
+
+        int skinOk = 0;
+        int32_t skinMc = 0;
+        if (gPm8150AdcApid >= 0 && gPm8150AdcOwned) {
+            uint16_t raw = 0u;
+            if (readAdc5ChannelRaw(gPm8150AdcApid, gPm8150AdcOwned, THM_ADC5_CH_QUIET_THERM, &raw) == 0) {
+                int32_t mc = thm_adc5_ntc_temp_mc(raw);
+                if (thm_aux_plausible_mc(mc)) {
+                    skinMc = mc;
+                    skinOk = 1;
+                }
+            }
+        }
+        if (skinOk) {
+            thm_aux_update_skin(&gAuxTherms, 1, skinMc);
+        } else {
+            thm_aux_update_skin(&gAuxTherms, battMc != 0 ? 1 : 0, battMc);
+        }
         if (thm_overtemp_step(&gOvertemp, snap.max_soc_mc, battMc, pollMs)) {
             IOLog("PipaThermal: SUSTAINED OVERTEMP (soc=%d.%dC batt=%d.%dC) -> signaling kIOPMOverTemp\n",
                   snap.max_soc_mc / 1000, (snap.max_soc_mc >= 0 ? snap.max_soc_mc : -snap.max_soc_mc) % 1000 / 100,

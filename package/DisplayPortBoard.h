@@ -44,12 +44,29 @@ extern "C" {
 #define DP_GDSC_SW_COLLAPSE             (1u << 0)
 #define DP_GDSC_PWR_ON                  (1u << 31)
 
+// DISPCC RCG2 register sub-offsets (relative to *_CMD_RCGR)
+#define DP_RCG_CFG_OFF                  0x04u
+#define DP_RCG_M_OFF                    0x08u
+#define DP_RCG_N_OFF                    0x0cu
+#define DP_RCG_D_OFF                    0x10u
+#define DP_RCG_CMD_UPDATE               (1u << 0)
+#define DP_RCG_CMD_ROOT_OFF             (1u << 31)
+#define DP_RCG_SRC_SEL_SHIFT            8u
+#define DP_RCG_SRC_SEL_MASK             (0x7u << DP_RCG_SRC_SEL_SHIFT)
+#define DP_RCG_MODE_SHIFT               12u
+#define DP_RCG_MODE_DUAL_EDGE           (2u << DP_RCG_MODE_SHIFT)
+#define DP_RCG_SRC_XO                   0u
+#define DP_RCG_SRC_DP_LINK              1u
+#define DP_RCG_SRC_DP_VCO_DIV           2u
+
 // ============================================================================
 // 2. SM8250 MDSS DisplayPort Controller (0x0ae90000) — sm8250.dtsi L4784 & dp_reg.h
 // ============================================================================
 #define DP_CTRL_BASE                    0x0ae90000ULL
 #define DP_CTRL_SPAN                    0x00001800ULL
 #define DP_CTRL_MDSS_IRQ                12u            // sm8250.dtsi L4792
+#define DP_MDSS_GIC_SPI                 83u            // sm8250.dtsi mdss interrupt
+#define DP_MDSS_GIC_INTID               (DP_MDSS_GIC_SPI + 32u)  // 115
 #define DP_CTRL_DPU_INTF_OFF            0x6a000u       // dpu_6_0_sm8250.h L295 (INTF_0)
 #define DP_PIPA_MAX_LANES               2u             // pipamainline.dts L669: data-lanes = <0 1>
 
@@ -92,6 +109,11 @@ extern "C" {
 #define DP_REG_HPD_CTRL                 0x000u
 #define DP_HPD_CTRL_EN                  (1u << 0)
 #define DP_REG_HPD_INT_STATUS           0x004u
+#define DP_HPD_INT_PLUGGED              (1u << 0)
+#define DP_HPD_INT_IRQ_HPD              (1u << 1)
+#define DP_HPD_INT_REPLUG               (1u << 2)
+#define DP_HPD_INT_UNPLUGGED            (1u << 3)
+#define DP_HPD_INT_ALL                  0x0000000fu
 #define DP_HPD_STATE_CONNECTED          0x40000000u
 #define DP_HPD_STATE_MASK               0xe0000000u
 #define DP_REG_HPD_INT_ACK              0x008u
@@ -161,6 +183,41 @@ extern "C" {
 #define DP_REG_P0_INTF_DISP_V_END_F0    0x034u
 #define DP_REG_P0_INTF_DISP_HCTL        0x04cu
 #define DP_REG_P0_INTF_POLARITY_CTL     0x058u
+
+// DP Audio & SDP registers (+DP_LINK_OFF) — drivers/gpu/drm/msm/dp/dp_reg.h
+#define DP_REG_AUDIO_CFG                0x058u
+#define DP_AUDIO_CFG_EN                 (1u << 0)
+#define DP_REG_AUDIO_STREAM_CFG         0x05cu
+#define DP_REG_SDP_CFG                  0x06cu
+#define DP_SDP_CFG_AUDIO_INFOFRAME_EN   (1u << 6)
+#define DP_REG_SDP_CFG2                 0x070u
+#define DP_REG_AUDIO_INFOFRAME_BYTE0    0x074u
+#define DP_REG_AUDIO_INFOFRAME_BYTE4    0x078u
+#define DP_REG_AUDIO_INFOFRAME_BYTE8    0x07cu
+#define DP_REG_AUDIO_INFOFRAME_BYTE12   0x080u
+#define DP_REG_AUDIO_TIMING_GEN         0x084u
+#define DP_AUDIO_STARTUP_TIMEOUT_US     500000u  // patch 0087
+#define DP_AUDIO_STARTUP_POLL_US        20000u   // patch 0087
+
+// DPU 6.0 INTF_0 timing registers (relative to DPU base 0x0ae00000 + DP_CTRL_DPU_INTF_OFF)
+#define DP_DPU_BASE                     0x0ae00000ULL
+#define DP_DPU_INTF_SIZE                0x00000280ULL
+#define DP_DPU_INTF_TIMING_ENGINE_EN    0x000u
+#define DP_DPU_INTF_CONFIG              0x004u
+#define DP_DPU_INTF_HSYNC_CTL           0x008u
+#define DP_DPU_INTF_VSYNC_PERIOD_F0     0x00cu
+#define DP_DPU_INTF_VSYNC_PW_F0         0x014u
+#define DP_DPU_INTF_DISP_V_START_F0     0x01cu
+#define DP_DPU_INTF_DISP_V_END_F0       0x024u
+#define DP_DPU_INTF_ACTIVE_V_START_F0   0x02cu
+#define DP_DPU_INTF_ACTIVE_V_END_F0     0x034u
+#define DP_DPU_INTF_DISP_HCTL           0x03cu
+#define DP_DPU_INTF_ACTIVE_HCTL         0x040u
+#define DP_DPU_INTF_POLARITY_CTL        0x050u
+#define DP_DPU_INTF_PANEL_FORMAT        0x090u
+#define DP_DPU_INTF_FRAME_LINE_COUNT_EN 0x0a8u
+#define DP_DPU_INTF_CFG_ACTIVE_H_EN     (1u << 29)
+#define DP_DPU_INTF_CFG_ACTIVE_V_EN     (1u << 30)
 
 // ============================================================================
 // 3. QMP v4 USB3-DP Combo PHY (0x088e8000, len 0x3000) — sm8250.dtsi L3917,
@@ -270,12 +327,83 @@ extern "C" {
 
 // Parade PS5169 USB-C 10Gbps/DP 1.4 Linear Redriver (dtbo_16.dts L14899, sm8250.dtsi L1171)
 #define DP_PS5169_I2C17_BASE            0x0088c000ULL  // QUPv3 Wrapper 2 SE3
+#define DP_PS5169_I2C17_SIZE            0x00004000ULL
 #define DP_PS5169_I2C_ADDR              0x28u
 #define DP_PS5169_ENABLE_GPIO           69u            // SOUTH tile (0x0f545000)
 #define DP_TLMM_BASE                    0x0f000000ULL
 #define DP_TLMM_SIZE                    0x00c00000ULL
 #define DP_TLMM_TILE_SOUTH              0x00500000u
+#define DP_TLMM_PS5169_CFG              (DP_TLMM_TILE_SOUTH + DP_PS5169_ENABLE_GPIO * 0x1000u)
 #define DP_TLMM_PS5169_IN_OUT           (DP_TLMM_TILE_SOUTH + DP_PS5169_ENABLE_GPIO * 0x1000u + 4u)
+
+// PS5169 register map (I2C addr 0x28, 8-bit register offset & value)
+#define DP_PS5169_REG_MODE              0x40u
+#define DP_PS5169_MODE_ENABLE           (1u << 7)
+#define DP_PS5169_MODE_USB3_EN          (1u << 6)
+#define DP_PS5169_MODE_DP_EN            (1u << 5)
+#define DP_PS5169_MODE_FLIP             (1u << 4)
+#define DP_PS5169_REG_AUX_CTRL          0x41u
+#define DP_PS5169_AUX_SNOOP_EN          (1u << 0)
+#define DP_PS5169_AUX_DIR_FLIP          (1u << 1)
+#define DP_PS5169_AUX_POL_SWAP          (1u << 2)
+#define DP_PS5169_REG_AUX_CFG           0xa0u
+#define DP_PS5169_AUX_CFG_DP_ENABLE     0x00u
+#define DP_PS5169_AUX_CFG_SAFE          0x02u
+#define DP_PS5169_REG_HPD_CTRL          0xa1u
+#define DP_PS5169_HPD_IN_DISABLE        0x00u
+#define DP_PS5169_HPD_IN_ENABLE         0x04u
+#define DP_PS5169_REG_CHIP_ID_H         0xacu
+#define DP_PS5169_REG_CHIP_ID_L         0xadu
+
+// PS5169 / Type-C mux modes
+enum pipa_dp_mux_mode {
+    DP_MUX_SAFE          = 0,
+    DP_MUX_USB3_ONLY     = 1,
+    DP_MUX_DP_2LANE_USB3 = 2,  // Pin Assignment D (pipa default: data-lanes = <0 1>)
+    DP_MUX_DP_4LANE      = 3,  // Pin Assignment C
+};
+
+// Error codes shared with host tests
+#define DP_ERR_DEFER                    (-11)   // EAGAIN / -EPROBE_DEFER analogue (patch 0198)
+#define DP_ERR_BUSY                     (-16)   // EBUSY (patch 0181)
+#define DP_IRQ_STORM_WINDOW_US          100000u // 100 ms storm window
+#define DP_IRQ_STORM_MAX_EVENTS         32u     // max HPD IRQ events per window
+
+// QUPv3 GENI I2C17 (0x0088c000) register offsets & 19.2 MHz 400 kHz timing
+#define DP_GENI_FORCE_DEFAULT           0x020u
+#define DP_GENI_OUTPUT_CTRL             0x024u
+#define DP_GENI_STATUS                  0x040u
+#define DP_GENI_SER_M_CLK_CFG           0x048u
+#define DP_GENI_CLK_SEL                 0x07cu
+#define DP_GENI_BYTE_GRAN               0x254u
+#define DP_GENI_DMA_MODE_EN             0x258u
+#define DP_GENI_TX_PACKING_CFG0         0x260u
+#define DP_GENI_TX_PACKING_CFG1         0x264u
+#define DP_I2C_TX_TRANS_LEN             0x26cu
+#define DP_I2C_RX_TRANS_LEN             0x270u
+#define DP_I2C_SCL_COUNTERS             0x278u
+#define DP_GENI_RX_PACKING_CFG0         0x284u
+#define DP_GENI_RX_PACKING_CFG1         0x288u
+#define DP_GENI_M_CMD0                  0x600u
+#define DP_GENI_M_CMD_CTRL              0x604u
+#define DP_GENI_M_IRQ_STATUS            0x610u
+#define DP_GENI_M_IRQ_EN                0x614u
+#define DP_GENI_M_IRQ_CLEAR             0x618u
+#define DP_GENI_TX_FIFO0                0x700u
+#define DP_GENI_RX_FIFO0                0x780u
+#define DP_GENI_TX_FIFO_STATUS          0x800u
+#define DP_GENI_RX_FIFO_STATUS          0x804u
+#define DP_GENI_I2C_400K_DIV            2u
+#define DP_GENI_I2C_400K_THIGH          5u
+#define DP_GENI_I2C_400K_TLOW           11u
+#define DP_GENI_I2C_400K_TCYCLE         22u
+#define DP_GENI_I2C_CMD_WRITE           1u
+#define DP_GENI_I2C_CMD_READ            2u
+#define DP_GENI_I2C_STOP_STRETCH        (1u << 2)
+#define DP_GENI_M_CMD_DONE              (1u << 0)
+#define DP_GENI_M_I2C_ERR_MASK          ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 10) | (1u << 12) | (1u << 13))
+#define DP_GENI_PACKING_CFG0            0x0007f8feu
+#define DP_GENI_PACKING_CFG1            0x000ffefeu
 
 // ============================================================================
 // 4. DPCD Constants & QMP v4 Voltage-Swing / Pre-Emphasis Tables
@@ -578,6 +706,292 @@ static inline void pipa_dp_compute_msa(const pipa_edid_mode_t *mode, uint32_t li
     out->tu_size = (64u << 16) | valid_tu;
 }
 
+typedef struct pipa_edid_ext_info {
+    uint8_t  ext_count;         // Block 0 byte 126
+    uint8_t  valid_ext_blocks;
+    uint8_t  basic_audio;       // CEA-861 byte 3 bit 6
+    uint8_t  has_audio;         // basic_audio || sad_count > 0
+    uint8_t  sad_count;         // total Short Audio Descriptors across Audio Data Blocks
+    uint8_t  has_hdmi_vsdb;     // IEEE OUI 00-0C-03
+    uint8_t  has_hf_vsdb;       // IEEE OUI C4-5D-D8
+} pipa_edid_ext_info_t;
+
+typedef struct pipa_dp_rcg_cfg {
+    uint32_t src_sel;           // DP_RCG_SRC_*
+    uint32_t pre_div;           // 2*div - 1 (0 = bypass, 1 = /1, 3 = /2, ...)
+    uint32_t m;
+    uint32_t n;
+    uint32_t d;
+    uint32_t cfg_val;
+    uint32_t m_reg;
+    uint32_t n_reg;
+    uint32_t d_reg;
+    uint32_t link_div_reg;      // DP_DISPCC_DP_LINK_DIV_REG value (0 if N/A)
+} pipa_dp_rcg_cfg_t;
+
+typedef struct pipa_dp_intf0_timing {
+    uint32_t config;
+    uint32_t hsync_ctl;
+    uint32_t vsync_period_f0;
+    uint32_t vsync_pw_f0;
+    uint32_t disp_v_start_f0;
+    uint32_t disp_v_end_f0;
+    uint32_t active_v_start_f0;
+    uint32_t active_v_end_f0;
+    uint32_t disp_hctl;
+    uint32_t active_hctl;
+    uint32_t polarity_ctl;
+} pipa_dp_intf0_timing_t;
+
+typedef struct pipa_dp_ps5169_cfg {
+    uint8_t mode_reg;           // DP_PS5169_REG_MODE (0x40)
+    uint8_t aux_ctrl;           // DP_PS5169_REG_AUX_CTRL (0x41)
+    uint8_t aux_cfg;            // DP_PS5169_REG_AUX_CFG (0xa0)
+    uint8_t hpd_ctrl;           // DP_PS5169_REG_HPD_CTRL (0xa1)
+} pipa_dp_ps5169_cfg_t;
+
+enum pipa_dp_hpd_event {
+    DP_HPD_EVT_NONE   = 0,
+    DP_HPD_EVT_PLUG   = 1,
+    DP_HPD_EVT_UNPLUG = 2,
+    DP_HPD_EVT_IRQ_HPD= 3,
+    DP_HPD_EVT_REPLUG = 4,
+};
+
+static inline uint32_t pipa_dp_gcd_u32(uint32_t a, uint32_t b) {
+    while (b != 0u) {
+        uint32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a ? a : 1u;
+}
+
+static inline int pipa_dp_parse_cea861_ext(const uint8_t ext[128], pipa_edid_ext_info_t *out) {
+    if (!ext || !out) return -22;
+    if (ext[0] != 0x02u) return -74;  // Not CEA-861 extension tag
+    if (ext[1] < 0x03u) return -74;   // Require rev >= 3 for data block collection
+
+    uint32_t sum = 0u;
+    for (int i = 0; i < 128; ++i) sum += ext[i];
+    if ((sum & 0xffu) != 0u) return -74;
+
+    out->valid_ext_blocks++;
+    if ((ext[3] & 0x40u) != 0u) out->basic_audio = 1u;
+
+    uint8_t dtd_start = ext[2];
+    if (dtd_start > 127u) dtd_start = 127u;
+    if (dtd_start > 4u) {
+        uint8_t pos = 4u;
+        while (pos < dtd_start) {
+            uint8_t hdr = ext[pos];
+            uint8_t tag = (uint8_t)((hdr >> 5) & 0x07u);
+            uint8_t len = (uint8_t)(hdr & 0x1fu);
+            if (pos + 1u + len > dtd_start) break;
+            const uint8_t *payload = &ext[pos + 1u];
+            if (tag == 1u) {
+                // Audio Data Block: each SAD is 3 bytes
+                uint8_t sads = (uint8_t)(len / 3u);
+                out->sad_count = (uint8_t)(out->sad_count + sads);
+            } else if (tag == 3u && len >= 3u) {
+                // Vendor-Specific Data Block IEEE OUI (little-endian)
+                if (payload[0] == 0x03u && payload[1] == 0x0cu && payload[2] == 0x00u)
+                    out->has_hdmi_vsdb = 1u;
+                else if (payload[0] == 0xd8u && payload[1] == 0x5du && payload[2] == 0xc4u)
+                    out->has_hf_vsdb = 1u;
+            }
+            pos = (uint8_t)(pos + 1u + len);
+        }
+    }
+    if (out->basic_audio || out->sad_count > 0u) out->has_audio = 1u;
+    return 0;
+}
+
+static inline void pipa_dp_compute_aux_rcg(pipa_dp_rcg_cfg_t *out) {
+    out->src_sel      = DP_RCG_SRC_XO;
+    out->pre_div      = 0u;  // 19.2 MHz XO bypass
+    out->m            = 0u;
+    out->n            = 0u;
+    out->d            = 0u;
+    out->cfg_val      = (DP_RCG_SRC_XO << DP_RCG_SRC_SEL_SHIFT) & DP_RCG_SRC_SEL_MASK;
+    out->m_reg        = 0u;
+    out->n_reg        = 0u;
+    out->d_reg        = 0u;
+    out->link_div_reg = 0u;
+}
+
+static inline void pipa_dp_compute_link_rcg(uint32_t link_mbps, pipa_dp_rcg_cfg_t *out) {
+    // SM8250 DP Link RCG uses DP PHY link clock divided by link_div_reg (2/4/6/10)
+    out->src_sel = DP_RCG_SRC_DP_LINK;
+    out->pre_div = 0u;
+    out->m = 0u; out->n = 0u; out->d = 0u;
+    out->cfg_val = (DP_RCG_SRC_DP_LINK << DP_RCG_SRC_SEL_SHIFT) & DP_RCG_SRC_SEL_MASK;
+    out->m_reg = 0u; out->n_reg = 0u; out->d_reg = 0u;
+    // dispcc_mdss_dp_link_div_clk_src: 0=/1, 1=/2, 3=/4, 5=/6 (rate mapping)
+    switch (link_mbps) {
+    case 8100u: out->link_div_reg = 0x5u; break;  // /6 -> 135 MHz sym/6
+    case 5400u: out->link_div_reg = 0x3u; break;  // /4 -> 135 MHz sym/4
+    case 2700u: out->link_div_reg = 0x1u; break;  // /2 -> 135 MHz sym/2
+    default:    out->link_div_reg = 0x1u; break;  // RBR 1.62 Gbps
+    }
+}
+
+static inline void pipa_dp_compute_pixel_rcg(uint32_t pclk_khz, uint32_t link_mbps,
+                                             pipa_dp_rcg_cfg_t *out) {
+    // DP PHY VCO divider clock source (approx sym_clk_khz / vco_div)
+    uint32_t vco_div = pipa_dp_vco_div_for_rate(link_mbps);
+    uint32_t src_khz = (link_mbps * 100u) / (vco_div ? vco_div : 1u);
+    if (src_khz == 0u) src_khz = 270000u;
+    if (pclk_khz == 0u) pclk_khz = 148500u;
+    if (pclk_khz >= src_khz) {
+        out->src_sel = DP_RCG_SRC_DP_VCO_DIV;
+        out->pre_div = 0u;
+        out->m = 1u; out->n = 1u; out->d = 1u;
+        out->cfg_val = (DP_RCG_SRC_DP_VCO_DIV << DP_RCG_SRC_SEL_SHIFT) & DP_RCG_SRC_SEL_MASK;
+        out->m_reg = 0u; out->n_reg = 0u; out->d_reg = 0u;
+        out->link_div_reg = 0u;
+        return;
+    }
+    uint32_t g = pipa_dp_gcd_u32(pclk_khz, src_khz);
+    uint32_t m = pclk_khz / g;
+    uint32_t n = src_khz / g;
+    // Clamp into 16-bit M/N fields if needed
+    while (n > 0x7fffu && m > 1u) {
+        m = (m + 1u) >> 1;
+        n = (n + 1u) >> 1;
+    }
+    if (m == 0u) m = 1u;
+    if (n <= m) n = m + 1u;
+    out->src_sel      = DP_RCG_SRC_DP_VCO_DIV;
+    out->pre_div      = 0u;
+    out->m            = m;
+    out->n            = n;
+    out->d            = n;
+    out->cfg_val      = ((DP_RCG_SRC_DP_VCO_DIV << DP_RCG_SRC_SEL_SHIFT) & DP_RCG_SRC_SEL_MASK)
+                      | DP_RCG_MODE_DUAL_EDGE;
+    out->m_reg        = m & 0xffffu;
+    out->n_reg        = (~(n - m)) & 0xffffu;
+    out->d_reg        = (~n) & 0xffffu;
+    out->link_div_reg = 0u;
+}
+
+static inline void pipa_dp_compute_intf0_timing(const pipa_edid_mode_t *mode,
+                                                pipa_dp_intf0_timing_t *out) {
+    uint32_t htotal = (uint32_t)mode->hactive + mode->hblank;
+    uint32_t vtotal = (uint32_t)mode->vactive + mode->vblank;
+    uint32_t hback  = (mode->hblank > (mode->hsync_off + mode->hsync_pw))
+                    ? (uint32_t)(mode->hblank - mode->hsync_off - mode->hsync_pw) : 0u;
+    uint32_t vback  = (mode->vblank > (mode->vsync_off + mode->vsync_pw))
+                    ? (uint32_t)(mode->vblank - mode->vsync_off - mode->vsync_pw) : 0u;
+    uint32_t hstart = (uint32_t)mode->hsync_pw + hback;
+    uint32_t hend   = hstart + mode->hactive - 1u;
+    uint32_t vstart = ((uint32_t)mode->vsync_pw + vback) * htotal;
+    uint32_t vend   = vstart + (uint32_t)mode->vactive * htotal - 1u;
+
+    out->config            = DP_DPU_INTF_CFG_ACTIVE_H_EN | DP_DPU_INTF_CFG_ACTIVE_V_EN;
+    out->hsync_ctl         = (htotal << 16) | ((uint32_t)mode->hsync_pw & 0xffffu);
+    out->vsync_period_f0   = vtotal * htotal;
+    out->vsync_pw_f0       = (uint32_t)mode->vsync_pw * htotal;
+    out->disp_v_start_f0   = vstart;
+    out->disp_v_end_f0     = vend;
+    out->active_v_start_f0 = vstart;
+    out->active_v_end_f0   = vend;
+    out->disp_hctl         = (hend << 16) | (hstart & 0xffffu);
+    out->active_hctl       = (hend << 16) | (hstart & 0xffffu);
+    out->polarity_ctl      = 0u;
+}
+
+static inline void pipa_dp_ps5169_build_cfg(int mode, int orientation,
+                                            pipa_dp_ps5169_cfg_t *out) {
+    uint8_t flip = (orientation == 2) ? 1u : 0u;
+    out->mode_reg = 0x00u;
+    out->aux_ctrl = 0x00u;
+    out->aux_cfg  = DP_PS5169_AUX_CFG_SAFE;
+    out->hpd_ctrl = DP_PS5169_HPD_IN_DISABLE;
+
+    switch (mode) {
+    case DP_MUX_USB3_ONLY:
+        out->mode_reg = (uint8_t)(DP_PS5169_MODE_ENABLE | DP_PS5169_MODE_USB3_EN |
+                                  (flip ? DP_PS5169_MODE_FLIP : 0u));
+        break;
+    case DP_MUX_DP_2LANE_USB3:
+        out->mode_reg = (uint8_t)(DP_PS5169_MODE_ENABLE | DP_PS5169_MODE_USB3_EN |
+                                  DP_PS5169_MODE_DP_EN | (flip ? DP_PS5169_MODE_FLIP : 0u));
+        out->aux_ctrl = (uint8_t)(DP_PS5169_AUX_SNOOP_EN |
+                                  (flip ? (DP_PS5169_AUX_DIR_FLIP | DP_PS5169_AUX_POL_SWAP) : 0u));
+        out->aux_cfg  = DP_PS5169_AUX_CFG_DP_ENABLE;
+        out->hpd_ctrl = DP_PS5169_HPD_IN_ENABLE;
+        break;
+    case DP_MUX_DP_4LANE:
+        out->mode_reg = (uint8_t)(DP_PS5169_MODE_ENABLE | DP_PS5169_MODE_DP_EN |
+                                  (flip ? DP_PS5169_MODE_FLIP : 0u));
+        out->aux_ctrl = (uint8_t)(DP_PS5169_AUX_SNOOP_EN |
+                                  (flip ? (DP_PS5169_AUX_DIR_FLIP | DP_PS5169_AUX_POL_SWAP) : 0u));
+        out->aux_cfg  = DP_PS5169_AUX_CFG_DP_ENABLE;
+        out->hpd_ctrl = DP_PS5169_HPD_IN_ENABLE;
+        break;
+    case DP_MUX_SAFE:
+    default:
+        break;
+    }
+}
+
+static inline int pipa_dp_hpd_classify(uint32_t hpd_int_status, int external_hpd,
+                                       uint8_t *plugged) {
+    if (!plugged) return DP_HPD_EVT_NONE;
+    if (hpd_int_status & DP_HPD_INT_REPLUG) {
+        *plugged = 1u;
+        return DP_HPD_EVT_REPLUG;
+    }
+    if (hpd_int_status & DP_HPD_INT_UNPLUGGED) {
+        *plugged = 0u;
+        return DP_HPD_EVT_UNPLUG;
+    }
+    if (hpd_int_status & DP_HPD_INT_PLUGGED) {
+        *plugged = 1u;
+        return DP_HPD_EVT_PLUG;
+    }
+    if (hpd_int_status & DP_HPD_INT_IRQ_HPD) {
+        return DP_HPD_EVT_IRQ_HPD;
+    }
+    if (!external_hpd) {
+        if ((hpd_int_status & DP_HPD_STATE_MASK) == DP_HPD_STATE_CONNECTED) {
+            if (!*plugged) {
+                *plugged = 1u;
+                return DP_HPD_EVT_PLUG;
+            }
+        }
+    }
+    return DP_HPD_EVT_NONE;
+}
+
+static inline void pipa_dp_pack_audio_infoframe(uint8_t channels, uint32_t sample_rate_hz,
+                                                uint8_t sample_bits, uint8_t out[14]) {
+    for (int i = 0; i < 14; ++i) out[i] = 0u;
+    out[0] = 0x84u;  // CTA-861 Audio InfoFrame type
+    out[1] = 0x01u;  // Version 1
+    out[2] = 0x0au;  // Length 10 bytes
+    // Byte 4 (out[4]): CT=0 (refer to stream header) | CC = channels - 1 (clamp 2..8)
+    uint8_t cc = (channels >= 2u && channels <= 8u) ? (uint8_t)(channels - 1u) : 1u;
+    out[4] = (uint8_t)(cc & 0x07u);
+    // Byte 5 (out[5]): SF (bits 4:2) | SS (bits 1:0)
+    uint8_t sf = 0u;
+    if (sample_rate_hz == 44100u)      sf = 2u;
+    else if (sample_rate_hz == 48000u) sf = 3u;
+    else if (sample_rate_hz == 96000u) sf = 5u;
+    else if (sample_rate_hz == 192000u)sf = 7u;
+    uint8_t ss = (sample_bits == 24u) ? 3u : ((sample_bits == 20u) ? 2u : 1u);
+    out[5] = (uint8_t)(((sf & 0x07u) << 2) | (ss & 0x03u));
+    // Channel Allocation (CA): 0x00 for 2ch stereo, 0x13 for 8ch
+    out[7] = (channels >= 8u) ? 0x13u : 0x00u;
+    // Checksum at out[3] so sum of all 14 bytes == 0 (mod 256)
+    uint32_t sum = 0u;
+    for (int i = 0; i < 14; ++i) {
+        if (i != 3) sum += out[i];
+    }
+    out[3] = (uint8_t)((256u - (sum & 0xffu)) & 0xffu);
+}
+
 // ============================================================================
 // 6. Hardware Ops, QMP v4 DP PHY, AUX FIFO, Link Training & Staged Engine
 // ============================================================================
@@ -587,6 +1001,7 @@ enum pipa_dp_block {
     DP_BLK_TLMM,
     DP_BLK_QMP,
     DP_BLK_CTRL,
+    DP_BLK_DPU,
 };
 
 typedef struct pipa_dp_ops {
@@ -595,6 +1010,8 @@ typedef struct pipa_dp_ops {
     void     (*udelay)(void *ctx, uint32_t us);
     int      (*get_orientation)(void *ctx);           // 0=none, 1=CC1 normal, 2=CC2 reverse
     int      (*set_dp_altmode)(void *ctx, int en);    // hook into PipaUsbC FSA4480
+    int      (*i2c_read8)(void *ctx, uint8_t addr, uint8_t reg, uint8_t *out);
+    int      (*i2c_write8)(void *ctx, uint8_t addr, uint8_t reg, uint8_t val);
     void    *ctx;
 } pipa_dp_ops_t;
 
@@ -611,15 +1028,33 @@ typedef struct pipa_dp_state {
     uint8_t  orientation;       // 0=none, 1=CC1, 2=CC2
     uint8_t  altmode_active;
     uint8_t  ps5169_en_gpio;
+    uint8_t  ps5169_configured;
+    uint8_t  applied_mux_mode;
+    uint8_t  applied_orientation;
+    uint16_t ps5169_chip_id;
     uint8_t  phy_ready;
+    uint8_t  mainlink_ready;
     uint8_t  link_trained;
+    uint8_t  plugged;
+    uint8_t  internal_hpd_enabled;
+    uint8_t  external_hpd;
+    uint8_t  retrain_needed;
+    uint32_t hpd_plug_count;
+    uint32_t hpd_unplug_count;
+    uint32_t hpd_irq_count;
     uint32_t trained_mbps;
     uint8_t  trained_lanes;
     uint8_t  swing_level;
     uint8_t  preemph_level;
-    pipa_dp_caps_t   caps;
-    pipa_edid_mode_t edid;
-    pipa_dp_msa_t    msa;
+    uint8_t  swing_lane[2];
+    uint8_t  preemph_lane[2];
+    uint8_t  audio_ready;
+    uint8_t  audio_infoframe[14];
+    pipa_dp_caps_t       caps;
+    pipa_edid_mode_t     edid;
+    pipa_edid_ext_info_t edid_ext;
+    pipa_dp_msa_t        msa;
+    pipa_dp_intf0_timing_t intf0;
 } pipa_dp_state_t;
 
 static inline int pipa_dp_enable_cbcr(const pipa_dp_ops_t *ops, int blk, uint32_t off) {
@@ -663,8 +1098,79 @@ static inline void pipa_dp_phy_aux_init(const pipa_dp_ops_t *ops, int orientatio
     ops->wr32(ops->ctx, DP_BLK_QMP, DP_QMP_PHY_OFF + DP_PHY_AUX_INT_MASK, 0x1fu);
 }
 
-static inline void pipa_dp_phy_set_swing(const pipa_dp_ops_t *ops, uint32_t mbps,
-                                         uint8_t swing, uint8_t preemph) {
+static inline int pipa_dp_program_rcg(const pipa_dp_ops_t *ops, uint32_t cmd_rcgr,
+                                      const pipa_dp_rcg_cfg_t *cfg) {
+    if (!ops || !cfg) return -22;
+    if (cfg->m != 0u && cfg->n != 0u && cfg->n != cfg->m) {
+        ops->wr32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr + DP_RCG_M_OFF, cfg->m_reg);
+        ops->wr32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr + DP_RCG_N_OFF, cfg->n_reg);
+        ops->wr32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr + DP_RCG_D_OFF, cfg->d_reg);
+    }
+    ops->wr32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr + DP_RCG_CFG_OFF, cfg->cfg_val);
+    if (cmd_rcgr == DP_DISPCC_DP_LINK_CMD_RCGR && cfg->link_div_reg != 0u) {
+        ops->wr32(ops->ctx, DP_BLK_DISPCC, DP_DISPCC_DP_LINK_DIV_REG, cfg->link_div_reg);
+    }
+    ops->wr32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr, DP_RCG_CMD_UPDATE);
+    for (int i = 0; i < 100; ++i) {
+        if ((ops->rd32(ops->ctx, DP_BLK_DISPCC, cmd_rcgr) & DP_RCG_CMD_UPDATE) == 0u) return 0;
+        if (ops->udelay) ops->udelay(ops->ctx, 5u);
+    }
+    return -110;
+}
+
+static inline int pipa_dp_ps5169_write_cfg(const pipa_dp_ops_t *ops,
+                                           const pipa_dp_ps5169_cfg_t *cfg) {
+    if (!ops->i2c_write8) return 0;
+    int rc = ops->i2c_write8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_MODE, cfg->mode_reg);
+    if (rc != 0) return rc;
+    rc = ops->i2c_write8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_AUX_CTRL, cfg->aux_ctrl);
+    if (rc != 0) return rc;
+    rc = ops->i2c_write8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_AUX_CFG, cfg->aux_cfg);
+    if (rc != 0) return rc;
+    rc = ops->i2c_write8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_HPD_CTRL, cfg->hpd_ctrl);
+    return rc;
+}
+
+// Configure Parade PS5169 linear redriver (i2c17 @ 0x28) BEFORE reporting HPD (patches 0197, 0198, 0181).
+static inline int pipa_dp_ps5169_apply(const pipa_dp_ops_t *ops, int mode, int orientation,
+                                       pipa_dp_state_t *st) {
+    if (!ops || !st) return -22;
+    // Patch 0198: defer instead of failing if Type-C orientation/role not yet settled.
+    if (mode != DP_MUX_SAFE && orientation != 1 && orientation != 2) {
+        return DP_ERR_DEFER;
+    }
+    // Patch 0181: refuse established-session SAFE downgrade while DP link is active.
+    if (mode == DP_MUX_SAFE && st->link_trained) {
+        return DP_ERR_BUSY;
+    }
+    // Optionally probe chip ID if I2C read hook is provided.
+    if (ops->i2c_read8 && st->ps5169_chip_id == 0u) {
+        uint8_t hi = 0u, lo = 0u;
+        if (ops->i2c_read8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_CHIP_ID_H, &hi) == 0 &&
+            ops->i2c_read8(ops->ctx, DP_PS5169_I2C_ADDR, DP_PS5169_REG_CHIP_ID_L, &lo) == 0) {
+            st->ps5169_chip_id = (uint16_t)(((uint16_t)hi << 8) | lo);
+        }
+    }
+    pipa_dp_ps5169_cfg_t cfg;
+    pipa_dp_ps5169_build_cfg(mode, orientation, &cfg);
+    int rc = pipa_dp_ps5169_write_cfg(ops, &cfg);
+    if (rc != 0) {
+        // Patch 0181: restore previous mux configuration on failure.
+        if (st->ps5169_configured) {
+            pipa_dp_ps5169_cfg_t prev;
+            pipa_dp_ps5169_build_cfg(st->applied_mux_mode, st->applied_orientation, &prev);
+            (void)pipa_dp_ps5169_write_cfg(ops, &prev);
+        }
+        return rc;
+    }
+    st->ps5169_configured   = 1u;
+    st->applied_mux_mode    = (uint8_t)mode;
+    st->applied_orientation = (uint8_t)orientation;
+    return 0;
+}
+
+static inline void pipa_dp_phy_set_lane_swing(const pipa_dp_ops_t *ops, uint32_t mbps,
+                                              uint8_t lane, uint8_t swing, uint8_t preemph) {
     if (swing > 3u) swing = 3u;
     if (preemph > 3u) preemph = 3u;
     uint8_t drv = (mbps >= 5400u) ? pipa_dp_swing_hbr3_hbr2[swing][preemph]
@@ -673,10 +1179,15 @@ static inline void pipa_dp_phy_set_swing(const pipa_dp_ops_t *ops, uint32_t mbps
                                   : pipa_dp_preemph_hbr_rbr[swing][preemph];
     if (drv == 0xffu) drv = 0x1fu;
     if (emp == 0xffu) emp = 0x00u;
-    ops->wr32(ops->ctx, DP_BLK_QMP, DP_QMP_TXA_OFF + DP_TX_DRV_LVL, drv | DP_TX_LVL_MUX_EN);
-    ops->wr32(ops->ctx, DP_BLK_QMP, DP_QMP_TXB_OFF + DP_TX_DRV_LVL, drv | DP_TX_LVL_MUX_EN);
-    ops->wr32(ops->ctx, DP_BLK_QMP, DP_QMP_TXA_OFF + DP_TX_EMP_POST1_LVL, emp | DP_TX_LVL_MUX_EN);
-    ops->wr32(ops->ctx, DP_BLK_QMP, DP_QMP_TXB_OFF + DP_TX_EMP_POST1_LVL, emp | DP_TX_LVL_MUX_EN);
+    uint32_t tx_off = (lane == 0u) ? DP_QMP_TXA_OFF : DP_QMP_TXB_OFF;
+    ops->wr32(ops->ctx, DP_BLK_QMP, tx_off + DP_TX_DRV_LVL, drv | DP_TX_LVL_MUX_EN);
+    ops->wr32(ops->ctx, DP_BLK_QMP, tx_off + DP_TX_EMP_POST1_LVL, emp | DP_TX_LVL_MUX_EN);
+}
+
+static inline void pipa_dp_phy_set_swing(const pipa_dp_ops_t *ops, uint32_t mbps,
+                                         uint8_t swing, uint8_t preemph) {
+    pipa_dp_phy_set_lane_swing(ops, mbps, 0u, swing, preemph);
+    pipa_dp_phy_set_lane_swing(ops, mbps, 1u, swing, preemph);
 }
 
 // QMP v4 DP PHY PLL + Lane Config (phy-qcom-qmp-combo.c: qmp_v4_configure_dp_phy)
@@ -817,8 +1328,13 @@ static inline int pipa_dp_dpcd_write(const pipa_dp_ops_t *ops, uint32_t addr, co
     return (pipa_dp_aux_xfer(ops, 1, 0, addr, tmp, len, 0) == (int)len) ? 0 : -5;
 }
 
-static inline int pipa_dp_read_edid_block0(const pipa_dp_ops_t *ops, uint8_t edid[128]) {
-    uint8_t off = 0x00u;
+static inline int pipa_dp_read_edid_block(const pipa_dp_ops_t *ops, uint8_t block_idx,
+                                          uint8_t edid[128]) {
+    if (block_idx >= 2u) {
+        uint8_t seg = (uint8_t)(block_idx >> 1);
+        if (pipa_dp_aux_xfer(ops, 0, 0, 0x30u, &seg, 1u, 1) != 1) return -5;
+    }
+    uint8_t off = (uint8_t)((block_idx & 1u) ? 128u : 0u);
     if (pipa_dp_aux_xfer(ops, 0, 0, 0x50u, &off, 1u, 1) != 1) return -5;
     for (size_t pos = 0; pos < 128u; pos += 16u) {
         int no_stop = (pos + 16u < 128u) ? 1 : 0;
@@ -827,7 +1343,102 @@ static inline int pipa_dp_read_edid_block0(const pipa_dp_ops_t *ops, uint8_t edi
     return 0;
 }
 
-// DP 1.4 Link Training (CR + EQ) with automatic link-rate fallback (HBR3 -> HBR2 -> HBR -> RBR)
+static inline int pipa_dp_read_edid_block0(const pipa_dp_ops_t *ops, uint8_t edid[128]) {
+    return pipa_dp_read_edid_block(ops, 0u, edid);
+}
+
+static inline int pipa_dp_read_edid_multiblock(const pipa_dp_ops_t *ops, uint8_t max_blocks,
+                                               pipa_edid_mode_t *mode,
+                                               pipa_edid_ext_info_t *ext_info) {
+    if (!ops || !mode || !ext_info) return -22;
+    for (size_t i = 0; i < sizeof(*ext_info); ++i) ((uint8_t *)ext_info)[i] = 0u;
+    uint8_t blk[128];
+    int rc = pipa_dp_read_edid_block(ops, 0u, blk);
+    if (rc != 0) return rc;
+    rc = pipa_dp_parse_edid(blk, mode);
+    if (rc != 0) return rc;
+
+    uint8_t ext_cnt = blk[126];
+    ext_info->ext_count = ext_cnt;
+    if (max_blocks == 0u) max_blocks = 1u;
+    if (max_blocks > 8u) max_blocks = 8u;
+    uint8_t to_read = ext_cnt;
+    if (to_read > (uint8_t)(max_blocks - 1u)) to_read = (uint8_t)(max_blocks - 1u);
+
+    for (uint8_t i = 1u; i <= to_read; ++i) {
+        if (pipa_dp_read_edid_block(ops, i, blk) != 0) break;
+        (void)pipa_dp_parse_cea861_ext(blk, ext_info);
+    }
+    return 0;
+}
+
+static inline int pipa_dp_wait_mainlink_ready(const pipa_dp_ops_t *ops, int max_polls) {
+    if (!ops) return -22;
+    if (max_polls <= 0) max_polls = 20;
+    for (int i = 0; i < max_polls; ++i) {
+        uint32_t v = ops->rd32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_MAINLINK_READY);
+        if ((v & DP_MAINLINK_READY_FOR_VIDEO) != 0u) return 0;
+        if (ops->udelay) ops->udelay(ops->ctx, 500u);
+    }
+    return -110;
+}
+
+static inline void pipa_dp_program_intf0(const pipa_dp_ops_t *ops, const pipa_dp_intf0_timing_t *t) {
+    if (!ops || !t) return;
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_CONFIG, t->config);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_HSYNC_CTL, t->hsync_ctl);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_VSYNC_PERIOD_F0, t->vsync_period_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_VSYNC_PW_F0, t->vsync_pw_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_DISP_V_START_F0, t->disp_v_start_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_DISP_V_END_F0, t->disp_v_end_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_ACTIVE_V_START_F0, t->active_v_start_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_ACTIVE_V_END_F0, t->active_v_end_f0);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_DISP_HCTL, t->disp_hctl);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_ACTIVE_HCTL, t->active_hctl);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_POLARITY_CTL, t->polarity_ctl);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_FRAME_LINE_COUNT_EN, 1u);
+    ops->wr32(ops->ctx, DP_BLK_DPU, DP_DPU_INTF_TIMING_ENGINE_EN, 1u);
+}
+
+// DP Audio startup wait gated on plugged + mainlink-ready + CEA-861 audio ELD (patches 0087, 0098).
+static inline int pipa_dp_audio_startup_wait(const pipa_dp_ops_t *ops, pipa_dp_state_t *st,
+                                             uint32_t timeout_us, uint32_t poll_us) {
+    if (!ops || !st) return -22;
+    if (timeout_us == 0u) timeout_us = DP_AUDIO_STARTUP_TIMEOUT_US;
+    if (poll_us == 0u) poll_us = DP_AUDIO_STARTUP_POLL_US;
+
+    for (uint32_t waited = 0u; waited < timeout_us; waited += poll_us) {
+        if (st->plugged && st->link_trained && st->mainlink_ready &&
+            st->edid_ext.has_audio && st->edid_ext.sad_count > 0u) {
+            pipa_dp_pack_audio_infoframe(2u, 48000u, 16u, st->audio_infoframe);
+            uint32_t w0 = (uint32_t)st->audio_infoframe[0] | ((uint32_t)st->audio_infoframe[1] << 8)
+                        | ((uint32_t)st->audio_infoframe[2] << 16) | ((uint32_t)st->audio_infoframe[3] << 24);
+            uint32_t w1 = (uint32_t)st->audio_infoframe[4] | ((uint32_t)st->audio_infoframe[5] << 8)
+                        | ((uint32_t)st->audio_infoframe[6] << 16) | ((uint32_t)st->audio_infoframe[7] << 24);
+            uint32_t w2 = (uint32_t)st->audio_infoframe[8] | ((uint32_t)st->audio_infoframe[9] << 8)
+                        | ((uint32_t)st->audio_infoframe[10] << 16) | ((uint32_t)st->audio_infoframe[11] << 24);
+            uint32_t w3 = (uint32_t)st->audio_infoframe[12] | ((uint32_t)st->audio_infoframe[13] << 8);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_AUDIO_INFOFRAME_BYTE0, w0);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_AUDIO_INFOFRAME_BYTE4, w1);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_AUDIO_INFOFRAME_BYTE8, w2);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_AUDIO_INFOFRAME_BYTE12, w3);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_SDP_CFG, DP_SDP_CFG_AUDIO_INFOFRAME_EN);
+            ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_AUDIO_CFG, DP_AUDIO_CFG_EN);
+            st->audio_ready = 1u;
+            return 0;
+        }
+        if (ops->udelay) ops->udelay(ops->ctx, poll_us);
+    }
+    st->audio_ready = 0u;
+    return -110;
+}
+
+static inline uint8_t pipa_dp_encode_lane_set(uint8_t swing, uint8_t preemph) {
+    return (uint8_t)((swing & 3u) | ((swing == 3u) ? 0x04u : 0u) |
+                     ((preemph & 3u) << 3) | ((preemph == 3u) ? 0x20u : 0u));
+}
+
+// DP 1.4 Link Training (per-lane CR + EQ, patch 0154) with automatic fallback (HBR3 -> HBR2 -> HBR -> RBR)
 static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *st) {
     static const uint32_t rate_ladder[4] = { 8100u, 5400u, 2700u, 1620u };
     uint8_t lanes = st->caps.max_lanes ? st->caps.max_lanes : 2u;
@@ -846,8 +1457,9 @@ static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *
         };
         if (pipa_dp_dpcd_write(ops, DPCD_LINK_BW_SET, link_cfg, 2u) != 0) continue;
 
-        // Phase 1: Clock Recovery (TPS1)
-        uint8_t swing = 0u, preemph = 0u;
+        // Phase 1: Clock Recovery (TPS1) — independent per-lane swing & pre-emphasis (patch 0154)
+        uint8_t sw[2] = { 0u, 0u };
+        uint8_t pe[2] = { 0u, 0u };
         uint8_t same_v_tries = 0u;
         int cr_ok = 0;
 
@@ -857,12 +1469,12 @@ static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *
         if (pipa_dp_dpcd_write(ops, DPCD_TRAINING_PATTERN_SET, &tps1, 1u) != 0) continue;
 
         for (int tries = 0; tries < 10; ++tries) {
-            pipa_dp_phy_set_swing(ops, mbps, swing, preemph);
-            uint8_t lane_set[2];
-            uint8_t val = (uint8_t)((swing & 3u) | ((swing == 3u) ? 0x04u : 0u) |
-                                    ((preemph & 3u) << 3) | ((preemph == 3u) ? 0x20u : 0u));
-            lane_set[0] = val;
-            lane_set[1] = val;
+            pipa_dp_phy_set_lane_swing(ops, mbps, 0u, sw[0], pe[0]);
+            if (lanes >= 2u) pipa_dp_phy_set_lane_swing(ops, mbps, 1u, sw[1], pe[1]);
+            uint8_t lane_set[2] = {
+                pipa_dp_encode_lane_set(sw[0], pe[0]),
+                pipa_dp_encode_lane_set(sw[1], pe[1])
+            };
             if (pipa_dp_dpcd_write(ops, DPCD_TRAINING_LANE0_SET, lane_set, lanes) != 0) break;
             if (ops->udelay) ops->udelay(ops->ctx, 100u);
 
@@ -875,25 +1487,21 @@ static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *
                 break;
             }
             uint8_t adj = status_buf[4];  // DPCD 0x206 ADJUST_REQUEST_LANE0_1
-            uint8_t next_sw = adj & 3u;
-            uint8_t next_pe = (adj >> 2) & 3u;
-            if (lanes >= 2u) {
-                uint8_t sw1 = (adj >> 4) & 3u;
-                uint8_t pe1 = (adj >> 6) & 3u;
-                if (sw1 > next_sw) next_sw = sw1;
-                if (pe1 > next_pe) next_pe = pe1;
-            }
-            if (next_sw == swing && next_pe == preemph) {
+            uint8_t nsw0 = adj & 3u;
+            uint8_t npe0 = (adj >> 2) & 3u;
+            uint8_t nsw1 = (lanes >= 2u) ? ((adj >> 4) & 3u) : sw[1];
+            uint8_t npe1 = (lanes >= 2u) ? ((adj >> 6) & 3u) : pe[1];
+            if (nsw0 == sw[0] && npe0 == pe[0] && nsw1 == sw[1] && npe1 == pe[1]) {
                 if (++same_v_tries >= 5u) break;
             } else {
-                swing = next_sw;
-                preemph = next_pe;
+                sw[0] = nsw0; pe[0] = npe0;
+                sw[1] = nsw1; pe[1] = npe1;
                 same_v_tries = 0u;
             }
         }
         if (!cr_ok) continue;
 
-        // Phase 2: Channel Equalization (TPS4 / TPS3 / TPS2)
+        // Phase 2: Channel Equalization (TPS4 / TPS3 / TPS2) — per-lane TXA & TXB (patch 0154)
         uint32_t hw_tps = DP_STATE_CTRL_TPS2;
         uint8_t dpcd_tps = 0x22u;  // scrambling disable | TPS2
         if (mbps >= 8100u && st->caps.tps4_supported) {
@@ -922,13 +1530,18 @@ static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *
                 break;
             }
             uint8_t adj = status_buf[4];
-            swing = adj & 3u;
-            preemph = (adj >> 2) & 3u;
-            pipa_dp_phy_set_swing(ops, mbps, swing, preemph);
-            uint8_t lane_set[2];
-            uint8_t val = (uint8_t)((swing & 3u) | ((preemph & 3u) << 3));
-            lane_set[0] = val;
-            lane_set[1] = val;
+            sw[0] = adj & 3u;
+            pe[0] = (adj >> 2) & 3u;
+            pipa_dp_phy_set_lane_swing(ops, mbps, 0u, sw[0], pe[0]);
+            if (lanes >= 2u) {
+                sw[1] = (adj >> 4) & 3u;
+                pe[1] = (adj >> 6) & 3u;
+                pipa_dp_phy_set_lane_swing(ops, mbps, 1u, sw[1], pe[1]);
+            }
+            uint8_t lane_set[2] = {
+                pipa_dp_encode_lane_set(sw[0], pe[0]),
+                pipa_dp_encode_lane_set(sw[1], pe[1])
+            };
             if (pipa_dp_dpcd_write(ops, DPCD_TRAINING_LANE0_SET, lane_set, lanes) != 0) break;
         }
 
@@ -936,15 +1549,74 @@ static inline int pipa_dp_train_link(const pipa_dp_ops_t *ops, pipa_dp_state_t *
             uint8_t zero = 0x00u;
             (void)pipa_dp_dpcd_write(ops, DPCD_TRAINING_PATTERN_SET, &zero, 1u);
             ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_STATE_CTRL, 0u);
-            st->link_trained  = 1u;
-            st->trained_mbps  = mbps;
-            st->trained_lanes = lanes;
-            st->swing_level   = swing;
-            st->preemph_level = preemph;
+            st->link_trained    = 1u;
+            st->retrain_needed  = 0u;
+            st->trained_mbps    = mbps;
+            st->trained_lanes   = lanes;
+            st->swing_lane[0]   = sw[0];
+            st->swing_lane[1]   = sw[1];
+            st->preemph_lane[0] = pe[0];
+            st->preemph_lane[1] = pe[1];
+            st->swing_level     = sw[0];
+            st->preemph_level   = pe[0];
             return 0;
         }
     }
     return -5;  // EIO (link training failed at all rates)
+}
+
+// Handle MDSS IRQ 12 / OOB USB-C HPD events (patches 0115-0122, 0157-0159).
+static inline int pipa_dp_handle_hpd_irq(const pipa_dp_ops_t *ops, pipa_dp_state_t *st,
+                                         uint32_t hpd_int_status, int oob_irq_hpd) {
+    if (!ops || !st) return DP_HPD_EVT_NONE;
+    if (hpd_int_status & DP_HPD_INT_ALL) {
+        ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_INT_ACK,
+                  hpd_int_status & DP_HPD_INT_ALL);
+    }
+    st->hpd_status = hpd_int_status;
+    int evt = pipa_dp_hpd_classify(hpd_int_status, st->external_hpd, &st->plugged);
+    if (oob_irq_hpd && st->plugged && evt == DP_HPD_EVT_NONE) {
+        evt = DP_HPD_EVT_IRQ_HPD;
+    }
+
+    if (evt == DP_HPD_EVT_UNPLUG) {
+        st->hpd_unplug_count++;
+        st->link_trained   = 0u;
+        st->mainlink_ready = 0u;
+        st->audio_ready    = 0u;
+        st->retrain_needed = 0u;
+        st->edid.valid     = 0u;
+        st->edid_ext.has_audio = 0u;
+        st->edid_ext.sad_count = 0u;
+        ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_STATE_CTRL, 0u);
+    } else if (evt == DP_HPD_EVT_PLUG) {
+        st->hpd_plug_count++;
+        st->retrain_needed = 1u;
+    } else if (evt == DP_HPD_EVT_REPLUG) {
+        st->hpd_unplug_count++;
+        st->hpd_plug_count++;
+        st->link_trained   = 0u;
+        st->mainlink_ready = 0u;
+        st->audio_ready    = 0u;
+        st->edid.valid     = 0u;
+        st->retrain_needed = 1u;
+    } else if (evt == DP_HPD_EVT_IRQ_HPD) {
+        st->hpd_irq_count++;
+        uint8_t status_buf[6];
+        if (pipa_dp_dpcd_read(ops, DPCD_LANE0_1_STATUS, status_buf, 6u) == 0) {
+            uint8_t l0 = status_buf[0] & 0x0fu;
+            uint8_t l1 = (status_buf[0] >> 4) & 0x0fu;
+            uint8_t align = status_buf[2];
+            uint8_t need_lanes = st->trained_lanes ? st->trained_lanes : 2u;
+            if ((l0 & DP_LANE_EQ_ALL_DONE) != DP_LANE_EQ_ALL_DONE ||
+                (need_lanes >= 2u && (l1 & DP_LANE_EQ_ALL_DONE) != DP_LANE_EQ_ALL_DONE) ||
+                (align & DP_INTERLANE_ALIGN_DONE) == 0u) {
+                st->retrain_needed = 1u;
+                st->link_trained   = 0u;
+            }
+        }
+    }
+    return evt;
 }
 
 static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *ops,
@@ -966,16 +1638,31 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
     st->stage_done      = 1u;
     if (target_stage < 2u) return 0;
 
-    // Stage 2: Vote GCC/DISPCC/MDSS_GDSC + DP AUX/LINK/PIXEL clocks, switch FSA4480 to DP Alt Mode,
-    // init QMP v4 DP PHY AUX, and verify DP HW_VERSION & HPD state.
+    // Stage 2: Vote GCC/DISPCC/MDSS_GDSC + DP AUX/LINK/PIXEL RCGs & CBCRs, configure PS5169 +
+    // FSA4480 BEFORE reporting HPD (patches 0197, 0198, 0181), init QMP v4 DP PHY AUX, and check HW_VERSION.
     int rc = pipa_dp_enable_cbcr(ops, DP_BLK_GCC, DP_GCC_DISP_AHB_CLK);
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_GCC, DP_GCC_DISP_HF_AXI_CLK);
     if (rc == 0) rc = pipa_dp_enable_gdsc(ops);
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_XO_CBCR);
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_MDSS_AHB_CBCR);
+    if (rc == 0) {
+        pipa_dp_rcg_cfg_t aux_rcg;
+        pipa_dp_compute_aux_rcg(&aux_rcg);
+        rc = pipa_dp_program_rcg(ops, DP_DISPCC_DP_AUX_CMD_RCGR, &aux_rcg);
+    }
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_DP_AUX_CBCR);
+    if (rc == 0) {
+        pipa_dp_rcg_cfg_t link_rcg;
+        pipa_dp_compute_link_rcg(2700u, &link_rcg);
+        rc = pipa_dp_program_rcg(ops, DP_DISPCC_DP_LINK_CMD_RCGR, &link_rcg);
+    }
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_DP_LINK_CBCR);
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_DP_LINK_INTF_CBCR);
+    if (rc == 0) {
+        pipa_dp_rcg_cfg_t px_rcg;
+        pipa_dp_compute_pixel_rcg(148500u, 2700u, &px_rcg);
+        rc = pipa_dp_program_rcg(ops, DP_DISPCC_DP_PIXEL_CMD_RCGR, &px_rcg);
+    }
     if (rc == 0) rc = pipa_dp_enable_cbcr(ops, DP_BLK_DISPCC, DP_DISPCC_DP_PIXEL_CBCR);
 
     st->gcc_disp_ahb    = ops->rd32(ops->ctx, DP_BLK_GCC, DP_GCC_DISP_AHB_CLK);
@@ -989,6 +1676,13 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
         return st->last_error;
     }
 
+    // Complete PS5169 + FSA4480 mux configuration BEFORE enabling/reporting HPD (patch 0197).
+    int ps_rc = pipa_dp_ps5169_apply(ops, DP_MUX_DP_2LANE_USB3,
+                                     st->orientation ? st->orientation : 1, st);
+    if (ps_rc == DP_ERR_DEFER) {
+        st->last_error = ps_rc;
+        return ps_rc;
+    }
     if (ops->set_dp_altmode) {
         if (ops->set_dp_altmode(ops->ctx, 1) == 0) st->altmode_active = 1u;
     }
@@ -1003,12 +1697,18 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_EVENT_TIME_0, DP_HPD_EVENT_TIME_0_VAL);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_EVENT_TIME_1, DP_HPD_EVENT_TIME_1_VAL);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_REFTIMER, DP_HPD_REFTIMER_ENABLE | 0x20u);
+    ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_INT_MASK, DP_HPD_INT_ALL);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_CTRL, DP_HPD_CTRL_EN);
+    st->internal_hpd_enabled = 1u;
     st->hpd_status = ops->rd32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_HPD_INT_STATUS);
+    if ((st->hpd_status & DP_HPD_STATE_MASK) == DP_HPD_STATE_CONNECTED ||
+        (st->hpd_status & (DP_HPD_INT_PLUGGED | DP_HPD_INT_REPLUG)) != 0u) {
+        st->plugged = 1u;
+    }
     st->stage_done = 2u;
     if (target_stage < 3u) return 0;
 
-    // Stage 3: Enable AUX controller, read DPCD 0x0000..0x000f capabilities & 128-byte EDID Block 0.
+    // Stage 3: Enable AUX controller, read DPCD 0x0000..0x000f capabilities & multi-block EDID.
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_AUX_LIMITS, 0xffffu);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_AUX_OFF + DP_REG_AUX_CTRL, DP_AUX_CTRL_ENABLE);
 
@@ -1019,21 +1719,27 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
         return st->last_error;
     }
 
-    uint8_t edid_raw[128];
-    rc = pipa_dp_read_edid_block0(ops, edid_raw);
-    if (rc != 0 || pipa_dp_parse_edid(edid_raw, &st->edid) != 0) {
-        st->last_error = (rc != 0) ? rc : -74;
+    rc = pipa_dp_read_edid_multiblock(ops, 4u, &st->edid, &st->edid_ext);
+    if (rc != 0) {
+        st->last_error = rc;
         return st->last_error;
     }
     st->stage_done = 3u;
     if (target_stage < 4u) return 0;
 
-    // Stage 4: DP 1.4 Link Training (CR + EQ) + Mainlink MSA & P0 Video Stream Enable.
+    // Stage 4: DP 1.4 per-lane Link Training (CR + EQ) + MSA + P0 + DPU INTF_0 + Mainlink Ready + DP Audio.
     rc = pipa_dp_train_link(ops, st);
     if (rc != 0) {
         st->last_error = rc;
         return rc;
     }
+
+    // Re-program DP Link & Pixel RCGs for the final trained rate & sink pixel clock.
+    pipa_dp_rcg_cfg_t link_rcg, px_rcg;
+    pipa_dp_compute_link_rcg(st->trained_mbps, &link_rcg);
+    (void)pipa_dp_program_rcg(ops, DP_DISPCC_DP_LINK_CMD_RCGR, &link_rcg);
+    pipa_dp_compute_pixel_rcg(st->edid.pclk_khz, st->trained_mbps, &px_rcg);
+    (void)pipa_dp_program_rcg(ops, DP_DISPCC_DP_PIXEL_CMD_RCGR, &px_rcg);
 
     pipa_dp_compute_msa(&st->edid, st->trained_mbps, st->trained_lanes, st->orientation, &st->msa);
     uint32_t cfg = DP_CFG_SYNC_CLK
@@ -1049,8 +1755,14 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_HSYNC_VSYNC_WIDTH_POL, st->msa.hsync_vsync_pol);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_ACTIVE_HOR_VER, st->msa.active_hor_ver);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_TU, st->msa.tu_size);
+    pipa_dp_compute_intf0_timing(&st->edid, &st->intf0);
+    pipa_dp_program_intf0(ops, &st->intf0);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_P0_OFF + DP_REG_P0_TIMING_ENGINE_EN, 1u);
     ops->wr32(ops->ctx, DP_BLK_CTRL, DP_LINK_OFF + DP_REG_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
+    st->mainlink_ready = (pipa_dp_wait_mainlink_ready(ops, 20) == 0) ? 1u : 0u;
+    if (st->edid_ext.has_audio && st->edid_ext.sad_count > 0u && st->mainlink_ready) {
+        (void)pipa_dp_audio_startup_wait(ops, st, DP_AUDIO_STARTUP_POLL_US * 2u, DP_AUDIO_STARTUP_POLL_US);
+    }
     st->stage_done = 4u;
     return 0;
 }

@@ -11,6 +11,10 @@ int main(void) {
     assert(pipa_als_mlux_to_lux(500u) == 1u);
     assert(pipa_als_mlux_to_lux(250000u) == 250u);
     assert(pipa_als_mlux_to_lux(200000000u) == PIPA_ALS_HID_MAX_LUX);
+    assert(pipa_als_lux_to_mlux(0u) == 0u);
+    assert(pipa_als_lux_to_mlux(250u) == 250000u);
+    assert(pipa_als_lux_to_mlux(420u) == 420000u);
+    assert(pipa_als_lux_to_mlux(PIPA_ALS_HID_MAX_LUX + 1000u) == PIPA_ALS_HID_MAX_LUX * 1000u);
 
     assert(pipa_als_clamp_report_interval_us(0u) == PIPA_ALS_HID_DEFAULT_INTERVAL_US);
     assert(pipa_als_clamp_report_interval_us(1000u) == PIPA_ALS_HID_MIN_INTERVAL_US);

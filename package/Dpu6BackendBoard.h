@@ -479,17 +479,30 @@ static inline int dpu6_ubwc4_validate_addr(const dpu6_ubwc_info_t *u, uint64_t f
 }
 
 // ============================================================================
-// 4. 10-bit XR10 (`b3a8`) Validation & INTF_PANEL_FORMAT Selector
+// 4. 10-bit XR10 (`b3a8`/`w30r`/`l10r`) Validation & SSPP/INTF Format Selectors
 // ============================================================================
+// SM8250 DPU v6.0 SSPP_SRC_FORMAT (0x030) RGB bit encodings (matches Linux dpu_hw_catalog.c):
+//   bits[1:0]  BPC_G, [3:2] BPC_B, [5:4] BPC_R, [7:6] BPC_A
+//   bits[9:8]  alpha_en=1 (bit 8), [11:10] num_planes=0 (1 plane)
+//   bits[14:12] fetch_planes=0 (packed), [18:16] bpp-1=3 (4 Bpp -> 3<<16)
+#define DPU6_SSPP_FMT_BGRA8888      0x000227ffu  // 8bpc RGBA/BGRA, alpha_en, 4 Bpp
+#define DPU6_SSPP_FMT_ARGB2101010   0x00022755u  // 10bpc RGB + 2bpc A (BPC=10 -> 01 for RGB, 01 A), 4 Bpp
+// SSPP_SRC_UNPACK_PATTERN (0x034): C3<<24 | C2<<16 | C1<<8 | C0
+// (C0=G(0), C1=B(1), C2=R(2), C3=A(3))
+#define DPU6_SSPP_UNPACK_BGRA       0x03020001u
+#define DPU6_SSPP_UNPACK_ARGB2101010 0x03020001u
+
 static inline int dpu6_is_xr10_format(uint32_t fourcc) {
-    return (fourcc == DPU6_FMT_XR10) ? 1 : 0;
+    return (fourcc == DPU6_FMT_XR10 ||
+            fourcc == DPU6_FMT_XR10_W30R ||
+            fourcc == DPU6_FMT_L10R) ? 1 : 0;
 }
 
 static inline int dpu6_validate_xr10_surface(uint32_t fourcc, uint32_t planes,
                                              uint32_t width, uint32_t height,
                                              uint32_t stride, uint64_t bytes) {
     if (!dpu6_is_xr10_format(fourcc)) return 0;
-    if (planes > 1u) return 0;  // Single-plane packed BGR10XR scanout only
+    if (planes > 1u) return 0;  // Single-plane packed 10-bit scanout only
     if (width == 0u || width > DPU6_PANEL_WIDTH || (width & 1u) != 0u) return 0;
     if (height == 0u || height > DPU6_PANEL_HEIGHT) return 0;
     if (stride < width * 4u || (stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) != 0u ||
@@ -501,6 +514,14 @@ static inline int dpu6_validate_xr10_surface(uint32_t fourcc, uint32_t planes,
 
 static inline uint32_t dpu6_select_intf_panel_format(int ten_bit) {
     return ten_bit ? DPU6_INTF_FMT_RGB101010_10BPC : DPU6_INTF_FMT_RGB888_8BPC;
+}
+
+static inline uint32_t dpu6_select_sspp_format(int ten_bit) {
+    return ten_bit ? DPU6_SSPP_FMT_ARGB2101010 : DPU6_SSPP_FMT_BGRA8888;
+}
+
+static inline uint32_t dpu6_select_sspp_unpack(int ten_bit) {
+    return ten_bit ? DPU6_SSPP_UNPACK_ARGB2101010 : DPU6_SSPP_UNPACK_BGRA;
 }
 
 // ============================================================================

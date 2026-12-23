@@ -499,7 +499,9 @@ static inline enum sens_orient sens_orient_from_accel(int32_t ax_mg, int32_t ay_
 }
 
 // Decode a compact SLPI indication payload (tag 0x01=accel 3x int32 LE, 0x02=gyro 3x int32 LE, 0x03=als uint32 LE).
-static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct sens_imu_als_sample *dst) {
+// Sets *out_kind to 1 (accel), 2 (gyro), or 3 (als) when non-NULL so callers only forward ALS updates on ALS samples.
+static inline int sens_decode_slpi_sample_kind(const uint8_t *pb, size_t len,
+                                               struct sens_imu_als_sample *dst, uint8_t *out_kind) {
     if (!pb || !dst || len < 5u) return -1;
     uint8_t kind = pb[0];
     if (kind == 1u && len >= 13u) {
@@ -508,6 +510,7 @@ static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct 
         dst->accel_mg[2] = (int32_t)sleep_rd_le32(pb + 9);
         dst->orient = sens_orient_from_accel(dst->accel_mg[0], dst->accel_mg[1], dst->accel_mg[2]);
         dst->seq++;
+        if (out_kind) *out_kind = 1u;
         return 0;
     }
     if (kind == 2u && len >= 13u) {
@@ -515,15 +518,99 @@ static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct 
         dst->gyro_mdps[1] = (int32_t)sleep_rd_le32(pb + 5);
         dst->gyro_mdps[2] = (int32_t)sleep_rd_le32(pb + 9);
         dst->seq++;
+        if (out_kind) *out_kind = 2u;
         return 0;
     }
     if (kind == 3u && len >= 5u) {
         dst->als_lux = sleep_rd_le32(pb + 1);
         dst->seq++;
+        if (out_kind) *out_kind = 3u;
         return 0;
     }
     return -2;
 }
+
+static inline int sens_decode_slpi_sample(const uint8_t *pb, size_t len, struct sens_imu_als_sample *dst) {
+    return sens_decode_slpi_sample_kind(pb, len, dst, NULL);
+}
+
+// Pack a QMI SNS_CLIENT_REPORT_IND (TLV 0x01 = protobuf/compact sensor payload) into `out`.
+static inline size_t sens_qmi_pack_ind(uint16_t txn_id, const uint8_t *pb, size_t pb_len,
+                                       uint8_t *out, size_t out_cap) {
+    if (!pb || !out || pb_len == 0u || pb_len > 0xFFFCu) return 0u;
+    const size_t tlv_len = 3u + pb_len;
+    const size_t total = SENS_QMI_HDR_SIZE + tlv_len;
+    if (total > out_cap) return 0u;
+    out[0] = SENS_QMI_CTL_IND;  // 0x04 = QMI Indication
+    out[1] = (uint8_t)(txn_id & 0xFFu);
+    out[2] = (uint8_t)((txn_id >> 8) & 0xFFu);
+    out[3] = (uint8_t)(SENS_QMI_MSG_CLIENT_IND & 0xFFu);
+    out[4] = (uint8_t)((SENS_QMI_MSG_CLIENT_IND >> 8) & 0xFFu);
+    out[5] = (uint8_t)(tlv_len & 0xFFu);
+    out[6] = (uint8_t)((tlv_len >> 8) & 0xFFu);
+    out[7] = SENS_QMI_TLV_PAYLOAD;
+    out[8] = (uint8_t)(pb_len & 0xFFu);
+    out[9] = (uint8_t)((pb_len >> 8) & 0xFFu);
+    for (size_t i = 0; i < pb_len; ++i) out[10u + i] = pb[i];
+    return total;
+}
+
+// GLINK/QRTR channel state and IPCC MPROC RX/TX doorbell plumbing for SLPI SNS_CLIENT_SVC (0x0190).
+#define SENS_GLINK_CH_NAME_SNS          "sns_client_svc"
+#define SENS_QRTR_SNS_SVC               SENS_QMI_SNS_CLIENT_SVC
+#define SENS_SLPI_STREAM_ACCEL          (1u << 0)
+#define SENS_SLPI_STREAM_GYRO           (1u << 1)
+#define SENS_SLPI_STREAM_ALS            (1u << 2)
+#define SENS_IPCC_RECV_ID_OFF           0x0010u
+#define SENS_IPCC_RECV_SIGNAL_CLEAR_OFF 0x001Cu
+
+struct sens_slpi_glink_state {
+    uint8_t  channel_ready;
+    uint8_t  slpi_live;
+    uint16_t next_txn_id;
+    uint32_t stream_mask;
+    uint32_t tx_reqs;
+    uint32_t rx_inds;
+    uint32_t rx_errors;
+    uint32_t last_tx_len;
+};
+
+static inline void sens_slpi_glink_init(struct sens_slpi_glink_state *st, int ipcc_ready) {
+    if (!st) return;
+    st->channel_ready = ipcc_ready ? 1u : 0u;
+    st->slpi_live     = 0u;
+    st->next_txn_id   = 1u;
+    st->stream_mask   = 0u;
+    st->tx_reqs       = 0u;
+    st->rx_inds       = 0u;
+    st->rx_errors     = 0u;
+    st->last_tx_len   = 0u;
+}
+
+static inline size_t sens_slpi_build_subscribe_req(struct sens_slpi_glink_state *st,
+                                                   uint8_t sensor_type, uint16_t rate_hz,
+                                                   uint8_t *out, size_t out_cap) {
+    if (!st || !out || sensor_type == 0u || sensor_type > 3u) return 0u;
+    uint8_t pb[8];
+    size_t pb_len = sens_pb_encode_stream_req(sensor_type, rate_hz, pb, sizeof pb);
+    if (pb_len == 0u) return 0u;
+    uint16_t txn = st->next_txn_id ? st->next_txn_id : 1u;
+    size_t pkt_len = sens_qmi_pack_req(txn, pb, pb_len, out, out_cap);
+    if (pkt_len == 0u) return 0u;
+    st->next_txn_id = (uint16_t)(txn + 1u);
+    if (st->next_txn_id == 0u) st->next_txn_id = 1u;
+    st->stream_mask |= (1u << (unsigned)(sensor_type - 1u));
+    st->tx_reqs++;
+    st->last_tx_len = (uint32_t)pkt_len;
+    return pkt_len;
+}
+
+static inline int sens_ipcc_recv_is_slpi(uint32_t recv_id_word, uint16_t expected_sig) {
+    uint16_t client = (uint16_t)((recv_id_word >> 16) & 0xFFFFu);
+    uint16_t sig    = (uint16_t)(recv_id_word & 0xFFFFu);
+    return (client == SENS_IPCC_CLIENT_SLPI && sig == expected_sig) ? 1 : 0;
+}
+
 
 
 // Adaptive Hall GPIO polling cadence: 5 ms active (3 samples * 5 ms = 15 ms, matching Linux pipa

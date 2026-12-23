@@ -653,7 +653,7 @@ extern "C" int pipa_display_set_refresh_hz(uint32_t hz) {
     if (!gDisp.started || !gDisp.state.clocks_safe) return -19;
     if (gDisp.lock) IOLockLock(gDisp.lock);
     pipa_disp_ops_t ops = makeOps(&gDisp);
-    int rc = (gDisp.state.handoff_active && (hz == 60u || hz == 90u || hz == 120u))
+    int rc = (gDisp.state.handoff_active && (hz == 60u || hz == 90u || hz == 120u || hz == 144u))
         ? pipa_disp_apply_dfps_handoff(&ops, &gDisp.state, hz)
         : pipa_disp_apply_mode(&ops, &gDisp.state, hz);
     publishStats(gDisp.state);
@@ -748,7 +748,7 @@ extern "C" int pipa_display_dpu6_preflight_scanout(uint64_t fb_pa, uint32_t widt
     if (!clocks_safe || !mdss_mapped) return -19;  // Refuse unguarded 0x0ae01000 access (zero SError)
     if (width == 0u || height == 0u || stride > DPU6_SSPP_MAX_STRIDE) return -22;
     if ((fb_pa & (DPU6_SSPP_ADDR_ALIGN - 1u)) != 0u || fb_pa > 0xffffffffULL) return -22;
-    if ((fourcc == DPU6_FMT_XR10 || fourcc == DPU6_FMT_XR10_W30R) && !xr10_arg) return -22;
+    if (dpu6_is_xr10_format(fourcc) && !xr10_arg) return -22;
     (void)ubwc_arg;  // UBWC 4 KiB/256 B alignment is enforced on UBWC-active frames, not linear 7200B fallback
     return 0;
 }
@@ -778,7 +778,7 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
     dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
 
-    int ten_bit = (fourcc == DPU6_FMT_XR10 && xr10_arg != 0u) ? 1 : 0;
+    int ten_bit = (dpu6_is_xr10_format(fourcc) && xr10_arg != 0u) ? 1 : 0;
     if (ten_bit && !dpu6_validate_xr10_surface(fourcc, 1u, width, height, stride,
                                                (uint64_t)stride * (uint64_t)height)) {
         return -22;
@@ -789,9 +789,25 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
     if (ten_bit || (gDisp.last_intf_fmt != 0u && gDisp.last_intf_fmt != dpu6_select_intf_panel_format(0))) {
         uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
         if (intf_fmt != gDisp.last_intf_fmt) {
+            uint32_t sspp_fmt = dpu6_select_sspp_format(ten_bit);
+            uint32_t sspp_unpack = dpu6_select_sspp_unpack(ten_bit);
             rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
             if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF2_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
-            if (rc == 0) gDisp.last_intf_fmt = intf_fmt;
+            const uint32_t vig_pipes[2] = { DPU6_VIG0_OFF, DPU6_VIG1_OFF };
+            for (int p = 0; p < 2 && rc == 0; ++p) {
+                rc = dpu6_guarded_wr32(&guard, &mmio, vig_pipes[p] + DPU6_SSPP_SRC_FORMAT, sspp_fmt);
+                if (rc == 0) rc = dpu6_guarded_wr32(&guard, &mmio, vig_pipes[p] + DPU6_SSPP_SRC_UNPACK_PATTERN, sspp_unpack);
+            }
+            if (rc == 0) {
+                pipa_disp_ops_t dops = makeOps(&gDisp);
+                if (dops.send_dcs) {
+                    uint8_t pps[DISP_DSC_PPS_BYTES];
+                    if (ten_bit) pipa_disp_pack_nt36532_pps_10bpc(pps);
+                    else pipa_disp_pack_nt36532_pps(pps);
+                    (void)dops.send_dcs(dops.ctx, DISP_MIPI_DSI_PPS_TX, pps, sizeof(pps));
+                }
+                gDisp.last_intf_fmt = intf_fmt;
+            }
         }
     }
 
@@ -1303,7 +1319,8 @@ bool dpu6BackendCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t
     const auto &l = layers[0];
     if (!l.active || l.geom.scaled()) return false;
     if (l.geom.sw != DPU6_PANEL_WIDTH || l.geom.sh != DPU6_PANEL_HEIGHT) return false;
-    if (l.format != native_dpu::kFmtBgra8) return false;
+    const bool xr10_ok = (gCachedDpuXr10 != 0u) && (dpu6_is_xr10_format(l.format) != 0);
+    if (l.format != native_dpu::kFmtBgra8 && !xr10_ok) return false;
     if (l.ubwc.active) {
         if (!native_dpu_ubwc_ready()) return false;
         dpu6_ubwc_info_t u = {};
@@ -1440,8 +1457,35 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
     return rc == 0;
 }
 
+extern "C" __attribute__((minsize)) int pipa_display_suspend(void) {
+    // Blank order (patches 0004/0005): KTZ8866 backlight off -> VBlank disarm -> DCS 0x28 + 0x10.
+    int bl_rc = pipa_backlight_set_power(0);
+    __atomic_store_n(&gDisplayStandbyOff, 1u, __ATOMIC_RELEASE);
+    if (gDisp.started && gDisp.state.clocks_safe && gDisp.mdss_mapped) {
+        if (gDisp.lock) IOLockLock(gDisp.lock);
+        pipa_disp_ops_t ops = makeOps(&gDisp);
+        int rc = pipa_disp_panel_blank(&ops, &gDisp.state, 1);
+        if (gDisp.lock) IOLockUnlock(gDisp.lock);
+        if (rc != 0) return rc;
+    }
+    return bl_rc;
+}
+
+extern "C" __attribute__((minsize)) int pipa_display_resume(void) {
+    // Unblank order (patches 0004/0005): DCS 0x11 + 0x29 -> VBlank re-arm -> KTZ8866 backlight on.
+    if (gDisp.started && gDisp.state.clocks_safe && gDisp.mdss_mapped) {
+        if (gDisp.lock) IOLockLock(gDisp.lock);
+        pipa_disp_ops_t ops = makeOps(&gDisp);
+        int rc = pipa_disp_panel_blank(&ops, &gDisp.state, 0);
+        if (gDisp.lock) IOLockUnlock(gDisp.lock);
+        if (rc != 0) return rc;
+    }
+    __atomic_store_n(&gDisplayStandbyOff, 0u, __ATOMIC_RELEASE);
+    return pipa_backlight_set_power(1);
+}
+
 bool dpu6BackendBlank(void *, bool blankOn) {
-    return pipa_backlight_set_power(blankOn ? 0 : 1) == 0;
+    return (blankOn ? pipa_display_suspend() : pipa_display_resume()) == 0;
 }
 
 bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
@@ -1729,6 +1773,9 @@ void dpu6DirectScanoutInit(void) {
                   prev_stat, *m_stat, prev_ctrl, *m_ctrl, prev_pred, *m_pred);
         }
         gPipaDpu6Ops.capabilities |= (DPU6_CAP_UBWC_DIRECT | DPU6_CAP_UBWC_COMPANION);
+    }
+    if (gCachedDpuXr10 != 0u) {
+        gPipaDpu6Ops.capabilities |= DPU6_CAP_10BIT_L10R;
     }
     gDpu6Smmu.ready = true;
     const int regRc = native_dpu_register_backend(&gPipaDpu6Ops);

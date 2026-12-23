@@ -30,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include "QcomScm.h"
 #include "SensorsSleepBoard.h"
+#include "PipaAlsHidCore.h"
 #include "ExtraDriversPolicy.h"
 #include "PipaSensorsSleep.h"
 
@@ -42,6 +43,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 int pipa_touch_on_tlmm_irq(void) __attribute__((weak_import));
 const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
+__attribute__((weak)) void pipa_als_update_lux(uint32_t mlux) { (void)mlux; }
 #ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
 #include <mach/kmod.h>
 extern kmod_info_t g_kernel_kmod_info;
@@ -119,6 +121,7 @@ struct sleep_rpmh_delta gAosdDelta = {};
 struct sleep_rpmh_delta gCxsdDelta = {};
 bool gHaveAosdBefore = false;
 bool gHaveCxsdBefore = false;
+struct sens_slpi_glink_state gSlpiGlink = {};
 PipaSensors *gSensSvc = nullptr;
 PipaSleep *gSleepSvc = nullptr;
 
@@ -279,6 +282,8 @@ bool PipaSensors::start(IOService *provider) {
     setProperty("SlpiIpccArmed", gSens.slpiIpccArmed);
     setProperty("SlpiFwPresent", gSens.slpiFwPresent);
     setProperty("SlpiFwBytes", static_cast<uint64_t>(gSens.slpiFwBytes), 32);
+    setProperty("GlkChannel", SENS_GLINK_CH_NAME_SNS);
+    setProperty("SlpiLive", gSlpiGlink.slpi_live != 0u);
     publishTelemetry();
     registerService();
     return true;
@@ -425,6 +430,7 @@ extern "C" void pipa_sensors_probe(void) {
         wr32(gSens.ipcc.va, QCOM_IPCC_RECV_ENABLE, sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, QCOM_IPCC_SIGNAL_GLINK_QMP));
         wr32(gSens.ipcc.va, QCOM_IPCC_RECV_ENABLE, sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, QCOM_IPCC_SIGNAL_SMP2P));
         gSens.slpiIpccArmed = true;
+        sens_slpi_glink_init(&gSlpiGlink, 1);
     }
     if (&pipa_addon_firmware != nullptr) {
         size_t fwSz = 0;
@@ -676,16 +682,52 @@ extern "C" int pipa_sensors_on_tlmm_irq(void) {
     return hallCheckTlmmIrq();
 }
 
+extern "C" __attribute__((minsize))
+int pipa_sensors_slpi_subscribe(uint8_t sensor_type, uint16_t rate_hz) {
+    uint8_t req[32];
+    size_t n = sens_slpi_build_subscribe_req(&gSlpiGlink, sensor_type, rate_hz, req, sizeof req);
+    if (n == 0u) return -1;
+    if (gSens.ipcc.va) {
+        wr32(gSens.ipcc.va, SENS_IPCC_SEND_DATA_OFF,
+             sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    }
+    return 0;
+}
+
 extern "C" int pipa_sensors_feed_qmi_ind(const uint8_t *pkt, size_t len) {
     const uint8_t *pb = nullptr;
     size_t pbLen = 0;
     int rc = sens_qmi_parse_ind(pkt, len, &pb, &pbLen);
-    if (rc != 0) return rc;
-    rc = sens_decode_slpi_sample(pb, pbLen, &gLiveImuAls);
-    if (rc == 0 && gSensSvc) {
-        gSensSvc->setProperty("AmbientLightLux", static_cast<unsigned long long>(gLiveImuAls.als_lux), 32);
-        gSensSvc->setProperty("Orientation", static_cast<unsigned long long>(gLiveImuAls.orient), 32);
+    if (rc != 0) {
+        gSlpiGlink.rx_errors++;
+        return rc;
+    }
+    uint8_t kind = 0u;
+    rc = sens_decode_slpi_sample_kind(pb, pbLen, &gLiveImuAls, &kind);
+    if (rc != 0) {
+        gSlpiGlink.rx_errors++;
+        return rc;
+    }
+    gSlpiGlink.rx_inds++;
+    gSlpiGlink.slpi_live = 1u;
+    if (kind == 3u) {
+        pipa_als_update_lux(pipa_als_lux_to_mlux(gLiveImuAls.als_lux));
+    }
+    if (gSensSvc) {
+        gSensSvc->setProperty("SlpiLive", true);
+        if (kind == 1u) {
+            gSensSvc->setProperty("AccelXMg", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.accel_mg[0])), 32);
+            gSensSvc->setProperty("AccelYMg", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.accel_mg[1])), 32);
+            gSensSvc->setProperty("AccelZMg", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.accel_mg[2])), 32);
+            gSensSvc->setProperty("Orientation", static_cast<unsigned long long>(gLiveImuAls.orient), 32);
+        } else if (kind == 2u) {
+            gSensSvc->setProperty("GyroXMdps", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.gyro_mdps[0])), 32);
+            gSensSvc->setProperty("GyroYMdps", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.gyro_mdps[1])), 32);
+            gSensSvc->setProperty("GyroZMdps", static_cast<unsigned long long>(static_cast<int64_t>(gLiveImuAls.gyro_mdps[2])), 32);
+        } else if (kind == 3u) {
+            gSensSvc->setProperty("AmbientLightLux", static_cast<unsigned long long>(gLiveImuAls.als_lux), 32);
+        }
         gSensSvc->setProperty("ImuSeq", static_cast<unsigned long long>(gLiveImuAls.seq), 32);
     }
-    return rc;
+    return 0;
 }

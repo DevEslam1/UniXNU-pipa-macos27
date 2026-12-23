@@ -67,6 +67,9 @@ int main(void) {
     if (ktz_clamp_visible_brightness(5u, 0) != KTZ_MIN_VISIBLE_BRIGHTNESS) return 1;
     if (ktz_clamp_visible_brightness(0u, 1) != 0u) return 1;
     if (ktz_clamp_visible_brightness(500u, 0) != 500u) return 1;
+    CHECK(ktz_hwen_needs_reassert(0u) == 1);
+    CHECK(ktz_hwen_needs_reassert(1u << 0) == 1);   // input bit only, OUT=0
+    CHECK(ktz_hwen_needs_reassert(1u << 1) == 0);   // OUT=1 already asserted
     puts("PASS: pipa backlight board (i2c11 QUP1 SE3, TLMM tiles, GENI 400kHz, KTZ8866 11-bit & ramp)");
     return 0;
 }

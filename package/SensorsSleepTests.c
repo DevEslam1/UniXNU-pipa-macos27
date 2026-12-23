@@ -312,6 +312,53 @@ int main(void) {
         CHECK(sleep_rpmh_stat_delta(&b, &bad, &d) == -2);
     }
 
+    // 12. Live SLPI GLINK/QRTR + QMI SNS_CLIENT_IND packing/decoding for ALS & IMU samples.
+    {
+        struct sens_slpi_glink_state gl;
+        sens_slpi_glink_init(&gl, 1);
+        CHECK(gl.channel_ready == 1u && gl.slpi_live == 0u && gl.next_txn_id == 1u);
+
+        uint8_t req[32];
+        size_t req_len = sens_slpi_build_subscribe_req(&gl, 3u, 5u, req, sizeof req);
+        CHECK(req_len > SENS_QMI_HDR_SIZE);
+        CHECK(gl.stream_mask == SENS_SLPI_STREAM_ALS && gl.tx_reqs == 1u && gl.next_txn_id == 2u);
+        CHECK(sens_slpi_build_subscribe_req(&gl, 1u, 100u, req, sizeof req) > SENS_QMI_HDR_SIZE);
+        CHECK(gl.stream_mask == (SENS_SLPI_STREAM_ALS | SENS_SLPI_STREAM_ACCEL));
+
+        // Pack & parse ALS sample (kind 3, 420 lux).
+        uint8_t als_pb[5] = { 3u, 0xA4u, 0x01u, 0x00u, 0x00u }; // 420 LE
+        uint8_t qmi_pkt[32];
+        size_t qmi_len = sens_qmi_pack_ind(7u, als_pb, sizeof als_pb, qmi_pkt, sizeof qmi_pkt);
+        CHECK(qmi_len == SENS_QMI_HDR_SIZE + 3u + sizeof als_pb);
+        const uint8_t *pb_out = NULL;
+        size_t pb_len = 0u;
+        CHECK(sens_qmi_parse_ind(qmi_pkt, qmi_len, &pb_out, &pb_len) == 0);
+        struct sens_imu_als_sample s = {0};
+        uint8_t kind = 0u;
+        CHECK(sens_decode_slpi_sample_kind(pb_out, pb_len, &s, &kind) == 0);
+        CHECK(kind == 3u && s.als_lux == 420u && s.seq == 1u);
+
+        // Pack & parse Accel sample (kind 1, Z = +1000 mg).
+        uint8_t acc_pb[13] = { 1u, 0,0,0,0, 0,0,0,0, 0xE8u,0x03u,0x00u,0x00u };
+        qmi_len = sens_qmi_pack_ind(8u, acc_pb, sizeof acc_pb, qmi_pkt, sizeof qmi_pkt);
+        CHECK(sens_qmi_parse_ind(qmi_pkt, qmi_len, &pb_out, &pb_len) == 0);
+        CHECK(sens_decode_slpi_sample_kind(pb_out, pb_len, &s, &kind) == 0);
+        CHECK(kind == 1u && s.accel_mg[2] == 1000 && s.seq == 2u);
+
+        // Pack & parse Gyro sample (kind 2, X = -500 mdps).
+        uint8_t gyr_pb[13] = { 2u, 0x0Cu,0xFEu,0xFFu,0xFFu, 0,0,0,0, 0,0,0,0 };
+        qmi_len = sens_qmi_pack_ind(9u, gyr_pb, sizeof gyr_pb, qmi_pkt, sizeof qmi_pkt);
+        CHECK(sens_qmi_parse_ind(qmi_pkt, qmi_len, &pb_out, &pb_len) == 0);
+        CHECK(sens_decode_slpi_sample_kind(pb_out, pb_len, &s, &kind) == 0);
+        CHECK(kind == 2u && s.gyro_mdps[0] == -500 && s.seq == 3u);
+
+        // IPCC RX doorbell filter matches only SLPI client (4) + expected signal (QCOM_IPCC_SIGNAL_GLINK_QMP = 0u).
+        uint32_t slpi_word = sens_ipcc_send_word(SENS_IPCC_CLIENT_SLPI, 0u);
+        uint32_t adsp_word = sens_ipcc_send_word(3u, 0u);
+        CHECK(sens_ipcc_recv_is_slpi(slpi_word, 0u) == 1);
+        CHECK(sens_ipcc_recv_is_slpi(adsp_word, 0u) == 0);
+    }
+
     puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0, rpmh-stats delta, wakeup masks, hooks, warm-resume gate)");
     return 0;
 }

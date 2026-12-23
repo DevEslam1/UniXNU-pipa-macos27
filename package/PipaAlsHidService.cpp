@@ -262,6 +262,10 @@ extern "C" void pipa_als_hid_report_lux(uint32_t mlux) {
     }
 }
 
+extern "C" void pipa_als_update_lux(uint32_t mlux) {
+    pipa_als_hid_report_lux(mlux);
+}
+
 extern "C" void pipa_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_PipaAlsHidService.cpp");
 
 extern "C" void pipa_als_hid_probe(void) {

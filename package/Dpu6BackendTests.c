@@ -367,6 +367,14 @@ int main(void) {
     test_ubwc4_validation();
     test_ubwc4_present_and_clear();
     test_xr10_and_intf_format();
+    CHECK(dpu6_is_xr10_format(DPU6_FMT_XR10) == 1);
+    CHECK(dpu6_is_xr10_format(DPU6_FMT_XR10_W30R) == 1);
+    CHECK(dpu6_is_xr10_format(DPU6_FMT_L10R) == 1);
+    CHECK(dpu6_is_xr10_format(0x42475241u) == 0);
+    CHECK(dpu6_select_sspp_format(0) == DPU6_SSPP_FMT_BGRA8888);
+    CHECK(dpu6_select_sspp_format(1) == DPU6_SSPP_FMT_ARGB2101010);
+    CHECK(dpu6_select_sspp_unpack(0) == DPU6_SSPP_UNPACK_BGRA);
+    CHECK(dpu6_select_sspp_unpack(1) == DPU6_SSPP_UNPACK_ARGB2101010);
     test_clock_guard_and_present();
     printf("PASS: Dpu6BackendTests (all checks passed)\n");
     return 0;

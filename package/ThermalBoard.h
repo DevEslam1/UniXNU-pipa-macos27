@@ -985,4 +985,124 @@ static inline void thm_aux_update_skin(struct thm_aux_therms *aux, int read_ok, 
     }
 }
 
+// ============================================================================
+// 6. PM8150 / PM8150B SPMI Arbiter v5 & ADC5 (qcom-spmi-adc5.c, qcom-vadc-common.c)
+// ============================================================================
+
+// SM8250 SPMI PMIC Arbiter v5 register windows (matches RtcPowerBoard.h / PipaRtcPower.cpp).
+#define THM_SPMI_CORE_BASE              0x0C440000ULL
+#define THM_SPMI_CHNLS_BASE             0x0C600000ULL
+#define THM_SPMI_OBSRVR_BASE            0x0E600000ULL
+#define THM_SPMI_CNFG_BASE              0x0C40A000ULL
+#define THM_SPMI_CORE_SIZE              0x00004000ULL
+#define THM_SPMI_CNFG_SIZE              0x00002000ULL
+#define THM_SPMI_APID_MAP_OFF           0x0900u
+#define THM_SPMI_CNFG_OWNER_OFF         0x0700u
+#define THM_SPMI_MAX_APIDS              512u
+#define THM_SPMI_OBS_STRIDE             0x0080ULL
+#define THM_SPMI_CHNL_STRIDE            0x10000ULL
+#define THM_SPMI_CMD_OFF                0x00u
+#define THM_SPMI_STATUS_OFF             0x08u
+#define THM_SPMI_WDATA0_OFF             0x10u
+#define THM_SPMI_RDATA0_OFF             0x18u
+#define THM_SPMI_STATUS_DONE            (1u << 0)
+#define THM_SPMI_STATUS_ERR_MASK        0xFF00u
+
+// PM8150 (USID 0) and PM8150B (USID 2) VADC/ADC5 peripheral IDs:
+#define THM_ADC5_PPID_PM8150            0x0031u
+#define THM_ADC5_PPID_PM8150B           0x0231u
+
+// ADC5 register offsets (mainline drivers/iio/adc/qcom-spmi-adc5.c):
+#define THM_ADC5_REG_STATUS1            0x08u
+#define THM_ADC5_STATUS1_EOC            (1u << 0)
+#define THM_ADC5_REG_DIG_PARAM          0x42u
+#define THM_ADC5_REG_FAST_AVG_CTL       0x43u
+#define THM_ADC5_REG_CH_SEL_CTL         0x44u
+#define THM_ADC5_REG_DELAY_CTL          0x45u
+#define THM_ADC5_REG_EN_CTL1            0x46u
+#define THM_ADC5_EN_CTL1_EN             (1u << 7)
+#define THM_ADC5_REG_CONV_REQ           0x47u
+#define THM_ADC5_CONV_REQ_REQ           (1u << 7)
+#define THM_ADC5_REG_DATA0              0x50u
+#define THM_ADC5_REG_DATA1              0x51u
+
+// ADC5 channel IDs (include/dt-bindings/iio/qcom,spmi-vadc.h):
+#define THM_ADC5_CH_DIE_TEMP            0x06u
+#define THM_ADC5_CH_XO_THERM            0x4Cu
+#define THM_ADC5_CH_QUIET_THERM         0x4Eu
+
+// ADC5 full-scale calibration reference (1:1 prescale, 1875 mV reference, 15-bit signed / 0x4000 full-scale):
+#define THM_ADC5_VREF_UV                1875000ULL
+#define THM_ADC5_FULL_SCALE             0x4000ULL
+#define THM_ADC5_NTC_PULLUP_OHM         100000u
+
+static inline uint32_t thm_spmi_read_cmd(uint8_t reg) {
+    return (1u << 27) | ((uint32_t)reg << 4);
+}
+
+static inline uint32_t thm_spmi_write_cmd(uint8_t reg) {
+    return (uint32_t)reg << 4;
+}
+
+static inline int thm_spmi_apid_is_ee0(uint32_t cnfg_owner_reg) {
+    return ((cnfg_owner_reg & 7u) == 0u) ? 1 : 0;
+}
+
+// Convert PM8150/PM8150B ADC5 DIE_TEMP raw 16-bit code to milliCelsius (qcom-vadc-common.c).
+// At 25.0 C: v_uv = 596300 uV -> temp_mc = 298150 - 273150 = 25000 mC.
+static inline int32_t thm_adc5_die_temp_mc(uint16_t raw) {
+    uint64_t v_uv = ((uint64_t)raw * THM_ADC5_VREF_UV) / THM_ADC5_FULL_SCALE;
+    return (int32_t)(v_uv / 2ULL) - 273150;
+}
+
+// Ratio-metric 100k NTC resistance from ADC5 raw code (returns 0 on open/short/invalid code).
+static inline uint32_t thm_adc5_ntc_r_ohm(uint16_t raw, uint32_t pullup_ohm) {
+    if (raw == 0u || raw >= THM_ADC5_FULL_SCALE || pullup_ohm == 0u) return 0u;
+    uint64_t num = (uint64_t)pullup_ohm * (uint64_t)raw;
+    uint64_t den = THM_ADC5_FULL_SCALE - (uint64_t)raw;
+    return (uint32_t)(num / den);
+}
+
+// Piecewise-linear conversion for 100k NTC thermistor (104EF/104FB) with 100k pull-up (qcom-vadc-common.c).
+// Returns THM_AUX_MIN_MC - 1 on open/short/out-of-range raw codes.
+static inline int32_t thm_adc5_ntc_temp_mc(uint16_t raw) {
+    uint32_t r_ohm = thm_adc5_ntc_r_ohm(raw, THM_ADC5_NTC_PULLUP_OHM);
+    if (r_ohm == 0u) return THM_AUX_MIN_MC - 1;
+    struct ntc_pt { uint32_t r_ohm; int32_t temp_mc; };
+    static const struct ntc_pt kTbl[] = {
+        { 1796000u, -30000 },
+        {  970700u, -20000 },
+        {  553300u, -10000 },
+        {  326500u,      0 },
+        {  199000u,  10000 },
+        {  124900u,  20000 },
+        {  100000u,  25000 },
+        {   80570u,  30000 },
+        {   53270u,  40000 },
+        {   36030u,  50000 },
+        {   24880u,  60000 },
+        {   17520u,  70000 },
+        {   12580u,  80000 },
+        {    9177u,  90000 },
+        {    6800u, 100000 },
+        {    5112u, 110000 },
+        {    3893u, 120000 },
+        {    3417u, 125000 },
+    };
+    const unsigned n = (unsigned)(sizeof(kTbl) / sizeof(kTbl[0]));
+    if (r_ohm > kTbl[0].r_ohm || r_ohm < kTbl[n - 1u].r_ohm) {
+        return THM_AUX_MIN_MC - 1;
+    }
+    for (unsigned i = 1u; i < n; ++i) {
+        if (r_ohm >= kTbl[i].r_ohm) {
+            uint64_t r_hi = kTbl[i - 1u].r_ohm;
+            uint64_t r_lo = kTbl[i].r_ohm;
+            int64_t t_lo = kTbl[i - 1u].temp_mc;
+            int64_t t_hi = kTbl[i].temp_mc;
+            return (int32_t)(t_lo + ((t_hi - t_lo) * (int64_t)(r_hi - r_ohm)) / (int64_t)(r_hi - r_lo));
+        }
+    }
+    return kTbl[n - 1u].temp_mc;
+}
+
 #endif  // PIPA_THERMAL_BOARD_H
