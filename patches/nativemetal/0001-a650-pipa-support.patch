@@ -548,7 +548,7 @@ index ad89251..6665fed 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +622,131 @@ public:
+@@ -352,35 +622,158 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -633,15 +633,20 @@ index ad89251..6665fed 100644
 +                    (!write_en && ev == 0x01u)) {
 +                    return NM_EMIT_OK;
 +                }
-+                // On A6XX (A650), CACHE_INVALIDATE7 (0x33) is A7XX-only; UCHE invalidate is 0x31.
-+                if (!write_en && ev == 0x33u) {
++                // On A6XX (A650), 1-dword non-write events MUST emit count=1 (0x70460001), NEVER count=4
++                // (0x70460004), otherwise SQE writes a 64-bit timestamp to payload[1..2]==0 -> SMMU fault & hang!
++                if (!write_en && (ev == 0x1Eu || ev == 0x1Fu || ev == 0x33u)) {
++                    const uint32_t mapped_ev =
++                        (ev == 0x1Eu) ? 0x18u : // A650_EVT_PC_CCU_INV_DEPTH
++                        (ev == 0x1Fu) ? 0x19u : // A650_EVT_PC_CCU_INV_COLOR
++                                        0x31u;  // A650_EVT_CACHE_INVALIDATE
 +                    break_sds_coalesce();
 +                    const NmEmitStatus st = claim_ib1_words(2u);
 +                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
 +                    const size_t need = batch_.words.size() + 2u;
 +                    if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
 +                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 1u));
-+                    batch_.words.push_back(0x31u | (payload[0] & 0x80000000u));
++                    batch_.words.push_back(mapped_ev | (payload[0] & 0x80000000u));
 +                    last_pkt_was_wfi_ = false;
 +                    return NM_EMIT_OK;
 +                }
@@ -682,12 +687,34 @@ index ad89251..6665fed 100644
 +                    last_pkt_was_wfi_ = false;
 +                    return NM_EMIT_OK;
 +                }
++                // Any remaining !write_en CP_EVENT_WRITE7 (including when vsc_bo_va == 0) MUST emit
++                // count=1 (0x70460001), never count=4 with NULL address payload[1..2]==0.
++                if (!write_en && count > 1u) {
++                    uint32_t mapped_ev = ev;
++                    if (ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au ||
++                        ev == 0x1Cu || ev == 0x1Du || ev == 0x20u || ev == 0x21u ||
++                        ev == 0x28u || ev == 0x32u || ev == 0x35u) {
++                        mapped_ev = 0x06u; // A6XX CACHE_FLUSH (1-dword non-TS)
++                    }
++                    break_sds_coalesce();
++                    const NmEmitStatus st = claim_ib1_words(2u);
++                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++                    const size_t need = batch_.words.size() + 2u;
++                    if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
++                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 1u));
++                    batch_.words.push_back(mapped_ev | (payload[0] & 0x80000000u));
++                    last_pkt_was_wfi_ = false;
++                    return NM_EMIT_OK;
++                }
++                if (write_en && count >= 4u && payload[1] == 0u && payload[2] == 0u) {
++                    return NM_EMIT_OK;
++                }
 +            }
 +        }
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +918,34 @@ public:
+@@ -552,8 +945,34 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -724,7 +751,7 @@ index ad89251..6665fed 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1076,7 @@ public:
+@@ -684,6 +1103,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
