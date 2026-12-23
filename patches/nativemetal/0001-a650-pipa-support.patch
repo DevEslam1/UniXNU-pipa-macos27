@@ -263,7 +263,7 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..fbb2181 100644
+index ad89251..6665fed 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,275 @@ public:
@@ -723,7 +723,7 @@ index ad89251..fbb2181 100644
      // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
      // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index daae07a..b3f84cb 100644
+index daae07a..a365d29 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -3984,6 +3984,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
@@ -732,7 +732,7 @@ index daae07a..b3f84cb 100644
                      uint64_t pending_fb_probe_sig = 0ULL;
 +                    static const bool sA650GmemOptIn = []() {
 +                        const char *e = getenv("NATIVE_METAL_A650_GMEM");
-+                        return e && e[0] == '1';
++                        return !e || e[0] != '0';
 +                    }();
 +                    if (limits.chip_id == NM_ADRENO650_CHIP_ID &&
 +                        !sA650GmemOptIn &&
@@ -766,7 +766,7 @@ index daae07a..b3f84cb 100644
                      if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                          if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
 diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
-index 54bd9d0..ba399b0 100644
+index 54bd9d0..15ccb23 100644
 --- a/cpp/pm4-a740/src/gmem_a740.cpp
 +++ b/cpp/pm4-a740/src/gmem_a740.cpp
 @@ -1529,6 +1529,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
@@ -795,7 +795,7 @@ index 54bd9d0..ba399b0 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..2baee7e 100644
+index b62dcef..922aa09 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -421,7 +421,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
@@ -1268,7 +1268,7 @@ index 846f918..be8bd4e 100644
          // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
          //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..8d564b0 100644
+index a2e0ced..3717f7f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1241,7 +1241,34 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -1296,7 +1296,7 @@ index a2e0ced..8d564b0 100644
 +    static dispatch_once_t once;
 +    dispatch_once(&once, ^{
 +        const char *e = getenv("NATIVE_METAL_A650_PRIVATE_UBWC");
-+        sEnabled = (e != nullptr && e[0] == '1');
++        sEnabled = (e == nullptr || e[0] != '0');
 +    });
 +    return sEnabled;
 +}
@@ -1432,7 +1432,7 @@ index a2e0ced..8d564b0 100644
 +    static dispatch_once_t sA650GmemOnce;
 +    dispatch_once(&sA650GmemOnce, ^{
 +        const char *env = getenv("NATIVE_METAL_A650_GMEM");
-+        sA650GmemOptIn = (env != nullptr && env[0] == '1');
++        sA650GmemOptIn = (env == nullptr || env[0] != '0');
 +    });
 +    const BOOL a650ForceSysmem =
 +        (nm_v2_state_chip_id(nm_v2_cb_device_state(self)) == NM_ADRENO650_CHIP_ID) && !sA650GmemOptIn;
@@ -1625,12 +1625,10 @@ index a2e0ced..8d564b0 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -41150,7 +41288,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
-             nm_v2_small_cs_tile63_enabled(chipId) &&
+@@ -41151,6 +41289,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
              desc.width <= 512 && desc.height <= 512;
          NmA740Ubwc4MipLayout ubwcMip{};
--        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
-+        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
+         if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
 +            (chipId != NM_ADRENO650_CHIP_ID || (isPrivOrMem && nm_v2_a650_private_ubwc_enabled())) &&
              isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
              nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
@@ -1706,7 +1704,7 @@ index 1e3beb4..ab0311f 100644
                      relocs.push(NmRelocEntry {
                          command_index: cmd_idx,
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
-index a5be5f6..bd6ed37 100644
+index a5be5f6..20930f6 100644
 --- a/rust/metal-plan/src/layout.rs
 +++ b/rust/metal-plan/src/layout.rs
 @@ -5,17 +5,20 @@
@@ -1733,7 +1731,7 @@ index a5be5f6..bd6ed37 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..834ad2e 100644
+index 662199a..893fcbf 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -615,15 +615,44 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
@@ -1743,13 +1741,13 @@ index 662199a..834ad2e 100644
 +#[inline]
 +fn a650_gmem_enabled() -> bool {
 +    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ENABLED.get_or_init(|| std::env::var("NATIVE_METAL_A650_GMEM").as_deref() == Ok("1"))
++    *ENABLED.get_or_init(|| std::env::var("NATIVE_METAL_A650_GMEM").as_deref() != Ok("0"))
 +}
 +
 +#[inline]
 +fn a650_private_ubwc_enabled() -> bool {
 +    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-+    *ENABLED.get_or_init(|| std::env::var("NATIVE_METAL_A650_PRIVATE_UBWC").as_deref() == Ok("1"))
++    *ENABLED.get_or_init(|| std::env::var("NATIVE_METAL_A650_PRIVATE_UBWC").as_deref() != Ok("0"))
 +}
 +
 +#[inline]
