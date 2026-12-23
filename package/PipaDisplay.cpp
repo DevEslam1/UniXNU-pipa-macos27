@@ -832,6 +832,175 @@ extern "C" void native_dpu_set_scanout_slot(unsigned slot, uint64_t pa) {
     }
 }
 
+// End-to-end UBWC 4.0 companion registry (NativeAdrenoUserClient <-> GopFramebuffer <-> SM8250 DPU v6.0).
+namespace {
+constexpr unsigned kUbwcCompSlots = 16u;
+struct UbwcCompanionEntry {
+    bool valid;
+    uint64_t anchor_pa;
+    IOMemoryDescriptor *comp_desc;
+    uint32_t pixel_offset;
+    uint32_t pixel_pitch;
+    uint32_t flag_pitch;
+    uint32_t total_bytes;
+    uint64_t seq;
+};
+IOLock *gUbwcCompLock = nullptr;
+UbwcCompanionEntry gUbwcComp[kUbwcCompSlots] = {};
+uint64_t gUbwcCompSeq = 0u;
+volatile uint32_t gUbwcCompActive = 0u;
+volatile uint32_t gUbwcCompPairedLogged = 0u;
+volatile uint32_t gUbwcPresentLogged = 0u;
+}  // namespace
+
+extern "C" void pipa_dpu_note_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor *comp_desc,
+                                             uint32_t pixel_offset, uint32_t pixel_pitch,
+                                             uint32_t flag_pitch, uint32_t total_bytes) {
+    anchor_pa &= ~UINT64_C(0xFFF);
+    if (!anchor_pa || !comp_desc || !total_bytes || !gUbwcCompLock) return;
+
+    IOMemoryDescriptor *old_desc = nullptr;
+    IOLockLock(gUbwcCompLock);
+    int slot = -1;
+    int free_slot = -1;
+    int oldest_slot = 0;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (unsigned i = 0; i < kUbwcCompSlots; ++i) {
+        if (gUbwcComp[i].valid && gUbwcComp[i].anchor_pa == anchor_pa) {
+            slot = static_cast<int>(i);
+            break;
+        }
+        if (!gUbwcComp[i].valid && free_slot < 0) free_slot = static_cast<int>(i);
+        if (gUbwcComp[i].valid && gUbwcComp[i].seq < oldest_seq) {
+            oldest_seq = gUbwcComp[i].seq;
+            oldest_slot = static_cast<int>(i);
+        }
+    }
+    if (slot < 0) slot = (free_slot >= 0) ? free_slot : oldest_slot;
+    if (gUbwcComp[slot].valid) {
+        old_desc = gUbwcComp[slot].comp_desc;
+    } else {
+        __atomic_fetch_add(&gUbwcCompActive, 1u, __ATOMIC_RELEASE);
+    }
+    comp_desc->retain();
+    gUbwcComp[slot].valid = true;
+    gUbwcComp[slot].anchor_pa = anchor_pa;
+    gUbwcComp[slot].comp_desc = comp_desc;
+    gUbwcComp[slot].pixel_offset = pixel_offset;
+    gUbwcComp[slot].pixel_pitch = pixel_pitch;
+    gUbwcComp[slot].flag_pitch = flag_pitch;
+    gUbwcComp[slot].total_bytes = total_bytes;
+    gUbwcComp[slot].seq = ++gUbwcCompSeq;
+    IOLockUnlock(gUbwcCompLock);
+
+    if (old_desc) old_desc->release();
+    if (__atomic_exchange_n(&gUbwcCompPairedLogged, 1u, __ATOMIC_RELAXED) == 0u) {
+        IOLog("PipaDisplay: UBWC4 companion paired anchor=0x%llx off=%u pitch=%u fpitch=%u bytes=%u\n",
+              (unsigned long long)anchor_pa, pixel_offset, pixel_pitch, flag_pitch, total_bytes);
+    }
+}
+
+extern "C" void pipa_dpu_clear_ubwc_companion(uint64_t anchor_pa) {
+    anchor_pa &= ~UINT64_C(0xFFF);
+    if (!anchor_pa || !gUbwcCompLock) return;
+    if (__atomic_load_n(&gUbwcCompActive, __ATOMIC_ACQUIRE) == 0u) return;
+
+    IOMemoryDescriptor *old_desc = nullptr;
+    IOLockLock(gUbwcCompLock);
+    for (unsigned i = 0; i < kUbwcCompSlots; ++i) {
+        if (gUbwcComp[i].valid && gUbwcComp[i].anchor_pa == anchor_pa) {
+            old_desc = gUbwcComp[i].comp_desc;
+            gUbwcComp[i] = {};
+            __atomic_fetch_sub(&gUbwcCompActive, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    IOLockUnlock(gUbwcCompLock);
+    if (old_desc) old_desc->release();
+}
+
+extern "C" void pipa_dpu_clear_ubwc_companion_by_desc(const IOMemoryDescriptor *comp_desc) {
+    if (!comp_desc || !gUbwcCompLock) return;
+    if (__atomic_load_n(&gUbwcCompActive, __ATOMIC_ACQUIRE) == 0u) return;
+
+    IOMemoryDescriptor *to_release[kUbwcCompSlots] = {};
+    unsigned release_count = 0u;
+    IOLockLock(gUbwcCompLock);
+    for (unsigned i = 0; i < kUbwcCompSlots; ++i) {
+        if (gUbwcComp[i].valid && gUbwcComp[i].comp_desc == comp_desc) {
+            to_release[release_count++] = gUbwcComp[i].comp_desc;
+            gUbwcComp[i] = {};
+            __atomic_fetch_sub(&gUbwcCompActive, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    IOLockUnlock(gUbwcCompLock);
+    for (unsigned i = 0; i < release_count; ++i) {
+        if (to_release[i]) to_release[i]->release();
+    }
+}
+
+extern "C" bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa,
+                                                 IOMemoryDescriptor **out_comp,
+                                                 uint32_t *out_total_bytes,
+                                                 uint32_t *out_pixel_offset,
+                                                 uint32_t *out_pixel_pitch,
+                                                 uint32_t *out_flag_pitch) {
+    anchor_pa &= ~UINT64_C(0xFFF);
+    if (!anchor_pa || !out_comp || !gUbwcCompLock) return false;
+    if (__atomic_load_n(&gUbwcCompActive, __ATOMIC_ACQUIRE) == 0u) return false;
+
+    IOMemoryDescriptor *desc = nullptr;
+    uint32_t total_bytes = 0u, pixel_offset = 0u, pixel_pitch = 0u, flag_pitch = 0u;
+    IOLockLock(gUbwcCompLock);
+    for (unsigned i = 0; i < kUbwcCompSlots; ++i) {
+        if (gUbwcComp[i].valid && gUbwcComp[i].anchor_pa == anchor_pa && gUbwcComp[i].comp_desc) {
+            desc = gUbwcComp[i].comp_desc;
+            desc->retain();
+            total_bytes = gUbwcComp[i].total_bytes;
+            pixel_offset = gUbwcComp[i].pixel_offset;
+            pixel_pitch = gUbwcComp[i].pixel_pitch;
+            flag_pitch = gUbwcComp[i].flag_pitch;
+            break;
+        }
+    }
+    IOLockUnlock(gUbwcCompLock);
+    if (!desc) return false;
+
+    // GopFramebuffer (NativeLegacyDisplay.cpp) calls compMem->complete() and compMem->release()
+    // without calling prepare() itself, so prepare(kIODirectionOut) here.
+    if (desc->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        desc->release();
+        return false;
+    }
+    *out_comp = desc;
+    if (out_total_bytes) *out_total_bytes = total_bytes;
+    if (out_pixel_offset) *out_pixel_offset = pixel_offset;
+    if (out_pixel_pitch) *out_pixel_pitch = pixel_pitch;
+    if (out_flag_pitch) *out_flag_pitch = flag_pitch;
+    return true;
+}
+
+extern "C" bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa,
+                                                  const IOMemoryDescriptor *comp_desc,
+                                                  bool cur_active) {
+    anchor_pa &= ~UINT64_C(0xFFF);
+    if (!anchor_pa || !gUbwcCompLock) return !cur_active && comp_desc == nullptr;
+    if (__atomic_load_n(&gUbwcCompActive, __ATOMIC_ACQUIRE) == 0u) {
+        return !cur_active && comp_desc == nullptr;
+    }
+
+    bool matched = (!cur_active && comp_desc == nullptr);
+    IOLockLock(gUbwcCompLock);
+    for (unsigned i = 0; i < kUbwcCompSlots; ++i) {
+        if (gUbwcComp[i].valid && gUbwcComp[i].anchor_pa == anchor_pa) {
+            matched = cur_active && (comp_desc == gUbwcComp[i].comp_desc);
+            break;
+        }
+    }
+    IOLockUnlock(gUbwcCompLock);
+    return matched;
+}
+
 extern "C" bool native_dpu_ubwc_ready(void) {
     unsigned ubwc_arg = 0u, scanout_arg = 0u;
     PE_parse_boot_argn("dpu-ubwc", &ubwc_arg, sizeof(ubwc_arg));
@@ -999,6 +1168,10 @@ void dpu6BackendStop(void *) {
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
     dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
     if (gDisp.lock) IOLockLock(gDisp.lock);
+    if (gDisp.last_was_ubwc) {
+        (void)dpu6_clear_ubwc_ctrl(&guard, &mmio);
+        gDisp.last_was_ubwc = false;
+    }
     (void)dpu6_present_linear(&guard, &mmio, DPU6_BOOT_FB_PA, DPU6_PANEL_WIDTH,
                               DPU6_PANEL_HEIGHT, DPU6_BOOT_FB_STRIDE, 0);
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
@@ -1057,6 +1230,10 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         u.flag_pitch = l.ubwc.flagPitch;
         u.total_bytes = l.ubwc.totalBytes;
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, &u);
+        if (rc == 0 && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
+            IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u)\n",
+                  (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes);
+        }
     } else {
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
     }
@@ -1144,6 +1321,7 @@ void dpu6DirectScanoutInit(void) {
     if (!dpu6_smmu_cb_cfg_safe(&cbCfg)) return;
 
     if (!gDpu6Smmu.lock) gDpu6Smmu.lock = IOLockAlloc();
+    if (!gUbwcCompLock) gUbwcCompLock = IOLockAlloc();
     if (!gDpu6Smmu.lock) return;
 
     // 1. Obtain SM8250 apps_smmu (0x15000000, 1 MiB) MMIO window: prefer MdssProbe's mapping if live.

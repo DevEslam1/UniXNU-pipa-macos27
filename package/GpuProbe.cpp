@@ -784,7 +784,7 @@ void submitRow() {
     char line[sizeof native_gpu_rows[0]];
     uint64_t maintained_ns = 0;
     if (&native_adreno_cache_stats) absolutetime_to_nanoseconds(native_adreno_cache_stats[0], &maintained_ns);
-    snprintf(line, sizeof line, "SUBT n%llu us check %llu sweep %llu wc %llu pub %llu tlb %llu ring %llu | mt %llu %lluMB %llums d%u r%u",
+    snprintf(line, sizeof line, "SUBT n%llu us check %llu sweep %llu wc %llu pub %llu coh %llu ring %llu | mt %llu %lluMB %llums d%u r%u",
              (unsigned long long)n, (unsigned long long)us[0], (unsigned long long)us[1], (unsigned long long)us[2],
              (unsigned long long)us[3], (unsigned long long)us[4], (unsigned long long)us[5],
              &native_adreno_cache_stats ? (unsigned long long)native_adreno_cache_stats[3] : 0ull,

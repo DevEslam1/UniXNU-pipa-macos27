@@ -279,9 +279,9 @@ enum thm_profile {
 
 // Turbo profile (`pipa-thermal-perf=1`) thresholds (milliCelsius) tuned to SM8250 silicon
 // (LOG.BIN showed Prime bursts naturally peaking 75..81 C while GPU stays 55..59 C):
-#define THM_TURBO_BOOST_MAX_MC          82000  // full 3.19 GHz Prime / 2.42 GHz Gold below 82 C
-#define THM_TURBO_CLEAR_BOOST_MC        75000  // 7 C hysteresis before re-entering full boost
-#define THM_TURBO_RAMP_START_MC         82000  // start of smooth multi-step thermal ramp
+#define THM_TURBO_BOOST_MAX_MC          75000  // full 3.19 GHz Prime / 2.42 GHz Gold below 75 C (avoids 85 C LMh=7 spikes)
+#define THM_TURBO_CLEAR_BOOST_MC        70000  // 5 C hysteresis before re-entering full boost
+#define THM_TURBO_RAMP_START_MC         75000  // start of smooth multi-step thermal ramp
 #define THM_TURBO_RAMP_END_MC           94000  // end of smooth multi-step thermal ramp
 #define THM_TURBO_TRIP_HOT_MC           87000
 #define THM_TURBO_CLEAR_HOT_MC          81000  // 6 C hysteresis
