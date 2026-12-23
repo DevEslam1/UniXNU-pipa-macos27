@@ -323,7 +323,6 @@ kernel_args = [
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=1",
-  "vc-text=1",
   "apfs-boot-shim=1",
   "acm_fastsim=1",
   "timebase-hz=24000000",
@@ -378,6 +377,7 @@ kernel_args = [
   "dpu-ubwc=2",
   "ca-fb-8bit=1",
   "sw-pac-cs-relax=1",
+  "pipa-extra=1",
 ]
 # 26C5035r QuartzCore 8-bit BGRA scanout fixup (dyld_shared_cache_arm64e.03); paired with
 # supportsExtendedXR10Formats=NO in NativeAdrenoMetalV2.mm to prevent 'b3a8'/XR10 fallback.

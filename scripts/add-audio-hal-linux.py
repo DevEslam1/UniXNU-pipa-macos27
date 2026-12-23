@@ -125,6 +125,7 @@ def build_audio_driver_bundle(cross_bin: Path, out_dir: Path, rcodesign: Path | 
 
     info = plistlib.loads((HAL_DIR / "Info.plist").read_bytes())
     info["CFBundleSupportedPlatforms"] = ["MacOSX"]
+    info["AudioServerPlugIn_SandboxSafe"] = True
     info.pop("MinimumOSVersion", None)
     info["LSMinimumSystemVersion"] = "27.0"
     (contents / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))

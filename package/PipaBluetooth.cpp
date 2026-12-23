@@ -1113,8 +1113,11 @@ void btTtyThread(void *, int) {
         if (saw & BT_IBS_SAW_WAKE) gTtyIbs[0] = gTtyIbs[0] + 1u;
         if (saw & BT_IBS_SAW_SLEEP) gTtyIbs[1] = gTtyIbs[1] + 1u;
         if (saw & BT_IBS_SAW_ACK) {
-            gTtyIbs[2] = gTtyIbs[2] + 1u;
-            if (ibs.state != BT_IBS_AWAKE) IOLog("PipaBluetooth: the controller answered our wake byte (try %u)\n", ibs.wake_tries);
+            const uint32_t acks = gTtyIbs[2] + 1u;
+            gTtyIbs[2] = acks;
+            if (ibs.state != BT_IBS_AWAKE && (acks == 1u || (ibs.wake_tries > 1u && (acks <= 8u || (acks % 64u) == 0u)))) {
+                IOLog("PipaBluetooth: the controller answered our wake byte (try %u, ack #%u)\n", ibs.wake_tries, acks);
+            }
         }
         bt_ibs_on_rx(&ibs, saw, nowMs);
         if (ibs.answer_wake && bt_h4_between(&hciTrace.txCmdWalk)) {   // never inside a packet of ours

@@ -13,7 +13,7 @@
 //         * PipaSleep       -> stage 2 (PSCI 1.0 probe + rpmh-stats + WFI standby + IOService; no deep cluster collapse)
 //         * PipaFastCharge  -> stage 3 (i2c16 0x66 probe + protection thresholds + continuous ADC, CHG_EN=0 safe)
 //         * PipaPenCharger  -> stage 4 (i2c8 RX1665 + PipaPenCharger IOService + WGP stylus HID bridge)
-//         * PipaDisplayPort -> stage 1 (SError-safe read-only GCC/DISPCC/TLMM snapshot; stage 2..4 opt-in)
+//         * PipaDisplayPort -> stage 0 (disabled by default; PipaDisplayPort.cpp calls preModLoad only at stage>=4; pipa-dp=<1..4> opt-in)
 //         * PipaVenus       -> stage 1 (prerequisite-gated read-only GCC/videocc/Iris2 snapshot)
 //         * PipaCamera      -> stage 1 (prerequisite-gated read-only GCC/camcc/TLMM/CCI snapshot)
 //     - `pipa-extra=2` (full active bring-up, opt-in): promotes all drivers to their maximum active stage.
@@ -56,7 +56,7 @@ static inline uint32_t pipa_extra_safe_stage(enum pipa_extra_driver drv) {
         case PIPA_EXTRA_SLEEP:       return 2u;  // PSCI 1.0 + rpmh-stats + WFI standby (stage 3 opt-in)
         case PIPA_EXTRA_FASTCHARGE:  return 3u;  // i2c16 0x66 + thresholds + ADC, CHG_EN=0 (stage 4 opt-in)
         case PIPA_EXTRA_PEN:         return 4u;  // RX1665 + WGP stylus HID + Hall dock supervisor
-        case PIPA_EXTRA_DISPLAYPORT: return 1u;  // SError-safe read-only GCC/DISPCC/TLMM snapshot (stage 2..4 opt-in)
+        case PIPA_EXTRA_DISPLAYPORT: return 0u;  // Disabled by default under pipa-extra=1 (pipa-dp=<1..4> opt-in)
         case PIPA_EXTRA_VENUS:       return 1u;  // Read-only GCC/videocc/Iris2 snapshot (stage 3/4 opt-in)
         case PIPA_EXTRA_CAMERA:      return 1u;  // Read-only GCC/camcc/TLMM/CCI snapshot (stage 2..4 opt-in)
         default:                     return 0u;
