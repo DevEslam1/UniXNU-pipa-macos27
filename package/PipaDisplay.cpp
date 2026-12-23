@@ -896,6 +896,10 @@ volatile uint32_t gDiagPresentUbwc = 0u;
 volatile uint32_t gDiagPresentLin = 0u;
 volatile uint32_t gDiagCompNotes = 0u;
 volatile uint32_t gDiagCompClears = 0u;
+volatile uint32_t gDiagClearsFree = 0u;
+volatile uint32_t gDiagClearsDpuq = 0u;
+volatile uint32_t gDiagClearsByDesc = 0u;
+volatile uint32_t gDiagClearLogged = 0u;
 volatile uint32_t gDiagPollCalls = 0u;
 volatile uint32_t gDiagPollFlushBusy = 0u;
 volatile uint32_t gDiagUnderruns = 0u;
@@ -950,7 +954,7 @@ extern "C" void pipa_dpu_note_ubwc_companion(uint64_t anchor_pa, IOMemoryDescrip
     }
 }
 
-extern "C" void pipa_dpu_clear_ubwc_companion(uint64_t anchor_pa) {
+extern "C" void pipa_dpu_clear_ubwc_companion_reason(uint64_t anchor_pa, uint32_t reason) {
     anchor_pa &= ~UINT64_C(0xFFF);
     if (!anchor_pa || !gUbwcCompLock) return;
     if (__atomic_load_n(&gUbwcCompActive, __ATOMIC_ACQUIRE) == 0u) return;
@@ -968,8 +972,18 @@ extern "C" void pipa_dpu_clear_ubwc_companion(uint64_t anchor_pa) {
     IOLockUnlock(gUbwcCompLock);
     if (old_desc) {
         __atomic_fetch_add(&gDiagCompClears, 1u, __ATOMIC_RELAXED);
+        if (reason == 1u) __atomic_fetch_add(&gDiagClearsFree, 1u, __ATOMIC_RELAXED);
+        else if (reason == 2u) __atomic_fetch_add(&gDiagClearsDpuq, 1u, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&gDiagClearLogged, 1u, __ATOMIC_RELAXED) < 4u) {
+            IOLog("PipaDisplay: UBWC4 companion cleared anchor=0x%llx reason=%u\n",
+                  (unsigned long long)anchor_pa, reason);
+        }
         old_desc->release();
     }
+}
+
+extern "C" void pipa_dpu_clear_ubwc_companion(uint64_t anchor_pa) {
+    pipa_dpu_clear_ubwc_companion_reason(anchor_pa, 0u);
 }
 
 extern "C" void pipa_dpu_clear_ubwc_companion_by_desc(const IOMemoryDescriptor *comp_desc) {
@@ -987,6 +1001,7 @@ extern "C" void pipa_dpu_clear_ubwc_companion_by_desc(const IOMemoryDescriptor *
         }
     }
     IOLockUnlock(gUbwcCompLock);
+    if (release_count) __atomic_fetch_add(&gDiagClearsByDesc, release_count, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < release_count; ++i) {
         if (to_release[i]) to_release[i]->release();
     }
@@ -1349,7 +1364,7 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
                 ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u) : 0u;
             const uint32_t qos = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
                 ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x74u) : 0u;
-            IOLog("PipaDisplay: UBWC4 runtime diag n=%u ubwc=%u lin=%u flips=%u maps=%u notes=%u clears=%u poll=%u/%u/%u underrun=%u intr=0x%08x cdp=0x%08x qos=0x%08x iovas=0x%x err=%u\n",
+            IOLog("PipaDisplay: UBWC4 runtime diag n=%u ubwc=%u lin=%u flips=%u maps=%u notes=%u clears=%u(%u/%u/%u) poll=%u/%u/%u underrun=%u intr=0x%08x cdp=0x%08x qos=0x%08x iovas=0x%x err=%u\n",
                   n,
                   __atomic_load_n(&gDiagPresentUbwc, __ATOMIC_RELAXED),
                   __atomic_load_n(&gDiagPresentLin, __ATOMIC_RELAXED),
@@ -1357,6 +1372,9 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
                   gDpu6Smmu.mapCount,
                   __atomic_load_n(&gDiagCompNotes, __ATOMIC_RELAXED),
                   __atomic_load_n(&gDiagCompClears, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagClearsFree, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagClearsDpuq, __ATOMIC_RELAXED),
+                  __atomic_load_n(&gDiagClearsByDesc, __ATOMIC_RELAXED),
                   __atomic_load_n(&gDiagPollCalls, __ATOMIC_RELAXED),
                   __atomic_load_n(&gDiagPollFlushBusy, __ATOMIC_RELAXED),
                   __atomic_load_n(&gFlipSameFcBlocks, __ATOMIC_RELAXED),
