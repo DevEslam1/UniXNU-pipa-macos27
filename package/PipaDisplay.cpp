@@ -1306,10 +1306,7 @@ bool dpu6BackendQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint3
         *outStatus = native_dpu::kFenceReadyGlobal;
         return true;
     }
-    *outSubmitted = 1u;
-    *outRetired = 1u;
-    *outStatus = native_dpu::kFenceReadyGlobal;
-    return true;
+    return false;
 }
 
 NativeDpuBackendOps gPipaDpu6Ops = {

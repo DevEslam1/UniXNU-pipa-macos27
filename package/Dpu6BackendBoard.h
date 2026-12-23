@@ -53,6 +53,7 @@ extern "C" {
 #define DPU6_SSPP_UBWC_STATIC_CTRL  0x044u
 #define DPU6_SSPP_FETCH_CONFIG      0x048u
 #define DPU6_OP_BWC_EN              (1u << 0)     // MDSS_MDP_OP_BWC_EN (dpu_hw_sspp.c)
+#define DPU6_OP_PE_OVERRIDE         (1u << 31)    // MDSS_MDP_OP_PE_OVERRIDE (dpu_hw_sspp.c)
 #define DPU6_SRC_FMT_FETCH_SHIFT    30u
 #define DPU6_SRC_FMT_FETCH_MASK     (3u << 30)
 #define DPU6_SRC_FMT_FETCH_LINEAR   (0u << 30)
@@ -69,6 +70,7 @@ extern "C" {
 #define DPU6_UBWC_DANGER_LUT        0x0000ffffu  // SM8250 DPU 6.0 macrotile/UBWC danger LUT (prevents underrun flicker)
 #define DPU6_UBWC_SAFE_LUT          0x0000fe00u  // SM8250 DPU 6.0 macrotile/UBWC safe LUT
 #define DPU6_SSPP_UBWC_ERR_STATUS   0x138u
+#define DPU6_UBWC_ERR_CLEAR         (1u << 31)    // Write-1-to-clear sticky UBWC error status
 #define DPU6_MDSS_UBWC_STATIC_OFF   0x144u
 #define DPU6_MDSS_UBWC_CTRL_2_OFF   0x150u
 #define DPU6_MDSS_UBWC_PRED_OFF     0x154u
@@ -571,7 +573,7 @@ static inline int dpu6_present_ubwc4(dpu6_guard_state_t *g, const dpu6_mmio_ops_
         if (rc == 0) rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, &op);
         if (rc == 0) {
             fmt = (fmt & ~DPU6_SRC_FMT_FETCH_MASK) | DPU6_SRC_FMT_FETCH_UBWC;
-            op |= DPU6_OP_BWC_EN;
+            op |= (DPU6_OP_BWC_EN | DPU6_OP_PE_OVERRIDE);
             rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, fmt);
         }
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op);
@@ -598,12 +600,13 @@ static inline int dpu6_clear_ubwc_ctrl(dpu6_guard_state_t *g, const dpu6_mmio_op
     int rc = 0;
     for (int p = 0; p < 2 && rc == 0; ++p) {
         rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_UBWC_STATIC_CTRL, 0u);
+        if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_FETCH_CONFIG, DPU6_FETCH_CONFIG_RESET);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_YSTRIDE1, 0u);
         if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC2_ADDR, 0u);
         if (rc == 0 && ops && ops->rd32) {
             uint32_t op = 0u, fmt = 0u;
             rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, &op);
-            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op & ~DPU6_OP_BWC_EN);
+            if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_OP_MODE, op & ~(DPU6_OP_BWC_EN | DPU6_OP_PE_OVERRIDE));
             if (rc == 0) rc = dpu6_guarded_rd32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, &fmt);
             if (rc == 0) rc = dpu6_guarded_wr32(g, ops, pipes[p] + DPU6_SSPP_SRC_FORMAT, fmt & ~DPU6_SRC_FMT_FETCH_MASK);
         }

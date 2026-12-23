@@ -196,8 +196,8 @@ static void test_ubwc4_present_and_clear(void) {
     CHECK(dpu6_swap_rb_unpack(0x03010002u) == 0x03020001u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
     CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] == 0x800237ffu);
-    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000011u);
-    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000011u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x80000011u);
+    CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x80000011u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_FETCH_CONFIG) / 4u] == 0x000c0087u);
     CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_FETCH_CONFIG) / 4u] == 0x000c0087u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL) / 4u] == (1u << 30));
@@ -213,6 +213,7 @@ static void test_ubwc4_present_and_clear(void) {
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000010u);
     CHECK(m.regs[(DPU6_VIG1_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] == 0x00000010u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_UBWC_STATIC_CTRL) / 4u] == 0u);
+    CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_FETCH_CONFIG) / 4u] == DPU6_FETCH_CONFIG_RESET);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_YSTRIDE1) / 4u] == 0u);
     CHECK(m.regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC2_ADDR) / 4u] == 0u);
 }
