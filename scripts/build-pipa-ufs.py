@@ -272,18 +272,40 @@ if ARCH == 'arm64e':
     ufs_text = ufs_text.replace('native_ufs_dpu_state', 'pipa_ufs_legacy_dpu_state')
     ufs_text = ufs_text.replace('native_ufs_dpu_map', 'pipa_ufs_legacy_dpu_map')
     # Idempotent hooks wiring UfsWriteBoosterBoard.h (JESD220E Query Flags 0x0E/0x0F/0x10),
-    # 0215 (HW auto-hibern8 + SW clk-gating collision), and 0214 (IRQ balance on reset error).
+    # multi-slot QD=32 / SCSI UNMAP (0x42) helpers, 0215 (HW auto-hibern8 + SW clk-gating collision),
+    # and 0214 (IRQ balance on reset error).
     # Note: drivers/PipaUfs submodule may be absent in standalone checkouts; hooks only run when present.
-    wb_marker = '/* pipa-ufs-wb-hooks-v1 */'
+    wb_marker = '/* pipa-ufs-wb-hooks-v2 */'
     if wb_marker not in ufs_text:
         wb_include = (
             f'{wb_marker}\n'
             '#include "UfsWriteBoosterBoard.h"\n'
+            '__attribute__((unused)) static struct ufs_qd_pool pipa_ufs_qd_pool;\n'
             '__attribute__((unused)) static inline void pipa_ufs_apply_board_quirks(uint32_t *caps, uint32_t *quirks) {\n'
             '  if (caps && quirks) *quirks = ufs_qcom_apply_hibern8_quirks(*caps, *quirks);\n'
             '}\n'
             '__attribute__((unused)) static inline int pipa_ufs_reset_irq_balance(int reenable_intr, int disabled_depth) {\n'
             '  return ufs_qcom_reset_exit_irq(reenable_intr, disabled_depth);\n'
+            '}\n'
+            '__attribute__((unused)) static inline void pipa_ufs_qd_pool_init(uint32_t max_qd) {\n'
+            '  ufs_qd_init(&pipa_ufs_qd_pool, max_qd ? max_qd : UFS_PIPA_MAX_QD);\n'
+            '}\n'
+            '__attribute__((unused)) static inline int pipa_ufs_qd_acquire(void) {\n'
+            '  return ufs_qd_alloc_tag(&pipa_ufs_qd_pool);\n'
+            '}\n'
+            '__attribute__((unused)) static inline int pipa_ufs_qd_release(int tag) {\n'
+            '  return ufs_qd_free_tag(&pipa_ufs_qd_pool, tag);\n'
+            '}\n'
+            '__attribute__((unused)) static inline uint32_t pipa_ufs_qd_reclaim(uint32_t hw_doorbell) {\n'
+            '  return ufs_qd_complete_mask(&pipa_ufs_qd_pool, hw_doorbell);\n'
+            '}\n'
+            '__attribute__((unused)) static inline int pipa_ufs_format_unmap(const struct ufs_unmap_range *ranges, size_t count,\n'
+            '                                        uint8_t cdb[UFS_SCSI_UNMAP_CDB_LEN],\n'
+            '                                        uint8_t *buf, size_t buf_len) {\n'
+            '  int plen = ufs_build_unmap_param_list(ranges, count, buf, buf_len);\n'
+            '  if (plen < 0) return plen;\n'
+            '  if (ufs_build_unmap_cdb(cdb, (uint16_t)plen, 0) != 0) return -1;\n'
+            '  return plen;\n'
             '}\n'
         )
         ufs_text = wb_include + ufs_text
@@ -291,17 +313,22 @@ if ARCH == 'arm64e':
     if 'UFSHCD_CAP_HIBERN8_WITH_CLK_GATING' in ufs_text and 'UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8' not in ufs_text:
         ufs_text = ufs_text.replace(
             'if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING)',
-            'if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING) { hba->quirks |= UFS_QUIRK_BROKEN_AUTO_HIBERN8; } // 0215\n'
-            '  if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING)',
+            'if (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING) { hba->quirks |= UFS_QUIRK_BROKEN_AUTO_HIBERN8; } // 0215',
             1,
         )
-    # Ensure 0214 IRQ re-enable guard is present on host_reset error path if present in submodule.
+    # Ensure 0214 IRQ re-enable guard runs on host_reset error exits if present in submodule.
     if 'ufs_qcom_host_reset' in ufs_text and '/* 0214-irq-balance */' not in ufs_text:
-        ufs_text = ufs_text.replace(
-            'return err;',
-            '/* 0214-irq-balance */ return err;',
-            1,
+        old_reset_err = 'return err;'
+        new_reset_err = (
+            '/* 0214-irq-balance */ {\n'
+            '    if (reenable_intr) {\n'
+            '      (void)pipa_ufs_reset_irq_balance(1, 1);\n'
+            '      ufshcd_enable_irq(hba);\n'
+            '    }\n'
+            '    return err;\n'
+            '  }'
         )
+        ufs_text = ufs_text.replace(old_reset_err, new_reset_err, 1)
     ufs_compat_cpp = out / 'NativeUfs.cpp'
     ufs_compat_cpp.write_text(ufs_text)
 

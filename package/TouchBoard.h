@@ -162,4 +162,234 @@ static inline int tb_choose_clock(const uint64_t *level_hz, unsigned n, unsigned
     }
     return found?0:-1;
 }
+// ============================================================================
+// 10-finger Multi-Touch HID report builder & contact state table
+// ============================================================================
+#define PIPA_MT_MAX_CONTACTS  10u
+#define PIPA_MT_REPORT_ID     3u
+#define PIPA_MT_TIP_SWITCH    (1u << 0)
+#define PIPA_MT_IN_RANGE      (1u << 1)
+#define PIPA_MT_HID_MAX_COORD 32767u
+
+struct pipa_mt_contact {
+    uint8_t  active;
+    uint8_t  id;
+    uint16_t x;
+    uint16_t y;
+    uint16_t pressure;
+};
+
+struct pipa_mt_frame {
+    uint16_t scan_time;
+    uint8_t  count;
+    struct pipa_mt_contact contacts[PIPA_MT_MAX_CONTACTS];
+};
+
+struct pipa_mt_state {
+    int      prev_ids[PIPA_MT_MAX_CONTACTS];
+    uint16_t prev_x[PIPA_MT_MAX_CONTACTS];
+    uint16_t prev_y[PIPA_MT_MAX_CONTACTS];
+};
+
+struct __attribute__((packed)) pipa_mt_hid_slot {
+    uint8_t  flags;      // bit 0 = Tip Switch, bit 1 = In-Range
+    uint8_t  contact_id;
+    uint16_t x;          // 0..32767
+    uint16_t y;          // 0..32767
+};
+
+struct __attribute__((packed)) pipa_mt_hid_report {
+    uint8_t  report_id;  // PIPA_MT_REPORT_ID (3)
+    struct pipa_mt_hid_slot slots[PIPA_MT_MAX_CONTACTS];
+    uint8_t  contact_count;
+    uint16_t scan_time;  // 100 us ticks (mod 65536)
+};
+
+static inline void pipa_mt_state_init(struct pipa_mt_state *st) {
+    if (!st) return;
+    for (unsigned i = 0; i < PIPA_MT_MAX_CONTACTS; ++i) {
+        st->prev_ids[i] = -1;
+        st->prev_x[i] = 0u;
+        st->prev_y[i] = 0u;
+    }
+}
+
+static inline uint16_t pipa_mt_scale_coord(int32_t value, int32_t max_val) {
+    if (value <= 0 || max_val <= 0) return 0u;
+    if (value >= max_val) return PIPA_MT_HID_MAX_COORD;
+    return (uint16_t)(((uint64_t)(uint32_t)value * (uint64_t)PIPA_MT_HID_MAX_COORD) /
+                      (uint64_t)(uint32_t)max_val);
+}
+
+// Build a 10-finger Multi-Touch HID report with Contact ID, Tip Switch, In-Range, X/Y, Contact Count, and Scan Time.
+// Contacts present in `st` but absent from `frame` are emitted lifted (In-Range=1, Tip Switch=0) at their last X/Y.
+// Returns total emitted contact slots (0 when idle with no lifts to send).
+static inline unsigned pipa_mt_build_hid_report(struct pipa_mt_state *st,
+                                                const struct pipa_mt_frame *frame,
+                                                struct pipa_mt_hid_report *out) {
+    if (!st || !frame || !out) return 0u;
+    __builtin_memset(out, 0, sizeof *out);
+    out->report_id = PIPA_MT_REPORT_ID;
+    out->scan_time = frame->scan_time;
+
+    unsigned count = frame->count;
+    if (count > PIPA_MT_MAX_CONTACTS) count = PIPA_MT_MAX_CONTACTS;
+    unsigned slot = 0u;
+    int cur_ids[PIPA_MT_MAX_CONTACTS];
+    uint16_t cur_x[PIPA_MT_MAX_CONTACTS];
+    uint16_t cur_y[PIPA_MT_MAX_CONTACTS];
+    for (unsigned i = 0; i < PIPA_MT_MAX_CONTACTS; ++i) {
+        cur_ids[i] = -1;
+        cur_x[i] = 0u;
+        cur_y[i] = 0u;
+    }
+
+    for (unsigned i = 0; i < count && slot < PIPA_MT_MAX_CONTACTS; ++i) {
+        const struct pipa_mt_contact *c = &frame->contacts[i];
+        if (!c->active) continue;
+        uint16_t x = c->x > PIPA_MT_HID_MAX_COORD ? PIPA_MT_HID_MAX_COORD : c->x;
+        uint16_t y = c->y > PIPA_MT_HID_MAX_COORD ? PIPA_MT_HID_MAX_COORD : c->y;
+        cur_ids[slot] = (int)c->id;
+        cur_x[slot] = x;
+        cur_y[slot] = y;
+        out->slots[slot].flags = (uint8_t)(PIPA_MT_TIP_SWITCH | PIPA_MT_IN_RANGE);
+        out->slots[slot].contact_id = c->id;
+        out->slots[slot].x = x;
+        out->slots[slot].y = y;
+        ++slot;
+    }
+
+    unsigned active_count = slot;
+    for (unsigned j = 0; j < PIPA_MT_MAX_CONTACTS && slot < PIPA_MT_MAX_CONTACTS; ++j) {
+        if (st->prev_ids[j] < 0) continue;
+        int kept = 0;
+        for (unsigned i = 0; i < active_count; ++i) {
+            if (cur_ids[i] == st->prev_ids[j]) { kept = 1; break; }
+        }
+        if (!kept) {
+            out->slots[slot].flags = PIPA_MT_IN_RANGE;  // lifted, still in range
+            out->slots[slot].contact_id = (uint8_t)st->prev_ids[j];
+            out->slots[slot].x = st->prev_x[j];
+            out->slots[slot].y = st->prev_y[j];
+            ++slot;
+        }
+    }
+
+    for (unsigned j = 0; j < PIPA_MT_MAX_CONTACTS; ++j) {
+        st->prev_ids[j] = cur_ids[j];
+        st->prev_x[j] = cur_x[j];
+        st->prev_y[j] = cur_y[j];
+    }
+
+    out->contact_count = (uint8_t)slot;
+    return slot;
+}
+
+// Pack the 62-byte Report ID 3 buffer ({id, 10x6B slots, count}) matching PipaMacHidInput's HID descriptor.
+static inline unsigned pipa_mt_build_screen_report62(struct pipa_mt_state *st,
+                                                     unsigned count, const int *ids,
+                                                     const int *xs, const int *ys,
+                                                     int32_t max_x, int32_t max_y,
+                                                     uint8_t out_buf[1u + PIPA_MT_MAX_CONTACTS * 6u + 1u]) {
+    if (!st || !out_buf) return 0u;
+    struct pipa_mt_frame frame;
+    __builtin_memset(&frame, 0, sizeof frame);
+    if (count > PIPA_MT_MAX_CONTACTS) count = PIPA_MT_MAX_CONTACTS;
+    for (unsigned i = 0; i < count; ++i) {
+        frame.contacts[i].active = 1u;
+        frame.contacts[i].id = (uint8_t)(ids[i] & 0xff);
+        frame.contacts[i].x = pipa_mt_scale_coord(xs[i], max_x);
+        frame.contacts[i].y = pipa_mt_scale_coord(ys[i], max_y);
+    }
+    frame.count = (uint8_t)count;
+
+    struct pipa_mt_hid_report rep;
+    unsigned emitted = pipa_mt_build_hid_report(st, &frame, &rep);
+    __builtin_memset(out_buf, 0, 1u + PIPA_MT_MAX_CONTACTS * 6u + 1u);
+    out_buf[0] = PIPA_MT_REPORT_ID;
+    for (unsigned i = 0; i < emitted && i < PIPA_MT_MAX_CONTACTS; ++i) {
+        uint8_t *f = out_buf + 1u + i * 6u;
+        f[0] = rep.slots[i].flags;
+        f[1] = rep.slots[i].contact_id;
+        f[2] = (uint8_t)(rep.slots[i].x & 0xffu);
+        f[3] = (uint8_t)(rep.slots[i].x >> 8);
+        f[4] = (uint8_t)(rep.slots[i].y & 0xffu);
+        f[5] = (uint8_t)(rep.slots[i].y >> 8);
+    }
+    out_buf[1u + PIPA_MT_MAX_CONTACTS * 6u] = (uint8_t)emitted;
+    return emitted;
+}
+
+// Dynamic CSOT vs Tianma panel/touch firmware selector (maakiopus/linux-pipa-patches 0019/0020).
+// Decodes panel maker from TLMM GPIO 30 IO register and picks the matching firmware blob with safe fallback.
+static inline int touch_select_panel_firmware(uint32_t gpio30_io_reg,
+                                              const uint8_t *tm_data, uint32_t tm_size,
+                                              const uint8_t *csot_data, uint32_t csot_size,
+                                              uint8_t *out_maker,
+                                              const uint8_t **out_data, uint32_t *out_size,
+                                              int *out_is_csot) {
+    uint8_t maker = tb_panel_maker_from_gpio30(gpio30_io_reg);
+    if (out_maker) *out_maker = maker;
+    return tb_select_fw_blob(maker, tm_data, tm_size, csot_data, csot_size,
+                             out_data, out_size, out_is_csot);
+}
+
+
+// Default display & touch mounting rotation on macOS (270 deg CW / 90 deg CCW = Xiaomi Pad 6
+// standard landscape: front camera on top bezel, POGO keyboard on bottom, USB-C on right).
+#define TB_DEFAULT_ROTATION_MACOS 270u
+
+static inline uint32_t tb_sanitize_rotation(uint32_t deg) {
+    return (deg == 0u || deg == 90u || deg == 180u || deg == 270u) ? deg : 0u;
+}
+
+// Normalize a raw NT36532-cascade portrait touch coordinate (0..max_x, 0..max_y):
+//   1. Clamp to [0, max_x] x [0, max_y].
+//   2. When fix_csot_right_y != 0 (CSOT 0x36 panel running Tianma-fallback firmware), the
+//      right-half Slave IC (x >= max_x / 2) reports inverted Y relative to the left-half
+//      Master IC; un-invert it via y = max_y - y so both halves agree in portrait.
+//   3. Apply clockwise desktop rotation (rot_deg in {0, 90, 180, 270}) to match macOS
+//      WindowServer orientation so touch maps 1:1 to the rotated display.
+static inline void tb_normalize_point(int32_t x, int32_t y, int32_t max_x, int32_t max_y,
+                                      int fix_csot_right_y, uint32_t rot_deg,
+                                      int32_t *out_x, int32_t *out_y,
+                                      int32_t *out_max_x, int32_t *out_max_y) {
+    if (max_x <= 0) max_x = 1;
+    if (max_y <= 0) max_y = 1;
+    if (x < 0) x = 0;
+    else if (x > max_x) x = max_x;
+    if (y < 0) y = 0;
+    else if (y > max_y) y = max_y;
+
+    if (fix_csot_right_y && x >= (max_x / 2)) {
+        y = max_y - y;
+    }
+
+    int32_t rx = x, ry = y, rmx = max_x, rmy = max_y;
+    switch (tb_sanitize_rotation(rot_deg)) {
+    case 90u:
+        rx = max_y - y;
+        ry = x;
+        rmx = max_y;
+        rmy = max_x;
+        break;
+    case 180u:
+        rx = max_x - x;
+        ry = max_y - y;
+        break;
+    case 270u:
+        rx = y;
+        ry = max_x - x;
+        rmx = max_y;
+        rmy = max_x;
+        break;
+    default:
+        break;
+    }
+    if (out_x) *out_x = rx;
+    if (out_y) *out_y = ry;
+    if (out_max_x) *out_max_x = rmx;
+    if (out_max_y) *out_max_y = rmy;
+}
+
 #endif

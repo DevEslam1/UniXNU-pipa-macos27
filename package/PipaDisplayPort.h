@@ -23,6 +23,10 @@ void pipa_dp_probe(void);
 // Returns 1 if external DP sink is trained & active, 0 otherwise.
 int pipa_dp_is_link_trained(void);
 
+// Type-C HPD hook enforcing 0197 (mux-before-HPD) and 0198 (defer while mux not ready).
+// Returns 0 if applied, 1 if deferred pending mux readiness, <0 on invalid state.
+int pipa_dp_on_typec_hpd(int high, int mux_ready);
+
 // Diagnostic log line and counters consumed by BootRamoops.c (weak_import).
 extern char native_dp_row[160];
 extern volatile uint32_t native_dp_stats[16];

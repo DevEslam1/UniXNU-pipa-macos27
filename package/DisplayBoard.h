@@ -1423,6 +1423,12 @@ static inline int pipa_disp_run_stage(uint32_t target_stage, uint32_t target_hz,
     return 0;
 }
 
+// Pure-C power sequence helper for platform sleep/wake orchestrator:
+// on == 0 -> DCS 0x28/0x10 (blank); on != 0 -> DCS 0x11/0x29 (unblank).
+static inline int pipa_disp_set_power_seq(const pipa_disp_ops_t *ops, pipa_disp_state_t *st, int on) {
+    return pipa_disp_panel_blank(ops, st, on ? 0 : 1);
+}
+
 #ifdef __cplusplus
 }
 #endif

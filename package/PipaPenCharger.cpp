@@ -464,7 +464,16 @@ void penThread(void *, wait_result_t) {
     // Configure falling-edge non-threaded TLMM IRQ on PEN_GPIO_RX_IRQ (GPIO 113 NORTH, Linux patch 0102).
     wr32(gPen.tlmm.va, pen_tlmm_ctl_off(PEN_GPIO_RX_IRQ) + PEN_GPIO_INTR_STATUS_OFF, 0u);
     wr32(gPen.tlmm.va, pen_tlmm_ctl_off(PEN_GPIO_RX_IRQ) + PEN_GPIO_INTR_CFG_OFF, pen_tlmm_intr_cfg_falling());
-    if (&armcpu_spi_attach != nullptr) {
+    uint32_t penTouchArg = 0u, penTouchIrqArg = 1u;
+    (void)PE_parse_boot_argn("pipa-touch", &penTouchArg, sizeof penTouchArg);
+    (void)PE_parse_boot_argn("pipa-touch-irq", &penTouchIrqArg, sizeof penTouchIrqArg);
+    const bool touchOwnsTlmmIrq = ((penTouchArg & 0xffu) != 0u) && (penTouchIrqArg != 0u);
+    if (touchOwnsTlmmIrq) {
+        // TouchProbe owns INTID 240 exclusively and fans out to pipa_pen_on_tlmm_irq().
+        gPen.irqAttached = true;
+        IOLog("PipaPenCharger: deferring INTID %u to TouchProbe (shared via TouchProbe)\n",
+              PEN_TLMM_SUMMARY_INTID);
+    } else if (&armcpu_spi_attach != nullptr) {
         uint32_t rb = 0;
         uint64_t router = 0;
         IOReturn irc = armcpu_spi_attach(PEN_TLMM_SUMMARY_INTID, false, penTlmmSpiHandler, nullptr, &rb, &router);

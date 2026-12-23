@@ -277,6 +277,12 @@ __attribute__((noinline)) static void pipa_unlink_prefix_in_dir(proc_t p, uint64
 // NativeLegacyDisplay only accepts native 1800x2880 full-frame swaps; any scaled mode
 // saved in system or per-user WindowServer preferences causes validateSwap reason=3 (black screen).
 static void pipa_reset_display_prefs(proc_t p, uint64_t scratch) {
+ int keep_prefs = 0;
+ PE_parse_boot_argn("pipa-keep-display-prefs", &keep_prefs, sizeof(keep_prefs));
+ if (keep_prefs != 0) {
+  printf("pipa: keeping WindowServer display prefs (pipa-keep-display-prefs=%d)\n", keep_prefs);
+  return;
+ }
  pipa_unlink_if_exists(p, scratch, "/Library/Preferences/com.apple.windowserver.displays.plist");
  pipa_unlink_if_exists(p, scratch, "/Library/Preferences/com.apple.windowserver.plist");
 

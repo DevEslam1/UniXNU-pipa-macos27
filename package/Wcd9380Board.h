@@ -338,4 +338,72 @@ static inline int wcd_match_mbhc_button_mv(uint32_t mv) {
     return -1;
 }
 
+// 0059-arm64-dts-sm8250-xiaomi-pipa-Add-WCD9380-microphones.patch:
+// Full WCD9380 analog microphone routing table (AMIC1..5 -> MICBIAS1..4, ADC1..4 -> TX SWR_ADC0..3).
+#define WCD_AMIC_COUNT                  5u
+#define WCD_ACTIVE_AMIC_COUNT           4u
+
+struct wcd_amic_route {
+    uint8_t amic_id;      // 1..5 (AMIC1..AMIC5)
+    uint8_t micbias_id;   // 1..4 (MICBIAS1..MICBIAS4)
+    uint8_t adc_id;       // 1..4 (0 = unused/headset alternate)
+    uint8_t swr_adc_ch;   // TX SWR_ADC0..3 (0..3, 0xFF = unmapped)
+};
+
+static const struct wcd_amic_route kPipaAmicRoutes[WCD_AMIC_COUNT] = {
+    { 1u, 1u, 1u, 0u },   // AMIC1 -> MIC BIAS1 -> ADC1 -> TX SWR_ADC0
+    { 2u, 2u, 2u, 1u },   // AMIC2 -> MIC BIAS2 -> ADC2 -> TX SWR_ADC1
+    { 3u, 3u, 3u, 2u },   // AMIC3 -> MIC BIAS3 -> ADC3 -> TX SWR_ADC2
+    { 4u, 3u, 4u, 3u },   // AMIC4 -> MIC BIAS3 -> ADC4 -> TX SWR_ADC3
+    { 5u, 4u, 0u, 0xFFu } // AMIC5 -> MIC BIAS4 (unrouted to ADC in default quad profile)
+};
+
+// Return 1-based MICBIAS ID (1..4) for AMIC `amic_id` (1..5), or 0 if invalid.
+static inline uint8_t wcd_amic_to_micbias(uint8_t amic_id) {
+    for (size_t i = 0; i < WCD_AMIC_COUNT; ++i) {
+        if (kPipaAmicRoutes[i].amic_id == amic_id) return kPipaAmicRoutes[i].micbias_id;
+    }
+    return 0u;
+}
+
+// Convert a bitmask of AMICs (bit 0 = AMIC1 .. bit 4 = AMIC5) to the required MICBIAS1..4 bitmask (bits 0..3).
+static inline uint32_t wcd_amic_mask_to_micbias_mask(uint32_t amic_mask) {
+    uint32_t bias_mask = 0u;
+    for (size_t i = 0; i < WCD_AMIC_COUNT; ++i) {
+        if ((amic_mask & (1u << (kPipaAmicRoutes[i].amic_id - 1u))) != 0u) {
+            bias_mask |= (1u << (kPipaAmicRoutes[i].micbias_id - 1u));
+        }
+    }
+    return bias_mask;
+}
+
+// 0057 (lpass-va-macro) & 0058 (pinctrl-lpass-lpi): bounded clock-enable retry helpers.
+#define WCD_VA_CLK_ENABLE_RETRIES       20u
+#define WCD_LPI_CLK_ENABLE_RETRIES      10u
+#define WCD_CLK_ENABLE_RETRY_MS         100u
+
+typedef int (*wcd_clk_enable_fn)(void *ctx);
+typedef void (*wcd_delay_ms_fn)(void *ctx, uint32_t ms);
+
+// Retry `enable_fn` up to `max_retries` times with `delay_ms` pause on failure.
+// Returns 0 on success or the last non-zero error code.
+static inline int wcd_enable_with_retry(wcd_clk_enable_fn enable_fn,
+                                        wcd_delay_ms_fn delay_fn,
+                                        void *ctx,
+                                        uint32_t max_retries,
+                                        uint32_t delay_ms,
+                                        uint32_t *out_attempts) {
+    if (!enable_fn || max_retries == 0u) return -1;
+    int rc = -1;
+    uint32_t attempt = 0u;
+    while (attempt < max_retries) {
+        ++attempt;
+        rc = enable_fn(ctx);
+        if (rc == 0) break;
+        if (attempt < max_retries && delay_fn) delay_fn(ctx, delay_ms);
+    }
+    if (out_attempts) *out_attempts = attempt;
+    return rc;
+}
+
 #endif

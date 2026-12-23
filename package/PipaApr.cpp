@@ -54,10 +54,17 @@ void receive(void *, const uint8_t *data, uint32_t length) {
     IOLockUnlock(gLock);
     void (*listener)(const uint8_t *, uint32_t) = __atomic_load_n(&gListener, __ATOMIC_ACQUIRE);
     if (listener) listener(data, length);
-    if (gInfo.received <= 24 && length >= 20) {
-        uint32_t w[5];
-        memcpy(w, data, sizeof w);
-        IOLog("PipaApr: answer opcode %x from service %u, %u bytes\n", w[4], (w[1] >> 0) & 0xff, length);
+    if (length >= 20) {
+        uint32_t w[7] = {};
+        const uint32_t copyLen = length < sizeof w ? length : (uint32_t)sizeof w;
+        memcpy(w, data, copyLen);
+        // 0239/0231: track APR_BASIC_RSP_RESULT (0x110e8) for LPASS core HW vote (0x100f4) & devote (0x100f6).
+        if (w[4] == 0x110e8u && copyLen >= 28u && (w[5] == 0x100f4u || w[5] == 0x100f6u)) {
+            IOLog("PipaApr: LPASS core %s rsp status=%x\n",
+                  w[5] == 0x100f4u ? "vote" : "devote", w[6]);
+        } else if (gInfo.received <= 24) {
+            IOLog("PipaApr: answer opcode %x from service %u, %u bytes\n", w[4], (w[1] >> 0) & 0xff, length);
+        }
     }
 }
 }  // namespace

@@ -878,4 +878,176 @@ static inline int sleep_rpmh_stat_delta(const struct sleep_rpmh_stat *before,
     return 0;
 }
 
+// ============================================================================
+// Unified Platform Suspend/Resume Orchestrator (0209 USB-C + 0212 LPASS LPI)
+//   Suspend order: Display/Backlight off -> Wi-Fi -> BT -> LPASS LPI (0212) -> PSCI s2idle/suspend
+//   Resume order:  PSCI resume -> LPASS LPI -> BT -> Wi-Fi -> Display/Backlight on -> USB-C recheck (0209)
+// ============================================================================
+
+#define PIPA_PM_MAX_STEPS 8u
+
+enum pipa_pm_step {
+    PIPA_PM_STEP_DISPLAY_BACKLIGHT = 0,
+    PIPA_PM_STEP_WIFI              = 1,
+    PIPA_PM_STEP_BT                = 2,
+    PIPA_PM_STEP_LPASS_LPI         = 3,  // linux-pipa-patches 0212
+    PIPA_PM_STEP_PSCI_SUSPEND      = 4,
+    PIPA_PM_STEP_USBC_RECHECK      = 5,  // linux-pipa-patches 0209 (resume only)
+};
+
+struct pipa_pm_plan {
+    enum pipa_pm_step steps[PIPA_PM_MAX_STEPS];
+    uint32_t count;
+};
+
+struct pipa_pm_ops {
+    int (*display_set_power)(int on);
+    int (*backlight_set_suspended)(int suspended);
+    int (*wifi_suspend)(void);
+    int (*wifi_resume)(void);
+    int (*bt_suspend)(void);
+    int (*bt_resume)(void);
+    int (*lpass_lpi_suspend)(void);
+    int (*lpass_lpi_resume)(void);
+    int (*psci_enter_suspend)(void);
+    int (*usbc_recheck_port)(void);
+};
+
+struct pipa_pm_state {
+    uint8_t  suspended;
+    uint32_t completed_mask;
+    int      last_error;
+    int      last_failed_step;
+    uint32_t suspend_cycles;
+    uint32_t resume_cycles;
+};
+
+static inline void pipa_pm_state_init(struct pipa_pm_state *st) {
+    if (!st) return;
+    st->suspended = 0u;
+    st->completed_mask = 0u;
+    st->last_error = 0;
+    st->last_failed_step = -1;
+    st->suspend_cycles = 0u;
+    st->resume_cycles = 0u;
+}
+
+static inline int pipa_pm_plan_suspend(struct pipa_pm_plan *out) {
+    if (!out) return -1;
+    out->steps[0] = PIPA_PM_STEP_DISPLAY_BACKLIGHT;
+    out->steps[1] = PIPA_PM_STEP_WIFI;
+    out->steps[2] = PIPA_PM_STEP_BT;
+    out->steps[3] = PIPA_PM_STEP_LPASS_LPI;
+    out->steps[4] = PIPA_PM_STEP_PSCI_SUSPEND;
+    out->count = 5u;
+    return 0;
+}
+
+static inline int pipa_pm_plan_resume(struct pipa_pm_plan *out) {
+    if (!out) return -1;
+    out->steps[0] = PIPA_PM_STEP_PSCI_SUSPEND;
+    out->steps[1] = PIPA_PM_STEP_LPASS_LPI;
+    out->steps[2] = PIPA_PM_STEP_BT;
+    out->steps[3] = PIPA_PM_STEP_WIFI;
+    out->steps[4] = PIPA_PM_STEP_DISPLAY_BACKLIGHT;
+    out->steps[5] = PIPA_PM_STEP_USBC_RECHECK;
+    out->count = 6u;
+    return 0;
+}
+
+static inline int pipa_pm_run_suspend_step(enum pipa_pm_step step, const struct pipa_pm_ops *ops) {
+    if (!ops) return 0;
+    switch (step) {
+        case PIPA_PM_STEP_DISPLAY_BACKLIGHT: {
+            int r1 = ops->backlight_set_suspended ? ops->backlight_set_suspended(1) : 0;
+            int r2 = ops->display_set_power ? ops->display_set_power(0) : 0;
+            return (r1 != 0) ? r1 : r2;
+        }
+        case PIPA_PM_STEP_WIFI:
+            return ops->wifi_suspend ? ops->wifi_suspend() : 0;
+        case PIPA_PM_STEP_BT:
+            return ops->bt_suspend ? ops->bt_suspend() : 0;
+        case PIPA_PM_STEP_LPASS_LPI:
+            return ops->lpass_lpi_suspend ? ops->lpass_lpi_suspend() : 0;
+        case PIPA_PM_STEP_PSCI_SUSPEND:
+            return ops->psci_enter_suspend ? ops->psci_enter_suspend() : 0;
+        default:
+            return 0;
+    }
+}
+
+static inline int pipa_pm_run_resume_step(enum pipa_pm_step step, const struct pipa_pm_ops *ops) {
+    if (!ops) return 0;
+    switch (step) {
+        case PIPA_PM_STEP_PSCI_SUSPEND:
+            return 0;
+        case PIPA_PM_STEP_LPASS_LPI:
+            return ops->lpass_lpi_resume ? ops->lpass_lpi_resume() : 0;
+        case PIPA_PM_STEP_BT:
+            return ops->bt_resume ? ops->bt_resume() : 0;
+        case PIPA_PM_STEP_WIFI:
+            return ops->wifi_resume ? ops->wifi_resume() : 0;
+        case PIPA_PM_STEP_DISPLAY_BACKLIGHT: {
+            int r1 = ops->display_set_power ? ops->display_set_power(1) : 0;
+            int r2 = ops->backlight_set_suspended ? ops->backlight_set_suspended(0) : 0;
+            return (r1 != 0) ? r1 : r2;
+        }
+        case PIPA_PM_STEP_USBC_RECHECK:
+            return ops->usbc_recheck_port ? ops->usbc_recheck_port() : 0;
+        default:
+            return 0;
+    }
+}
+
+static inline int pipa_pm_execute_suspend(struct pipa_pm_state *st, const struct pipa_pm_ops *ops) {
+    if (!st) return -1;
+    struct pipa_pm_plan plan;
+    pipa_pm_plan_suspend(&plan);
+    st->last_error = 0;
+    st->last_failed_step = -1;
+    st->completed_mask = 0u;
+
+    for (uint32_t i = 0u; i < plan.count; ++i) {
+        enum pipa_pm_step step = plan.steps[i];
+        int rc = pipa_pm_run_suspend_step(step, ops);
+        if (rc != 0) {
+            st->last_error = rc;
+            st->last_failed_step = (int)step;
+            // Roll back already-completed steps in reverse order
+            for (int j = (int)i - 1; j >= 0; --j) {
+                (void)pipa_pm_run_resume_step(plan.steps[j], ops);
+                st->completed_mask &= ~(1u << (unsigned)plan.steps[j]);
+            }
+            return rc;
+        }
+        st->completed_mask |= (1u << (unsigned)step);
+    }
+    st->suspended = 1u;
+    st->suspend_cycles++;
+    return 0;
+}
+
+static inline int pipa_pm_execute_resume(struct pipa_pm_state *st, const struct pipa_pm_ops *ops) {
+    if (!st) return -1;
+    struct pipa_pm_plan plan;
+    pipa_pm_plan_resume(&plan);
+    int first_err = 0;
+    st->last_error = 0;
+    st->last_failed_step = -1;
+
+    for (uint32_t i = 0u; i < plan.count; ++i) {
+        enum pipa_pm_step step = plan.steps[i];
+        int rc = pipa_pm_run_resume_step(step, ops);
+        if (rc != 0 && first_err == 0) {
+            first_err = rc;
+            st->last_error = rc;
+            st->last_failed_step = (int)step;
+        }
+        st->completed_mask &= ~(1u << (unsigned)step);
+    }
+    st->suspended = 0u;
+    st->resume_cycles++;
+    return first_err;
+}
+
 #endif

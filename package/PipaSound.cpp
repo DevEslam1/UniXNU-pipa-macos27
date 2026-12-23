@@ -186,6 +186,13 @@ bool command(const char *what, uint8_t service, uint32_t opcode, const void *pay
         if (a.opcode == kReadDone)  {inFinished(a);  continue;}
         if (reply && a.opcode == reply) {if (out) *out = a; return true;}
         if (a.opcode == kBasicResult && a.word[0] == opcode) {
+            // 0239 (q6afe): DSP answers AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST (0x100f4)
+            // with an APR basic response carrying the request opcode while caller waits for 0x100f5.
+            if (opcode == 0x100f4u && reply == 0x100f5u) {
+                if (out) {a.opcode = reply; *out = a;}
+                if (a.word[1]) {IOLog("PipaSound: %s refused, status %x\n", what, a.word[1]); return false;}
+                return true;
+            }
             if (!a.word[1] && !reply) return true;
             if (a.word[1]) {IOLog("PipaSound: %s refused, status %x\n", what, a.word[1]); return false;}
         }
@@ -211,17 +218,26 @@ bool afeClock(const char *what, uint32_t clkId, uint32_t hz) {
 bool rxClock(uint32_t hz) {
     return afeClock(hz ? "rx clock on" : "rx clock off", 0x204u, hz);
 }
-// SM8250 QDSP6 AFE remote LPASS core HW power votes (q6afe.c: 0x100f4 -> rsp 0x100f5 returning client_handle).
-bool voteLpassHw(const char *what, uint32_t hwBlockId, const char *clientName) {
+// SM8250 QDSP6 AFE remote LPASS core HW power votes (q6afe.c: 0x100f4 -> rsp 0x100f5 / basic rsp 0x100f4; 0239).
+uint32_t gLpassMacroHandle;
+uint32_t gLpassDcodecHandle;
+bool voteLpassHw(const char *what, uint32_t hwBlockId, const char *clientName, uint32_t *outHandle) {
     struct __attribute__((packed)) {uint32_t hw_block_id; char client_name[8];} p = {hwBlockId, {}};
     for (unsigned i = 0; i < 7 && clientName[i]; ++i) p.client_name[i] = clientName[i];
     Answer a = {};
-    return command(what, kAfe, 0x100f4u, &p, sizeof p, 0, 0, 0x100f5u, &a);
+    const bool ok = command(what, kAfe, 0x100f4u, &p, sizeof p, 0, 0, 0x100f5u, &a);
+    if (ok && outHandle && a.length >= 4u) *outHandle = a.word[0];
+    return ok;
+}
+// 0231 (q6afe): send AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST (0x100f6) synchronously.
+__attribute__((unused)) bool devoteLpassHw(const char *what, uint32_t hwBlockId, uint32_t clientHandle) {
+    struct __attribute__((packed)) {uint32_t hw_block_id; uint32_t client_handle;} p = {hwBlockId, clientHandle};
+    return command(what, kAfe, 0x100f6u, &p, sizeof p, 0, 0);
 }
 void enableLpassCodecClocks() {
     // Q6AFE_LPASS_CORE_HW_MACRO_BLOCK (0x3) + Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK (0x4).
-    const bool macro = voteLpassHw("lpass macro vote", 0x3u, "LPASS_M");
-    const bool dcodec = voteLpassHw("lpass dcodec vote", 0x4u, "LPASS_D");
+    const bool macro = voteLpassHw("lpass macro vote", 0x3u, "LPASS_M", &gLpassMacroHandle);
+    const bool dcodec = voteLpassHw("lpass dcodec vote", 0x4u, "LPASS_D", &gLpassDcodecHandle);
     // SM8250 LPASS macro core clocks (q6afe.h): VA (0x30b/0x310), TX (0x30c/0x30d), RX (0x30e/0x30f) @ 19.2 MHz.
     const bool vaClk  = afeClock("va core mclk",    0x30bu, 19200000u);
     const bool va2Clk = afeClock("va core 2x mclk", 0x310u, 19200000u);
@@ -229,8 +245,9 @@ void enableLpassCodecClocks() {
     const bool txNpl  = afeClock("tx core npl",     0x30du, 19200000u);
     (void)afeClock("rx core mclk", 0x30eu, 19200000u);
     (void)afeClock("rx core npl",  0x30fu, 19200000u);
-    IOLog("PipaSound: LPASS codec votes macro=%d dcodec=%d va=%d/%d tx=%d/%d\n",
-          macro ? 1 : 0, dcodec ? 1 : 0, vaClk ? 1 : 0, va2Clk ? 1 : 0, txClk ? 1 : 0, txNpl ? 1 : 0);
+    IOLog("PipaSound: LPASS codec votes macro=%d(h=%x) dcodec=%d(h=%x) va=%d/%d tx=%d/%d\n",
+          macro ? 1 : 0, gLpassMacroHandle, dcodec ? 1 : 0, gLpassDcodecHandle,
+          vaClk ? 1 : 0, va2Clk ? 1 : 0, txClk ? 1 : 0, txNpl ? 1 : 0);
 }
 
 bool startRxLine() {
@@ -644,8 +661,10 @@ void soundThread(void *, wait_result_t) {
     // Verification hook matching https://unixnu.com/porting/audio Section 5: audio=4 runs direct capture self-test.
     if (audioStage == 4u) runDirectCaptureTest();
 
-    // adsp=4 or audio>=12: arm AW88261 speakers at safe -12 dB ceiling unless IV2CH feedback is active.
+    // adsp=4 or audio>=12: arm AW88261 speakers. When pipa-audio-iv2ch=1, start IV2CH feedback
+    // BEFORE computing the initial ceiling so the amp cap isn't stuck at -12.0 dB until first stream start.
     if (adspStage >= 4u || audioStage >= 12u) {
+        if (gIvFeedbackEnabled) (void)startIvFeedbackLine();
         const uint32_t cap = aw_safe_cap_steps(gIvFeedbackRunning ? 1 : 0, gAllowFullScale ? 1 : 0);
         const int setup = pipa_audio_amps("setup", 0), check = setup ? setup : pipa_audio_amps("check", 0);
         const int armed = setup ? setup : pipa_audio_amps("on", cap);

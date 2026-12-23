@@ -602,4 +602,281 @@ static inline int fc_advertised_allows_pump(uint32_t advertised_ma, int input_su
     return 1;
 }
 
+// ============================================================================
+// 5. SPMI PMIC Arbiter v5 Constants for Direct SMB5 Writes (0037, 0095, 0207)
+//    Matches SM8250 layout in ThermalBoard.h / RtcPowerBoard.h / PipaRtcPower.cpp
+// ============================================================================
+
+#define FC_SPMI_CORE_BASE               0x0C440000ULL
+#define FC_SPMI_CHNLS_BASE              0x0C600000ULL
+#define FC_SPMI_OBSRVR_BASE             0x0E600000ULL
+#define FC_SPMI_CNFG_BASE               0x0C40A000ULL
+#define FC_SPMI_CORE_SIZE               0x00004000ULL
+#define FC_SPMI_CNFG_SIZE               0x00002000ULL
+#define FC_SPMI_APID_MAP_OFF            0x0900u
+#define FC_SPMI_CNFG_OWNER_OFF          0x0700u
+#define FC_SPMI_MAX_APIDS               512u
+#define FC_SPMI_OBS_STRIDE              0x0080ULL
+#define FC_SPMI_CHNL_STRIDE             0x10000ULL
+#define FC_SPMI_CMD_OFF                 0x00u
+#define FC_SPMI_STATUS_OFF              0x08u
+#define FC_SPMI_WDATA0_OFF              0x10u
+#define FC_SPMI_RDATA0_OFF              0x18u
+#define FC_SPMI_STATUS_DONE             (1u << 0)
+#define FC_SPMI_STATUS_ERR_MASK         0xFF00u
+
+static inline uint32_t fc_spmi_read_cmd(uint8_t reg) {
+    return (1u << 27) | ((uint32_t)reg << 4);
+}
+
+static inline uint32_t fc_spmi_write_cmd(uint8_t reg) {
+    return (uint32_t)reg << 4;
+}
+
+static inline int fc_spmi_apid_is_ee0(uint32_t cnfg_owner_reg) {
+    return ((cnfg_owner_reg & 7u) == 0u) ? 1 : 0;
+}
+
+// ============================================================================
+// 6. USB-PD PPS (0192 / 0204) PDO/APDO Negotiation & Thermal-Derated Envelope
+//    Supports Fixed 5V/9V/12V PDOs + SPR PPS APDO 3.3-11.0V up to 3.0A (27-33W)
+// ============================================================================
+
+#define FC_PD_CAP_FIXED_5V              (1u << 0)
+#define FC_PD_CAP_FIXED_9V              (1u << 1)
+#define FC_PD_CAP_FIXED_12V             (1u << 2)
+#define FC_PD_CAP_PPS_APDO              (1u << 3)
+
+#define FC_PD_FIXED_5V_MV               5000u
+#define FC_PD_FIXED_9V_MV               9000u
+#define FC_PD_FIXED_12V_MV              12000u
+
+#define FC_PD_PPS_MIN_MV                3300u
+#define FC_PD_PPS_MAX_MV                11000u
+#define FC_PD_PPS_MAX_MA                3000u
+#define FC_PD_PPS_STEP_MV               20u
+#define FC_PD_PPS_STEP_MA               50u
+
+#define FC_PD_MAX_POWER_MW              33000u  // 33W PPS ceiling (Xiaomi Pad 6 pipa)
+#define FC_PD_SAFE_FIXED_CAP_MW         27000u  // 27W Fixed PDO ceiling (9V/3A or 12V/2.25A)
+#define FC_PD_WARM_CAP_MW               27000u  // Tier 1 thermal derating
+#define FC_PD_HOT_CAP_MW                18000u  // Tier 2 thermal derating
+#define FC_PD_CRIT_CAP_MW               10000u  // Tier 3 safe fallback (5V/2A, pump OFF)
+
+// Thermal derating thresholds (aligned with PipaThermal & BQ25970 die limits):
+#define FC_PD_THM_WARM_SOC_MC           38000
+#define FC_PD_THM_HOT_SOC_MC            43000
+#define FC_PD_THM_CRIT_SOC_MC           47000
+#define FC_PD_THM_WARM_DIE_DC           650
+#define FC_PD_THM_HOT_DIE_DC            750
+#define FC_PD_THM_CRIT_DIE_DC           900
+
+enum fc_pd_state {
+    FC_PD_STATE_DISCONNECTED = 0,
+    FC_PD_STATE_FIXED_5V     = 1,
+    FC_PD_STATE_FIXED_HV     = 2,   // 9V or 12V Fixed PDO (> 10W)
+    FC_PD_STATE_PPS_ACTIVE   = 3,   // 3.3-11.0V APDO (2:1 charge-pump eligible)
+    FC_PD_STATE_THM_FALLBACK = 4,   // Derated to safe 5V/2A or bypass
+    FC_PD_STATE_FAULT        = 5,
+};
+
+struct fc_pd_caps {
+    uint32_t cap_mask;         // FC_PD_CAP_* bits
+    uint32_t fixed_max_ma_5v;
+    uint32_t fixed_max_ma_9v;
+    uint32_t fixed_max_ma_12v;
+    uint32_t pps_min_mv;
+    uint32_t pps_max_mv;
+    uint32_t pps_max_ma;
+    uint8_t  pps_obj_pos;      // 1-based PDO position for RDO encoding
+};
+
+struct fc_pd_contract {
+    enum fc_pd_state state;
+    uint8_t  is_pps;
+    uint8_t  thermal_tier;     // 0=cool, 1=warm, 2=hot, 3=critical
+    uint8_t  allow_pump;
+    uint32_t target_mv;
+    uint32_t target_ma;
+    uint32_t power_cap_mw;
+    uint32_t neg_power_mw;
+    uint32_t icl_ma;
+};
+
+static inline uint8_t fc_thermal_derating_tier(int soc_temp_mc, int tdie_deci_c) {
+    if (soc_temp_mc >= FC_PD_THM_CRIT_SOC_MC || tdie_deci_c >= FC_PD_THM_CRIT_DIE_DC) return 3u;
+    if (soc_temp_mc >= FC_PD_THM_HOT_SOC_MC  || tdie_deci_c >= FC_PD_THM_HOT_DIE_DC)  return 2u;
+    if (soc_temp_mc >= FC_PD_THM_WARM_SOC_MC || tdie_deci_c >= FC_PD_THM_WARM_DIE_DC) return 1u;
+    return 0u;
+}
+
+static inline uint32_t fc_pd_tier_cap_mw(uint8_t tier, int is_pps) {
+    if (tier >= 3u) return FC_PD_CRIT_CAP_MW;
+    if (tier == 2u) return FC_PD_HOT_CAP_MW;
+    if (tier == 1u) return FC_PD_WARM_CAP_MW;
+    return is_pps ? FC_PD_MAX_POWER_MW : FC_PD_SAFE_FIXED_CAP_MW;
+}
+
+// Decode a single 32-bit USB-PD Source Capabilities PDO/APDO (USB PD R3.1 Section 6.4.1.2).
+// Returns 1 if recognized and merged into `caps`, 0 if ignored.
+static inline int fc_pd_decode_pdo(uint32_t raw_pdo, uint8_t obj_pos, struct fc_pd_caps *caps) {
+    if (!caps) return 0;
+    uint32_t type = (raw_pdo >> 30) & 0x3u;
+    if (type == 0u) {
+        // Fixed Supply PDO: bits [19:10] voltage (50 mV/LSB), bits [9:0] max current (10 mA/LSB)
+        uint32_t mv = ((raw_pdo >> 10) & 0x3FFu) * 50u;
+        uint32_t ma = (raw_pdo & 0x3FFu) * 10u;
+        if (mv == FC_PD_FIXED_5V_MV) {
+            caps->cap_mask |= FC_PD_CAP_FIXED_5V;
+            if (ma > caps->fixed_max_ma_5v) caps->fixed_max_ma_5v = ma;
+            return 1;
+        }
+        if (mv == FC_PD_FIXED_9V_MV) {
+            caps->cap_mask |= FC_PD_CAP_FIXED_9V;
+            if (ma > caps->fixed_max_ma_9v) caps->fixed_max_ma_9v = ma;
+            return 1;
+        }
+        if (mv == FC_PD_FIXED_12V_MV) {
+            caps->cap_mask |= FC_PD_CAP_FIXED_12V;
+            if (ma > caps->fixed_max_ma_12v) caps->fixed_max_ma_12v = ma;
+            return 1;
+        }
+        return 0;
+    }
+    if (type == 3u) {
+        // APDO: subtype [29:28] == 0 means SPR Programmable Power Supply (PPS)
+        uint32_t subtype = (raw_pdo >> 28) & 0x3u;
+        if (subtype != 0u) return 0;
+        uint32_t min_mv = ((raw_pdo >> 8) & 0xFFu) * 100u;
+        uint32_t max_mv = ((raw_pdo >> 17) & 0xFFu) * 100u;
+        uint32_t max_ma = (raw_pdo & 0x7Fu) * 50u;
+        if (max_mv < FC_PD_PPS_MIN_MV || max_ma == 0u) return 0;
+        if (min_mv < FC_PD_PPS_MIN_MV) min_mv = FC_PD_PPS_MIN_MV;
+        if (max_mv > FC_PD_PPS_MAX_MV) max_mv = FC_PD_PPS_MAX_MV;
+        if (max_ma > FC_PD_PPS_MAX_MA) max_ma = FC_PD_PPS_MAX_MA;
+        if (!(caps->cap_mask & FC_PD_CAP_PPS_APDO) || (max_mv * max_ma > caps->pps_max_mv * caps->pps_max_ma)) {
+            caps->cap_mask |= FC_PD_CAP_PPS_APDO;
+            caps->pps_min_mv = min_mv;
+            caps->pps_max_mv = max_mv;
+            caps->pps_max_ma = max_ma;
+            caps->pps_obj_pos = obj_pos;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+// Encode a 32-bit USB-PD Programmable RDO (USB PD R3.1 Section 6.4.2.3).
+static inline uint32_t fc_pd_build_pps_rdo(uint8_t obj_pos, uint32_t req_mv, uint32_t req_ma) {
+    if (req_mv < FC_PD_PPS_MIN_MV) req_mv = FC_PD_PPS_MIN_MV;
+    if (req_mv > FC_PD_PPS_MAX_MV) req_mv = FC_PD_PPS_MAX_MV;
+    if (req_ma > FC_PD_PPS_MAX_MA) req_ma = FC_PD_PPS_MAX_MA;
+    uint32_t v_units = req_mv / FC_PD_PPS_STEP_MV;  // 20 mV units, 11 bits [19:9]
+    uint32_t i_units = req_ma / FC_PD_PPS_STEP_MA;  // 50 mA units, 7 bits [6:0]
+    return (((uint32_t)obj_pos & 0x7u) << 28) |
+           ((v_units & 0x7FFu) << 9) |
+           (i_units & 0x7Fu);
+}
+
+// Negotiate optimal safe USB-PD / PPS contract with thermal derating.
+// Scales safely above 10W (18W/27W/33W) when a PD/PPS adapter is attached and thermal/fault gates pass.
+static inline int fc_pd_negotiate(const struct fc_pd_caps *caps,
+                                  int vbat_mv,
+                                  int soc_temp_mc,
+                                  int tdie_deci_c,
+                                  int input_suspend_mode,
+                                  int fault_active,
+                                  struct fc_pd_contract *out) {
+    if (!out) return -1;
+    __builtin_memset(out, 0, sizeof *out);
+    if (!caps || caps->cap_mask == 0u) {
+        out->state = FC_PD_STATE_DISCONNECTED;
+        return 0;
+    }
+    if (fault_active || input_suspend_mode == FC_SUSPEND_USB) {
+        out->state = FC_PD_STATE_FAULT;
+        out->target_mv = FC_PD_FIXED_5V_MV;
+        out->target_ma = 0u;
+        out->icl_ma = 0u;
+        return 0;
+    }
+
+    uint8_t tier = fc_thermal_derating_tier(soc_temp_mc, tdie_deci_c);
+    out->thermal_tier = tier;
+
+    if (input_suspend_mode == FC_SUSPEND_BYPASS || tier >= 3u) {
+        out->state = FC_PD_STATE_THM_FALLBACK;
+        out->target_mv = FC_PD_FIXED_5V_MV;
+        uint32_t ma = (input_suspend_mode == FC_SUSPEND_BYPASS) ? 500u : 2000u;
+        if (caps->fixed_max_ma_5v > 0u && ma > caps->fixed_max_ma_5v) ma = caps->fixed_max_ma_5v;
+        out->target_ma = ma;
+        out->power_cap_mw = FC_PD_CRIT_CAP_MW;
+        out->neg_power_mw = (out->target_mv * out->target_ma) / 1000u;
+        out->icl_ma = ma;
+        out->allow_pump = 0u;
+        return 0;
+    }
+
+    // Prefer PPS APDO for 2:1 switched-capacitor charge pump when battery is within pump window.
+    int vbat_ok_for_pump = (vbat_mv >= FC_SAFE_VBAT_MIN_MV && vbat_mv <= FC_SAFE_VBAT_MAX_MV);
+    if ((caps->cap_mask & FC_PD_CAP_PPS_APDO) && vbat_ok_for_pump &&
+        caps->pps_max_mv >= (uint32_t)(2 * vbat_mv + FC_SAFE_VBUS_HEADROOM_MV)) {
+        uint32_t cap_mw = fc_pd_tier_cap_mw(tier, 1);
+        uint32_t target_mv = (uint32_t)(2 * vbat_mv + FC_SAFE_VBUS_HEADROOM_MV);
+        if (target_mv < caps->pps_min_mv) target_mv = caps->pps_min_mv;
+        if (target_mv > caps->pps_max_mv) target_mv = caps->pps_max_mv;
+        if (target_mv > FC_PD_PPS_MAX_MV) target_mv = FC_PD_PPS_MAX_MV;
+        // Snap down to 20 mV PPS step
+        target_mv = (target_mv / FC_PD_PPS_STEP_MV) * FC_PD_PPS_STEP_MV;
+
+        uint32_t max_ma_from_cap = (target_mv > 0u) ? ((cap_mw * 1000u) / target_mv) : 0u;
+        uint32_t target_ma = caps->pps_max_ma;
+        if (target_ma > FC_PD_PPS_MAX_MA) target_ma = FC_PD_PPS_MAX_MA;
+        if (target_ma > max_ma_from_cap) target_ma = max_ma_from_cap;
+        // Snap down to 50 mA PPS step
+        target_ma = (target_ma / FC_PD_PPS_STEP_MA) * FC_PD_PPS_STEP_MA;
+
+        out->state = FC_PD_STATE_PPS_ACTIVE;
+        out->is_pps = 1u;
+        out->target_mv = target_mv;
+        out->target_ma = target_ma;
+        out->power_cap_mw = cap_mw;
+        out->neg_power_mw = (target_mv * target_ma) / 1000u;
+        out->icl_ma = (target_ma <= FC_SMB_ICL_MAX_MA) ? target_ma : FC_SMB_ICL_MAX_MA;
+        out->allow_pump = (target_ma >= FC_PUMP_MIN_ADVERTISED_MA) ? 1u : 0u;
+        return 0;
+    }
+
+    // Fallback to highest safe Fixed PDO (12V > 9V > 5V) capped by thermal tier.
+    uint32_t cap_mw = fc_pd_tier_cap_mw(tier, 0);
+    if ((caps->cap_mask & FC_PD_CAP_FIXED_12V) && caps->fixed_max_ma_12v > 0u) {
+        uint32_t ma = caps->fixed_max_ma_12v;
+        uint32_t max_ma = (cap_mw * 1000u) / FC_PD_FIXED_12V_MV;
+        if (ma > max_ma) ma = max_ma;
+        out->state = FC_PD_STATE_FIXED_HV;
+        out->target_mv = FC_PD_FIXED_12V_MV;
+        out->target_ma = ma;
+    } else if ((caps->cap_mask & FC_PD_CAP_FIXED_9V) && caps->fixed_max_ma_9v > 0u) {
+        uint32_t ma = caps->fixed_max_ma_9v;
+        uint32_t max_ma = (cap_mw * 1000u) / FC_PD_FIXED_9V_MV;
+        if (ma > max_ma) ma = max_ma;
+        out->state = FC_PD_STATE_FIXED_HV;
+        out->target_mv = FC_PD_FIXED_9V_MV;
+        out->target_ma = ma;
+    } else {
+        uint32_t ma = caps->fixed_max_ma_5v ? caps->fixed_max_ma_5v : 2000u;
+        uint32_t max_ma = (cap_mw * 1000u) / FC_PD_FIXED_5V_MV;
+        if (ma > max_ma) ma = max_ma;
+        out->state = FC_PD_STATE_FIXED_5V;
+        out->target_mv = FC_PD_FIXED_5V_MV;
+        out->target_ma = ma;
+    }
+    out->is_pps = 0u;
+    out->power_cap_mw = cap_mw;
+    out->neg_power_mw = (out->target_mv * out->target_ma) / 1000u;
+    out->icl_ma = (out->target_ma <= FC_SMB_ICL_MAX_MA) ? out->target_ma : FC_SMB_ICL_MAX_MA;
+    out->allow_pump = 0u;
+    return 0;
+}
+
 #endif  // PIPA_FASTCHARGE_BOARD_H

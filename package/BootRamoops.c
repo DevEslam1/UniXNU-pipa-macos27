@@ -1459,7 +1459,8 @@ void boot_progress_start(void) {
    * LIVE/SUBMIT/PipaDisplay telemetry in LOG.BIN. Absent, pipa-perf=1 implies quiet as before. */
   int quiet_present = PE_parse_boot_argn("ramoops-quiet", &quiet_arg, sizeof quiet_arg) ? 1 : 0;
   PE_parse_boot_argn("pipa-perf", &perf_arg, sizeof perf_arg);
-  ramoops_quiet = quiet_present ? (quiet_arg == 1U ? 1U : 0U) : (perf_arg == 1U ? 1U : 0U);
+  (void)perf_arg;
+  ramoops_quiet = quiet_present ? (quiet_arg == 1U ? 1U : 0U) : 0U;
   if (ramoops_quiet) line("ramoops: ", "quiet mode active (2000 ms flush, periodic telemetry suppressed, crash/panic dumps preserved)");
   u32 pon = prepare_warm_fastboot();
   ps_hold = (volatile u32 *)ml_io_map(PS_HOLD, 0x1000);

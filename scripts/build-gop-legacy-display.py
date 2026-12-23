@@ -1378,6 +1378,109 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             else:
                 _use_macos27_als=False
                 print(f'WARN: PipaAlsHidService skipped (unbound IOHIDEventService symbols: {sorted(aundef-set(abind))[:4]})')
+        # Stage pure-kernel Virtual UVC 1.1 camera driver (PipaVirtualUvc.cpp) against 26C5035r IOUSBHostFamily ABI.
+        _uvc_abi_path=ROOT/'scripts/usb-uvc-26C5035r.json'
+        _uvc_src=ROOT/'kits/pipa/PipaVirtualUvc.cpp'
+        _uvc_builder=ROOT/'scripts/build-pipa-uvc.py'
+        if _uvc_abi_path.is_file() and _uvc_src.is_file() and _uvc_builder.is_file():
+            import importlib.util as _iu
+            _uvc_spec=_iu.spec_from_file_location('build_pipa_uvc',_uvc_builder)
+            _uvc_mod=_iu.module_from_spec(_uvc_spec);_uvc_spec.loader.exec_module(_uvc_mod)
+            _uvc_fx=json.loads(_uvc_abi_path.read_text())
+            _uvc_dir=fp_dir/'pipa-uvc';_uvc_dir.mkdir(exist_ok=True)
+            _uvc_mod.emit_uvc_abi_header(_uvc_fx,_uvc_dir/'OriginalUsbUvcABI.h')
+            _uvc_o=_uvc_dir/'PipaVirtualUvc.o';_uvc_lo=_uvc_dir/'PipaVirtualUvc.late.o'
+            _cxx(_uvc_src,_uvc_o,extra=('-Oz','-I',str(_uvc_dir),'-I',str(ROOT/'kits/pipa')))
+            def _uvc_obj_syms(raw):
+                img=_macho_any(raw)
+                st=next(p for c,p,_ in img['commands'] if c==2)
+                sy,cnt,strs,_=struct.unpack_from('<4I',raw,st+8)
+                res=[]
+                for idx in range(cnt):
+                    ix,kind,_,_,va=struct.unpack_from('<IBBHQ',raw,sy+idx*16)
+                    res.append((raw[strs+ix:raw.index(b'\0',strs+ix)].decode(),va,kind))
+                return res
+            def _uvc_obj_vtable(raw,found,vt_name,min_entries):
+                img=_macho_any(raw)
+                vt_va=next((va for nm,va,k in found if nm==vt_name and k!=1),None)
+                require(vt_va is not None,f'Missing vtable {vt_name}')
+                relocs={};vsec=None
+                for seg in img['segments']:
+                    for sec in seg['sections']:
+                        if sec['va']<=vt_va<sec['va']+sec['size']:
+                            vsec=sec
+                            ro,rc=struct.unpack_from('<2I',raw,sec['command_offset']+56)
+                            for ri in range(rc):
+                                off,bits=struct.unpack_from('<2I',raw,ro+ri*8)
+                                if (bits>>27)&1 and bits>>28 in (0,11) and ((bits>>25)&3)==3:
+                                    relocs[sec['va']+off]=found[bits&0xffffff][0]
+                require(vsec is not None,f'Missing section for {vt_name}')
+                out_vt=[]
+                for si in range(min_entries):
+                    ea=vt_va+16+si*8
+                    word=struct.unpack_from('<Q',raw,vsec['fileoff']+(ea-vsec['va']))[0]
+                    out_vt.append((relocs.get(ea,''),word))
+                return out_vt
+            def _uvc_disc(sym_str):
+                # LLVM ptrauth string discriminator = 16-bit masked SHA-1 fold (matches ptrauth_string_discriminator).
+                # Note: clang puts exact diversity in the vtable reloc; this is only for non-vtable direct refs.
+                import hashlib as _hl
+                d=_hl.sha1(sym_str.encode()).digest()
+                return int.from_bytes(d[:2],'little')&0xffff
+            _uvc_raw=_uvc_o.read_bytes();_uvc_found=_uvc_obj_syms(_uvc_raw)
+            _uvc_bindings={sym:int(va_s,16)+slide for sym,va_s in _uvc_fx['helpers'].items()}
+            _uvc_data=set()
+            for _key,_sub_vt,_sub_pfx in (
+                ('controller','__ZTV24PipaVirtualUvcController',('__ZN24PipaVirtualUvcController','__ZNK24PipaVirtualUvcController')),
+                ('port','__ZTV18PipaVirtualUvcPort',('__ZN18PipaVirtualUvcPort','__ZNK18PipaVirtualUvcPort')),
+            ):
+                _c=_uvc_fx[_key];_bcls=_c['class'];_btag=f'{len(_bcls)}{_bcls}';_bslots=_c['base_slots']
+                _slots=[(int(t,16),int(d,16)) for t,d in _c['slots']];_pure=set(_c['pure_slots'])
+                for sym,va_s in _c['bindings'].items():
+                    _uvc_bindings[sym]=int(va_s,16)+slide
+                    if sym.endswith('10gMetaClassE') or sym.startswith('__ZTV'): _uvc_data.add(sym)
+                _entries=_uvc_obj_vtable(_uvc_raw,_uvc_found,_sub_vt,len(_slots))
+                require(all(_n for _n,_ in _entries),f'{_sub_vt}: at least {len(_slots)} {_bcls} entries')
+                for _i,(_nm,_wd) in enumerate(_entries):
+                    require(_wd>>63 and ((_wd>>32)&0xffff)==_slots[_i][1],
+                            f'{_sub_vt} slot {_i} ({_nm}) PAC diversity {(_wd>>32)&0xffff:#x} != {_slots[_i][1]:#x}')
+                    if _btag in _nm:
+                        require(_i not in _pure,f'{_sub_vt} slot {_i} ({_nm}) must implement abstract {_bcls} slot')
+                        _uvc_bindings.setdefault(_nm,_slots[_i][0]+slide)
+                    elif not _nm.startswith(_sub_pfx):
+                        require(_i<_bslots,f'{_sub_vt} slot {_i} ({_nm}) inherited from IOService')
+            _uvc_undef={_nm for _nm,_,_k in _uvc_found if _k==1}
+            _uvc_missing=sorted(_nm for _nm in _uvc_undef if _nm not in _uvc_bindings and any(t in _nm for t in ('22AppleUSBHostController','16AppleUSBHostPort','17AppleUSBIORequest','15IOUSBHostDevice','13IOUSBHostPipe')))
+            if _uvc_missing:
+                print(f'WARN: PipaVirtualUvc skipped (unbound USB symbols: {_uvc_missing[:6]})')
+            else:
+                _existing_usb=set()
+                for _prev_o in (fp_dir/'usb-xhci-bindings.o',fp_dir/'usb-xhci-addresses.o'):
+                    if _prev_o.is_file():
+                        for _sn,_,_sk in _uvc_obj_syms(_prev_o.read_bytes()):
+                            if _sk!=1:
+                                _existing_usb.add(_sn)
+                _atxt,_aaddr='.text\n.p2align 2\n',''
+                for _nm,_va in sorted(_uvc_bindings.items()):
+                    if _nm in _uvc_data:
+                        if _nm in _existing_usb: continue
+                        _aaddr+=f'.globl {_nm}\n.set {_nm}, {_va:#x}\n'
+                    else:
+                        if f'{_nm}.original' not in _existing_usb:
+                            _aaddr+=f'.globl {_nm}.original\n.set {_nm}.original, {_va:#x}\n'
+                        if _nm not in _existing_usb:
+                            _atxt+=f'.globl {_nm}\n{_nm}:\n bti c\n b {_nm}.original\n'
+                _ub_s=_uvc_dir/'uvc-bindings.S';_ua_s=_uvc_dir/'uvc-addresses.S'
+                _ub_s.write_text(_atxt);_ua_s.write_text(_aaddr)
+                for _sin,_oout in ((_ub_s,_uvc_dir/'uvc-bindings.o'),(_ua_s,_uvc_dir/'uvc-addresses.o')):
+                    run([clang_bin,target_flag,'-c',_sin,'-o',_oout])
+                    objs.append(_oout)
+                run([objcopy,'--remove-section=__DATA,__mod_init_func',
+                     '--globalize-symbol=__GLOBAL__sub_I_PipaVirtualUvc.cpp',_uvc_o,_uvc_lo])
+                require(_text_bytes(_uvc_o)==_text_bytes(_uvc_lo),'PipaVirtualUvc: text changed during late init staging')
+                objs.append(_uvc_lo)
+                src_hashes[str(_uvc_src.relative_to(ROOT))]=sha(_uvc_src)
+                print(f'PASS: 26C5035r PipaVirtualUvc ({len(_uvc_fx["controller"]["slots"])} HC + {len(_uvc_fx["port"]["slots"])} Port PAC slots) staged')
     else:
         _use_macos27_gpu=False
         _use_macos27_accel=False

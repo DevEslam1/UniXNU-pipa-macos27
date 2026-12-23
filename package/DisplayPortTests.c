@@ -575,10 +575,39 @@ static void test_stages_perlane_hpd_and_audio(void) {
     CHECK(m.qmp_phy_mode == DP_PHY_MODE_NORMAL_CC1 && m.qmp_vco_div == 1u && m.dp_lane_map == 0xe4u);
 }
 
+static void test_typec_hpd_mux_ordering(void) {
+    pipa_dp_state_t st;
+    memset(&st, 0, sizeof(st));
+
+    // Null guard.
+    CHECK(pipa_dp_typec_hpd_update(NULL, 1, 1) < 0);
+
+    // 0198: HPD high while mux is NOT ready -> deferred (returns 1), NOT marked plugged/external_hpd.
+    CHECK(pipa_dp_typec_hpd_update(&st, 1, 0) == 1);
+    CHECK(st.typec_hpd_high == 1u && st.typec_hpd_deferred == 1u && st.typec_mux_ready == 0u);
+    CHECK(st.external_hpd == 0u && st.plugged == 0u && st.hpd_plug_count == 0u);
+
+    // 0197: Mux becomes ready -> deferred HPD is promoted immediately (returns 0).
+    CHECK(pipa_dp_typec_hpd_update(&st, 1, 1) == 0);
+    CHECK(st.typec_mux_ready == 1u && st.typec_hpd_deferred == 0u);
+    CHECK(st.external_hpd == 1u && st.plugged == 1u && st.retrain_needed == 1u && st.hpd_plug_count == 1u);
+
+    // Unplug clears state and increments unplug count.
+    st.link_trained = 1u;
+    CHECK(pipa_dp_typec_hpd_update(&st, 0, 1) == 0);
+    CHECK(st.typec_hpd_high == 0u && st.typec_hpd_deferred == 0u);
+    CHECK(st.external_hpd == 0u && st.plugged == 0u && st.link_trained == 0u && st.hpd_unplug_count == 1u);
+
+    // Direct plug with mux already ready -> immediate plug (returns 0).
+    CHECK(pipa_dp_typec_hpd_update(&st, 1, 1) == 0);
+    CHECK(st.external_hpd == 1u && st.plugged == 1u && st.hpd_plug_count == 2u);
+}
+
 int main(void) {
     test_constants_and_parsers();
     test_ps5169_and_rcg_and_intf0();
     test_stages_perlane_hpd_and_audio();
-    printf("DisplayPortTests: all tests passed (PS5169, QMP v4 PHY, RCG, INTF_0, multi-block EDID, per-lane CR+EQ, HPD IRQ, DP Audio)\n");
+    test_typec_hpd_mux_ordering();
+    printf("DisplayPortTests: all tests passed (PS5169, QMP v4 PHY, RCG, INTF_0, multi-block EDID, per-lane CR+EQ, HPD IRQ, DP Audio, 0197/0198 Type-C HPD)\n");
     return 0;
 }

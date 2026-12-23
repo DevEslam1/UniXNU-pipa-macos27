@@ -33,6 +33,15 @@ int pipa_camera_select_sensor(uint32_t sensor_id);
 int pipa_camera_submit_frame_buf(uint32_t sensor_id, uint64_t phys_addr, uint32_t size_bytes);
 int pipa_camera_dequeue_frame(uint32_t sensor_id, struct cam_frame_desc *out_desc);
 
+// Shared C ABI for streaming, in-kernel RAW10->YUY2 capture, and sensor controls.
+int  pipa_camera_start_stream(uint32_t idx);   // idx 0 = rear OV13B10, 1 = front HI846
+void pipa_camera_stop_stream(uint32_t idx);
+void pipa_camera_idle(void);
+int  pipa_camera_grab_yuy2(uint32_t idx, uint8_t *yuy2_dst, uint32_t dst_w, uint32_t dst_h,
+                           uint32_t *last_seq, uint32_t timeout_ms);
+int  pipa_camera_set_exposure(uint32_t idx, uint32_t lines);
+int  pipa_camera_set_gain(uint32_t idx, uint16_t gain_reg);
+
 // External method selectors for PipaCameraUserClient (macOS CoreMediaIO / HAL bridge).
 enum pipa_camera_uc_method {
     PIPA_CAM_UC_GET_INFO     = 0,

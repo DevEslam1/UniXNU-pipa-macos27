@@ -542,8 +542,12 @@ extern "C" int pipa_usbc_set_dp_altmode(int enable) {
     if (!gUsbC.lock || !gUsbC.fsaReady) return -1;
     IOLockLock(gUsbC.lock);
     gUsbC.dpOverride = (enable != 0);
+    // 0197-typec-complete-mux-before-reporting-HPD.patch: apply FSA4480 mux before publishing/HPD.
     int rc = syncFsa4480Locked();
     updateRow();
+    if (rc == 0 && gUsbC.svc) {
+        gUsbC.svc->publish(gUsbC.port, gUsbC.fsaId, gUsbC.muxMode, gUsbC.fsaCurEnable, gUsbC.pdEnReg);
+    }
     IOLockUnlock(gUsbC.lock);
     return rc;
 }
@@ -560,8 +564,19 @@ extern "C" int pipa_usbc_recheck_port(void) {
     if (!gUsbC.lock || !gUsbC.spmi.ready) return -1;
     IOLockLock(gUsbC.lock);
     readTypecPort(gUsbC.port);
-    int rc = gUsbC.fsaReady ? syncFsa4480Locked() : 0;
     struct usbc_io io = { &gUsbC, cbI2cRead8, cbI2cWrite8, cbSpmiRead8, cbSpmiWrite8, cbDelayUs };
+    if (gUsbC.port.attached) {
+        // 0182: program CC mode explicitly for active role changes.
+        (void)usbc_set_cc_mode(&io, gUsbC.port.data_role);
+        // 0204: drive PM8150B VBUS boost when sourcing power (host role).
+        const int wantSrc = (gUsbC.port.data_role == USBC_DATA_HOST) ? 1 : 0;
+        if (wantSrc && !gUsbC.port.vbus_present) {
+            (void)usbc_vbus_source_enable(&io, 1);
+        } else if (!wantSrc && !usbc_should_defer_vsafe0v(1, 1)) {
+            (void)usbc_vbus_source_enable(&io, 0);
+        }
+    }
+    int rc = gUsbC.fsaReady ? syncFsa4480Locked() : 0;
     (void)usbc_pdphy_enable(&io, gUsbC.port.data_role);
     int curVbus = gUsbC.port.vbus_present;
     int sinkMa = gUsbC.port.advertised_sink_ma;

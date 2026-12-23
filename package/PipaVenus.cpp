@@ -120,6 +120,8 @@ struct VenusState {
     uint32_t irqStormDrops = 0;
     uint32_t irqBurstCount = 0;
     uint64_t irqBurstStartAbs = 0;
+    struct venus_irq_storm_state storm = {};
+    bool stormWatchdogStarted = false;
     uint32_t hwVersion = 0;
     uint32_t nextSessionId = 0x100u;
     VenusSessionSlot sessions[kMaxSessions];
@@ -250,26 +252,61 @@ void formatRow(unsigned row, const char *fmt, ...) {
     va_end(ap);
 }
 
+static uint64_t venusNowUs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ULL;
+}
+
+static bool venusStormTryUnmaskLocked(uint64_t nowUs) {
+    if (!gVenus.mmio.va || !gVenus.irqAttached) return false;
+    if (!venus_storm_try_unmask(&gVenus.storm, nowUs)) return false;
+    uint32_t mask = rd32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK);
+    if (mask & VENUS_WRAPPER_INTR_A2H) {
+        wr32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK, mask & ~VENUS_WRAPPER_INTR_A2H);
+    }
+    return true;
+}
+
+extern "C" int pipa_venus_storm_watchdog_tick(void) {
+    if (!gVenus.lock || !gVenus.hfiReady || !gVenus.irqAttached) return 0;
+    uint64_t nowUs = venusNowUs();
+    IOLockLock(gVenus.lock);
+    bool unmasked = venusStormTryUnmaskLocked(nowUs);
+    IOLockUnlock(gVenus.lock);
+    return unmasked ? 1 : 0;
+}
+
+__attribute__((minsize))
+static void venusStormWatchdogThread(void *, wait_result_t) {
+    for (;;) {
+        IOSleep(50);
+        if (!gVenus.hfiReady || !gVenus.irqAttached) continue;
+        if (__atomic_load_n(&gVenus.storm.masked, __ATOMIC_ACQUIRE)) {
+            pipa_venus_storm_watchdog_tick();
+        }
+    }
+}
+
 // Hardware SPI 174 (INTID 206) ISR with storm guard.
 // Clears A2H interrupt and marks pending work for lock-safe HFI queue drain;
-// masks A2H momentarily and increments irqStormDrops if burst exceeds kVenusIrqStormLimit.
+// masks A2H and records masked_at_us if burst exceeds kVenusIrqStormLimit so
+// venusStormTryUnmaskLocked() / watchdog re-enables A2H cleanly after cooldown.
 void venusIrqHandler(void *) {
     if (!gVenus.mmio.va) return;
-    uint64_t nowAbs = mach_absolute_time();
-    uint64_t nowUs = 0;
-    absolutetime_to_nanoseconds(nowAbs, &nowUs);
-    nowUs /= 1000ULL;
+    uint64_t nowUs = venusNowUs();
 
-    if (gVenus.irqBurstStartAbs == 0ULL || (nowUs - gVenus.irqBurstStartAbs) > kVenusIrqStormWindowUs) {
-        gVenus.irqBurstStartAbs = nowUs;
-        gVenus.irqBurstCount = 1u;
-    } else if (++gVenus.irqBurstCount > kVenusIrqStormLimit) {
+    if (venus_storm_record_irq(&gVenus.storm, nowUs)) {
         uint32_t mask = rd32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK);
         wr32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK, mask | VENUS_WRAPPER_INTR_A2H);
-        gVenus.irqStormDrops++;
+        gVenus.irqStormDrops = gVenus.storm.drops;
+        gVenus.irqBurstCount = gVenus.storm.burst_count;
+        gVenus.irqBurstStartAbs = gVenus.storm.burst_start_us;
         __atomic_store_n(&gVenus.irqPending, 1u, __ATOMIC_RELEASE);
         return;
     }
+    gVenus.irqBurstCount = gVenus.storm.burst_count;
+    gVenus.irqBurstStartAbs = gVenus.storm.burst_start_us;
 
     struct venus_io io = { &gVenus, venusIoRd, venusIoWr, venusIoDelayUs };
     uint32_t st = venus_iris2_ack_irq(&io);
@@ -283,10 +320,19 @@ __attribute__((minsize))
 bool attachVenusIrq() {
     if (gVenus.irqAttached) return true;
     if (&armcpu_spi_attach == nullptr || !gVenus.mmio.va) return false;
+    venus_storm_init(&gVenus.storm, kVenusIrqStormLimit, kVenusIrqStormWindowUs,
+                     VENUS_IRQ_STORM_COOLDOWN_US_DEFAULT);
     uint32_t readback = 0u;
     uint64_t router = ~0ULL;
     if (armcpu_spi_attach(VENUS_GIC_INTID, false, venusIrqHandler, nullptr, &readback, &router) == kIOReturnSuccess) {
         gVenus.irqAttached = true;
+        if (!gVenus.stormWatchdogStarted) {
+            thread_t th = THREAD_NULL;
+            if (kernel_thread_start(venusStormWatchdogThread, nullptr, &th) == KERN_SUCCESS) {
+                gVenus.stormWatchdogStarted = true;
+                if (th) thread_deallocate(th);
+            }
+        }
         return true;
     }
     return false;
@@ -532,6 +578,15 @@ public:
         setProperty("DisplayDelaySupport", true);
         setProperty("DisplayDelayMax", static_cast<uint64_t>(0u), 32);
         setProperty("IrqAttached", gVenus.irqAttached);
+        struct venus_vt_readiness vt = {};
+        venus_vt_check_readiness(gVenus.hfiReady ? 1 : 0, gVenus.irqAttached ? 1 : 0,
+                                 gVenus.storm.masked ? 1 : 0,
+                                 HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_H264, HFI_BIT_DEPTH_8, &vt);
+        setProperty("VideoToolboxReady", vt.vt_ready != 0u);
+        setProperty("IrisGen1FixMask", static_cast<uint64_t>(vt.fix_mask), 32);
+        setProperty("IrqStormCooldownUs", static_cast<uint64_t>(gVenus.storm.cooldown_us), 64);
+        setProperty("IrqStormDrops", static_cast<uint64_t>(gVenus.storm.drops), 32);
+        setProperty("IrqStormUnmasks", static_cast<uint64_t>(gVenus.storm.unmask_count), 32);
         registerService();
         return true;
     }
@@ -786,11 +841,8 @@ public:
                     if (st & VENUS_WRAPPER_INTR_A2H) gVenus.irqCount++;
                 }
                 hfiDrainMessagesLocked(io);
-                if (gVenus.irqAttached && gVenus.irqStormDrops != 0u && gVenus.mmio.va) {
-                    uint32_t mask = rd32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK);
-                    if (mask & VENUS_WRAPPER_INTR_A2H) {
-                        wr32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK, mask & ~VENUS_WRAPPER_INTR_A2H);
-                    }
+                if (gVenus.irqAttached && gVenus.storm.masked) {
+                    venusStormTryUnmaskLocked(venusNowUs());
                 }
             }
             struct venus_hfi_msg_info mi;

@@ -2224,19 +2224,57 @@ extern "C" int pipa_wifi_resume(void) {
     return 0;
 }
 
-extern "C" int pipa_wifi_recover(void) {
-    if (!gWifi.ready || !gWifi.running) return -ENODEV;
-    gWifiPm.recover_count++;
+static void recSetLinkDown(void *) {
     gWifi.linkUp = false;
     if (&pipa_eth_set_link) pipa_eth_set_link(0, 0ULL);
+}
+
+static void recResetMsi(void *) {
     if (gWifi.dbi.va) {
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_STATUS, 0xffffffffu);
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_MASK, 0u);
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_ENABLE, 0xffffffffu);
     }
-    signalWorkerWake();
-    IOLog("PipaWifiPcie: ath11k recovery triggered (#%u)\n", gWifiPm.recover_count);
+    __atomic_store_n(&gWifi.pendingMsiBits, 0u, __ATOMIC_RELEASE);
+}
+
+static int recResetMhiWait(void *) {
+    if (!gWifi.bar0.va) return 0;
+    // Clear any latched PARF link-down/MHI error status before waking MHI worker.
+    if (gWifi.parf.va) {
+        const uint32_t st = rd32(gWifi.parf.va, WPB_PARF_INT_ALL_STATUS);
+        if (st) wr32(gWifi.parf.va, WPB_PARF_INT_ALL_CLEAR, st);
+    }
+    // Wait briefly for DBI link-up status if link is retraining.
+    if (gWifi.dbi.va) {
+        for (unsigned i = 0; i < 20u; ++i) {
+            if (rd32(gWifi.dbi.va, WPB_DBI_PORT_DEBUG1) & WPB_DBI_DEBUG1_LINK_UP) return 0;
+            wpbDelayUs(nullptr, 5000u);
+        }
+    }
     return 0;
+}
+
+static void recWakeWorker(void *) {
+    signalWorkerWake();
+}
+
+extern "C" int pipa_wifi_recover(void) {
+    if (!gWifi.ready || !gWifi.running) return -ENODEV;
+    gWifiPm.recover_count++;
+    struct wpb_recover_state rec;
+    wpb_recover_init(&rec);
+    const struct wpb_recover_ops ops = {
+        nullptr,
+        recSetLinkDown,
+        recResetMsi,
+        recResetMhiWait,
+        recWakeWorker,
+    };
+    const int rc = wpb_recover_run(&rec, &ops);
+    IOLog("PipaWifiPcie: ath11k recovery triggered (#%u step=%u steps=0x%x rc=%d)\n",
+          gWifiPm.recover_count, static_cast<unsigned>(rec.step), rec.completed_steps, rc);
+    return rc;
 }
 #ifdef __clang__
 #pragma clang attribute pop

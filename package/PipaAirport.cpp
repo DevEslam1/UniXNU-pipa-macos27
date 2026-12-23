@@ -364,6 +364,11 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
 unsigned gResultsShown;
 unsigned gResultLines;   // scan result lines in this boot's log; unlike gResultsShown it never starts again
 char gCachedCountry[3];
+uint32_t gCachedPowerSave;
+uint32_t gCachedLocale;
+uint32_t gCachedAuthLower;
+uint32_t gCachedAuthUpper;
+bool gCachedAuthValid;
 // The regulatory country: cached host override (kCountryCode SET) if valid, else 802.11d Country element (id 7) of the strongest AP, else "XX".
 void country(char cc[3]) {
   if (gCachedCountry[0] >= 'A' && gCachedCountry[0] <= 'Z' && gCachedCountry[1] >= 'A' && gCachedCountry[1] <= 'Z') {
@@ -525,7 +530,16 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "PipaAirport: leave"); disconnect_user(); return 0;
-    case kPowerSave: return 0;
+    case kPowerSave: {
+      uint32_t ps = static_cast<uint32_t>(rq.req_val);
+      if (rq.req_len >= sizeof ps && rq.req_data) {
+        uint32_t in[2] = {};
+        if (copy_in(rq, in, rq.req_len < sizeof in ? rq.req_len : sizeof in)) return EFAULT;
+        ps = (rq.req_len >= 8u) ? in[1] : in[0];
+      }
+      gCachedPowerSave = ps ? 1u : 0u;
+      return 0;
+    }
     case kScanCacheClear: memset(&gAir, 0, sizeof gAir); return 0;
     case kCountryCode: {
       char in[4] = {};
@@ -545,7 +559,27 @@ int apple80211(bool set, apple80211req &rq) {
       }
       return 0;
     }
-    case kLocale: case kAuthType: case kCipherKey: return 0;
+    case kLocale: {
+      uint32_t loc = static_cast<uint32_t>(rq.req_val);
+      if (rq.req_len >= sizeof loc && rq.req_data) {
+        uint32_t in[2] = {};
+        if (copy_in(rq, in, rq.req_len < sizeof in ? rq.req_len : sizeof in)) return EFAULT;
+        loc = (rq.req_len >= 8u) ? in[1] : in[0];
+      }
+      if (loc >= 1u && loc <= 6u) gCachedLocale = loc;
+      return 0;
+    }
+    case kAuthType: {
+      uint32_t in[4] = {};
+      if (rq.req_len >= 12u && rq.req_data) {
+        if (copy_in(rq, in, sizeof in)) return EFAULT;
+        gCachedAuthLower = in[1];
+        gCachedAuthUpper = in[2];
+        gCachedAuthValid = true;
+      }
+      return 0;
+    }
+    case kCipherKey: return 0;
     case kAbortScan: {
       if (__atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL)) post_event(kEvScanDone, nullptr, 0);
       return 0;
@@ -573,8 +607,13 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kVirtualIfRole: return answer_value(rq, 0);   // primary physical STA interface (not a virtual AWDL/P2P interface)
   case kVirtualIfParent: return ENOENT;              // en0 has no parent virtual interface
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed || joined_keyed(st) ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
-  case kPowerSave: return answer_value(rq, 0);
+  case kAuthType:
+    w[0] = 1;
+    w[1] = gCachedAuthValid ? gCachedAuthLower : 1u;
+    w[2] = gCachedAuthValid ? gCachedAuthUpper : (gKeyed || joined_keyed(st) ? 0x10u : 0u);
+    w[3] = 0;
+    return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+  case kPowerSave: return answer_value(rq, gCachedPowerSave);
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100; w[2] = st.state == NW_STA_UP ? network_phy(st) : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
@@ -591,6 +630,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6390"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
   case kLocale: {
     // Apple80211 locale enum: 1=UNKNOWN, 2=FCC, 3=ETSI, 4=JAPAN, 5=APAC, 6=ROW.
+    if (gCachedLocale >= 1u && gCachedLocale <= 6u) return answer_value(rq, gCachedLocale);
     char cc[3];
     country(cc);
     uint32_t loc = 3; // ETSI (covers EG/EU)
@@ -727,7 +767,7 @@ int handle(bool kernel, unsigned long cmd, apple80211req &rq) {
       lastAssocVal = rq.req_val;
     }
   }
-  const bool quietEnoent = !set && e == ENOENT && (type == kSsid || type == kVirtualIfParent);
+  const bool quietEnoent = !set && e == ENOENT && (type == kSsid || type == kChannel || type == kBssid || type == kRssi || type == kVirtualIfParent || type == kCurrentNetwork);
   const bool errLog = (e != 0) && !quietEnoent;
   if ((shown < 200 && type != kAssociateResult && !quietEnoent) || set || first || type == kAssociate || assocChanged || type == kDisassociate || errLog) {
     ++shown;

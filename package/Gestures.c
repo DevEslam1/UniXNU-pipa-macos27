@@ -58,6 +58,20 @@ static void wait_ms(uint32_t ms) {
 static char *row_slot(void) {return native_gesture_rows[native_gesture_written & 7];}
 static void row_done(void) {native_gesture_written = native_gesture_written + 1;}
 
+static struct gesture_mt_recognizer gMtGestureState;
+
+#if defined(__clang__)
+__attribute__((minsize, unused))
+#else
+__attribute__((unused))
+#endif
+static enum gesture_mt_kind gesture_classify_frame(const struct gesture_mt_point *pts, unsigned count, struct gesture_mt_event *out) {
+    struct gesture_mt_event ev;
+    int fired = gesture_mt_update(&gMtGestureState, pts, count, &ev);
+    if (out) *out = ev;
+    return fired ? ev.kind : GESTURE_MT_NONE;
+}
+
 // The finger set, once: down at one contact.
 static void finger(int x, int y) {
     native_touch_seq = native_touch_seq + 1;

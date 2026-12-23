@@ -770,6 +770,15 @@ IOReturn PipaUsbHostNub::setPowerState(unsigned long powerStateOrdinal, IOServic
     if (!wantOn) {
         __atomic_store_n(&gUsbPmSuspended, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gUsbRuntimeSuspended, 1u, __ATOMIC_RELEASE);
+        if (gCtx.wins[USBH_WIN_QMPPHY].va && !usbh_qmp_should_skip_usb3(USBH_QMP_MODE_SEL_USB)) {
+            (void)cbWrite32(&gCtx, USBH_WIN_QMPPHY, USBH_QMP_PCS_POWER_DOWN_CTRL, 0u);
+        }
+        if (gCtx.wins[USBH_WIN_GCC].va) {
+            uint32_t pipe = 0u;
+            if (cbRead32(&gCtx, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_PIPE_CBCR, &pipe) == 0 && (pipe & USBH_CBCR_ENABLE)) {
+                (void)cbWrite32(&gCtx, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_PIPE_CBCR, pipe & ~USBH_CBCR_ENABLE);
+            }
+        }
         IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(0) suspended\n");
         return kIOPMAckImplied;
     }
@@ -782,6 +791,15 @@ IOReturn PipaUsbHostNub::setPowerState(unsigned long powerStateOrdinal, IOServic
         return kIOPMAckImplied;
     }
     __atomic_store_n(&gUsbPmSuspended, 0u, __ATOMIC_RELEASE);
+    if (gCtx.wins[USBH_WIN_GCC].va) {
+        uint32_t pipe = 0u;
+        if (cbRead32(&gCtx, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_PIPE_CBCR, &pipe) == 0 && !(pipe & USBH_CBCR_ENABLE)) {
+            (void)cbWrite32(&gCtx, USBH_WIN_GCC, USBH_GCC_USB3_PRIM_PIPE_CBCR, pipe | USBH_CBCR_ENABLE);
+        }
+    }
+    if (gCtx.wins[USBH_WIN_QMPPHY].va) {
+        (void)cbWrite32(&gCtx, USBH_WIN_QMPPHY, USBH_QMP_PCS_POWER_DOWN_CTRL, USBH_QMP_PCS_PWRDN_BIT);
+    }
     IOLog("PipaUsbHost: PipaUsbHostNub::setPowerState(%lu) resumed\n", powerStateOrdinal);
     return kIOPMAckImplied;
 }

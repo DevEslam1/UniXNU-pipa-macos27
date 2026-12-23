@@ -1634,6 +1634,108 @@ static inline int venus_pkt_session_set_plane_constraints(struct venus_hfi_sessi
     return 0;
 }
 
+// ============================================================================
+// 14. A2H IRQ Storm-Guard Timed Recovery & VideoToolbox Readiness Diagnostics
+// ============================================================================
+
+#define VENUS_IRQ_STORM_LIMIT_DEFAULT       1024u
+#define VENUS_IRQ_STORM_WINDOW_US_DEFAULT   100000ULL  /* 100 ms */
+#define VENUS_IRQ_STORM_COOLDOWN_US_DEFAULT 250000ULL  /* 250 ms */
+
+struct venus_irq_storm_state {
+    uint32_t limit;
+    uint64_t window_us;
+    uint64_t cooldown_us;
+    uint64_t burst_start_us;
+    uint64_t masked_at_us;
+    uint32_t burst_count;
+    uint32_t drops;
+    uint32_t unmask_count;
+    uint8_t  masked;
+};
+
+static inline void venus_storm_init(struct venus_irq_storm_state *st,
+                                    uint32_t limit, uint64_t window_us, uint64_t cooldown_us) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->limit = limit ? limit : VENUS_IRQ_STORM_LIMIT_DEFAULT;
+    st->window_us = window_us ? window_us : VENUS_IRQ_STORM_WINDOW_US_DEFAULT;
+    st->cooldown_us = cooldown_us ? cooldown_us : VENUS_IRQ_STORM_COOLDOWN_US_DEFAULT;
+}
+
+// Returns 1 if IRQ storm tripped (caller must mask A2H IRQ), 0 if normal.
+static inline int venus_storm_record_irq(struct venus_irq_storm_state *st, uint64_t now_us) {
+    if (!st) return 0;
+    if (st->masked) {
+        st->drops++;
+        return 1;
+    }
+    if (st->burst_count == 0u || (uint64_t)(now_us - st->burst_start_us) > st->window_us) {
+        st->burst_start_us = now_us;
+        st->burst_count = 1u;
+        return 0;
+    }
+    if (++st->burst_count > st->limit) {
+        st->masked = 1u;
+        st->masked_at_us = now_us;
+        st->drops++;
+        return 1;
+    }
+    return 0;
+}
+
+// Timed watchdog / periodic recovery helper: returns 1 when cooldown has elapsed and
+// caller should unmask A2H IRQ, 0 otherwise. Safe to call without an active poll.
+static inline int venus_storm_try_unmask(struct venus_irq_storm_state *st, uint64_t now_us) {
+    if (!st || !st->masked) return 0;
+    if ((uint64_t)(now_us - st->masked_at_us) < st->cooldown_us) return 0;
+    st->masked = 0u;
+    st->masked_at_us = 0ULL;
+    st->burst_start_us = now_us;
+    st->burst_count = 0u;
+    st->unmask_count++;
+    return 1;
+}
+
+// VideoToolbox / iris-gen1 parity readiness flags (0191, 0194, 0195, 0196, 0201).
+#define VENUS_VT_FIX_0191_ENC_CROP       (1u << 0)
+#define VENUS_VT_FIX_0194_DISPLAY_DELAY  (1u << 1)
+#define VENUS_VT_FIX_0195_VP9_NONSEC_EXT (1u << 2)
+#define VENUS_VT_FIX_0196_ERR_PTS        (1u << 3)
+#define VENUS_VT_FIX_0201_P010_STRIDE    (1u << 4)
+#define VENUS_VT_FIX_ALL                 0x1Fu
+
+#define VENUS_VT_SESS_VP9_NONSEC_INIT    (1u << 0)
+#define VENUS_VT_SESS_P010_STRIDE_256    (1u << 1)
+
+struct venus_vt_readiness {
+    uint8_t  hfi_ready;
+    uint8_t  irq_attached;
+    uint8_t  storm_masked;
+    uint8_t  vt_ready;
+    uint32_t fix_mask;
+    uint32_t session_flags;
+};
+
+static inline int venus_vt_check_readiness(int hfi_ready, int irq_attached, int storm_masked,
+                                           uint32_t domain, uint32_t codec, uint32_t bit_depth_word,
+                                           struct venus_vt_readiness *out) {
+    if (!out) return -22;
+    memset(out, 0, sizeof(*out));
+    out->hfi_ready = hfi_ready ? 1u : 0u;
+    out->irq_attached = irq_attached ? 1u : 0u;
+    out->storm_masked = storm_masked ? 1u : 0u;
+    out->fix_mask = VENUS_VT_FIX_ALL;
+    if (venus_vp9_needs_nonsecure_init(domain, codec)) {
+        out->session_flags |= VENUS_VT_SESS_VP9_NONSEC_INIT;
+    }
+    if (venus_capture_state_from_bit_depth(bit_depth_word) == HFI_BIT_DEPTH_10) {
+        out->session_flags |= VENUS_VT_SESS_P010_STRIDE_256;
+    }
+    out->vt_ready = (out->hfi_ready && !out->storm_masked) ? 1u : 0u;
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

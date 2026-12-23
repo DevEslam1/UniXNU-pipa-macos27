@@ -37,6 +37,21 @@ static int test_hook_resume(void *ctx) {
     return 0;
 }
 
+static int g_pm_log[32];
+static unsigned g_pm_log_len;
+static int g_pm_bt_fail;
+
+static int pm_test_disp(int on) { g_pm_log[g_pm_log_len++] = on ? 200 : 100; return 0; }
+static int pm_test_bl(int s)    { g_pm_log[g_pm_log_len++] = s ? 101 : 201; return 0; }
+static int pm_test_ws(void)     { g_pm_log[g_pm_log_len++] = 102; return 0; }
+static int pm_test_wr(void)     { g_pm_log[g_pm_log_len++] = 202; return 0; }
+static int pm_test_bs(void)     { g_pm_log[g_pm_log_len++] = 103; return g_pm_bt_fail; }
+static int pm_test_br(void)     { g_pm_log[g_pm_log_len++] = 203; return 0; }
+static int pm_test_ls(void)     { g_pm_log[g_pm_log_len++] = 104; return 0; }
+static int pm_test_lr(void)     { g_pm_log[g_pm_log_len++] = 204; return 0; }
+static int pm_test_ps(void)     { g_pm_log[g_pm_log_len++] = 105; return 0; }
+static int pm_test_uc(void)     { g_pm_log[g_pm_log_len++] = 205; return 0; }
+
 int main(void) {
     // 1. Verify SLPI/SSC remoteproc, memory, PAS ID, IPCC, and SMEM facts (sm8250.dtsi + pipamainline.dts).
     CHECK(SENS_SLPI_BASE == 0x05c00000ULL && SENS_SLPI_SIZE == 0x4000ULL);
@@ -359,6 +374,66 @@ int main(void) {
         CHECK(sens_ipcc_recv_is_slpi(adsp_word, 0u) == 0);
     }
 
-    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0, rpmh-stats delta, wakeup masks, hooks, warm-resume gate)");
+    // 13. Unified platform suspend/resume orchestrator (0209 USB-C recheck + 0212 LPASS LPI runtime suspend).
+    {
+        struct pipa_pm_plan sp, rp;
+        CHECK(pipa_pm_plan_suspend(&sp) == 0 && sp.count == 5u);
+        CHECK(sp.steps[0] == PIPA_PM_STEP_DISPLAY_BACKLIGHT);
+        CHECK(sp.steps[1] == PIPA_PM_STEP_WIFI);
+        CHECK(sp.steps[2] == PIPA_PM_STEP_BT);
+        CHECK(sp.steps[3] == PIPA_PM_STEP_LPASS_LPI);
+        CHECK(sp.steps[4] == PIPA_PM_STEP_PSCI_SUSPEND);
+
+        CHECK(pipa_pm_plan_resume(&rp) == 0 && rp.count == 6u);
+        CHECK(rp.steps[0] == PIPA_PM_STEP_PSCI_SUSPEND);
+        CHECK(rp.steps[1] == PIPA_PM_STEP_LPASS_LPI);
+        CHECK(rp.steps[2] == PIPA_PM_STEP_BT);
+        CHECK(rp.steps[3] == PIPA_PM_STEP_WIFI);
+        CHECK(rp.steps[4] == PIPA_PM_STEP_DISPLAY_BACKLIGHT);
+        CHECK(rp.steps[5] == PIPA_PM_STEP_USBC_RECHECK);
+
+        struct pipa_pm_ops ops = {
+            pm_test_disp, pm_test_bl, pm_test_ws, pm_test_wr,
+            pm_test_bs, pm_test_br, pm_test_ls, pm_test_lr,
+            pm_test_ps, pm_test_uc
+        };
+        struct pipa_pm_state pst;
+        pipa_pm_state_init(&pst);
+
+        // Full suspend: BL off(101), Disp off(100), Wi-Fi(102), BT(103), LPASS LPI(104), PSCI(105)
+        g_pm_log_len = 0u;
+        g_pm_bt_fail = 0;
+        CHECK(pipa_pm_execute_suspend(&pst, &ops) == 0);
+        CHECK(pst.suspended == 1u && pst.suspend_cycles == 1u && pst.last_error == 0);
+        CHECK(g_pm_log_len == 6u);
+        CHECK(g_pm_log[0] == 101 && g_pm_log[1] == 100 && g_pm_log[2] == 102 &&
+              g_pm_log[3] == 103 && g_pm_log[4] == 104 && g_pm_log[5] == 105);
+
+        // Full resume: LPASS LPI(204), BT(203), Wi-Fi(202), Disp on(200), BL on(201), USB-C recheck(205)
+        g_pm_log_len = 0u;
+        CHECK(pipa_pm_execute_resume(&pst, &ops) == 0);
+        CHECK(pst.suspended == 0u && pst.resume_cycles == 1u && pst.completed_mask == 0u);
+        CHECK(g_pm_log_len == 6u);
+        CHECK(g_pm_log[0] == 204 && g_pm_log[1] == 203 && g_pm_log[2] == 202 &&
+              g_pm_log[3] == 200 && g_pm_log[4] == 201 && g_pm_log[5] == 205);
+
+        // Failure at BT suspend -> rolls back Wi-Fi(202), Disp on(200), BL on(201)
+        g_pm_log_len = 0u;
+        g_pm_bt_fail = -5;
+        CHECK(pipa_pm_execute_suspend(&pst, &ops) == -5);
+        CHECK(pst.suspended == 0u && pst.last_error == -5 && pst.last_failed_step == PIPA_PM_STEP_BT);
+        CHECK(pst.completed_mask == 0u);
+        CHECK(g_pm_log_len == 7u);
+        CHECK(g_pm_log[0] == 101 && g_pm_log[1] == 100 && g_pm_log[2] == 102 && g_pm_log[3] == 103 &&
+              g_pm_log[4] == 202 && g_pm_log[5] == 200 && g_pm_log[6] == 201);
+
+        // NULL ops must succeed safely (all optional weak hooks absent)
+        pipa_pm_state_init(&pst);
+        CHECK(pipa_pm_execute_suspend(&pst, NULL) == 0 && pst.suspended == 1u && pst.suspend_cycles == 1u);
+        CHECK(pipa_pm_execute_resume(&pst, NULL) == 0 && pst.suspended == 0u && pst.resume_cycles == 1u);
+        CHECK(pst.completed_mask == 0u);
+    }
+
+    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0, rpmh-stats delta, wakeup masks, hooks, PM orchestrator, warm-resume gate)");
     return 0;
 }

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "CameraBoard.h"
+#include "PipaOv13b10Tables.h"
 
 static void test_mmio_irqs_and_smmu(void) {
     assert(CAM_CAMCC_PHYS == 0x0AD00000ULL && CAM_CAMCC_SIZE == 0x10000ULL);
@@ -243,12 +244,77 @@ static void test_sensors_and_frame_ring(void) {
     assert(ring.count == 0U);
 }
 
+static void test_ov13b10_tables_and_controls(void) {
+    assert(PIPA_OV13B10_INIT_REG_COUNT == 130U);
+    assert(PIPA_OV13B10_MODE_REG_COUNT == 52U);
+    /* Verify first & last entries match QcomCamFuxiTables.h */
+    assert(kPipaOv13b10InitRegs[0].addr == 0x0103U && kPipaOv13b10InitRegs[0].val == 0x0001U);
+    assert(kPipaOv13b10InitRegs[129].addr == 0x5049U && kPipaOv13b10InitRegs[129].val == 0x00A4U);
+    assert(kPipaOv13b10ModeRegs[0].addr == 0x0305U && kPipaOv13b10ModeRegs[0].val == 0x0058U);
+    assert(kPipaOv13b10ModeRegs[51].addr == 0x3F03U && kPipaOv13b10ModeRegs[51].val == 0x0000U);
+    for (unsigned i = 0; i < PIPA_OV13B10_INIT_REG_COUNT; ++i) {
+        assert(kPipaOv13b10InitRegs[i].width == 1U);
+    }
+    for (unsigned i = 0; i < PIPA_OV13B10_MODE_REG_COUNT; ++i) {
+        assert(kPipaOv13b10ModeRegs[i].width == 1U);
+    }
+
+    struct pipa_cam_sensor_reg on = pipa_ov13b10_stream_on_reg();
+    struct pipa_cam_sensor_reg off = pipa_ov13b10_stream_off_reg();
+    assert(on.addr == 0x0100U && on.val == 0x0001U && on.width == 1U);
+    assert(off.addr == 0x0100U && off.val == 0x0000U && off.width == 1U);
+
+    struct pipa_cam_sensor_reg exp[3];
+    pipa_ov13b10_encode_exposure(0U, exp);
+    assert(exp[0].addr == 0x3500U && exp[0].val == 0x00U);
+    assert(exp[1].addr == 0x3501U && exp[1].val == 0x00U);
+    assert(exp[2].addr == 0x3502U && exp[2].val == 0x01U);
+
+    pipa_ov13b10_encode_exposure(0x12345U, exp);
+    assert(exp[0].val == 0x01U && exp[1].val == 0x23U && exp[2].val == 0x45U);
+
+    pipa_ov13b10_encode_exposure(0xFFFFFFFFU, exp);
+    assert(exp[0].val == 0x0FU && exp[1].val == 0xFFU && exp[2].val == 0xFFU);
+
+    struct pipa_cam_sensor_reg gain[2];
+    pipa_ov13b10_encode_gain(0x07C0U, gain);
+    assert(gain[0].addr == 0x3508U && gain[0].val == 0x07U);
+    assert(gain[1].addr == 0x3509U && gain[1].val == 0xC0U);
+
+    pipa_ov13b10_encode_gain(0xFFFFU, gain);
+    assert(gain[0].val == 0x1FU && gain[1].val == 0xFFU);
+}
+
+static void test_pingpong_dma(void) {
+    struct cam_pingpong_dma pp;
+    assert(cam_pingpong_init(NULL, 0x90000000ULL, 0x91000000ULL, 0x400000U) == -1);
+    assert(cam_pingpong_init(&pp, 0x90001000ULL, 0x91000000ULL, 0x400000U) == -2); /* not 16 KiB aligned */
+    assert(cam_pingpong_init(&pp, 0x90000000ULL, 0x90400000ULL, 0x3A0000U) == 0);
+    assert(pp.active_idx == 0U && pp.done_idx == 1U && pp.frame_seq == 0U);
+
+    /* First completion via IRQ: done=0, next active=1 */
+    uint32_t next = cam_pingpong_complete(&pp, 1000ULL, 1);
+    assert(next == 1U && pp.done_idx == 0U && pp.active_idx == 1U);
+    assert(pp.frame_seq == 1U && pp.last_ts_ns == 1000ULL && pp.irq_count == 1U && pp.poll_count == 0U);
+
+    /* Second completion via poll fallback: done=1, next active=0 */
+    next = cam_pingpong_complete(&pp, 2000ULL, 0);
+    assert(next == 0U && pp.done_idx == 1U && pp.active_idx == 0U);
+    assert(pp.frame_seq == 2U && pp.last_ts_ns == 2000ULL && pp.irq_count == 1U && pp.poll_count == 1U);
+
+    /* Verify 40-bit 16 KiB mask */
+    assert((CAM_DMA_PHYS_MASK_40BIT & (CAM_DMA_ALIGN_BYTES - 1ULL)) == 0ULL);
+    assert((CAM_DMA_PHYS_MASK_40BIT >> 40) == 0ULL);
+}
+
 int main(void) {
     test_mmio_irqs_and_smmu();
     test_tlmm_and_camcc();
     test_cci_timings_and_fifo_packing();
     test_csiphy_csid_vfe_math();
     test_sensors_and_frame_ring();
-    printf("PASS: pipa camera board (OV13B10 rear + HI846 front, CAMCC/CCI/CSIPHY/CSID/VFE480, frame ring)\n");
+    test_ov13b10_tables_and_controls();
+    test_pingpong_dma();
+    printf("PASS: pipa camera board (OV13B10 rear + HI846 front, CAMCC/CCI/CSIPHY/CSID/VFE480, frame ring, tables, ping-pong DMA)\n");
     return 0;
 }

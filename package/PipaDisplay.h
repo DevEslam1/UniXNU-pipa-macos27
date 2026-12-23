@@ -29,6 +29,9 @@ int pipa_display_set_refresh_hz(uint32_t hz);
 // Returns current active refresh rate in Hz (0 if not initialized).
 uint32_t pipa_display_get_refresh_hz(void);
 
+// Platform sleep/wake hook: 0 = backlight off + DCS 0x28/0x10; 1 = DCS 0x11/0x29 + backlight on.
+void pipa_display_set_power(int on);
+
 // Zero-copy scanout present: programs DPU SDE 6.0 SSPP VIG0/VIG1 source address & stride and
 // triggers a CTL0 video-mode flush with no CPU copy-blit. `fb_pa` must be 16-byte aligned and
 // < 4 GiB (either low physical address or 32-bit SMMU-translated IOVA). Returns 0 on success.

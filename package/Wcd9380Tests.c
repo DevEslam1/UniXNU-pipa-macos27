@@ -7,6 +7,18 @@
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
+struct test_retry_ctx { int fail_until; int calls; uint32_t delay_calls; uint32_t last_ms; };
+static int test_clk_enable(void *p) {
+    struct test_retry_ctx *c = (struct test_retry_ctx *)p;
+    c->calls++;
+    return c->calls >= c->fail_until ? 0 : -11;
+}
+static void test_delay_ms(void *p, uint32_t ms) {
+    struct test_retry_ctx *c = (struct test_retry_ctx *)p;
+    c->delay_calls++;
+    c->last_ms = ms;
+}
+
 int main(void) {
     // 1. Verify LPASS macro, SoundWire v1.5.1 master, and LPI TLMM addresses & IRQs (sm8250.dtsi).
     CHECK(WCD_RXMACRO_BASE == 0x03200000ULL && WCD_SWR1_BASE == 0x03210000ULL);
@@ -81,6 +93,29 @@ int main(void) {
     CHECK(wcd_mic_sources_to_bias_mask(all4, 4u) == 0x0Fu);
     CHECK(wcd_mic_sources_to_bias_mask(all4, 1u) == 0x01u);
     CHECK(wcd_mic_sources_to_bias_mask(NULL, 4u) == 0u);
+
+    // 7. Verify 0059 AMIC1..5 -> MICBIAS1..4 routing table and mask conversion.
+    CHECK(wcd_amic_to_micbias(1u) == 1u);
+    CHECK(wcd_amic_to_micbias(2u) == 2u);
+    CHECK(wcd_amic_to_micbias(3u) == 3u);
+    CHECK(wcd_amic_to_micbias(4u) == 3u);  // AMIC4 shares MICBIAS3 per 0059
+    CHECK(wcd_amic_to_micbias(5u) == 4u);
+    CHECK(wcd_amic_to_micbias(0u) == 0u && wcd_amic_to_micbias(6u) == 0u);
+    CHECK(wcd_amic_mask_to_micbias_mask((1u << 0) | (1u << 2)) == ((1u << 0) | (1u << 2)));
+    CHECK(wcd_amic_mask_to_micbias_mask((1u << 2) | (1u << 3)) == (1u << 2));
+    CHECK(wcd_amic_mask_to_micbias_mask(0x1Fu) == 0x0Fu);
+
+    // 8. Verify 0057 (VA macro, 20 retries) & 0058 (LPI pinctrl, 10 retries) clock-enable retry loop.
+    CHECK(WCD_VA_CLK_ENABLE_RETRIES == 20u && WCD_LPI_CLK_ENABLE_RETRIES == 10u);
+    struct test_retry_ctx rctx = { 3, 0, 0, 0 };
+    uint32_t attempts = 0u;
+    CHECK(wcd_enable_with_retry(test_clk_enable, test_delay_ms, &rctx,
+                                WCD_LPI_CLK_ENABLE_RETRIES, WCD_CLK_ENABLE_RETRY_MS, &attempts) == 0);
+    CHECK(attempts == 3u && rctx.calls == 3 && rctx.delay_calls == 2u && rctx.last_ms == 100u);
+    struct test_retry_ctx fail_ctx = { 99, 0, 0, 0 };
+    CHECK(wcd_enable_with_retry(test_clk_enable, test_delay_ms, &fail_ctx,
+                                4u, WCD_CLK_ENABLE_RETRY_MS, &attempts) == -11);
+    CHECK(attempts == 4u && fail_ctx.calls == 4 && fail_ctx.delay_calls == 3u);
 
     puts("PASS: pipa WCD9380 board (SWR1/SWR2 v1.5.1, LPI GPIO5 func2, sdw20217010d00, MICBIAS 2750mV, MBHC, 4-mic HAL)");
     return 0;

@@ -27,7 +27,9 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -36,6 +38,8 @@
 #include "GpuPowerBoard.h"
 #include "CameraBoard.h"
 #include "ExtraDriversPolicy.h"
+#include "PipaCamIsp.h"
+#include "PipaOv13b10Tables.h"
 #include "PipaCamera.h"
 extern "C" uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
 #include "SmmuBypass.h"
@@ -46,6 +50,9 @@ int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 void IOSleep(unsigned milliseconds);
 void IODelay(unsigned microseconds);
 uint64_t mach_absolute_time(void);
+extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                  uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+__attribute__((weak)) void pipa_uvc_start(void) {}
 }
 
 char pipa_camera_row[160];
@@ -84,6 +91,16 @@ struct CamState {
     uint32_t smmuValidCount = 0;
     uint32_t titanGdscBefore = 0;
     struct cam_frame_ring rings[CAM_SENSOR_COUNT];
+    OSSharedPtr<IOBufferMemoryDescriptor> dmaDesc[CAM_SENSOR_COUNT][2];
+    uint8_t *dmaVa[CAM_SENSOR_COUNT][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    uint64_t dmaPhys[CAM_SENSOR_COUNT][2] = {{0, 0}, {0, 0}};
+    uint32_t dmaWidth[CAM_SENSOR_COUNT] = {0, 0};
+    uint32_t dmaHeight[CAM_SENSOR_COUNT] = {0, 0};
+    uint32_t dmaStride[CAM_SENSOR_COUNT] = {0, 0};
+    struct cam_pingpong_dma pingpong[CAM_SENSOR_COUNT];
+    bool vfe0IrqAttached = false;
+    bool smmuBypassApplied = false;
+    bool uvcThreadStarted = false;
 };
 
 CamState gCam;
@@ -261,6 +278,38 @@ int cciReadReg16(uintptr_t base, uint8_t master, uint8_t addr7, uint16_t reg16, 
     return (cam_cci_unpack_read_words(raw, wordsRead, out, len) == len) ? 0 : -8;
 }
 
+int cciWriteReg16(uintptr_t base, uint8_t master, uint8_t addr7, uint16_t reg16, uint8_t val) {
+    if (!base) return -1;
+    uint8_t buf[3] = {
+        static_cast<uint8_t>(reg16 >> 8),
+        static_cast<uint8_t>(reg16 & 0xFFu),
+        val
+    };
+    return cciWrite(base, master, addr7, buf, 3u);
+}
+
+int cciWriteRegTable(uintptr_t base, uint8_t master, uint8_t addr7,
+                     const struct pipa_cam_sensor_reg *regs, unsigned count) {
+    if (!base || !regs) return -1;
+    for (unsigned i = 0; i < count; ++i) {
+        int rc;
+        if (regs[i].width == 2u) {
+            uint8_t buf[4] = {
+                static_cast<uint8_t>(regs[i].addr >> 8),
+                static_cast<uint8_t>(regs[i].addr & 0xFFu),
+                static_cast<uint8_t>(regs[i].val >> 8),
+                static_cast<uint8_t>(regs[i].val & 0xFFu)
+            };
+            rc = cciWrite(base, master, addr7, buf, 4u);
+        } else {
+            rc = cciWriteReg16(base, master, addr7, regs[i].addr,
+                               static_cast<uint8_t>(regs[i].val & 0xFFu));
+        }
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 // ---- CSIPHY 3PH v1.0 / SM8250 v1.2.1 helpers (camss-csiphy-3ph-1-0.c) ----
 uint32_t csiphyReadVersion(uintptr_t base) {
     wr32(base, CSIPHY_CMN_CTRL(6), CSIPHY_CMN_CTRL6_SHOW_REV_ID);
@@ -393,6 +442,109 @@ void dryRunValidateSmmuStreams(void) {
         if (!p.error) ++ok;
     }
     gCam.smmuValidCount = ok;
+}
+
+bool configureSmmuIfeBypass(uint64_t dmaPhys, uint64_t bytes) {
+    if (gCam.smmuBypassApplied) return true;
+    if (!mapRegion(CAM_APPS_SMMU_PHYS, CAM_APPS_SMMU_SIZE, gCam.smmu)) return false;
+    struct smmu_io io = { reinterpret_cast<void *>(gCam.smmu.va), smmuRdCb, smmuWrCb };
+    uint32_t ok = 0u;
+    for (unsigned i = 0; i < CAM_SMMU_IFE_SID_COUNT; ++i) {
+        struct smmu_plan p = smmu_plan_bypass(&io, cam_smmu_ife_sids[i], dmaPhys, bytes);
+        if (!p.error && smmu_configure_bypass(&io, &p, cam_smmu_ife_sids[i]) == nullptr) {
+            ++ok;
+        }
+    }
+    gCam.smmuValidCount = ok;
+    gCam.smmuBypassApplied = (ok > 0u);
+    return gCam.smmuBypassApplied;
+}
+
+bool ensurePingPongDma(uint32_t idx) {
+    if (idx >= CAM_SENSOR_COUNT) return false;
+    if (gCam.dmaVa[idx][0] && gCam.dmaVa[idx][1] && gCam.dmaPhys[idx][0] && gCam.dmaPhys[idx][1]) {
+        return true;
+    }
+    uint32_t w = (idx == CAM_SENSOR_REAR_WIDE) ? PIPA_OV13B10_MODE_WIDTH : pipa_camera_sensors[idx].full_width;
+    uint32_t h = (idx == CAM_SENSOR_REAR_WIDE) ? PIPA_OV13B10_MODE_HEIGHT : pipa_camera_sensors[idx].full_height;
+    uint32_t stride = cam_vfe_raw10_stride(w);
+    uint64_t rawBytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(h);
+    size_t allocBytes = static_cast<size_t>((rawBytes + CAM_DMA_ALIGN_BYTES - 1ULL) & ~(CAM_DMA_ALIGN_BYTES - 1ULL));
+
+    for (unsigned b = 0; b < 2u; ++b) {
+        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            allocBytes,
+            CAM_DMA_PHYS_MASK_40BIT);
+        if (!md || md->prepare() != kIOReturnSuccess) {
+            if (md) md->release();
+            return false;
+        }
+        uint64_t phys = md->getPhysicalSegment(0, nullptr);
+        uint8_t *va = static_cast<uint8_t *>(md->getBytesNoCopy());
+        if (!phys || !va) {
+            md->complete();
+            md->release();
+            return false;
+        }
+        memset(va, 0, allocBytes);
+        gCam.dmaDesc[idx][b] = OSSharedPtr<IOBufferMemoryDescriptor>(md, OSNoRetain);
+        gCam.dmaPhys[idx][b] = phys;
+        gCam.dmaVa[idx][b] = va;
+    }
+    gCam.dmaWidth[idx] = w;
+    gCam.dmaHeight[idx] = h;
+    gCam.dmaStride[idx] = stride;
+    return cam_pingpong_init(&gCam.pingpong[idx], gCam.dmaPhys[idx][0], gCam.dmaPhys[idx][1],
+                             static_cast<uint32_t>(allocBytes)) == 0;
+}
+
+void armVfeRdi0Addr(uintptr_t vfeBase, int isLite, uint64_t phys) {
+    if (!vfeBase || phys == 0ULL || phys > 0xFFFFFFFFULL) return;
+    uint8_t wm = cam_vfe_rdi_wm(isLite, 0u);
+    wr32(vfeBase, cam_vfe_bus_wm_off(isLite, wm, VFE_WM_F_IMAGE_ADDR), static_cast<uint32_t>(phys));
+    wr32(vfeBase, cam_vfe_reg_update_off(isLite), cam_vfe_reg_update_rdi_bit(isLite, 0u));
+}
+
+bool handleVfe0FrameDone(int fromIrq) {
+    if (!gCam.vfe0.va) return false;
+    uint32_t st = rd32(gCam.vfe0.va, cam_vfe_irq_status0_off(0));
+    if (st == 0u) return false;
+    wr32(gCam.vfe0.va, cam_vfe_irq_clear0_off(0), st);
+    wr32(gCam.vfe0.va, cam_vfe_irq_cmd_off(0), 1u);
+    if (!gCam.streaming[CAM_SENSOR_REAR_WIDE]) return false;
+    uint32_t nextIdx = cam_pingpong_complete(&gCam.pingpong[CAM_SENSOR_REAR_WIDE],
+                                             mach_absolute_time(), fromIrq);
+    armVfeRdi0Addr(gCam.vfe0.va, 0, gCam.pingpong[CAM_SENSOR_REAR_WIDE].phys[nextIdx]);
+    pipa_camera_frames_rx = pipa_camera_frames_rx + 1U;
+    return true;
+}
+
+void vfe0IrqHandler(void *ctx) {
+    (void)ctx;
+    (void)handleVfe0FrameDone(1);
+}
+
+bool attachVfe0Irq(void) {
+    if (gCam.vfe0IrqAttached) return true;
+    if (!gCam.vfe0.va || &armcpu_spi_attach == nullptr) return false;
+    uint32_t readback = 0u;
+    uint64_t router = 0u;
+    if (armcpu_spi_attach(CAM_VFE0_SPI, false, vfe0IrqHandler, nullptr, &readback, &router) == kIOReturnSuccess) {
+        gCam.vfe0IrqAttached = true;
+        return true;
+    }
+    return false;
+}
+
+void uvcStartThread(void *arg, int waitResult) {
+    (void)arg;
+    (void)waitResult;
+    IOSleep(4500);
+    if (&pipa_uvc_start != nullptr) {
+        pipa_uvc_start();
+    }
 }
 
 int runStage1(void) {
@@ -850,6 +1002,144 @@ extern "C" int pipa_camera_dequeue_frame(uint32_t sensor_id, struct cam_frame_de
     return rc;
 }
 
+extern "C" int pipa_camera_start_stream(uint32_t idx) {
+    if (idx >= CAM_SENSOR_COUNT || pipa_camera_stage_done < 3u || !gCam.lock) return -1;
+    const struct cam_sensor_spec *spec = &pipa_camera_sensors[idx];
+    IOLockLock(gCam.lock);
+
+    if (!ensurePingPongDma(idx)) {
+        IOLockUnlock(gCam.lock);
+        return -2;
+    }
+    uint64_t dmaMin = gCam.dmaPhys[idx][0] < gCam.dmaPhys[idx][1]
+                    ? gCam.dmaPhys[idx][0] : gCam.dmaPhys[idx][1];
+    (void)configureSmmuIfeBypass(dmaMin, gCam.pingpong[idx].size_bytes);
+
+    int isLite = spec->vfe_is_lite;
+    uintptr_t vfeBase = isLite ? gCam.vfeLite0.va : gCam.vfe0.va;
+    uint8_t wm = cam_vfe_rdi_wm(isLite, 0u);
+    uint32_t stride = gCam.dmaStride[idx];
+    uint32_t frameBytes = stride * gCam.dmaHeight[idx];
+
+    if (vfeBase) {
+        wr32(vfeBase, cam_vfe_bus_wm_off(isLite, wm, VFE_WM_F_FRAME_INCR), frameBytes);
+        wr32(vfeBase, cam_vfe_bus_wm_off(isLite, wm, VFE_WM_F_IMAGE_CFG_2), stride);
+        armVfeRdi0Addr(vfeBase, isLite, gCam.pingpong[idx].phys[gCam.pingpong[idx].active_idx]);
+        uint32_t irqMask = cam_vfe_irq0_bus_top(isLite) | cam_vfe_irq0_reset_ack(isLite);
+        wr32(vfeBase, cam_vfe_irq_mask0_off(isLite), irqMask);
+        wr32(vfeBase, cam_vfe_bus_wm_off(isLite, wm, VFE_WM_F_CFG),
+             (VFE480_WM_MODE_MIPI_RAW << 16) | 1u);
+        wr32(vfeBase, cam_vfe_reg_update_off(isLite), cam_vfe_reg_update_rdi_bit(isLite, 0u));
+    }
+
+    if (idx == CAM_SENSOR_REAR_WIDE) {
+        (void)attachVfe0Irq();
+        uint8_t addr = gCam.rearAddrFound ? gCam.rearAddrFound : OV13B10_I2C_ADDR;
+        if (gCam.cci0.va) {
+            int rc = cciWriteRegTable(gCam.cci0.va, 0u, addr,
+                                      kPipaOv13b10InitRegs, PIPA_OV13B10_INIT_REG_COUNT);
+            if (rc == 0) {
+                rc = cciWriteRegTable(gCam.cci0.va, 0u, addr,
+                                      kPipaOv13b10ModeRegs, PIPA_OV13B10_MODE_REG_COUNT);
+            }
+            if (rc == 0) {
+                struct pipa_cam_sensor_reg on = pipa_ov13b10_stream_on_reg();
+                rc = cciWriteReg16(gCam.cci0.va, 0u, addr, on.addr, static_cast<uint8_t>(on.val));
+            }
+            if (rc != 0) {
+                IOLockUnlock(gCam.lock);
+                return rc;
+            }
+        }
+    }
+
+    gCam.activeSensor = idx;
+    gCam.streaming[idx] = true;
+    IOLockUnlock(gCam.lock);
+    if (gService) gService->publishTelemetry();
+    return 0;
+}
+
+extern "C" void pipa_camera_stop_stream(uint32_t idx) {
+    if (idx >= CAM_SENSOR_COUNT || !gCam.lock) return;
+    IOLockLock(gCam.lock);
+    gCam.streaming[idx] = false;
+
+    if (idx == CAM_SENSOR_REAR_WIDE && gCam.cci0.va) {
+        uint8_t addr = gCam.rearAddrFound ? gCam.rearAddrFound : OV13B10_I2C_ADDR;
+        struct pipa_cam_sensor_reg off = pipa_ov13b10_stream_off_reg();
+        (void)cciWriteReg16(gCam.cci0.va, 0u, addr, off.addr, static_cast<uint8_t>(off.val));
+    }
+
+    int isLite = pipa_camera_sensors[idx].vfe_is_lite;
+    uintptr_t vfeBase = isLite ? gCam.vfeLite0.va : gCam.vfe0.va;
+    if (vfeBase) {
+        uint8_t wm = cam_vfe_rdi_wm(isLite, 0u);
+        wr32(vfeBase, cam_vfe_bus_wm_off(isLite, wm, VFE_WM_F_CFG),
+             (VFE480_WM_MODE_MIPI_RAW << 16));
+    }
+    IOLockUnlock(gCam.lock);
+    if (gService) gService->publishTelemetry();
+}
+
+extern "C" void pipa_camera_idle(void) {
+    for (uint32_t idx = 0u; idx < CAM_SENSOR_COUNT; ++idx) {
+        if (gCam.streaming[idx]) {
+            pipa_camera_stop_stream(idx);
+        }
+    }
+}
+
+extern "C" int pipa_camera_grab_yuy2(uint32_t idx, uint8_t *yuy2_dst, uint32_t dst_w, uint32_t dst_h,
+                                     uint32_t *last_seq, uint32_t timeout_ms) {
+    if (idx >= CAM_SENSOR_COUNT || !yuy2_dst || !last_seq || !gCam.lock) return -1;
+    if (pipa_cam_yuy2_bytes(dst_w, dst_h) == 0U) return -2;
+    if (!gCam.streaming[idx] || !gCam.dmaVa[idx][0] || !gCam.dmaVa[idx][1]) return -3;
+
+    uint32_t waited = 0u;
+    const uint32_t stepMs = 2u;
+    while (waited <= timeout_ms) {
+        if (idx == CAM_SENSOR_REAR_WIDE) {
+            (void)handleVfe0FrameDone(0);
+        }
+        IOLockLock(gCam.lock);
+        uint32_t seq = gCam.pingpong[idx].frame_seq;
+        uint32_t doneIdx = gCam.pingpong[idx].done_idx & 1U;
+        const uint8_t *raw = gCam.dmaVa[idx][doneIdx];
+        uint32_t rw = gCam.dmaWidth[idx];
+        uint32_t rh = gCam.dmaHeight[idx];
+        uint32_t stride = gCam.dmaStride[idx];
+        IOLockUnlock(gCam.lock);
+
+        if (seq != *last_seq && raw && rw >= 4U && rh >= 4U) {
+            *last_seq = seq;
+            return pipa_cam_debayer_raw10_to_yuy2(raw, rw, rh, stride,
+                                                  PIPA_CAM_BAYER_BGGR,
+                                                  yuy2_dst, dst_w, dst_h);
+        }
+        if (waited >= timeout_ms) break;
+        IOSleep(stepMs);
+        waited += stepMs;
+    }
+    return -4; /* timeout waiting for fresh frame */
+}
+
+extern "C" int pipa_camera_set_exposure(uint32_t idx, uint32_t lines) {
+    if (idx != CAM_SENSOR_REAR_WIDE || !gCam.cci0.va) return -1;
+    uint8_t addr = gCam.rearAddrFound ? gCam.rearAddrFound : OV13B10_I2C_ADDR;
+    struct pipa_cam_sensor_reg regs[3];
+    pipa_ov13b10_encode_exposure(lines, regs);
+    return cciWriteRegTable(gCam.cci0.va, 0u, addr, regs, 3u);
+}
+
+extern "C" int pipa_camera_set_gain(uint32_t idx, uint16_t gain_reg) {
+    if (idx != CAM_SENSOR_REAR_WIDE || !gCam.cci0.va) return -1;
+    uint8_t addr = gCam.rearAddrFound ? gCam.rearAddrFound : OV13B10_I2C_ADDR;
+    struct pipa_cam_sensor_reg regs[2];
+    pipa_ov13b10_encode_gain(gain_reg, regs);
+    return cciWriteRegTable(gCam.cci0.va, 0u, addr, regs, 2u);
+}
+
 extern "C" void pipa_camera_probe(void) {
     uint32_t rawReq = 0u, extraArg = 0u;
     int hasExplicit = PE_parse_boot_argn("pipa-camera", &rawReq, sizeof rawReq) != 0;
@@ -888,4 +1178,12 @@ extern "C" void pipa_camera_probe(void) {
     }
     pipa_camera_stage_done = 4u;
     updateRow("ready");
+
+    if (!gCam.uvcThreadStarted && &pipa_uvc_start != nullptr) {
+        gCam.uvcThreadStarted = true;
+        thread_t th = THREAD_NULL;
+        if (kernel_thread_start(uvcStartThread, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+            thread_deallocate(th);
+        }
+    }
 }

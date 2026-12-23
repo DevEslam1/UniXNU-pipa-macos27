@@ -36,6 +36,41 @@ int main(void) {
             CHECK(x >= 0 && x < GESTURE_TOUCH_X_UNITS && y >= 0 && y < GESTURE_TOUCH_Y_UNITS);
         }
     }
-    puts("PASS: pipa scripted touches (geometry, edge band, stroke points)");
+    // Multi-touch gesture recognizer: 2-finger scroll, 2-finger pinch, 3-finger swipe.
+    {
+        struct gesture_mt_recognizer rec;
+        struct gesture_mt_event ev;
+        gesture_mt_reset(&rec);
+
+        // 2-finger scroll (parallel movement keeps span constant).
+        struct gesture_mt_point p2a[2] = {{100, 100}, {200, 100}};
+        struct gesture_mt_point p2b[2] = {{100, 140}, {200, 140}};
+        CHECK(gesture_mt_update(&rec, p2a, 2u, &ev) == 0);
+        CHECK(gesture_mt_update(&rec, p2b, 2u, &ev) == 1 && ev.kind == GESTURE_MT_SCROLL_2F && ev.dy == 40 && ev.dx == 0);
+
+        // 2-finger pinch spread (zoom in).
+        struct gesture_mt_point p2c[2] = {{70, 140}, {230, 140}}; // span 100 -> 160 (+60)
+        CHECK(gesture_mt_update(&rec, p2c, 2u, &ev) == 1 && ev.kind == GESTURE_MT_PINCH_2F && ev.pinch_delta == 60);
+
+        // 2-finger pinch close (zoom out).
+        struct gesture_mt_point p2d[2] = {{90, 140}, {210, 140}}; // span 160 -> 120 (-40)
+        CHECK(gesture_mt_update(&rec, p2d, 2u, &ev) == 1 && ev.kind == GESTURE_MT_PINCH_2F && ev.pinch_delta == -40);
+
+        // 3-finger swipe left (latched once per hold).
+        struct gesture_mt_point p3a[3] = {{500, 500}, {550, 500}, {600, 500}};
+        struct gesture_mt_point p3b[3] = {{350, 500}, {400, 500}, {450, 500}};
+        struct gesture_mt_point p3c[3] = {{250, 500}, {300, 500}, {350, 500}};
+        CHECK(gesture_mt_update(&rec, p3a, 3u, &ev) == 0);
+        CHECK(gesture_mt_update(&rec, p3b, 3u, &ev) == 1 && ev.kind == GESTURE_MT_SWIPE_3F_LEFT && ev.dx == -150);
+        CHECK(gesture_mt_update(&rec, p3c, 3u, &ev) == 0); // latched until lift/reset
+
+        // Reset via lift, then 3-finger swipe up.
+        CHECK(gesture_mt_update(&rec, NULL, 0u, &ev) == 0);
+        struct gesture_mt_point p3u1[3] = {{500, 600}, {550, 600}, {600, 600}};
+        struct gesture_mt_point p3u2[3] = {{500, 440}, {550, 440}, {600, 440}};
+        CHECK(gesture_mt_update(&rec, p3u1, 3u, &ev) == 0);
+        CHECK(gesture_mt_update(&rec, p3u2, 3u, &ev) == 1 && ev.kind == GESTURE_MT_SWIPE_3F_UP && ev.dy == -160);
+    }
+    puts("PASS: pipa scripted touches (geometry, edge band, stroke points, 2F pinch/scroll, 3F swipe)");
     return 0;
 }

@@ -46,7 +46,7 @@ static int mock_spmi_rd(void *c, uint16_t ppid, uint8_t reg, uint8_t *out) {
 
 static int mock_spmi_wr(void *c, uint16_t ppid, uint8_t reg, uint8_t val) {
     struct mock_usbc_hw *hw = (struct mock_usbc_hw *)c;
-    if (ppid != USBC_SPMI_PPID_PDPHY) return -1;
+    if (ppid != USBC_SPMI_PPID_PDPHY && ppid != USBC_SPMI_PPID_TYPEC && ppid != USBC_SPMI_PPID_DCDC) return -1;
     hw->spmi_pd[reg] = val;
     return 0;
 }
@@ -180,6 +180,17 @@ int main(void) {
     CHECK(usbc_default_stage(1, 3u) == 3u);
     CHECK(usbc_default_stage(1, 4u) == 4u);
     CHECK(usbc_default_stage(1, 99u) == 4u);
+
+    // 9. Verify 0182 (CC mode), 0183 (defer VSAFE0V), and 0204 (VBUS source enable):
+    CHECK(usbc_cc_mode_for_role(USBC_DATA_HOST) == USBC_TC_MODE_SRC_ONLY);
+    CHECK(usbc_cc_mode_for_role(USBC_DATA_DEVICE) == USBC_TC_MODE_SNK_ONLY);
+    CHECK(usbc_cc_mode_for_role(USBC_DATA_NONE) == USBC_TC_MODE_DISABLE);
+    CHECK(usbc_should_defer_vsafe0v(1, 0) == 1);
+    CHECK(usbc_should_defer_vsafe0v(1, 1) == 0);
+    CHECK(usbc_should_defer_vsafe0v(0, 0) == 0);
+    CHECK(usbc_set_cc_mode(&io, USBC_DATA_HOST) == 0);
+    CHECK(usbc_vbus_source_enable(&io, 1) == 0);
+    CHECK(usbc_vbus_source_enable(&io, 0) == 0);
 
     puts("PASS: pipa USB-C (SM8250 i2c15, FSA4480 break-before-make mux/audio, PM8150B Type-C/PD PHY)");
     return 0;

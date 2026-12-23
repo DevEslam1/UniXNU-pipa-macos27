@@ -47,6 +47,55 @@ int main(void) {
     assert(ufs_qcom_reset_exit_irq(0, 1) == 1);
     assert(ufs_qcom_reset_exit_irq(1, 0) == 0);
 
+    // Multi-slot Queue Depth (QD=32) tag allocator, doorbell bitmask, and completion reclaim.
+    struct ufs_qd_pool qd;
+    ufs_qd_init(&qd, UFS_PIPA_MAX_QD);
+    assert(qd.max_qd == 32u && ufs_qd_in_flight(&qd) == 0u);
+    for (int i = 0; i < 32; ++i) {
+        int tag = ufs_qd_alloc_tag(&qd);
+        assert(tag == i);
+        assert(ufs_qd_doorbell_bit(tag) == (1u << (uint32_t)tag));
+    }
+    assert(ufs_qd_in_flight(&qd) == 32u && qd.peak_in_flight == 32u);
+    assert(ufs_qd_alloc_tag(&qd) == -1);  // Full queue rejects overflow.
+    assert(ufs_qd_free_tag(&qd, 5) == 0);
+    assert(ufs_qd_free_tag(&qd, 5) == -1);  // Double-free rejected.
+    assert(ufs_qd_alloc_tag(&qd) == 5);     // Lowest free tag reused.
+    // Reclaim tags 0, 1, 2 via hardware doorbell clearing bits 0..2.
+    uint32_t done = ufs_qd_complete_mask(&qd, 0xFFFFFFF8u);
+    assert(done == 0x07u && ufs_qd_in_flight(&qd) == 29u);
+    assert(ufs_qd_doorbell_bit(-1) == 0u && ufs_qd_doorbell_bit(32) == 0u);
+
+    // Sub-32 queue depth clamp test.
+    ufs_qd_init(&qd, 4u);
+    assert(ufs_qd_alloc_tag(&qd) == 0);
+    assert(ufs_qd_alloc_tag(&qd) == 1);
+    assert(ufs_qd_alloc_tag(&qd) == 2);
+    assert(ufs_qd_alloc_tag(&qd) == 3);
+    assert(ufs_qd_alloc_tag(&qd) == -1);
+
+    // SCSI UNMAP (0x42) CDB & parameter list builder.
+    const struct ufs_unmap_range ranges[2] = {
+        { 0x0000000100002000ULL, 64u },
+        { 0x0000000000008000ULL, 128u },
+    };
+    uint8_t param[UFS_SCSI_UNMAP_HDR_LEN + 2u * UFS_SCSI_UNMAP_DESC_LEN];
+    int plen = ufs_build_unmap_param_list(ranges, 2u, param, sizeof(param));
+    assert(plen == 40);
+    assert(ufs_wb_be16(param + 0) == 38u);  // UNMAP DATA LENGTH = 40 - 2
+    assert(ufs_wb_be16(param + 2) == 32u);  // BLOCK DESC DATA LENGTH = 2 * 16
+    assert(ufs_wb_be32(param + 8) == 0x00000001u && ufs_wb_be32(param + 12) == 0x00002000u);
+    assert(ufs_wb_be32(param + 16) == 64u);
+    assert(ufs_wb_be32(param + 24) == 0u && ufs_wb_be32(param + 28) == 0x00008000u);
+    assert(ufs_wb_be32(param + 32) == 128u);
+
+    uint8_t cdb[UFS_SCSI_UNMAP_CDB_LEN];
+    assert(ufs_build_unmap_cdb(cdb, (uint16_t)plen, 1) == 0);
+    assert(cdb[0] == 0x42u && cdb[1] == 0x01u && ufs_wb_be16(cdb + 7) == 40u);
+    assert(ufs_build_unmap_param_list(ranges, 2u, param, 10u) == -1);  // Buffer too small.
+    const struct ufs_unmap_range zero_rng = { 0x100u, 0u };
+    assert(ufs_build_unmap_param_list(&zero_rng, 1u, param, sizeof(param)) == -1);
+
     puts("PASS: UfsWriteBoosterTests");
     return 0;
 }

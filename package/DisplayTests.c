@@ -642,6 +642,12 @@ static void test_144hz_pll1_bias_dsc_and_panel_blank(void) {
     CHECK(st.panel_blanked == 0u && log.count == 4u && log.cmds[2] == 0x11u && log.cmds[3] == 0x29u);
     CHECK(log.bl_dcs_seen == 0u);
     CHECK(log.delay_us_total >= 220000u);
+
+    // Cross-subsystem pipa_disp_set_power_seq(0/1) matches DCS 0x28/0x10 and 0x11/0x29.
+    CHECK(pipa_disp_set_power_seq(&ops, &st, 0) == 0 && st.panel_blanked == 1u);
+    CHECK(log.count == 6u && log.cmds[4] == 0x28u && log.cmds[5] == 0x10u);
+    CHECK(pipa_disp_set_power_seq(&ops, &st, 1) == 0 && st.panel_blanked == 0u);
+    CHECK(log.count == 8u && log.cmds[6] == 0x11u && log.cmds[7] == 0x29u);
 }
 
 int main(void) {

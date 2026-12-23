@@ -1164,6 +1164,65 @@ static inline void wpb_pm_init(struct wpb_pm_state *pm) {
     if (pm) __builtin_memset(pm, 0, sizeof *pm);
 }
 
+// Structured PCIe/MHI recovery sequence: link-down clear -> DBI MSI reset -> MHI reset/ready wait -> worker wake.
+enum wpb_recover_step {
+    WPB_REC_IDLE = 0,
+    WPB_REC_LINK_DOWN = 1,
+    WPB_REC_MSI_RESET = 2,
+    WPB_REC_MHI_RESET = 3,
+    WPB_REC_WORKER_WAKE = 4,
+    WPB_REC_DONE = 5
+};
+
+struct wpb_recover_ops {
+    void *ctx;
+    void (*set_link_down)(void *ctx);
+    void (*reset_msi)(void *ctx);
+    int (*reset_mhi_wait)(void *ctx);
+    void (*wake_worker)(void *ctx);
+};
+
+struct wpb_recover_state {
+    enum wpb_recover_step step;
+    int last_error;
+    uint32_t completed_steps;
+};
+
+static inline void wpb_recover_init(struct wpb_recover_state *st) {
+    if (st) __builtin_memset(st, 0, sizeof *st);
+}
+
+static inline int wpb_recover_run(struct wpb_recover_state *st, const struct wpb_recover_ops *ops) {
+    if (!st || !ops) return -1;
+    st->last_error = 0;
+    st->completed_steps = 0u;
+
+    st->step = WPB_REC_LINK_DOWN;
+    if (ops->set_link_down) ops->set_link_down(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_LINK_DOWN);
+
+    st->step = WPB_REC_MSI_RESET;
+    if (ops->reset_msi) ops->reset_msi(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_MSI_RESET);
+
+    st->step = WPB_REC_MHI_RESET;
+    if (ops->reset_mhi_wait) {
+        int rc = ops->reset_mhi_wait(ops->ctx);
+        if (rc != 0) {
+            st->last_error = rc;
+            return rc;
+        }
+    }
+    st->completed_steps |= (1u << WPB_REC_MHI_RESET);
+
+    st->step = WPB_REC_WORKER_WAKE;
+    if (ops->wake_worker) ops->wake_worker(ops->ctx);
+    st->completed_steps |= (1u << WPB_REC_WORKER_WAKE);
+
+    st->step = WPB_REC_DONE;
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

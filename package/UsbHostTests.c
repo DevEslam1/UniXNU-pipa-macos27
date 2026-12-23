@@ -534,6 +534,11 @@ int main(void) {
         CHECK(real_otg.attached == 1 && real_otg.vbus_in == 0 && real_otg.role == USBH_ROLE_HOST);
     }
 
+    // 0179-phy-qcom-qmp-combo-hold-USB3-in-reset-in-SAFE-and-fo.patch:
+    CHECK(usbh_qmp_should_skip_usb3(USBH_QMP_MODE_SEL_SAFE) == 1);
+    CHECK(usbh_qmp_should_skip_usb3(USBH_QMP_MODE_SEL_DP_ONLY) == 1);
+    CHECK(usbh_qmp_should_skip_usb3(USBH_QMP_MODE_SEL_USB) == 0);
+
     free(hw);
     puts("PASS: pipa USB Host (SM8250 DWC3/xHCI, GCC clocks/GDSC, QUSB2+QMP PHYs, PM8150B Type-C/OTG, SMMU SID 0)");
     return 0;

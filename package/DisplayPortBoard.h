@@ -1050,6 +1050,9 @@ typedef struct pipa_dp_state {
     uint8_t  preemph_lane[2];
     uint8_t  audio_ready;
     uint8_t  audio_infoframe[14];
+    uint8_t  typec_mux_ready;
+    uint8_t  typec_hpd_high;
+    uint8_t  typec_hpd_deferred;
     pipa_dp_caps_t       caps;
     pipa_edid_mode_t     edid;
     pipa_edid_ext_info_t edid_ext;
@@ -1764,6 +1767,46 @@ static inline int pipa_dp_run_stage(uint32_t target_stage, const pipa_dp_ops_t *
         (void)pipa_dp_audio_startup_wait(ops, st, DP_AUDIO_STARTUP_POLL_US * 2u, DP_AUDIO_STARTUP_POLL_US);
     }
     st->stage_done = 4u;
+    return 0;
+}
+
+// Type-C HPD transition helper enforcing:
+//   0197: mux must be ready before HPD high is reported to the DP driver/sink path.
+//   0198: defer HPD high (return 1) instead of failing when DP alt-mode mux is not yet ready.
+// When mux_ready transitions to 1 and a high HPD was deferred, it is promoted immediately (returns 0).
+static inline int pipa_dp_typec_hpd_update(pipa_dp_state_t *st, int high, int mux_ready) {
+    if (!st) return -22;
+    const uint8_t h = high ? 1u : 0u;
+    const uint8_t mr = mux_ready ? 1u : 0u;
+    st->typec_mux_ready = mr;
+
+    if (!h) {
+        st->typec_hpd_high = 0u;
+        st->typec_hpd_deferred = 0u;
+        if (st->external_hpd || st->plugged) {
+            st->external_hpd = 0u;
+            st->plugged = 0u;
+            st->link_trained = 0u;
+            st->retrain_needed = 0u;
+            st->hpd_unplug_count++;
+        }
+        return 0;
+    }
+
+    st->typec_hpd_high = 1u;
+    if (!mr) {
+        st->typec_hpd_deferred = 1u;
+        return 1;  // deferred until mux is ready (0198)
+    }
+
+    int was_deferred = st->typec_hpd_deferred;
+    st->typec_hpd_deferred = 0u;
+    if (!st->external_hpd || was_deferred) {
+        st->external_hpd = 1u;
+        st->plugged = 1u;
+        st->retrain_needed = 1u;
+        st->hpd_plug_count++;
+    }
     return 0;
 }
 

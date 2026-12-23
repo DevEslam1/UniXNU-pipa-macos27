@@ -719,6 +719,74 @@ static void test_sm8250_dma_and_smmu_safety(void) {
     CHECK(smmu_validate_bypass_bank(&sio, 80u, 74u, 128u) != NULL);
 }
 
+static void test_storm_guard_and_vt_readiness(void) {
+    struct venus_irq_storm_state st;
+    venus_storm_init(&st, 4u, 100000ULL, 250000ULL);
+    CHECK(st.limit == 4u);
+    CHECK(st.window_us == 100000ULL);
+    CHECK(st.cooldown_us == 250000ULL);
+    CHECK(st.masked == 0u);
+
+    // 4 IRQs inside window stay unmasked; 5th trips storm guard
+    CHECK(venus_storm_record_irq(&st, 1000ULL) == 0);
+    CHECK(venus_storm_record_irq(&st, 2000ULL) == 0);
+    CHECK(venus_storm_record_irq(&st, 3000ULL) == 0);
+    CHECK(venus_storm_record_irq(&st, 4000ULL) == 0);
+    CHECK(st.masked == 0u);
+    CHECK(venus_storm_record_irq(&st, 5000ULL) == 1);
+    CHECK(st.masked == 1u);
+    CHECK(st.drops == 1u);
+    CHECK(st.masked_at_us == 5000ULL);
+
+    // Cooldown hold: must stay masked before 250 ms elapsed
+    CHECK(venus_storm_try_unmask(&st, 5000ULL + 249999ULL) == 0);
+    CHECK(st.masked == 1u);
+    CHECK(st.unmask_count == 0u);
+
+    // Cooldown expired: timed watchdog re-enables IRQ without an active caller poll
+    CHECK(venus_storm_try_unmask(&st, 5000ULL + 250000ULL) == 1);
+    CHECK(st.masked == 0u);
+    CHECK(st.unmask_count == 1u);
+    CHECK(st.burst_count == 0u);
+
+    // Calling try_unmask when already unmasked is a no-op
+    CHECK(venus_storm_try_unmask(&st, 5000ULL + 500000ULL) == 0);
+    CHECK(st.unmask_count == 1u);
+
+    // Normal IRQ after recovery works cleanly
+    CHECK(venus_storm_record_irq(&st, 5000ULL + 260000ULL) == 0);
+    CHECK(st.masked == 0u);
+    CHECK(st.burst_count == 1u);
+
+    // 64-bit wrap-safe cooldown check
+    venus_storm_init(&st, 1u, 100ULL, 500ULL);
+    uint64_t near_wrap = UINT64_MAX - 100ULL;
+    CHECK(venus_storm_record_irq(&st, near_wrap) == 0);
+    CHECK(venus_storm_record_irq(&st, near_wrap + 10ULL) == 1);
+    CHECK(venus_storm_try_unmask(&st, (uint64_t)(near_wrap + 10ULL + 499ULL)) == 0);
+    CHECK(venus_storm_try_unmask(&st, (uint64_t)(near_wrap + 10ULL + 500ULL)) == 1);
+
+    // VideoToolbox / iris-gen1 parity readiness diagnostics (0191/0194/0195/0196/0201)
+    struct venus_vt_readiness vt;
+    CHECK(venus_vt_check_readiness(1, 1, 0, HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_VP9,
+                                   HFI_BIT_DEPTH_10, &vt) == 0);
+    CHECK(vt.vt_ready == 1u);
+    CHECK(vt.fix_mask == VENUS_VT_FIX_ALL);
+    CHECK((vt.session_flags & VENUS_VT_SESS_VP9_NONSEC_INIT) != 0u);
+    CHECK((vt.session_flags & VENUS_VT_SESS_P010_STRIDE_256) != 0u);
+
+    // Storm-masked or HFI offline disables vt_ready while preserving fix_mask
+    CHECK(venus_vt_check_readiness(1, 1, 1, HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_H264,
+                                   HFI_BIT_DEPTH_8, &vt) == 0);
+    CHECK(vt.vt_ready == 0u);
+    CHECK(vt.session_flags == 0u);
+    CHECK(venus_vt_check_readiness(0, 0, 0, HFI_SESSION_TYPE_ENC, HFI_VIDEO_CODEC_HEVC,
+                                   HFI_BIT_DEPTH_8, &vt) == 0);
+    CHECK(vt.vt_ready == 0u);
+    CHECK(venus_vt_check_readiness(1, 1, 0, HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_H264,
+                                   HFI_BIT_DEPTH_8, NULL) == -22);
+}
+
 int main(void) {
     test_hardware_constants();
     test_stage1_snapshot_gating();
@@ -730,6 +798,7 @@ int main(void) {
     test_sm8250_iris_gen1_fixes();
     test_iris_gen1_0191_0194_0201();
     test_sm8250_dma_and_smmu_safety();
+    test_storm_guard_and_vt_readiness();
 
     if (g_failures) {
         fprintf(stderr, "VenusTests: %d failure(s)\n", g_failures);

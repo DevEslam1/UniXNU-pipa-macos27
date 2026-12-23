@@ -217,6 +217,86 @@ int main(void) {
         CHECK(fc_thermal_charge_bypass(38000, 800, 1) == 0);   // die <= 80C -> bypass OFF
     }
 
-    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS + wdog + ICL + thermal bypass)");
+    // 7. SPMI PMIC Arbiter v5 constants & command encoders for SMB5 (0x210/0x213):
+    CHECK(FC_SPMI_CORE_BASE == 0x0C440000ULL && FC_SPMI_CHNLS_BASE == 0x0C600000ULL);
+    CHECK(FC_SPMI_CNFG_BASE == 0x0C40A000ULL && FC_SPMI_OBSRVR_BASE == 0x0E600000ULL);
+    CHECK(fc_spmi_read_cmd(FC_SMB_USBIN_RT_STS) == ((1u << 27) | ((uint32_t)FC_SMB_USBIN_RT_STS << 4)));
+    CHECK(fc_spmi_write_cmd(FC_SMB_USBIN_CMD_IL) == ((uint32_t)FC_SMB_USBIN_CMD_IL << 4));
+    CHECK(fc_spmi_write_cmd(FC_SMB_CHG_ENABLE_CMD) == ((uint32_t)FC_SMB_CHG_ENABLE_CMD << 4));
+    CHECK(fc_spmi_write_cmd(FC_SMB_USBIN_ICL_CFG) == ((uint32_t)FC_SMB_USBIN_ICL_CFG << 4));
+    CHECK(fc_spmi_apid_is_ee0(0x0u) == 1 && fc_spmi_apid_is_ee0(0x1u) == 0 && fc_spmi_apid_is_ee0(0x8u) == 1);
+
+    // 8. USB-PD PPS (0192/0204) PDO/APDO decoding, RDO encoding, & thermal-derated negotiation:
+    {
+        struct fc_pd_caps caps;
+        memset(&caps, 0, sizeof(caps));
+        // Fixed 5V/3A PDO: (100 << 10) | 300
+        CHECK(fc_pd_decode_pdo((100u << 10) | 300u, 1u, &caps) == 1);
+        // Fixed 9V/3A PDO: (180 << 10) | 300
+        CHECK(fc_pd_decode_pdo((180u << 10) | 300u, 2u, &caps) == 1);
+        // Fixed 12V/2.25A PDO: (240 << 10) | 225
+        CHECK(fc_pd_decode_pdo((240u << 10) | 225u, 3u, &caps) == 1);
+        // SPR PPS APDO 3.3V-11.0V / 3.0A: type=3, subtype=0, max=110(100mV), min=33(100mV), maxI=60(50mA)
+        uint32_t pps_apdo = (3u << 30) | (110u << 17) | (33u << 8) | 60u;
+        CHECK(fc_pd_decode_pdo(pps_apdo, 4u, &caps) == 1);
+        CHECK((caps.cap_mask & FC_PD_CAP_FIXED_5V) && caps.fixed_max_ma_5v == 3000u);
+        CHECK((caps.cap_mask & FC_PD_CAP_FIXED_9V) && caps.fixed_max_ma_9v == 3000u);
+        CHECK((caps.cap_mask & FC_PD_CAP_FIXED_12V) && caps.fixed_max_ma_12v == 2250u);
+        CHECK((caps.cap_mask & FC_PD_CAP_PPS_APDO) && caps.pps_min_mv == 3300u &&
+              caps.pps_max_mv == 11000u && caps.pps_max_ma == 3000u && caps.pps_obj_pos == 4u);
+
+        // RDO encoding: obj=4, 8800 mV (440 * 20 mV), 3000 mA (60 * 50 mA)
+        uint32_t rdo = fc_pd_build_pps_rdo(4u, 8800u, 3000u);
+        CHECK(((rdo >> 28) & 0x7u) == 4u);
+        CHECK(((rdo >> 9) & 0x7FFu) == 440u);
+        CHECK((rdo & 0x7Fu) == 60u);
+
+        struct fc_pd_contract c;
+        // COOL tier with PPS adapter -> 2*4000+200 = 8200 mV @ 3000 mA (~24.6W, > 10W, pump allowed!)
+        CHECK(fc_pd_negotiate(&caps, 4000, 32000, 400, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_PPS_ACTIVE && c.is_pps == 1u && c.thermal_tier == 0u);
+        CHECK(c.target_mv == 8200u && c.target_ma == 3000u && c.neg_power_mw == 24600u && c.allow_pump == 1u);
+        CHECK(c.power_cap_mw == FC_PD_MAX_POWER_MW);
+
+        // WARM tier (SoC 40 C) -> 27W cap, PPS still active
+        CHECK(fc_pd_negotiate(&caps, 4400, 40000, 500, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_PPS_ACTIVE && c.thermal_tier == 1u && c.power_cap_mw == FC_PD_WARM_CAP_MW);
+        CHECK(c.target_mv == 9000u && c.target_ma == 3000u && c.neg_power_mw == 27000u && c.allow_pump == 1u);
+
+        // HOT tier (SoC 45 C) -> 18W cap, current derated cleanly (18000/9000 = 2000 mA)
+        CHECK(fc_pd_negotiate(&caps, 4400, 45000, 500, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_PPS_ACTIVE && c.thermal_tier == 2u && c.power_cap_mw == FC_PD_HOT_CAP_MW);
+        CHECK(c.target_ma == 2000u && c.neg_power_mw == 18000u && c.allow_pump == 1u);
+
+        // CRITICAL tier (SoC 48 C) -> safe 5V/2A fallback, pump OFF
+        CHECK(fc_pd_negotiate(&caps, 4000, 48000, 500, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_THM_FALLBACK && c.thermal_tier == 3u && c.target_mv == 5000u);
+        CHECK(c.target_ma == 2000u && c.allow_pump == 0u);
+
+        // Bypass mode -> 5V/500 mA, pump OFF
+        CHECK(fc_pd_negotiate(&caps, 4000, 30000, 400, FC_SUSPEND_BYPASS, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_THM_FALLBACK && c.target_ma == 500u && c.icl_ma == 500u && c.allow_pump == 0u);
+
+        // Fault -> 0 mA, pump OFF
+        CHECK(fc_pd_negotiate(&caps, 4000, 30000, 400, FC_SUSPEND_NONE, 1, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_FAULT && c.target_ma == 0u && c.icl_ma == 0u && c.allow_pump == 0u);
+
+        // Fixed-only 9V/3A adapter (no PPS) -> scales to 27W Fixed HV with pump OFF
+        struct fc_pd_caps fixed_caps;
+        memset(&fixed_caps, 0, sizeof(fixed_caps));
+        CHECK(fc_pd_decode_pdo((100u << 10) | 300u, 1u, &fixed_caps) == 1);
+        CHECK(fc_pd_decode_pdo((180u << 10) | 300u, 2u, &fixed_caps) == 1);
+        CHECK(fc_pd_negotiate(&fixed_caps, 4000, 30000, 400, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_FIXED_HV && c.is_pps == 0u && c.target_mv == 9000u &&
+              c.target_ma == 3000u && c.neg_power_mw == 27000u && c.allow_pump == 0u);
+
+        // Disconnected caps -> DISCONNECTED
+        struct fc_pd_caps empty_caps;
+        memset(&empty_caps, 0, sizeof(empty_caps));
+        CHECK(fc_pd_negotiate(&empty_caps, 4000, 30000, 400, FC_SUSPEND_NONE, 0, &c) == 0);
+        CHECK(c.state == FC_PD_STATE_DISCONNECTED);
+    }
+
+    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS + SPMI v5 + wdog + ICL + thermal bypass)");
     return 0;
 }

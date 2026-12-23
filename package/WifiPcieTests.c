@@ -175,6 +175,33 @@ static void init_pipa_fixture(void) {
     }
 }
 
+struct rec_trace {
+    unsigned seq[4];
+    unsigned n;
+    int fail_mhi;
+};
+
+static void rec_cb_link_down(void *ctx) {
+    struct rec_trace *t = (struct rec_trace *)ctx;
+    if (t->n < 4u) t->seq[t->n++] = WPB_REC_LINK_DOWN;
+}
+
+static void rec_cb_msi_reset(void *ctx) {
+    struct rec_trace *t = (struct rec_trace *)ctx;
+    if (t->n < 4u) t->seq[t->n++] = WPB_REC_MSI_RESET;
+}
+
+static int rec_cb_mhi_wait(void *ctx) {
+    struct rec_trace *t = (struct rec_trace *)ctx;
+    if (t->n < 4u) t->seq[t->n++] = WPB_REC_MHI_RESET;
+    return t->fail_mhi ? -5 : 0;
+}
+
+static void rec_cb_wake(void *ctx) {
+    struct rec_trace *t = (struct rec_trace *)ctx;
+    if (t->n < 4u) t->seq[t->n++] = WPB_REC_WORKER_WAKE;
+}
+
 int main(void) {
     // 1. Verify cited SM8250 TLMM NORTH tile addresses & pinmux encodings (pinctrl-sm8250.c).
     CHECK(wpb_tlmm_ctl_phys(WPB_GPIO_WLAN_EN)      == 0x0f914000ULL); // GPIO 20 NORTH
@@ -389,6 +416,34 @@ int main(void) {
         CHECK(pm.suspended == 0u && pm.d3cold_vetoed == 0u && pm.suspend_count == 0u &&
               pm.resume_count == 0u && pm.recover_count == 0u);
     }
-    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack, D3cold PM)");
+    // PCIe/MHI recovery state machine ordering and error propagation.
+    {
+        struct rec_trace tr;
+        struct wpb_recover_state rs;
+        struct wpb_recover_ops rops;
+        memset(&tr, 0, sizeof tr);
+        rops.ctx = &tr;
+        rops.set_link_down = rec_cb_link_down;
+        rops.reset_msi = rec_cb_msi_reset;
+        rops.reset_mhi_wait = rec_cb_mhi_wait;
+        rops.wake_worker = rec_cb_wake;
+
+        wpb_recover_init(&rs);
+        CHECK(wpb_recover_run(&rs, &rops) == 0);
+        CHECK(rs.step == WPB_REC_DONE && rs.last_error == 0);
+        CHECK(tr.n == 4u);
+        CHECK(tr.seq[0] == WPB_REC_LINK_DOWN);
+        CHECK(tr.seq[1] == WPB_REC_MSI_RESET);
+        CHECK(tr.seq[2] == WPB_REC_MHI_RESET);
+        CHECK(tr.seq[3] == WPB_REC_WORKER_WAKE);
+
+        memset(&tr, 0, sizeof tr);
+        tr.fail_mhi = 1;
+        wpb_recover_init(&rs);
+        CHECK(wpb_recover_run(&rs, &rops) == -5);
+        CHECK(rs.step == WPB_REC_MHI_RESET && rs.last_error == -5);
+        CHECK(tr.n == 3u);
+    }
+    puts("PASS: pipa Wi-Fi PCIe0 (TLMM, GCC RCG, QMP PHY, CRC-8 BDF->SID, iATU, QCA6390 BAR/MSI, SMMU bypass, Darwin WLAN/IONetworkStack, D3cold PM, recovery SM)");
     return 0;
 }

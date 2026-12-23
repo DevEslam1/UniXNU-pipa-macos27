@@ -333,13 +333,27 @@ void trackStrokes(unsigned count, const int *ids, const int *xs, const int *ys) 
 // The finger set in the digitizer's units (x 0..30480 across the firmware's x range, y 0..20320 across its y range), under the
 // sequence lock TouchState.cpp describes, then the HID input's notification. Whether the firmware's axes match the panel's
 // (orientation, mirroring) is for the first strokes on the tablet to show (native_touch_strokes).
+static volatile uint32_t gTouchRotDeg =
+#if defined(XNU_TARGET_OS_OSX)
+    TB_DEFAULT_ROTATION_MACOS;
+#else
+    0u;
+#endif
+static volatile int gTouchFixCsotRightY = 0;
+
 void publish(unsigned count, const nvt_point *p, const nvt_fw_info &info) {
     int ids[NVT_POINT_SLOTS], xs[NVT_POINT_SLOTS], ys[NVT_POINT_SLOTS];
-    const unsigned xmax = info.abs_x_max ? info.abs_x_max : 1, ymax = info.abs_y_max ? info.abs_y_max : 1;
+    const int32_t xmax = info.abs_x_max ? static_cast<int32_t>(info.abs_x_max) : 1;
+    const int32_t ymax = info.abs_y_max ? static_cast<int32_t>(info.abs_y_max) : 1;
+    const int fixCsot = gTouchFixCsotRightY;
+    const uint32_t rotDeg = gTouchRotDeg;
     for (unsigned i = 0; i < count && i < NVT_POINT_SLOTS; ++i) {
+        int32_t nx = 0, ny = 0, nmx = xmax, nmy = ymax;
+        tb_normalize_point(static_cast<int32_t>(p[i].x), static_cast<int32_t>(p[i].y),
+                           xmax, ymax, fixCsot, rotDeg, &nx, &ny, &nmx, &nmy);
         ids[i] = p[i].id;
-        xs[i] = static_cast<int>(p[i].x * 30480u / xmax);
-        ys[i] = static_cast<int>(p[i].y * 20320u / ymax);
+        xs[i] = static_cast<int>((static_cast<uint64_t>(nx) * 30480ULL) / static_cast<uint64_t>(nmx));
+        ys[i] = static_cast<int>((static_cast<uint64_t>(ny) * 20320ULL) / static_cast<uint64_t>(nmy));
     }
     if (count > NVT_POINT_SLOTS) count = NVT_POINT_SLOTS;
     trackStrokes(count, ids, xs, ys);
@@ -679,12 +693,39 @@ static void touchThread(void *, wait_result_t) {
         const uint32_t csotSize = native_touch_firmware_csot_size;
         const uint8_t *fwData = nullptr;
         uint32_t fwSize = 0u;
-        if (tb_select_fw_blob(s->panelMaker, tmData, tmSize, csotData, csotSize, &fwData, &fwSize, &s->fwIsCsot) != 0) {
+        const uint32_t panelIdIo = (s->panelMaker == TB_PANEL_MAKER_TIANMA) ? 1u : 0u;
+        if (touch_select_panel_firmware(panelIdIo, tmData, tmSize, csotData, csotSize,
+                                        &s->panelMaker, &fwData, &fwSize, &s->fwIsCsot) != 0) {
             fail(8, -2);
             break;
         }
         IOLog("TouchProbe: selected %s firmware (%u bytes) for panel maker 0x%02x\n",
               s->fwIsCsot ? "CSOT" : "Tianma-fallback", fwSize, s->panelMaker);
+        {
+            unsigned rotArg =
+#if defined(XNU_TARGET_OS_OSX)
+                TB_DEFAULT_ROTATION_MACOS;
+#else
+                0u;
+#endif
+            if (PE_parse_boot_argn("pipa-rot", &rotArg, sizeof(rotArg))) {
+                rotArg = tb_sanitize_rotation(rotArg);
+            }
+            unsigned touchRotArg = 0;
+            if (PE_parse_boot_argn("pipa-touch-rot", &touchRotArg, sizeof(touchRotArg))) {
+                rotArg = tb_sanitize_rotation(touchRotArg);
+            }
+            gTouchRotDeg = rotArg;
+
+            int csotFix = (s->panelMaker == TB_PANEL_MAKER_CSOT && !s->fwIsCsot) ? 1 : 0;
+            unsigned csotFixArg = 0;
+            if (PE_parse_boot_argn("pipa-touch-csot-fix", &csotFixArg, sizeof(csotFixArg))) {
+                csotFix = (csotFixArg != 0u) ? 1 : 0;
+            }
+            gTouchFixCsotRightY = csotFix;
+            IOLog("TouchProbe: axis config panel=0x%02x fw=%s csot_right_y_fix=%d rot=%u\n",
+                  s->panelMaker, s->fwIsCsot ? "csot" : "tianma-fallback", csotFix, rotArg);
+        }
         mark(*s, 8);
         struct nvt_fw fw;
         r = nvt_fw_parse(&fw, fwData, fwSize);

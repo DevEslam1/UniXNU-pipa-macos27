@@ -533,3 +533,15 @@ extern "C" void pipa_dp_probe(void) {
 extern "C" int pipa_dp_is_link_trained(void) {
     return gDp.state.link_trained ? 1 : 0;
 }
+
+extern "C" __attribute__((minsize)) int pipa_dp_on_typec_hpd(int high, int mux_ready) {
+    int rc = pipa_dp_typec_hpd_update(&gDp.state, high, mux_ready);
+    if (rc == 0 && high && mux_ready && gDp.dp_mapped) {
+        __atomic_fetch_or(&gDp.hpd_pending_status, DP_HPD_INT_PLUGGED, __ATOMIC_RELEASE);
+    } else if (rc == 0 && !high && gDp.dp_mapped) {
+        __atomic_fetch_or(&gDp.hpd_pending_status, DP_HPD_INT_UNPLUGGED, __ATOMIC_RELEASE);
+    }
+    publishStats(gDp.state);
+    if (gDp.service) gDp.service->publish(gDp.state);
+    return rc;
+}

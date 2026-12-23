@@ -772,6 +772,7 @@ struct HciTraceState {
     bool inRxSco;
     bool inTxSco;
     struct bt_sco_state sco;
+    struct bt_acl_state acl;
 };
 static inline uint16_t rdLe16(const uint8_t *p) {
     return static_cast<uint16_t>(static_cast<unsigned>(p[0]) | (static_cast<unsigned>(p[1]) << 8));
@@ -926,6 +927,7 @@ void logRxEvent(HciTraceState *ts) {
     const uint8_t *e = ts->evtBuf;
     const size_t len = ts->evtHave;
     bt_sco_on_evt(&ts->sco, e, len);
+    bt_acl_on_evt(&ts->acl, e, len);
     if (len >= 3u && e[0] == 0x13u) {
         ts->aclAckPkts += bt_hci_num_completed_pkts(e, len);
         return;
@@ -1034,7 +1036,7 @@ void btTtyThread(void *, int) {
     static bt_h4_walk rxWalk;
     static HciTraceState hciTrace;
     struct bt_ibs_sm ibs;
-    uint64_t nowMs = 0, stormWinMs = 0;
+    uint64_t nowMs = 0, stormWinMs = 0, lastAclBurstMs = 0;
     uint32_t stormIrqBase = 0;
     bool wasActive = false;
     size_t held = 0;
@@ -1047,6 +1049,7 @@ void btTtyThread(void *, int) {
         ibsIdleMs = BT_IBS_IDLE_SLEEP_MS;
     }
     bt_sco_init(&hciTrace.sco);
+    bt_acl_init(&hciTrace.acl);
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
     nowMs /= 1000000ull;
     bt_ibs_init(&ibs, nowMs);
@@ -1174,7 +1177,12 @@ void btTtyThread(void *, int) {
                 }
             }
         }
-        const bool canTx = active && !suspended && ibs.state == BT_IBS_AWAKE &&
+        const uint32_t burstLen = txPending > sizeof tx ? static_cast<uint32_t>(sizeof tx) : txPending;
+        const bool a2dpOk = !bt_acl_has_active(&hciTrace.acl) ||
+                            bt_a2dp_acl_can_burst(static_cast<uint32_t>(sizeof tx), 0u,
+                                                  burstLen ? burstLen : BT_ACL_TX_HEADROOM_MIN,
+                                                  nowMs, lastAclBurstMs, BT_A2DP_MIN_PACING_INTERVAL_MS);
+        const bool canTx = active && !suspended && ibs.state == BT_IBS_AWAKE && a2dpOk &&
                            bt_acl_has_tx_headroom(static_cast<uint32_t>(sizeof tx), 0u, BT_ACL_TX_HEADROOM_MIN);
         if (const uint32_t n = canTx ? qbt_transport_tx_take(tx, sizeof tx) : 0u) {
             traceTxBytes(&hciTrace, tx, n);
@@ -1182,6 +1190,7 @@ void btTtyThread(void *, int) {
             const int rc = uartWriteLocked(tx, n);
             IOLockUnlock(gBt.lock);
             gTtyTx = gTtyTx + n;
+            lastAclBurstMs = nowMs;
             bt_ibs_record_activity(&ibs, nowMs);
             if (rc) {
                 gTtyTxErrors = gTtyTxErrors + 1u;
@@ -1191,7 +1200,7 @@ void btTtyThread(void *, int) {
         } else if (bt_ibs_should_send_sleep_gated(&ibs, active ? 1 : 0, suspended ? 1 : 0,
                                                    ibsSleepEnabled,
                                                    bt_sco_has_active(&hciTrace.sco),
-                                                   (hciTrace.inTxAcl || hciTrace.inRxAcl) ? 1 : 0,
+                                                   bt_acl_has_active(&hciTrace.acl),
                                                    txPending ? 1 : 0,
                                                    bt_h4_between(&hciTrace.txCmdWalk) ? 1 : 0,
                                                    nowMs, suspended ? 1u : ibsIdleMs)) {

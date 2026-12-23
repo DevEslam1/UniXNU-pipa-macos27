@@ -75,6 +75,11 @@ void PipaFastChargeService::publish(enum fc_chip_vendor vendor, uint8_t reg13,
     setS32("IbatMilliAmp", t.ibat_ma);
     setS32("VoutMilliVolt", t.vout_mv);
     setS32("DieTempDeciC", t.tdie_deci_c);
+    setS32("EffectiveIclMa", native_fastcharge_stats[15]);
+    setS32("PdState", native_fastcharge_stats[10]);
+    setS32("PdTargetMilliVolt", native_fastcharge_stats[11]);
+    setS32("PdTargetMilliAmp", native_fastcharge_stats[12]);
+    setS32("PdPowerMilliWatt", native_fastcharge_stats[13]);
 }
 
 namespace {
@@ -103,16 +108,23 @@ void wr32(uintptr_t base, uint32_t off, uint32_t v) {
 
 struct FastChargeCtx {
     Region gccVote, gccWrap2, gccCore, tlmmI2c, tlmmInt, i2c16;
+    Region spmiCore, spmiCnfg, spmiChgrChnl, spmiUsbinChnl;
+    int apidChgr = -1;
+    int apidUsbin = -1;
+    bool spmiReady = false;
     unsigned stageReq = 0;
     bool i2cReady = false;
     uint8_t devIdRaw = 0;
     enum fc_chip_vendor vendor = FC_VENDOR_UNKNOWN;
     struct fc_telemetry tel = {};
     struct fc_telemetry_cache telCache = {};
+    struct fc_pd_caps pdCaps = {};
+    struct fc_pd_contract pdContract = {};
     int pumpEnabled = 0;
     int vbusPresent = 0;
     uint32_t advertisedMa = 0u;
     uint32_t effectiveIclMa = 0u;
+    uint32_t lastWrittenIclMa = 0xFFFFFFFFu;
     int inputSuspendMode = FC_SUSPEND_NONE;
     PipaFastChargeService *svc = nullptr;
 };
@@ -178,6 +190,75 @@ int cbRead8(void *c, uint8_t addr, uint8_t reg, uint8_t *out) {
 int cbWrite8(void *c, uint8_t addr, uint8_t reg, uint8_t val) {
     FastChargeCtx *ctx = static_cast<FastChargeCtx *>(c);
     return ctx->i2cReady ? geniWrite8(ctx->i2c16.va, addr, reg, val) : -1;
+}
+
+__attribute__((minsize))
+int spmiFindApid(uint16_t ppid, int *outOwned) {
+    if (!gFc.spmiCore.va || !gFc.spmiCnfg.va) return -1;
+    int found = -1;
+    int owned = 0;
+    for (uint32_t apid = 0u; apid < FC_SPMI_MAX_APIDS; ++apid) {
+        uint32_t entry = rd32(gFc.spmiCore.va, FC_SPMI_APID_MAP_OFF + apid * 4u);
+        if (((entry >> 8) & 0xFFFu) != ppid) continue;
+        uint32_t own = rd32(gFc.spmiCnfg.va, FC_SPMI_CNFG_OWNER_OFF + apid * 4u);
+        int isEe0 = fc_spmi_apid_is_ee0(own);
+        if (found < 0 || isEe0) {
+            found = static_cast<int>(apid);
+            owned = isEe0;
+            if (isEe0) break;
+        }
+    }
+    if (outOwned) *outOwned = owned;
+    return found;
+}
+
+__attribute__((minsize))
+int spmiWriteByte(uintptr_t chnlVa, uint8_t reg, uint8_t val) {
+    if (!chnlVa) return -1;
+    wr32(chnlVa, FC_SPMI_WDATA0_OFF, static_cast<uint32_t>(val));
+    wr32(chnlVa, FC_SPMI_CMD_OFF, fc_spmi_write_cmd(reg));
+    for (unsigned i = 0u; i < 2000u; ++i) {
+        uint32_t st = rd32(chnlVa, FC_SPMI_STATUS_OFF);
+        if (st & FC_SPMI_STATUS_DONE) {
+            return (st & FC_SPMI_STATUS_ERR_MASK) ? -2 : 0;
+        }
+    }
+    return -3;
+}
+
+__attribute__((minsize))
+bool initSpmiSmb5() {
+    if (gFc.spmiReady) return true;
+    if (!mapRegion(FC_SPMI_CORE_BASE, FC_SPMI_CORE_SIZE, gFc.spmiCore) ||
+        !mapRegion(FC_SPMI_CNFG_BASE, FC_SPMI_CNFG_SIZE, gFc.spmiCnfg)) {
+        return false;
+    }
+    int chgrOwned = 0, usbinOwned = 0;
+    gFc.apidChgr = spmiFindApid(FC_SMB_PPID_CHGR, &chgrOwned);
+    gFc.apidUsbin = spmiFindApid(FC_SMB_PPID_USBIN, &usbinOwned);
+    if (gFc.apidChgr < 0 || gFc.apidUsbin < 0) return false;
+    if (!chgrOwned || !usbinOwned) {
+        IOLog("PipaFastCharge: SMB5 APID ownership chgr=%d(%d) usbin=%d(%d)\n",
+              gFc.apidChgr, chgrOwned, gFc.apidUsbin, usbinOwned);
+        return false;
+    }
+    uint64_t chgrPhys = FC_SPMI_CHNLS_BASE + static_cast<uint64_t>(gFc.apidChgr) * FC_SPMI_CHNL_STRIDE;
+    uint64_t usbinPhys = FC_SPMI_CHNLS_BASE + static_cast<uint64_t>(gFc.apidUsbin) * FC_SPMI_CHNL_STRIDE;
+    if (!mapRegion(chgrPhys, 0x1000ULL, gFc.spmiChgrChnl) ||
+        !mapRegion(usbinPhys, 0x1000ULL, gFc.spmiUsbinChnl)) {
+        return false;
+    }
+    gFc.spmiReady = true;
+    return true;
+}
+
+__attribute__((minsize))
+int smb5WriteIclMa(uint32_t iclMa) {
+    if (!gFc.spmiReady) return -19;
+    uint8_t code = fc_smb_encode_icl_ma(iclMa);
+    int rc = spmiWriteByte(gFc.spmiUsbinChnl.va, FC_SMB_USBIN_ICL_CFG, code);
+    if (rc == 0) gFc.lastWrittenIclMa = iclMa;
+    return rc;
 }
 
 bool enableI2c16Hardware() {
@@ -308,22 +389,48 @@ void fastchargeThread(void *, wait_result_t) {
         updateRow();
         return;
     }
+    (void)initSpmiSmb5();
     attachService();
     native_fastcharge_stage_done = 3u;
     if (gFc.stageReq >= 4u) native_fastcharge_stage_done = 4u;
 
     int thermalBypass = 0;
-    // Poll telemetry & enforce strict safety + thermal-bypass gate every 2 s (well under 30 s hardware watchdog):
+    // Poll telemetry & enforce strict safety + PD/PPS thermal-derated envelope every 2 s (well under 30 s wdog):
     for (;;) {
         if (fc_read_telemetry(&io, gFc.vendor, &gFc.tel) == 0) {
             int socMc = (&pipa_thermal_max_temp_mc) ? pipa_thermal_max_temp_mc() : 0;
             thermalBypass = fc_thermal_charge_bypass(socMc, gFc.tel.tdie_deci_c, thermalBypass);
             native_fastcharge_stats[14] = thermalBypass;
             const int vbusOk = gFc.tel.adapter_present || gFc.vbusPresent;
-            gFc.effectiveIclMa = fc_effective_icl_ma(vbusOk, gFc.advertisedMa,
-                                                     thermalBypass, gFc.inputSuspendMode);
+
+            // Evaluate USB-PD / PPS contract & thermal-derated power envelope when adapter caps are present
+            int pdAllowPump = 1;
+            uint32_t iclMa = fc_effective_icl_ma(vbusOk, gFc.advertisedMa,
+                                                 thermalBypass, gFc.inputSuspendMode);
+            if (vbusOk && gFc.pdCaps.cap_mask != 0u) {
+                (void)fc_pd_negotiate(&gFc.pdCaps, gFc.tel.vbat_mv, socMc, gFc.tel.tdie_deci_c,
+                                      gFc.inputSuspendMode, gFc.tel.fault_active, &gFc.pdContract);
+                native_fastcharge_stats[10] = static_cast<int32_t>(gFc.pdContract.state);
+                native_fastcharge_stats[11] = static_cast<int32_t>(gFc.pdContract.target_mv);
+                native_fastcharge_stats[12] = static_cast<int32_t>(gFc.pdContract.target_ma);
+                native_fastcharge_stats[13] = static_cast<int32_t>(gFc.pdContract.neg_power_mw);
+                if (gFc.pdContract.icl_ma > 0u) iclMa = gFc.pdContract.icl_ma;
+                else if (gFc.pdContract.state == FC_PD_STATE_FAULT) iclMa = 0u;
+                pdAllowPump = gFc.pdContract.allow_pump ? 1 : 0;
+            } else {
+                native_fastcharge_stats[10] = static_cast<int32_t>(FC_PD_STATE_DISCONNECTED);
+                native_fastcharge_stats[11] = 0;
+                native_fastcharge_stats[12] = 0;
+                native_fastcharge_stats[13] = 0;
+            }
+
+            gFc.effectiveIclMa = iclMa;
             native_fastcharge_stats[15] = static_cast<int32_t>(gFc.effectiveIclMa);
-            int allow = (gFc.stageReq >= 4u && !thermalBypass &&
+            if (gFc.spmiReady && gFc.effectiveIclMa != gFc.lastWrittenIclMa) {
+                (void)smb5WriteIclMa(gFc.effectiveIclMa);
+            }
+
+            int allow = (gFc.stageReq >= 4u && !thermalBypass && pdAllowPump &&
                          fc_advertised_allows_pump(gFc.advertisedMa, gFc.inputSuspendMode))
                             ? fc_safety_allow_pump(gFc.vendor, &gFc.tel)
                             : 0;
@@ -370,13 +477,43 @@ extern "C" int pipa_fastcharge_set_input_suspend(int mode) {
     int rc = fc_compute_input_suspend_regs(mode, &cmdIl, &chgEn);
     if (rc != 0) return rc;
     gFc.inputSuspendMode = mode;
+
+    // Immediately disable 2:1 charge pump before touching SMB5 rails.
     if (mode != FC_SUSPEND_NONE && gFc.pumpEnabled && gFc.i2c16.va) {
         struct fc_io io = { &gFc, cbRead8, cbWrite8 };
         (void)fc_set_pump_enable(&io, 0);
         gFc.pumpEnabled = 0;
         IOLog("PipaFastCharge: input_suspend=%d -> CHG_EN=0\n", mode);
     }
+
+    uint32_t newIcl = fc_effective_icl_ma(gFc.vbusPresent || gFc.tel.adapter_present,
+                                          gFc.advertisedMa, native_fastcharge_stats[14], mode);
+    gFc.effectiveIclMa = newIcl;
+    native_fastcharge_stats[15] = static_cast<int32_t>(newIcl);
+
+    // Execute real SPMI writes to SMB5: 0x213:0x40 (CMD_IL), 0x210:0x42 (CHGR_CHARGING_ENABLE_CMD),
+    // and 0x213:0x70 (USBIN_CURRENT_LIMIT_CFG).
+    if (!gFc.spmiReady) {
+        (void)initSpmiSmb5();
+    }
+    if (gFc.spmiReady) {
+        int r1 = spmiWriteByte(gFc.spmiUsbinChnl.va, FC_SMB_USBIN_CMD_IL, cmdIl);
+        int r2 = spmiWriteByte(gFc.spmiChgrChnl.va, FC_SMB_CHG_ENABLE_CMD, chgEn);
+        int r3 = smb5WriteIclMa(newIcl);
+        if (r1 != 0 || r2 != 0 || r3 != 0) {
+            IOLog("PipaFastCharge: SMB5 SPMI write failed mode=%d rc=%d/%d/%d\n", mode, r1, r2, r3);
+            return (r1 != 0) ? r1 : ((r2 != 0) ? r2 : r3);
+        }
+    }
     return 0;
+}
+
+extern "C" void pipa_fastcharge_notify_pd_caps(const struct fc_pd_caps *caps) {
+    if (!caps) {
+        __builtin_memset(&gFc.pdCaps, 0, sizeof gFc.pdCaps);
+        return;
+    }
+    gFc.pdCaps = *caps;
 }
 
 extern "C" void pipa_fastcharge_notify_vbus(int vbus_present, uint32_t advertised_ma) {

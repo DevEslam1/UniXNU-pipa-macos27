@@ -1484,6 +1484,10 @@ extern "C" __attribute__((minsize)) int pipa_display_resume(void) {
     return pipa_backlight_set_power(1);
 }
 
+extern "C" __attribute__((minsize)) void pipa_display_set_power(int on) {
+    (void)(on ? pipa_display_resume() : pipa_display_suspend());
+}
+
 bool dpu6BackendBlank(void *, bool blankOn) {
     return (blankOn ? pipa_display_suspend() : pipa_display_resume()) == 0;
 }

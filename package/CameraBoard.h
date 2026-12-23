@@ -857,6 +857,56 @@ static inline int cam_frame_ring_dequeue(struct cam_frame_ring *r, struct cam_fr
     return 0;
 }
 
+// ---- Ping-Pong RAW10 DMA Helper (VFE0 / VFE_LITE0 BUF_DONE Swap) ----
+#define CAM_DMA_ALIGN_BYTES          16384ULL
+#define CAM_DMA_PHYS_MASK_40BIT      0xFFFFFFC000ULL
+
+struct cam_pingpong_dma {
+    uint64_t phys[2];
+    uint32_t size_bytes;
+    uint32_t active_idx;   // buffer index currently armed in VFE_WM_F_IMAGE_ADDR
+    uint32_t done_idx;     // most recently completed buffer index
+    uint32_t frame_seq;    // incremented on every BUF_DONE / polled completion
+    uint64_t last_ts_ns;   // timestamp of most recent completed frame
+    uint32_t irq_count;
+    uint32_t poll_count;
+};
+
+static inline int cam_pingpong_init(struct cam_pingpong_dma *pp, uint64_t phys0,
+                                    uint64_t phys1, uint32_t size_bytes) {
+    if (!pp || phys0 == 0ULL || phys1 == 0ULL || size_bytes == 0U) return -1;
+    if ((phys0 & (CAM_DMA_ALIGN_BYTES - 1ULL)) != 0ULL ||
+        (phys1 & (CAM_DMA_ALIGN_BYTES - 1ULL)) != 0ULL) {
+        return -2;
+    }
+    pp->phys[0] = phys0;
+    pp->phys[1] = phys1;
+    pp->size_bytes = size_bytes;
+    pp->active_idx = 0U;
+    pp->done_idx = 1U;
+    pp->frame_seq = 0U;
+    pp->last_ts_ns = 0ULL;
+    pp->irq_count = 0U;
+    pp->poll_count = 0U;
+    return 0;
+}
+
+/* Record frame completion, flip ping-pong buffers, and return new active_idx to arm. */
+static inline uint32_t cam_pingpong_complete(struct cam_pingpong_dma *pp,
+                                             uint64_t timestamp_ns, int from_irq) {
+    if (!pp) return 0U;
+    pp->done_idx = pp->active_idx & 1U;
+    pp->active_idx = pp->done_idx ^ 1U;
+    pp->frame_seq++;
+    pp->last_ts_ns = timestamp_ns;
+    if (from_irq) {
+        pp->irq_count++;
+    } else {
+        pp->poll_count++;
+    }
+    return pp->active_idx;
+}
+
 #ifdef __cplusplus
 }
 #endif

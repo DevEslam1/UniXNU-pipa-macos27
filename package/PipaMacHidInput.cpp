@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "PenChargerBoard.h"
+#include "TouchBoard.h"
 #include "TouchScrollCore.h"
 #include <kern/clock.h>
 
@@ -268,35 +269,20 @@ class PipaMacHidInput : public IOHIDDevice {
     }
 
     void screenSend(unsigned count, const int *ids, const int *xs, const int *ys) {
-        unsigned char report[1 + TOUCH_FINGERS * 6 + 1] = {3};
-        unsigned slot = 0;
-        if (count > TOUCH_FINGERS) count = TOUCH_FINGERS;
-        uint16_t curX[TOUCH_FINGERS] = {}, curY[TOUCH_FINGERS] = {};
-        auto put = [&](bool down, int id, uint16_t x, uint16_t y) {
-            unsigned char *f = report + 1 + slot++ * 6;
-            f[0] = down ? 3 : 2;        // tip, touch valid
-            f[1] = static_cast<unsigned char>(id);
-            f[2] = static_cast<unsigned char>(x); f[3] = static_cast<unsigned char>(x >> 8);
-            f[4] = static_cast<unsigned char>(y); f[5] = static_cast<unsigned char>(y >> 8);
-        };
-        for (unsigned i = 0; i < count; ++i) {
-            curX[i] = scaleCoord(xs[i], 30480);
-            curY[i] = scaleCoord(ys[i], 20320);
-            put(true, ids[i], curX[i], curY[i]);
+        struct pipa_mt_state st;
+        for (unsigned j = 0; j < PIPA_MT_MAX_CONTACTS; ++j) {
+            st.prev_ids[j] = prevIds[j];
+            st.prev_x[j] = prevX[j];
+            st.prev_y[j] = prevY[j];
         }
-        // A finger that is gone lifts where it was last seen, matched by identifier.
-        for (unsigned j = 0; j < TOUCH_FINGERS && slot < TOUCH_FINGERS; ++j) {
-            if (prevIds[j] < 0) continue;
-            bool kept = false;
-            for (unsigned i = 0; i < count && !kept; ++i) kept = ids[i] == prevIds[j];
-            if (!kept) put(false, prevIds[j], prevX[j], prevY[j]);
-        }
-        for (unsigned j = 0; j < TOUCH_FINGERS; ++j) {
-            prevIds[j] = j < count ? ids[j] : -1;
-            if (j < count) { prevX[j] = curX[j]; prevY[j] = curY[j]; }
+        unsigned char report[1 + TOUCH_FINGERS * 6 + 1];
+        const unsigned slot = pipa_mt_build_screen_report62(&st, count, ids, xs, ys, 30480, 20320, report);
+        for (unsigned j = 0; j < PIPA_MT_MAX_CONTACTS; ++j) {
+            prevIds[j] = st.prev_ids[j];
+            prevX[j] = st.prev_x[j];
+            prevY[j] = st.prev_y[j];
         }
         if (!slot) return;
-        report[1 + TOUCH_FINGERS * 6] = static_cast<unsigned char>(slot);
         auto *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
         const IOReturn result = buffer ? handleReport(buffer, kIOHIDReportTypeInput, 0) : kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);

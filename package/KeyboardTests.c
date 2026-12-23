@@ -170,5 +170,33 @@ int main(void) {
         CHECK(kbd_default_stage(1, 4u) == (uint32_t)KBD_STAGE_ACTIVE);
         CHECK(kbd_default_stage(1, 99u) == (uint32_t)KBD_STAGE_ACTIVE);
     }
+    {
+        // Verify 2-finger horizontal scroll (hwheel) and 2-finger right-click tap (Report ID 4, 6 bytes).
+        CHECK(sizeof(struct kbd_hid_mouse_report) == 6u);
+        struct kbd_tp_tracker gtr;
+        struct kbd_hid_mouse_report gmr;
+        struct kbd_touchpad_frame f;
+        memset(&gtr, 0, sizeof gtr);
+
+        // 2-finger horizontal drag -> hwheel != 0, no right-click tap on lift.
+        memset(&f, 0, sizeof f);
+        f.count = 2u;
+        f.slots[0].active = 1u; f.slots[0].finger_id = 1u; f.slots[0].x = 500u; f.slots[0].y = 500u;
+        f.slots[1].active = 1u; f.slots[1].finger_id = 2u; f.slots[1].x = 700u; f.slots[1].y = 500u;
+        CHECK(kbd_tp_to_mouse(&gtr, &f, &gmr) == 0);
+        f.slots[0].x = 564u; f.slots[1].x = 764u; // dx = +64 -> /4 = +16 -> hwheel = +4
+        CHECK(kbd_tp_to_mouse(&gtr, &f, &gmr) == 1 && gmr.hwheel == 4 && gmr.wheel == 0 && gmr.buttons == 0u);
+        memset(&f, 0, sizeof f); // lift after drag -> MUST NOT trigger right-click tap
+        CHECK(kbd_tp_to_mouse(&gtr, &f, &gmr) == 0);
+
+        // 2-finger stationary tap -> emits synthesized right-click button bit 0x02 on lift.
+        memset(&f, 0, sizeof f);
+        f.count = 2u;
+        f.slots[0].active = 1u; f.slots[0].finger_id = 1u; f.slots[0].x = 800u; f.slots[0].y = 600u;
+        f.slots[1].active = 1u; f.slots[1].finger_id = 2u; f.slots[1].x = 950u; f.slots[1].y = 600u;
+        CHECK(kbd_tp_to_mouse(&gtr, &f, &gmr) == 0);
+        memset(&f, 0, sizeof f); // lift without moving -> right-click tap
+        CHECK(kbd_tp_to_mouse(&gtr, &f, &gmr) == 1 && (gmr.buttons & 0x02u) == 0x02u);
+    }
     return 0;
 }

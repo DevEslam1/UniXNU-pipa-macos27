@@ -441,6 +441,37 @@ int main(void) {
             CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, 0, 0, 1, 5000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 1);
             CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 1, 0, 0, 0, 0, 1, 10u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 1);
         }
+        // Active ACL connection handle tracking (0x03 conn complete / 0x05 disconn complete).
+        {
+            struct bt_acl_state acl;
+            bt_acl_init(&acl);
+            CHECK(bt_acl_has_active(&acl) == 0 && acl.active_count == 0u);
+            const uint8_t conn1[5] = { 0x03u, 0x0Bu, 0x00u, 0x0Cu, 0x00u };
+            const uint8_t conn2[5] = { 0x03u, 0x0Bu, 0x00u, 0x0Du, 0x00u };
+            const uint8_t conn_fail[5] = { 0x03u, 0x0Bu, 0x04u, 0x0Eu, 0x00u };
+            const uint8_t disc1[5] = { 0x05u, 0x04u, 0x00u, 0x0Cu, 0x00u };
+            const uint8_t disc2[5] = { 0x05u, 0x04u, 0x00u, 0x0Du, 0x00u };
+            bt_acl_on_evt(&acl, conn_fail, sizeof conn_fail);
+            CHECK(bt_acl_has_active(&acl) == 0);
+            bt_acl_on_evt(&acl, conn1, sizeof conn1);
+            CHECK(bt_acl_has_active(&acl) == 1 && acl.active_count == 1u);
+            bt_acl_on_evt(&acl, conn1, sizeof conn1);  // duplicate ignored
+            CHECK(acl.active_count == 1u);
+            bt_acl_on_evt(&acl, conn2, sizeof conn2);
+            CHECK(acl.active_count == 2u);
+            bt_acl_on_evt(&acl, disc1, sizeof disc1);
+            CHECK(bt_acl_has_active(&acl) == 1 && acl.active_count == 1u && acl.handles[0] == 0x000Du);
+            bt_acl_on_evt(&acl, disc2, sizeof disc2);
+            CHECK(bt_acl_has_active(&acl) == 0 && acl.active_count == 0u);
+            // Active ACL handle blocks gated IBS idle sleep.
+            struct bt_ibs_sm g;
+            bt_ibs_init(&g, 0u);
+            g.state = BT_IBS_AWAKE;
+            bt_acl_on_evt(&acl, conn1, sizeof conn1);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, bt_acl_has_active(&acl), 0, 1, 10000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 0);
+            bt_acl_on_evt(&acl, disc1, sizeof disc1);
+            CHECK(bt_ibs_should_send_sleep_gated(&g, 1, 0, 1, 0, bt_acl_has_active(&acl), 0, 1, 10000u, BT_IBS_SAFE_IDLE_SLEEP_MS) == 1);
+        }
     }
 
     puts("PASS: pipa bluetooth board (uart6 QUP0 SE6, TLMM NORTH, GENI init/pack, H4/EDL TLV, RX ring, macOS27 serial ABI, IBS/headroom/storm guard)");

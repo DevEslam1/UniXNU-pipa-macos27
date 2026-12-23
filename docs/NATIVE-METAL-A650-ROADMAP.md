@@ -19,5 +19,6 @@ Upstream `UniXNU` has deprecated `AdrenoMetal` (`metal2vulkan` + Mesa Turnip) in
 - **Shader cache sandbox fallback** (`SharedShaderCache.h` + `NativeAdrenoMetalPlugin.mm`) uses `sandbox_check` before `mkdir` and falls back to `/private/var/tmp/NativeAdrenoMetal.cache-<uid>/ir3`.
 - **No `llvm-strip -x`** on `NativeAdrenoMetal`: always assert `LC_SYMTAB.symoff % 8 == 0 && stroff % 8 == 0` after signing with `CommandLineTools/usr/bin/ld` (`arm64e`).
 - **No `/private/var/ngpu/tu_debug` file read**: removed to prevent split-brain `TU_DEBUG` between unsandboxed `WindowServer` and sandboxed apps (`tu-debug=` boot arg remains available for uniform overrides).
+- **Always pass `-DNM_AIR_HAS_MESA=1`** when compiling `cpp/air-to-nir/src/*.cpp` for `NativeAdrenoMetal` (and `nm_air_precompile`); otherwise `-dead_strip` removes Mesa IR3 and shrinks the bundle from `~17.26 MiB` to `~5.0 MiB`.
 - **SM8250 DPU v6.0 direct scanout spec** is host-tested in `package/Dpu6BackendBoard.h` / `package/Dpu6BackendTests.c` (`CTL0_FLUSH=0x01018`, `0x9c000000`/7200, Apps SMMU CB4 `SID=0x820`, mask `0x402`). Keep `supportsExtendedXR10Formats = 0` until DPU v6.0 10-bit scanout is live.
-- See [docs/LESSONS-LEARNED.md](LESSONS-LEARNED.md) for the full root-cause log and open items (including blank `Terminal` on the latest `boot.img`).
+- See [docs/STATUS-PATCHES-01-51.md](STATUS-PATCHES-01-51.md) for the full verified Patch 01–51 summary and benchmark table, and [docs/LESSONS-LEARNED.md](LESSONS-LEARNED.md) for the root-cause log.

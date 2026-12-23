@@ -44,6 +44,13 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import))
 int pipa_touch_on_tlmm_irq(void) __attribute__((weak_import));
 const uint8_t *pipa_addon_firmware(const char *name, size_t *size) __attribute__((weak_import));
 __attribute__((weak)) void pipa_als_update_lux(uint32_t mlux) { (void)mlux; }
+int pipa_wifi_suspend(void) __attribute__((weak_import));
+int pipa_wifi_resume(void) __attribute__((weak_import));
+int pipa_bt_suspend(void) __attribute__((weak_import));
+int pipa_bt_resume(void) __attribute__((weak_import));
+int pipa_usbc_recheck_port(void) __attribute__((weak_import));
+void pipa_display_set_power(int on) __attribute__((weak_import));
+int pipa_backlight_set_power(int on) __attribute__((weak_import));
 #ifdef PIPA_SENSORS_HAVE_MACOS27_ABI
 #include <mach/kmod.h>
 extern kmod_info_t g_kernel_kmod_info;
@@ -114,6 +121,8 @@ struct sens_telemetry_cache gSensTelCache = {};
 struct sleep_telemetry_cache gSleepTelCache = {};
 struct sleep_wakeup_stats gWakeStats = {};
 struct sleep_hook_registry gHooks = {};
+struct pipa_pm_state gPmState = {};
+IONotifier *gPmNotifier = nullptr;
 volatile uint64_t gWarmResumePa = 0ULL;
 struct sleep_rpmh_stat gAosdBefore = {};
 struct sleep_rpmh_stat gCxsdBefore = {};
@@ -303,6 +312,97 @@ void PipaSensors::publishTelemetry(void) {
     setProperty("PenHallRaw", static_cast<uint64_t>(gSens.penHallRaw), 32);
 }
 
+int pmDisplaySetPower(int on) { if (&pipa_display_set_power != nullptr) { pipa_display_set_power(on); } return 0; }
+int pmBacklightSetSuspended(int suspended) { return (&pipa_backlight_set_power != nullptr) ? pipa_backlight_set_power(suspended ? 0 : 1) : 0; }
+int pmWifiSuspend(void) { return (&pipa_wifi_suspend != nullptr) ? pipa_wifi_suspend() : 0; }
+int pmWifiResume(void) { return (&pipa_wifi_resume != nullptr) ? pipa_wifi_resume() : 0; }
+int pmBtSuspend(void) { return (&pipa_bt_suspend != nullptr) ? pipa_bt_suspend() : 0; }
+int pmBtResume(void) { return (&pipa_bt_resume != nullptr) ? pipa_bt_resume() : 0; }
+int pmUsbcRecheckPort(void) { return (&pipa_usbc_recheck_port != nullptr) ? pipa_usbc_recheck_port() : 0; }
+
+int pmLpassLpiSuspend(void) {
+    // linux-pipa-patches 0212: invoke registered audio/LPASS suspend hook if present.
+    if (gHooks.entries[SLEEP_SUBSYS_AUDIO].registered && gHooks.entries[SLEEP_SUBSYS_AUDIO].suspend) {
+        return gHooks.entries[SLEEP_SUBSYS_AUDIO].suspend(gHooks.entries[SLEEP_SUBSYS_AUDIO].ctx);
+    }
+    return 0;
+}
+
+int pmLpassLpiResume(void) {
+    if (gHooks.entries[SLEEP_SUBSYS_AUDIO].registered && gHooks.entries[SLEEP_SUBSYS_AUDIO].resume) {
+        return gHooks.entries[SLEEP_SUBSYS_AUDIO].resume(gHooks.entries[SLEEP_SUBSYS_AUDIO].ctx);
+    }
+    return 0;
+}
+
+int pmPsciEnterSuspend(void) {
+    if (pipa_sleep_stage_done < 2u) return 0;
+    uint64_t warmPa = __atomic_load_n(&gWarmResumePa, __ATOMIC_ACQUIRE);
+    if (psci_can_enter_powerdown(gSleep.powerdownAllowed ? 1 : 0, warmPa) &&
+        (gSleep.featMask & (1u << 1)) != 0u) {
+        return static_cast<int>(psciSmc(PSCI_FN64_SYSTEM_SUSPEND, warmPa, 0, 0));
+    }
+    // Safe fallback when warm-resume PA or SYSTEM_SUSPEND is unavailable: s2idle WFI standby.
+    return pipa_sleep_enter_cpu_idle(0u, SM8250_CLUSTER_MIN_RES_US, 0);
+}
+
+const struct pipa_pm_ops kPlatformPmOps = {
+    pmDisplaySetPower,
+    pmBacklightSetSuspended,
+    pmWifiSuspend,
+    pmWifiResume,
+    pmBtSuspend,
+    pmBtResume,
+    pmLpassLpiSuspend,
+    pmLpassLpiResume,
+    pmPsciEnterSuspend,
+    pmUsbcRecheckPort,
+};
+
+extern "C" __attribute__((minsize))
+int pipa_platform_suspend(void) {
+    readRpmhStats();
+    gHaveAosdBefore = gSleep.haveAosd;
+    gHaveCxsdBefore = gSleep.haveCxsd;
+    if (gHaveAosdBefore) gAosdBefore = gSleep.aosd;
+    if (gHaveCxsdBefore) gCxsdBefore = gSleep.cxsd;
+    return pipa_pm_execute_suspend(&gPmState, &kPlatformPmOps);
+}
+
+extern "C" __attribute__((minsize))
+int pipa_platform_resume(void) {
+    int rc = pipa_pm_execute_resume(&gPmState, &kPlatformPmOps);
+    readRpmhStats();
+    if (gHaveAosdBefore && gSleep.haveAosd) {
+        (void)sleep_rpmh_stat_delta(&gAosdBefore, &gSleep.aosd, &gAosdDelta);
+    }
+    if (gHaveCxsdBefore && gSleep.haveCxsd) {
+        (void)sleep_rpmh_stat_delta(&gCxsdBefore, &gSleep.cxsd, &gCxsdDelta);
+    }
+    if (gSleepSvc) gSleepSvc->publishTelemetry();
+    updateSleepRow("pm-resume");
+    return rc;
+}
+
+IOReturn pipaRootDomainPowerInterest(void *target, void *refCon, UInt32 messageType,
+                                     IOService *provider, void *messageArgument, vm_size_t argSize) {
+    (void)target; (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
+#ifdef kIOMessageSystemWillSleep
+    if (messageType == kIOMessageSystemWillSleep) {
+        (void)pipa_platform_suspend();
+        return kIOReturnSuccess;
+    }
+#endif
+#ifdef kIOMessageSystemHasPoweredOn
+    if (messageType == kIOMessageSystemHasPoweredOn) {
+        (void)pipa_platform_resume();
+        return kIOReturnSuccess;
+    }
+#endif
+    (void)messageType;
+    return kIOReturnSuccess;
+}
+
 bool PipaSleep::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     setName("PipaSleep");
@@ -310,12 +410,24 @@ bool PipaSleep::start(IOService *provider) {
     setProperty("Method", "smc");
     setProperty("CpuPowerCollapseParam", static_cast<uint64_t>(SM8250_PSCI_CPU_PC), 32);
     setProperty("ClusterPowerCollapseParam", static_cast<uint64_t>(SM8250_PSCI_CLUSTER_PC), 32);
+    pipa_pm_state_init(&gPmState);
+    if (!gPmNotifier) {
+        IOPMrootDomain *domain = IOService::getPMRootDomain();
+        if (domain) {
+            gPmNotifier = domain->registerInterest(gIOPriorityPowerStateInterest,
+                                                   pipaRootDomainPowerInterest, this, nullptr);
+        }
+    }
     publishTelemetry();
     registerService();
     return true;
 }
 
 void PipaSleep::stop(IOService *provider) {
+    if (gPmNotifier) {
+        gPmNotifier->remove();
+        gPmNotifier = nullptr;
+    }
     IOService::stop(provider);
 }
 

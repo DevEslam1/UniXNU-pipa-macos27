@@ -1,0 +1,110 @@
+# Xiaomi Pad 6 (`pipa` / SM8250-AC / Adreno 650) — macOS 27.3 Status (Patches 01–51)
+
+Verified milestone summary across **Patch 01 → Patch 51** on **Xiaomi Pad 6 (`pipa`, SM8250-AC, Adreno 650 `0x06050002`, macOS 27.3 `26C5035r`, 4 KiB pages)**, backed by on-device `LOG.BIN` measurements.
+
+## 1. NativeMetal V2 on Adreno 650 (Gen6 / A6XX)
+
+- **Full GMEM (Tile-Based Rendering):**
+  - Configured `1152 KiB` GMEM, `RB_CCU_CNTL` carveout, `gmem_base = 0`, and IB2 replay.
+  - Corrected hardware tile limit to `tile_max_w/h = 1024x1024` (instead of A740's `2016x2032`).
+- **Private UBWC 4.0 & A6XX CCU:**
+  - Added per-MRT tracking in `A6XX_RB_RENDER_CNTL.FLAG_MRTS` (eliminated black/corrupted tiles).
+  - Translated flush events to real A6XX `PC_CCU_FLUSH_COLOR_TS / DEPTH_TS / RESOLVE_TS`.
+  - Disabled A7XX-only LRZ that wedged `LRZ_BUSY`.
+- **Shader Compiler (`air-to-nir` / `ir3`):**
+  - Always compile `air-to-nir` with **`-DNM_AIR_HAS_MESA=1`** (without it, `-dead_strip` drops Mesa IR3 and shrinks `NativeAdrenoMetal` from `~17.26 MiB` to `~5.0 MiB`).
+  - Set `IR3_DBG_NOUBOOPT` **before** the first `ir3_compiler_create()` so `WindowServer`'s initial compiler observes it.
+  - Enabled `safe_delay_nir` for large FP16 shaders in `WindowServer`.
+  - Disabled `NM_AIR_FLAG_TIER2_ARGBUF` on A650 after proving Tier-2 ArgBuf promotion wedged `WindowServer` / caused the red bar in System Settings.
+  - Rebuilt `air-cache.nmpack` (`283` `.nmir3` shaders, `1,121,499 B`) for `--chip 0x06050002 --fs-desc-set-1` with `NATIVE_METAL_TIER2_ARGBUF=0`, packed into `gpuaddon` at `GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack`.
+- **`PVT_MEM` Fix for A650:**
+  - Sized for **3 SPs** (`24 MiB` instead of `48 MiB`), allocated GPU-private without CPU map (`gpu_access_mask = 0x33u`).
+- **Result:** `PVT_MEM alloc failed` resolved, `Terminal.app` launches cleanly (`submit #1..#10 rc=0`), and GPU passed **6,380–6,585 submits** with zero SMMU faults (`cb0 fsr 400(ok)`).
+
+## 2. Kernel `Adreno650` Driver (Performance, VM, SMMU)
+
+- **Expanded Memory & SMMU:**
+  - Raised GPU SMMU CB0 aperture to **`4 GiB`** (`32`-bit) and Client VA to **`1984 MiB`**.
+  - Hardened GMU HFI IRQ handling and added idle DCVS downclock (`lv7` under load / `lv3` idle).
+- **Submit & Cache Path Optimizations (Patch 46 + Patch 48):**
+  - Eliminated `no-job` stalls (`no-job = 0`).
+  - Added batch-span cache maintenance and `dc cvac` for read-only imports (while keeping `native_adreno_io_coherent = 0`).
+- **Measured Results:**
+  - `SUBT pub` dropped **2.3x–2.7x**: `144.0 µs` median (`152.9 µs` mean) → **`62.0 µs` median (`57.1 µs` mean)**.
+  - Cache maintenance calls (`mt`) dropped **38x**: `1,061,666` → **`27,513`** (`3889 MB` in `191 ms`).
+
+## 3. Display (`DPU6`), End-to-End UBWC 4.0 & VSync
+
+- **Zero-Copy End-to-End UBWC 4.0 Scanout:**
+  - Enabled hardware UBWC4 decompression on `SM8250 DPU6 SSPP` with `CDP (0x0000000f)`, QoS, atomic fast-flip, and descriptor-bound companion lifetime (`by_desc`, eliminating flicker).
+- **One-Shot Hardware VBlank IRQ:**
+  - Switched from polling to hardware IRQ (`hwvb arms=1692 / irqs=1693`, **`1.0006x`**).
+- **Result:** **`4,000 / 4,000` UBWC4 frames** (`lin=0`), **`0` underruns**, **`0` errors**, `submit-to-retire` mean **`0 ms`**.
+
+## 4. `SW-PAC` & ARMv8.5 Emulation
+
+- Expanded shared-cache VA range and fixed discontiguous DRAM bounds checks.
+- Added **ARMv8.5** emulation (`FRINTTS` / `FlagM2` / `LRCPC2`), lock-free diagnostics, and atomic EL0 reads (eliminated torn `sig4`).
+- **Result:** **472M+ EL0 traps** handled stably (`0 sig4` in Patch 46, `ref(op=0 c=0 f=0)`).
+
+## 5. Thermal, DVFS & LMh
+
+- Fixed `L3 EPSS / DOMAIN_STATE` ordering and built closed-loop LMh feedback with exponential backoff and `eshed` smoothing.
+- **Measured Results:**
+  - **Silver** cluster average frequency rose **+359 MHz** (`1230.1 → 1589.0 MHz`), with Gold `2112.6 MHz` and Prime `2596.6 MHz`.
+  - Time at peak tier (`t0`) more than **3x**: `8.8% → 29.3%`, with **`t2=0, t3=0`** and `lmh=0` in `422/423` samples.
+  - Sustained temps: CPU `61–68°C`, GPU `44–48°C`.
+
+## 6. Other `pipa` Hardware & Drivers
+
+- Consolidated fixes across audio (`AW88261` + HAL sandbox plist), Bluetooth (`IBS wake spam` rate-limit), keyboard (`Nanosic 803`), pen charger (`RX1665`), touch (`NT36532`), `UFS WB` (QD=32 / SCSI UNMAP / `0214` / `0215`), `USB-C`, `Wi-Fi` (`QCA6390`), `PipaCamera` stage1 boot fix, `PipaDisplayPort`, sensors/PM orchestrator, fast charge, and `Venus`.
+- **`PipaVirtualUvc`** (`scripts/build-pipa-uvc.py` + `scripts/usb-uvc-26C5035r.json`) is wired into `scripts/build-gop-legacy-display.py` with **385 HC + 343 Port PAC vtable slots** verified and deduplicated against `PipaUsbXhci`.
+
+## Before vs. After Summary
+
+| Metric | Before | After Patches 01–51 |
+| --- | --- | --- |
+| **GPU Publish (`SUBT pub` median)** | `144.0 µs` | **`62.0 µs`** (~2.3x faster) |
+| **Cache Maintenance Calls (`mt`)** | `1,061,666` | **`27,513`** (38x fewer) |
+| **DPU6 UBWC4 Scanout** | Linear / flicker | **`4,000/4,000` UBWC4 (`0` underrun)** |
+| **VSync IRQ Efficiency** | Polling | **One-Shot HW VBlank (`1.0006x`)** |
+| **Silver Cluster Avg Freq** | `1230.1 MHz` (`t0 = 8.8%`) | **`1589.0 MHz`** (`t0 = 29.3%`, `t2/t3 = 0`) |
+| **`Terminal.app` (`PVT_MEM`)** | Crash (`PVT_MEM alloc failed`) | **Working (`submit #1..#10 rc=0`)** |
+
+## Detailed Breakdown: Patches 49 → 51 (`patches/nativemetal/0001-a650-pipa-support.patch`)
+
+All changes in Patches 49–51 were strictly inside `patches/nativemetal/0001-a650-pipa-support.patch` (on top of `2bd13cb`) with **no changes to kernel `Adreno650`**, targeting the **blurred/skewed Liquid Glass lockscreen clock** and **`Terminal.app` launch crash**.
+
+| Patch | Key Changes | Device Log Result | Practical Outcome |
+| --- | --- | --- | --- |
+| **Patch 49** | Reordered `IR3_DBG_NOUBOOPT` + enabled `safe_delay_nir` for FP16 FS + fixed `TPL1_A2D_SRC_TEXTURE_PITCH` & `RB_DEPTH_BUFFER_INFO` masks | `sub 6585/6585`, **`t0 u0`**, `0` SMMU errors | Perfect GPU stability, but clock still glitched and `Terminal` still crashed (`PVT_MEM alloc failed`) |
+| **Patch 50** | Fixed A650 `PVT_MEM` (`3 SPs` + `0x33u`) + enabled `NM_AIR_FLAG_TIER2_ARGBUF` + `tile_max 1024` + `TPL1_DBG_ECO_CNTL1 = 0x700` | `Terminal` passed `submit #1..#8 rc=0`, but `t41 u5` (`unstick`) appeared | **`Terminal.app` launched and worked**, but a **solid red bar** appeared in System Settings + `WindowServer` timeouts |
+| **Patch 51** | Same as Patch 50 with **`NM_AIR_FLAG_TIER2_ARGBUF` disabled** on A650 | `sub 6380/6380`, `Terminal #1..#10 rc=0`, `4,000` UBWC4 frames (`0` underrun), GPU `44–48°C`, `t56 u7` | **`Terminal` 100% stable**, zero hangs/resets; pending UI/clock check and `7` `unstick` events |
+
+### Proven Fixes Kept in Patch 51
+
+- **A650 `PVT_MEM` (`NativeAdrenoMetalV2.mm`):**
+  - Sized scratch buffer for **3 SPs** instead of 6 (`24 MiB` vs `48 MiB` at `perItem=2048`).
+  - Allocated via `nm_v2_resource_alloc_ex` with `gpu_access_mask = 0x33u` (`RW | GPU-private | no_cpu_map`), avoiding `BoCpuMap` and CPU VA exhaustion.
+  - Eliminated `PVT_MEM alloc failed`; `Terminal.app` completed 10 consecutive submits with zero crashes.
+- **`IR3_DBG_NOUBOOPT` Ordering (`air_to_nir_cabi.cpp`):** Enabled before the first `ir3_compiler_create()` so `WindowServer`'s initial compiler instance sees it.
+- **`safe_delay_nir` for FP16 FS (`ir3_pipeline.cpp`):** Removed `!compact_gen6` gate that blocked safe delay on large `WindowServer` FP16 fragment shaders.
+- **GMEM Tile Bounds (`gmem_a740.cpp`):** Clamped `tile_max_w/h = 1024u` on A650 (instead of A740's `2016x2032`), fixing illegal tiles in passes such as `1800x60` and `1800x30` (`1824 -> 960`) while keeping `1800x2880` unchanged (`480x576`).
+
+### Reverted or Flagged Items
+
+- **Reverted — `NM_AIR_FLAG_TIER2_ARGBUF` on A650 (Patch 50 → removed in Patch 51):** Enabling it activated A7xx Tier-2 ArgBuf promotion paths (`FMT6_8_UINT`/`ISAM.V` and `ST6_UBO`), causing a solid red bar in System Settings and immediate `WindowServer` stalls.
+- **Suspected cause of `t56 u7` — `A6XX_TPL1_DBG_ECO_CNTL1` (`ib_writer.cpp`):** Changing it from `0x00000724u` (Patch 49, which achieved **`t0 u0`**) to `0x00000700u` (Patches 50 & 51) is the only change affecting `WindowServer submit #4` (`1800x2880`), where the first `PipaGpu: unstick` started.
+
+### Verified Clean
+
+- `A6XX_TEX_SAMP`, `A6XX_TEX_MEMOBJ`, and register translations (`a650_translate_reg`, `a650_hlsq_mirror_reg`, `SP_UPDATE_CNTL -> HLSQ_UPDATE_CNTL`).
+- **UBWC4 scanout** (`4,000/4,000` frames, `0` underruns, `0` errors), `0` SMMU faults, temps `cpu 61–68°C` / `gpu 44–48°C`.
+- `PhotosReliveWidget` crash (`sig6`) is an unrelated framework crash outside Metal/GPU.
+
+## Open Items
+
+1. Confirm **System Settings red bar** is gone on Patch 51.
+2. Confirm **lockscreen Liquid Glass clock** on Patch 51 after clearing `/private/var/tmp/NativeAdrenoMetal.cache` and booting with the rebuilt `air-cache.nmpack` (`283` `.nmir3` shaders, `NM_AIR_HAS_MESA=1`, `NATIVE_METAL_TIER2_ARGBUF=0`).
+3. Revert `A6XX_TPL1_DBG_ECO_CNTL1` back to `0x00000724u` to restore `t0 u0` instead of `t56 u7`.
+4. `PipaRtcPower`: PM8150 SDAM2 RTC offset reports `epoch-uninitialized` (`1970-01-08 UTC` in Linux).

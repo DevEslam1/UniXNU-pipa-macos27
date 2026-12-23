@@ -1294,4 +1294,46 @@ static inline int bt_ibs_should_send_sleep_gated(const struct bt_ibs_sm *sm, int
     return bt_ibs_should_send_sleep(sm, active, tx_pending, between_pkts, now_ms, idle_ms);
 }
 
+// Active ACL connection handle tracker (HCI_EV_CONN_COMPLETE 0x03, HCI_EV_DISCONN_COMPLETE 0x05).
+#define BT_HCI_EVT_CONN_COMPLETE       0x03u
+#define BT_ACL_MAX_HANDLES             8u
+
+struct bt_acl_state {
+    uint8_t  active_count;
+    uint16_t handles[BT_ACL_MAX_HANDLES];
+};
+
+static inline void bt_acl_init(struct bt_acl_state *st) {
+    if (!st) return;
+    st->active_count = 0u;
+    for (unsigned i = 0u; i < BT_ACL_MAX_HANDLES; ++i) st->handles[i] = 0u;
+}
+
+static inline int bt_acl_has_active(const struct bt_acl_state *st) {
+    return (st && st->active_count > 0u) ? 1 : 0;
+}
+
+static inline void bt_acl_on_evt(struct bt_acl_state *st, const uint8_t *evt, size_t len) {
+    if (!st || !evt || len < 5u) return;
+    uint8_t code = evt[0];
+    if (code == BT_HCI_EVT_CONN_COMPLETE && evt[2] == 0x00u) {
+        uint16_t h = (uint16_t)(((uint16_t)evt[3] | ((uint16_t)evt[4] << 8)) & 0x0FFFu);
+        for (unsigned i = 0u; i < st->active_count; ++i) {
+            if (st->handles[i] == h) return;
+        }
+        if (st->active_count < BT_ACL_MAX_HANDLES) {
+            st->handles[st->active_count++] = h;
+        }
+    } else if (code == BT_HCI_EVT_DISCONN_COMPLETE && evt[2] == 0x00u) {
+        uint16_t h = (uint16_t)(((uint16_t)evt[3] | ((uint16_t)evt[4] << 8)) & 0x0FFFu);
+        for (unsigned i = 0u; i < st->active_count; ++i) {
+            if (st->handles[i] == h) {
+                st->handles[i] = st->handles[--st->active_count];
+                st->handles[st->active_count] = 0u;
+                return;
+            }
+        }
+    }
+}
+
 #endif

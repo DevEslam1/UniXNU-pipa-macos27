@@ -132,6 +132,8 @@ static const uint8_t kKbdHidDescriptor[] = {
     0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
     0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
     0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+    0x05, 0x0c, 0x0a, 0x38, 0x02,
+    0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xc0, 0xc0,
     // Report ID 5: HID Touch Pad (0x0D/0x05) + 3x Finger (0x0D/0x22) in centimetres (Unit 0x11)
     0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x05,
@@ -576,7 +578,16 @@ void kbdThread(void *, wait_result_t) {
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_STATUS) + KBD_GPIO_INTR_STATUS_OFF, 0u);
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_IRQ) + KBD_GPIO_INTR_CFG_OFF, kbd_tlmm_intr_cfg_rising());
     wr32(gKbd.tlmm.va, kbd_tlmm_ctl_off(KBD_GPIO_STATUS) + KBD_GPIO_INTR_CFG_OFF, kbd_tlmm_intr_cfg_rising());
-    if (&armcpu_spi_attach != nullptr) {
+    uint32_t kbdTouchArg = 0u, kbdTouchIrqArg = 1u;
+    (void)PE_parse_boot_argn("pipa-touch", &kbdTouchArg, sizeof kbdTouchArg);
+    (void)PE_parse_boot_argn("pipa-touch-irq", &kbdTouchIrqArg, sizeof kbdTouchIrqArg);
+    const bool touchOwnsTlmmIrq = ((kbdTouchArg & 0xffu) != 0u) && (kbdTouchIrqArg != 0u);
+    if (touchOwnsTlmmIrq) {
+        // TouchProbe owns INTID 240 exclusively and fans out to pipa_kbd_on_tlmm_irq().
+        gKbd.irqAttached = true;
+        IOLog("PipaKeyboard: deferring INTID %u to TouchProbe (shared via TouchProbe)\n",
+              KBD_TLMM_SUMMARY_INTID);
+    } else if (&armcpu_spi_attach != nullptr) {
         uint32_t rb = 0;
         uint64_t router = 0;
         IOReturn irc = armcpu_spi_attach(KBD_TLMM_SUMMARY_INTID, false, kbdTlmmSpiHandler, nullptr, &rb, &router);

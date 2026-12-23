@@ -232,13 +232,14 @@ struct kbd_touchpad_frame {
     struct kbd_tp_contact slots[KBD_NANOSIC_TP_SLOTS];
 };
 
-// Relative mouse/scroll HID report synthesized from touchpad motion (Report ID 4: {4, buttons, dx, dy, wheel}).
-struct kbd_hid_mouse_report {
+// Relative mouse/scroll HID report synthesized from touchpad motion (Report ID 4: {4, buttons, dx, dy, wheel, hwheel}).
+struct __attribute__((packed)) kbd_hid_mouse_report {
     uint8_t report_id;      // 4
     uint8_t buttons;        // bit 0 = left, bit 1 = right
     int8_t dx;
     int8_t dy;
-    int8_t wheel;
+    int8_t wheel;           // vertical scroll
+    int8_t hwheel;          // horizontal scroll (AC Pan)
 };
 
 struct kbd_parsed_packet {
@@ -332,6 +333,9 @@ static inline enum kbd_event_kind kbd_parse_packet(const uint8_t *buf, size_t le
     return out->kind;
 }
 
+// Maximum primary-finger drift (touchpad units) before a 2-finger touch is classified as a scroll drag instead of a right-click tap.
+#define KBD_TP_2F_TAP_MAX_MOVE      24
+
 // Stateful pointer tracker converting Nanosic absolute touchpad frames into smooth relative HID mouse/scroll reports.
 struct kbd_tp_tracker {
     int tracking;
@@ -339,6 +343,10 @@ struct kbd_tp_tracker {
     uint16_t prev_x;
     uint16_t prev_y;
     uint8_t prev_buttons;
+    uint8_t two_finger_down;
+    uint8_t two_finger_moved;
+    uint16_t two_start_x;
+    uint16_t two_start_y;
 };
 
 static inline int8_t kbd_clamp_s8(int32_t v) {
@@ -347,7 +355,9 @@ static inline int8_t kbd_clamp_s8(int32_t v) {
     return (int8_t)v;
 }
 
-// Convert a parsed touchpad frame into a relative HID mouse/scroll report. Returns 1 if a report should be emitted.
+// Convert a parsed touchpad frame into a relative HID mouse/scroll report.
+// Supports 1-finger pointer motion, 2-finger vertical/horizontal scroll (wheel/hwheel), and 2-finger right-click tap.
+// Returns 1 if a report should be emitted.
 static inline int kbd_tp_to_mouse(struct kbd_tp_tracker *st, const struct kbd_touchpad_frame *tp,
                                   struct kbd_hid_mouse_report *out) {
     if (!st || !tp || !out) return 0;
@@ -357,9 +367,16 @@ static inline int kbd_tp_to_mouse(struct kbd_tp_tracker *st, const struct kbd_to
 
     if (tp->count == 0u) {
         int btn_changed = (tp->buttons != st->prev_buttons);
+        int right_tap = (st->two_finger_down && !st->two_finger_moved);
+        if (right_tap) {
+            out->buttons |= 0x02u;  // synthesized 2-finger right-click tap
+            btn_changed = 1;
+        }
         st->tracking = 0;
         st->prev_count = 0u;
         st->prev_buttons = tp->buttons;
+        st->two_finger_down = 0u;
+        st->two_finger_moved = 0u;
         return btn_changed;
     }
 
@@ -379,10 +396,26 @@ static inline int kbd_tp_to_mouse(struct kbd_tp_tracker *st, const struct kbd_to
             out->dy = kbd_clamp_s8(dy);
             if (out->dx || out->dy) emit = 1;
         } else if (tp->count == 2u) {
-            // Two-finger vertical drag -> scroll wheel.
+            int32_t total_dx = (int32_t)primary->x - (int32_t)st->two_start_x;
+            int32_t total_dy = (int32_t)primary->y - (int32_t)st->two_start_y;
+            if (total_dx < 0) total_dx = -total_dx;
+            if (total_dy < 0) total_dy = -total_dy;
+            if (total_dx > KBD_TP_2F_TAP_MAX_MOVE || total_dy > KBD_TP_2F_TAP_MAX_MOVE) {
+                st->two_finger_moved = 1u;
+            }
+            // Two-finger vertical & horizontal drag -> scroll wheel + AC Pan.
             out->wheel = kbd_clamp_s8(-dy / 4);
-            if (out->wheel) emit = 1;
+            out->hwheel = kbd_clamp_s8(dx / 4);
+            if (out->wheel || out->hwheel) emit = 1;
         }
+    } else if (tp->count == 2u) {
+        st->two_finger_down = 1u;
+        st->two_finger_moved = 0u;
+        st->two_start_x = primary->x;
+        st->two_start_y = primary->y;
+    } else {
+        st->two_finger_down = 0u;
+        st->two_finger_moved = 0u;
     }
     st->tracking = 1;
     st->prev_count = tp->count;

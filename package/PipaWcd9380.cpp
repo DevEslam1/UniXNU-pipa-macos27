@@ -171,10 +171,11 @@ uint8_t findWcdSlave(uintptr_t swrBase, uint8_t expectedInstance) {
     return wcdFallback ? wcdFallback : firstAttached;
 }
 
-void enableMacroClocks(void) {
+static int enableMacroClocksOnce(void *) {
     // VA macro frame-sync generator & broadcast (required on SM8250 for TX macro fsgen).
     if (gWcd.vaMacro.va) {
         wr32(gWcd.vaMacro.va, 0x00u, rd32(gWcd.vaMacro.va, 0x00u) | 1u);
+        if ((rd32(gWcd.vaMacro.va, 0x00u) & 1u) == 0u) return -11;
         wr32(gWcd.vaMacro.va, 0x04u, rd32(gWcd.vaMacro.va, 0x04u) | 3u);
         wr32(gWcd.vaMacro.va, 0x04u, (rd32(gWcd.vaMacro.va, 0x04u) & ~2u) | 1u);
         wr32(gWcd.vaMacro.va, 0x80u, rd32(gWcd.vaMacro.va, 0x80u) | 2u);
@@ -187,6 +188,21 @@ void enableMacroClocks(void) {
         wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) | 2u);
         wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) | 1u);
         wr32(gWcd.txMacro.va, 0x08u, rd32(gWcd.txMacro.va, 0x08u) & ~2u);
+    }
+    return 0;
+}
+
+static void wcdDelayMsCb(void *, uint32_t ms) {
+    IOSleep(ms);
+}
+
+void enableMacroClocks(void) {
+    // 0057/0058: retry enabling VA/TX macro clocks (bounded, 100 ms spacing).
+    uint32_t attempts = 0u;
+    int rc = wcd_enable_with_retry(enableMacroClocksOnce, wcdDelayMsCb, nullptr,
+                                   WCD_LPI_CLK_ENABLE_RETRIES, WCD_CLK_ENABLE_RETRY_MS, &attempts);
+    if (rc != 0 || attempts > 1u) {
+        IOLog("PipaWcd9380: macro clk enable rc=%d attempts=%u\n", rc, attempts);
     }
 }
 
@@ -239,8 +255,9 @@ int configureMicCapturePathLocked(bool enable) {
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x308Fu, 0x01u, 0x00u);
     if (rc) return rc;
 
-    // 2. MICBIAS1 + MICBIAS3 at 2750 mV, ADC1 (AMIC1) + ADC2 (AMIC3), ADC clocks, gain 18/20.
-    rc = applyMicbiasMaskLocked((1u << 0) | (1u << 2));
+    // 2. 0059: AMIC1 + AMIC3 -> MICBIAS1 + MICBIAS3 at 2750 mV, ADC1 (AMIC1) + ADC2 (AMIC3), ADC clocks, gain 18/20.
+    const uint32_t amicBiasMask = wcd_amic_mask_to_micbias_mask((1u << 0) | (1u << 2));
+    rc = applyMicbiasMaskLocked(amicBiasMask);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3409u, 0xF0u, 0xF0u);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3408u, 0x10u, 0x10u);
     if (!rc) rc = swrmUpdate8Locked(m, dev, 0x3417u, 0x01u, 0x01u);
