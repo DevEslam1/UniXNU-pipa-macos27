@@ -345,11 +345,12 @@ static void test_smmu_cb4_l3_slots_and_latch(void) {
     CHECK(dpu6_ctl_flush_latched(0x00000003u) == 0);  // Both pending
     CHECK(dpu6_ctl_flush_latched(0x80000000u) == 1);  // Unrelated bits don't block VIG0|VIG1 latch
 
-    // Verify VSync-IRQ-deferred poll gating helper
+    // Verify VSync-IRQ-deferred poll gating helper (requires armed/unmasked IRQ)
     CHECK(dpu6_poll_defer_until_vsync_irq(1u, 1u, 100u, 100u) == 1);
     CHECK(dpu6_poll_defer_until_vsync_irq(1u, 1u, 101u, 100u) == 0);
     CHECK(dpu6_poll_defer_until_vsync_irq(0u, 1u, 100u, 100u) == 0);
     CHECK(dpu6_poll_defer_until_vsync_irq(1u, 0u, 100u, 100u) == 0);
+    CHECK(DPU6_CTL0_FLUSH == 0x01018u);
 }
 
 int main(void) {

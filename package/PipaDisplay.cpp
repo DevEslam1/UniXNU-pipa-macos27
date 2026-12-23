@@ -160,6 +160,7 @@ struct DisplayCtx {
 DisplayCtx gDisp = {};
 volatile bool gVsyncIrqAttached = false;
 volatile uint32_t gVsyncIrqCount = 0u;
+volatile uint32_t gLastFlipFrameCount = 0u;
 volatile uint32_t gFlipPendingLatch = 0u;
 volatile uint32_t gLastFlipVsyncIrq = 0u;
 volatile uint64_t gLastLatchConfirmAbs = 0ULL;
@@ -193,7 +194,10 @@ void vblankApplyHw(bool enable) {
     if (!gDisp.dpu.va || !gDisp.state.clocks_safe || !gDisp.mdss_mapped) return;
     uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
     if (enable) {
-        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+        // Do not wipe a pending VSync edge when a flip is already awaiting latch.
+        if (__atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) == 0u) {
+            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
+        }
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en | DISP_DPU_INTR_INTF1_VSYNC;
     } else {
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
@@ -215,8 +219,11 @@ void dispVsyncIrq(void *) {
         if (__atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u) {
             const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
             if (dpu6_ctl_flush_latched(flush) != 0) {
-                __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
-                __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+                const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+                if (fc != __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+                }
             }
         }
         gVsyncIrqStorm = 0u;
@@ -911,7 +918,6 @@ uint64_t gUbwcCompSeq = 0u;
 volatile uint32_t gUbwcCompActive = 0u;
 volatile uint32_t gUbwcCompPairedLogged = 0u;
 volatile uint32_t gUbwcPresentLogged = 0u;
-volatile uint32_t gLastFlipFrameCount = 0u;
 volatile uint32_t gFlipSameFcBlocks = 0u;
 volatile uint32_t gUbwcErrCount = 0u;
 volatile uint32_t gUbwcErrLogged = 0u;
@@ -1437,7 +1443,8 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
         return true;
     }
     const unsigned irq_ready = (gVsyncIrqAttached &&
-                                __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+                                __atomic_load_n(&gVblankFaulted, __ATOMIC_ACQUIRE) == 0u &&
+                                __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
     const uint32_t irq_now = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
     const uint32_t irq_flip = __atomic_load_n(&gLastFlipVsyncIrq, __ATOMIC_ACQUIRE);
     if (dpu6_poll_defer_until_vsync_irq(1u, irq_ready, irq_now, irq_flip) != 0) {

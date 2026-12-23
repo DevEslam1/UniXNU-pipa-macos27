@@ -401,12 +401,12 @@ static inline int dpu6_ctl_flush_latched(uint32_t ctl_flush_reg) {
     return ((ctl_flush_reg & DPU6_CTL_FLUSH_DUAL_VIG) == 0u) ? 1 : 0;
 }
 
-// Returns 1 when a pending flip can defer MMIO polling until hardware VSync IRQ advances.
+// Returns 1 when a pending flip can defer MMIO polling until an armed hardware VSync IRQ advances.
 static inline int dpu6_poll_defer_until_vsync_irq(unsigned flip_pending,
-                                                  unsigned vsync_irq_ready,
+                                                  unsigned vsync_irq_armed,
                                                   uint32_t irq_now,
                                                   uint32_t irq_at_flip) {
-    return (flip_pending != 0u && vsync_irq_ready != 0u && irq_now == irq_at_flip) ? 1 : 0;
+    return (flip_pending != 0u && vsync_irq_armed != 0u && irq_now == irq_at_flip) ? 1 : 0;
 }
 
 // ============================================================================

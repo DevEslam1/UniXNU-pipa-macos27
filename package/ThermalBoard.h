@@ -320,6 +320,8 @@ struct thm_governor_state {
     uint8_t turbo_up_streak;
     uint32_t lmh_cap_khz[THM_EPSS_DOMAINS];       // 0 = uncapped; closed-loop LMh ceiling
     uint8_t lmh_cool_streak[THM_EPSS_DOMAINS];
+    uint8_t lmh_hit_count[THM_EPSS_DOMAINS];      // consecutive LMh hits at ceiling for backoff
+    uint16_t lmh_backoff_polls[THM_EPSS_DOMAINS]; // required unthrottled polls at cap before re-probe
 };
 
 // Summarize a 25-sensor TSENS snapshot into per-cluster / GPU / SoC maxima.
@@ -561,13 +563,17 @@ static inline void thm_governor_step(struct thm_governor_state *gov,
 }
 
 // Closed-loop hardware LMh ceiling feedback: locks domain ceiling to observed DOMAIN_STATE
-// when SM8250 DCVSh/LMh clamps below cmp_target_khz, and steps up 1 LUT row after
-// THM_LMH_RELEASE_SAMPLES consecutive unthrottled polls. Never raises clocks above thermal caps.
-#define THM_LMH_RELEASE_SAMPLES 8u
+// when SM8250 DCVSh/LMh clamps below cmp_target_khz, and steps up 1 LUT row only when
+// pushing against the ceiling in cool NOMINAL (< 68 C) with exponential backoff (16..128 polls).
+// Never raises clocks above thermal caps; CRITICAL (95 C) always dominates.
+#define THM_LMH_RELEASE_SAMPLES    16u
+#define THM_LMH_BACKOFF_MAX_POLLS  128u
+#define THM_LMH_REPROBE_MAX_MC     68000
 
-static inline void thm_lmh_feedback_step(struct thm_governor_state *gov,
-                                         const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
-                                         const uint32_t cmp_target_khz[THM_EPSS_DOMAINS]) {
+static inline void thm_lmh_feedback_step_ex(struct thm_governor_state *gov,
+                                            const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                            const uint32_t cmp_target_khz[THM_EPSS_DOMAINS],
+                                            int control_temp_mc) {
     if (!gov || !luts || !cmp_target_khz || gov->tier >= THM_TIER_CRITICAL) return;
     for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
         if (luts[d].count == 0u) continue;
@@ -577,13 +583,29 @@ static inline void thm_lmh_feedback_step(struct thm_governor_state *gov,
             if (gov->lmh_cap_khz[d] == 0u || floor_act < gov->lmh_cap_khz[d]) {
                 gov->lmh_cap_khz[d] = floor_act;
             }
+            if (gov->lmh_hit_count[d] < 255u) gov->lmh_hit_count[d]++;
+            uint32_t shift = (gov->lmh_hit_count[d] > 4u) ? 4u : (uint32_t)(gov->lmh_hit_count[d] - 1u);
+            uint32_t next_bo = (uint32_t)THM_LMH_RELEASE_SAMPLES << shift;
+            if (next_bo > THM_LMH_BACKOFF_MAX_POLLS) next_bo = THM_LMH_BACKOFF_MAX_POLLS;
+            gov->lmh_backoff_polls[d] = (uint16_t)next_bo;
             gov->lmh_cool_streak[d] = 0u;
         } else if (gov->lmh_cap_khz[d] > 0u) {
-            if (++gov->lmh_cool_streak[d] >= THM_LMH_RELEASE_SAMPLES) {
+            const unsigned cap_row = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+            const int at_ceiling = (cmp_target_khz[d] >= luts[d].freq_khz[cap_row]);
+            const int cool_enough = (gov->tier == THM_TIER_NOMINAL &&
+                                     control_temp_mc < THM_LMH_REPROBE_MAX_MC);
+            if (at_ceiling && cool_enough) {
+                uint16_t need = gov->lmh_backoff_polls[d]
+                                    ? gov->lmh_backoff_polls[d]
+                                    : (uint16_t)THM_LMH_RELEASE_SAMPLES;
+                if (++gov->lmh_cool_streak[d] >= need) {
+                    gov->lmh_cool_streak[d] = 0u;
+                    unsigned cur_r = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
+                    unsigned next_r = cur_r + 1u;
+                    gov->lmh_cap_khz[d] = (next_r + 1u >= luts[d].count) ? 0u : luts[d].freq_khz[next_r];
+                }
+            } else if (!cool_enough) {
                 gov->lmh_cool_streak[d] = 0u;
-                unsigned cur_r = thm_epss_row_for_cap(&luts[d], gov->lmh_cap_khz[d]);
-                unsigned next_r = cur_r + 1u;
-                gov->lmh_cap_khz[d] = (next_r + 1u >= luts[d].count) ? 0u : luts[d].freq_khz[next_r];
             }
         }
         if (gov->lmh_cap_khz[d] > 0u && gov->target_khz[d] > gov->lmh_cap_khz[d]) {
@@ -592,6 +614,12 @@ static inline void thm_lmh_feedback_step(struct thm_governor_state *gov,
             gov->target_khz[d] = luts[d].freq_khz[row];
         }
     }
+}
+
+static inline void thm_lmh_feedback_step(struct thm_governor_state *gov,
+                                         const struct thm_epss_lut luts[THM_EPSS_DOMAINS],
+                                         const uint32_t cmp_target_khz[THM_EPSS_DOMAINS]) {
+    thm_lmh_feedback_step_ex(gov, luts, cmp_target_khz, 0);
 }
 
 // Sustained over-temperature guard for IOPMrootDomain kIOPMOverTemp signaling (LLM-Docs GPU_BOOT_ARGS_REFERENCE §5):

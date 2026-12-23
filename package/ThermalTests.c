@@ -518,6 +518,55 @@ int main(void) {
         thm_lmh_feedback_step(&lgov, luts, cmp);
         CHECK(lgov.tier == THM_TIER_CRITICAL);
         CHECK(lgov.target_row[0] == 0u && lgov.target_row[1] == 0u && lgov.target_row[2] == 0u);
+
+        // 5. Demand-gated release: idle 844 MHz polls must NOT clear lmh_cap_khz[2]
+        struct thm_governor_state dgov2;
+        memset(&dgov2, 0, sizeof(dgov2));
+        dgov2.tier = THM_TIER_NOMINAL;
+        dgov2.profile = THM_PROFILE_TURBO;
+        dgov2.lmh_cap_khz[2] = 2841600u;
+        dgov2.actual_khz[2] = 844800u;
+        dgov2.target_khz[2] = 844800u;
+        uint32_t idle_cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, 844800u };
+        for (unsigned k = 0; k < THM_LMH_BACKOFF_MAX_POLLS; ++k) {
+            thm_lmh_feedback_step_ex(&dgov2, luts, idle_cmp, 40000);
+        }
+        CHECK(dgov2.lmh_cap_khz[2] == 2841600u && dgov2.lmh_cool_streak[2] == 0u);
+
+        // 6. Warm-state re-probe suppression (>= 68 C holds ceiling)
+        dgov2.actual_khz[2] = 2841600u;
+        dgov2.target_khz[2] = 2841600u;
+        uint32_t ceil_cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, 2841600u };
+        for (unsigned k = 0; k < THM_LMH_BACKOFF_MAX_POLLS; ++k) {
+            thm_lmh_feedback_step_ex(&dgov2, luts, ceil_cmp, 70000);
+        }
+        CHECK(dgov2.lmh_cap_khz[2] == 2841600u && dgov2.lmh_cool_streak[2] == 0u);
+
+        // 7. Exponential backoff doubling on consecutive LMh hits
+        struct thm_governor_state bgov;
+        memset(&bgov, 0, sizeof(bgov));
+        bgov.tier = THM_TIER_NOMINAL;
+        bgov.profile = THM_PROFILE_TURBO;
+        bgov.actual_khz[2] = 2841600u;
+        bgov.target_khz[2] = luts[2].max_khz;
+        uint32_t max_cmp[THM_EPSS_DOMAINS] = { luts[0].max_khz, luts[1].max_khz, luts[2].max_khz };
+        thm_lmh_feedback_step_ex(&bgov, luts, max_cmp, 50000);
+        thm_lmh_feedback_step_ex(&bgov, luts, max_cmp, 50000);
+        CHECK(bgov.lmh_hit_count[2] == 2u);
+        CHECK(bgov.lmh_backoff_polls[2] == THM_LMH_RELEASE_SAMPLES * 2u);
+        uint32_t bcap = bgov.lmh_cap_khz[2];
+        bgov.actual_khz[2] = bcap;
+        bgov.target_khz[2] = bcap;
+        for (unsigned k = 0; k < (unsigned)(THM_LMH_RELEASE_SAMPLES * 2u) - 1u; ++k) {
+            thm_lmh_feedback_step_ex(&bgov, luts, ceil_cmp, 50000);
+            CHECK(bgov.lmh_cap_khz[2] == bcap);
+        }
+        thm_lmh_feedback_step_ex(&bgov, luts, ceil_cmp, 50000);
+        CHECK(bgov.lmh_cap_khz[2] != bcap);
+
+        // 8. Safety invariants untouched
+        CHECK(THM_TURBO_HARD_CLAMP_MC == 95000);
+        CHECK(THM_OVERTEMP_SOC_MC == 108000);
     }
 
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + kIOPMOverTemp)");

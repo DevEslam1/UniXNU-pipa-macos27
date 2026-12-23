@@ -522,6 +522,7 @@ int naSleepFence(void *, bool (*done)(void *), void *done_ctx, uint32_t timeout_
         uint64_t deadline = 0;
         clock_interval_to_deadline(slice, NSEC_PER_USEC, &deadline);
         assert_wait_deadline(event_t(&gIrqCount), THREAD_UNINT, deadline);
+        __asm__ volatile("dmb ish" ::: "memory");
         if (done && done(done_ctx)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
             return 0;
@@ -778,11 +779,13 @@ void submitRow() {
     if (!&native_adreno_submit_phase) return;
     const uint64_t n = native_adreno_submit_phase[6];
     if (!n) return;
+    const uint32_t coh_n = (&native_adreno_coherence && native_adreno_coherence[0]) ? native_adreno_coherence[0] : 0u;
     uint64_t us[6];
     for (unsigned i = 0; i < 6; ++i) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(native_adreno_submit_phase[i], &ns);
-        us[i] = ns / 1000 / n;
+        const uint64_t denom = (i == 4u && coh_n > 0u) ? static_cast<uint64_t>(coh_n) : n;
+        us[i] = ns / 1000 / denom;
     }
     char line[sizeof native_gpu_rows[0]];
     uint64_t maintained_ns = 0;
@@ -1082,7 +1085,7 @@ void gpuIrq(void *) {
     gIrqRepeat = (status == gIrqLast && !(status & (1u << 20))) ? gIrqRepeat + 1 : 0;
     gIrqLast = status;
     gIrqSeen = gIrqSeen | status;
-    gIrqCount = gIrqCount + 1;
+    __atomic_add_fetch(&gIrqCount, 1u, __ATOMIC_RELEASE);
     if (gIrqRepeat > 100000) {gw(0x38, 0); gIrqMasked = 1;}
     thread_wakeup(event_t(&gIrqCount));
     fireDisplayWakeIfReady();
@@ -1617,6 +1620,15 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
         const uint32_t opened = native_adreno_publish_stats(&closed);
         char line[sizeof native_gpu_rows[0]];
         const uint32_t unstick = &native_adreno_unstick ? native_adreno_unstick[0] : 0u;
+        static uint32_t lastUnstickLogged = 0u, unstickLogBudget = 16u;
+        if (unstick > lastUnstickLogged && unstickLogBudget > 0u) {
+            lastUnstickLogged = unstick;
+            --unstickLogBudget;
+            IOLog("PipaGpu: unstick u=%u sub=%u/%u t=%u rptr=%x ib1=%x rem=%x pool=%u/%u irq=%u\n",
+                  unstick, st.submissions, st.completed, st.timeouts, rptr, ib1, rem1,
+                  native_adreno_pool_stats[3], native_adreno_pool_stats[4],
+                  __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE));
+        }
         snprintf(line, sizeof line,
             "LIVE irq%u last%x seen%x m%u | sub %u/%u t%u u%u p%u | uc %u/%u | pool %u/%u/%u fb%u sc%u | busy %u lv%u",
             gIrqCount, gIrqLast, gIrqSeen, gIrqMasked, st.submissions, st.completed, st.timeouts, unstick, st.poisoned_jobs, opened, closed,

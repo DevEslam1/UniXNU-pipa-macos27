@@ -265,6 +265,9 @@ void thermalThread(void *, wait_result_t) {
     attachThermalService();
     IOLog("PipaThermal: util-dvfs enabled=%d mask_sym=%d\n",
           gUtilDvfsEnabled, (&pipa_cpu_active_mask != nullptr) ? 1 : 0);
+    IOLog("PipaThermal: lmh-fb enabled=%d rel=%u max_bo=%u reprobe_max=%dC\n",
+          gLmhFeedbackEnabled, THM_LMH_RELEASE_SAMPLES,
+          THM_LMH_BACKOFF_MAX_POLLS, THM_LMH_REPROBE_MAX_MC / 1000);
 
     enum thm_tier lastLoggedTier = THM_TIER_NOMINAL;
     uint32_t prevTargetKhz[THM_EPSS_DOMAINS] = {0u, 0u, 0u};
@@ -295,7 +298,7 @@ void thermalThread(void *, wait_result_t) {
                                      gGov.actual_khz[d] + 50000u < cmpTargets[d]) ? 1 : 0;
         }
         if (gLmhFeedbackEnabled) {
-            thm_lmh_feedback_step(&gGov, gLuts, cmpTargets);
+            thm_lmh_feedback_step_ex(&gGov, gLuts, cmpTargets, snap.max_soc_mc);
         }
         applyEpssTargets(gGov);
         for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
@@ -320,7 +323,7 @@ void thermalThread(void *, wait_result_t) {
         native_thermal_stats[12] = static_cast<int32_t>(gProfile);
 
         snprintf(native_thermal_row, sizeof(native_thermal_row),
-                 "m%u p%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x am=%02x",
+                 "m%u p%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x am=%02x lcap=%u",
                  gMode, static_cast<unsigned>(gProfile), static_cast<unsigned>(gGov.tier),
                  snap.max_cpu_mc / 1000, (snap.max_cpu_mc >= 0 ? snap.max_cpu_mc : -snap.max_cpu_mc) % 1000 / 100,
                  snap.max_gpu_mc / 1000, (snap.max_gpu_mc >= 0 ? snap.max_gpu_mc : -snap.max_gpu_mc) % 1000 / 100,
@@ -329,7 +332,8 @@ void thermalThread(void *, wait_result_t) {
                  gGov.target_khz[0] / 1000u, gGov.target_khz[1] / 1000u, gGov.target_khz[2] / 1000u,
                  gGov.actual_khz[0] / 1000u, gGov.actual_khz[1] / 1000u, gGov.actual_khz[2] / 1000u,
                  static_cast<unsigned>(native_thermal_stats[11]),
-                 lastActiveMask & 0xFFu);
+                 lastActiveMask & 0xFFu,
+                 gGov.lmh_cap_khz[2] / 1000u);
 
         if (gGov.tier != lastLoggedTier) {
             IOLog("PipaThermal: tier %u -> %u (%s)\n",
