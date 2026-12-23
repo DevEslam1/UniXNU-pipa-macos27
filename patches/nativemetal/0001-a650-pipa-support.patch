@@ -1525,7 +1525,7 @@ index b62dcef..8d80d46 100644
  
  NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_height,
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 846f918..be8bd4e 100644
+index 846f918..4ac4813 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -1402,7 +1402,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
@@ -1594,6 +1594,32 @@ index 846f918..be8bd4e 100644
  
          // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
          //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
+@@ -4250,6 +4284,11 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
+ }
+ 
+ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
++    // A650 (A6XX) has no GRAS_LRZ_CNTL2 / GRAS_LRZ_DEPTH_CLEAR / LRZ_CLEAR event;
++    // emitting A7XX LRZ clear leaves GRAS_LRZ_CNTL enabled with uninitialized state and hangs LRZ_BUSY.
++    if (writer.is_a650()) {
++        return NM_EMIT_OK;
++    }
+     NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
+@@ -4268,6 +4307,13 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    uint32_t saved_clear_depth_bits,
+                                    bool defer_lrz_clear_event) {
+     lrz_out = NmSysmemLrzState{};
++    // A650 (A6XX) does not implement A7XX LRZ fast-clear registers (GRAS_LRZ_CNTL2,
++    // GRAS_LRZ_DEPTH_CLEAR, GRAS_LRZ_DEPTH_BUFFER_INFO, GRAS_LRZ_CB_CNTL) or the
++    // A7XX LRZ_CLEAR event (0x25). Leaving lrz_out.active=false keeps GRAS_LRZ_CNTL
++    // disabled on A650 and prevents LRZ_BUSY|UCHE_BUSY GPU hangs on CP_DRAW_INDX_OFFSET.
++    if (writer.is_a650()) {
++        return NM_EMIT_OK;
++    }
+     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+         return NM_EMIT_OK;
+     }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 index a2e0ced..aea469f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
