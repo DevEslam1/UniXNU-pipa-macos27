@@ -1517,7 +1517,8 @@ uint64_t readBusyCounter() {
     return uint64_t(hi2) << 32 | lo;
 }
 
-void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t &lastTouch, unsigned &boostTicks) {
+void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t &lastTouch, unsigned &boostTicks,
+              unsigned activeFloor, unsigned &idleBeats) {
     if (!gDcvsEnabled || !gGmuHfiLock) return;
     const uint64_t busy = readBusyCounter();
     uint64_t ns = 0;
@@ -1527,11 +1528,19 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     lastBusy = busy; lastNs = ns;
     const uint32_t req = __atomic_exchange_n(&gDcvsBoostReqTicks, 0u, __ATOMIC_ACQ_REL);
     if (req > boostTicks) boostTicks = req;
-    const uint32_t sub = gSubmit ? gSubmit->stats().submissions : 0;
+    const NativeAdrenoSubmitStats st = gSubmit ? gSubmit->stats() : NativeAdrenoSubmitStats{};
+    const uint32_t sub = st.submissions;
     const uint32_t touch = &native_touch_seq ? native_touch_seq : 0;
-    if (touch != lastTouch) {lastTouch = touch; if (boostTicks < 32) boostTicks = 32;}   // ~512 ms touch boost @ 16 ms tick
-    if (sub != lastSub && boostTicks < 16) boostTicks = 16;                              // ~256 ms active submission boost @ 16 ms tick
+    const bool subChanged = (sub != lastSub);
+    const bool touchChanged = (touch != lastTouch);
+    if (touchChanged) {lastTouch = touch; if (boostTicks < 32) boostTicks = 32;}         // ~512 ms touch boost @ 16 ms tick
+    if (subChanged && boostTicks < 16) boostTicks = 16;                                  // ~256 ms active submission boost @ 16 ms tick
     lastSub = sub;
+    const bool active = permille > 0u || boostTicks > 0u || req > 0u || touchChanged || subChanged || st.submissions != st.completed;
+    if (active) {
+        idleBeats = 0u;
+        if (gDcvs.min_level < activeFloor) gDcvs.min_level = activeFloor;
+    }
     const int boosted = boostTicks > 0;
     if (boostTicks) --boostTicks;
     int32_t tempMc = 0;
@@ -1566,9 +1575,10 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     PE_parse_boot_argn("pipa-perf", &perfArg, sizeof perfArg);
     PE_parse_boot_argn("gpu-dcvs-span", &spanArg, sizeof spanArg);
     PE_parse_boot_argn("gpu-dcvs-thermal", &thermalArg, sizeof thermalArg);
-    const unsigned floorTarget = perfArg ? 7u : 3u;   // 670 MHz floor (lv7) under pipa-perf=1 to avoid lv6<->lv7 fence stalls; thermal caps 5/3/1 still override
-    const unsigned minLevel = gInitialPerf < floorTarget ? gInitialPerf : floorTarget;
-    A650GmuDcvsInit(&gDcvs, minLevel, gInitialPerf, gInitialPerf);
+    const unsigned floorTarget = perfArg ? 7u : 3u;   // 670 MHz active floor (lv7) under pipa-perf=1; thermal caps 5/3/1 still override
+    const unsigned activeFloor = gInitialPerf < floorTarget ? gInitialPerf : floorTarget;
+    const unsigned idleFloor = gInitialPerf < 3u ? gInitialPerf : 3u;   // 441.6 MHz idle floor after 3 consecutive idle 2 s beats
+    A650GmuDcvsInit(&gDcvs, activeFloor, gInitialPerf, gInitialPerf);
     A650GmuDcvsSetCalmThreshold(&gDcvs, 25u);          // ~400 ms calm hysteresis @ 16 ms tick
     A650GmuDcvsSetSpan(&gDcvs, spanArg);               // 3-window moving average (3x16 ms = 48 ms)
     A650GmuDcvsSetThermalEnabled(&gDcvs, thermalArg != 0u);
@@ -1584,6 +1594,7 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     uint32_t dcvsSub = gSubmit ? gSubmit->stats().submissions : 0;
     uint32_t dcvsTouch = &native_touch_seq ? native_touch_seq : 0;
     unsigned boostTicks = 0;
+    unsigned idleBeats = 0;
     for (unsigned t = 0;; t += 2) {
         // The GMU's busy counter as Linux's a6xx_gpu_busy reads it: GMU_CX_GMU_POWER_COUNTER_XOCLK_0 (0x5044/0x5045), 19.2 MHz
         // ticks while the GPU is busy (hw_init writes 0x20, Linux's BIT(5), into POWER_COUNTER_SELECT_0's low byte), against the time
@@ -1631,6 +1642,16 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
         static bool oobDumped;
         if (!oobDumped && (gIrqSeen & (1u << 24))) {oobDumped = true; regDump("oob");}   // RBBM_INT_0 UCHE_OOB_ACCESS
         if (gDcvsEnabled) {
+            if (permille == 0u && st.submissions == st.completed && boostTicks == 0u) {
+                if (idleBeats < 3u) ++idleBeats;
+                if (idleBeats >= 3u && gDcvs.min_level > idleFloor) {
+                    gDcvs.min_level = idleFloor;
+                    gDcvs.calm_ticks = 0u;
+                }
+            } else {
+                idleBeats = 0u;
+                if (gDcvs.min_level < activeFloor) gDcvs.min_level = activeFloor;
+            }
             for (unsigned i = 0; i < 125; ++i) {
                 const uint32_t wakeSeq = gDcvsWake;
                 if (gDcvsBoostReqTicks == 0u) {
@@ -1641,7 +1662,7 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
                         clear_wait(current_thread(), THREAD_AWAKENED);
                     }
                 }
-                dcvsTick(dcvsBusy, dcvsNs, dcvsSub, dcvsTouch, boostTicks);
+                dcvsTick(dcvsBusy, dcvsNs, dcvsSub, dcvsTouch, boostTicks, activeFloor, idleBeats);
             }
         } else {
             IOSleep(2000);

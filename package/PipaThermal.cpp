@@ -262,8 +262,13 @@ void thermalThread(void *, wait_result_t) {
     }
     readEpssLuts();
     attachThermalService();
+    IOLog("PipaThermal: util-dvfs enabled=%d mask_sym=%d\n",
+          gUtilDvfsEnabled, (&pipa_cpu_active_mask != nullptr) ? 1 : 0);
 
     enum thm_tier lastLoggedTier = THM_TIER_NOMINAL;
+    uint32_t prevTargetKhz[THM_EPSS_DOMAINS] = {0u, 0u, 0u};
+    bool hasPrevTarget = false;
+    uint32_t lastActiveMask = 0xFFu;
     for (;;) {
         struct thm_snapshot snap;
         sampleSensors(&snap);
@@ -275,12 +280,23 @@ void thermalThread(void *, wait_result_t) {
 
         thm_governor_step_profile(&gGov, &snap, gLuts, domState, gProfile);
         if (gUtilDvfsEnabled) {
-            uint32_t activeMask = (&pipa_cpu_active_mask != nullptr)
+            lastActiveMask = (&pipa_cpu_active_mask != nullptr)
                 ? __atomic_load_n(&pipa_cpu_active_mask, __ATOMIC_RELAXED)
                 : 0xFFu;
-            thm_util_governor_step(&gUtilGov, &gGov, gLuts, activeMask);
+            thm_util_governor_step(&gUtilGov, &gGov, gLuts, lastActiveMask);
+        }
+        // Compare settled DOMAIN_STATE against the prior cycle's requested OPP
+        // (eliminates false lmh=7 spikes on tier 1 -> 0 transitions and post-util-DVFS updates).
+        for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+            const uint32_t cmpTarget = hasPrevTarget ? prevTargetKhz[d] : gGov.target_khz[d];
+            gGov.lmh_throttled[d] = (gGov.actual_khz[d] > 0u &&
+                                     gGov.actual_khz[d] + 50000u < cmpTarget) ? 1 : 0;
         }
         applyEpssTargets(gGov);
+        for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
+            prevTargetKhz[d] = gGov.target_khz[d];
+        }
+        hasPrevTarget = true;
 
         native_thermal_stats[0] = static_cast<int32_t>(gGov.tier);
         native_thermal_stats[1] = snap.max_cpu_mc;
@@ -299,7 +315,7 @@ void thermalThread(void *, wait_result_t) {
         native_thermal_stats[12] = static_cast<int32_t>(gProfile);
 
         snprintf(native_thermal_row, sizeof(native_thermal_row),
-                 "m%u p%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x",
+                 "m%u p%u t%u cpu=%d.%dC gpu=%d.%dC soc=%d.%dC(s%d) n=%d req=%u/%u/%u act=%u/%u/%uMHz lmh=%x am=%02x",
                  gMode, static_cast<unsigned>(gProfile), static_cast<unsigned>(gGov.tier),
                  snap.max_cpu_mc / 1000, (snap.max_cpu_mc >= 0 ? snap.max_cpu_mc : -snap.max_cpu_mc) % 1000 / 100,
                  snap.max_gpu_mc / 1000, (snap.max_gpu_mc >= 0 ? snap.max_gpu_mc : -snap.max_gpu_mc) % 1000 / 100,
@@ -307,7 +323,8 @@ void thermalThread(void *, wait_result_t) {
                  snap.hottest_sensor_id, snap.valid_count,
                  gGov.target_khz[0] / 1000u, gGov.target_khz[1] / 1000u, gGov.target_khz[2] / 1000u,
                  gGov.actual_khz[0] / 1000u, gGov.actual_khz[1] / 1000u, gGov.actual_khz[2] / 1000u,
-                 static_cast<unsigned>(native_thermal_stats[11]));
+                 static_cast<unsigned>(native_thermal_stats[11]),
+                 lastActiveMask & 0xFFu);
 
         if (gGov.tier != lastLoggedTier) {
             IOLog("PipaThermal: tier %u -> %u (%s)\n",
@@ -352,7 +369,7 @@ extern "C" void pipa_thermal_probe(void) {
     unsigned perfArg = 0u;
     unsigned globalPerf = 1u;
     unsigned eshedArg = 1u;
-    unsigned l3EpssArg = 0u;
+    unsigned l3EpssArg = 1u;
     unsigned utilDvfsArg = 1u;
     int hasMode = PE_parse_boot_argn("pipa-thermal", &modeArg, sizeof(modeArg)) != 0;
     int hasPerf = PE_parse_boot_argn("pipa-thermal-perf", &perfArg, sizeof(perfArg)) != 0;

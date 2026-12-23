@@ -1363,7 +1363,7 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
                 *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
             }
         }
-        if (n == 10u || n == 60u || n == 200u || n == 400u) {
+        if (n == 10u || n == 60u || n == 200u || n == 400u || (n % 1000u) == 0u) {
             const uint32_t cdp = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
                 ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u) : 0u;
             const uint32_t qos = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)

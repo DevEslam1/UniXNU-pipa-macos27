@@ -237,8 +237,8 @@ int main(void) {
         tsnap.tsens0_mc[THM_S0_CPU4_TOP] = 62000;
         tsnap.tsens0_mc[THM_S0_GPU_TOP] = 55000;
 
-        // 81.9 C (< 82 C): MUST hold full 3.19 GHz Prime (3187.2 MHz) & 2.42 GHz Gold (2419.2 MHz)!
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 81900;
+        // 74.9 C (< 75 C): MUST hold full 3.19 GHz Prime (3187.2 MHz) & 2.42 GHz Gold (2419.2 MHz)!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 74900;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.profile == THM_PROFILE_TURBO && tgov.tier == THM_TIER_NOMINAL);
@@ -246,19 +246,19 @@ int main(void) {
         CHECK(tgov.target_khz[1] == 2419200u);
         CHECK(tgov.target_khz[2] == 3187200u);
 
-        // 2-sample upward burst debounce: a single transient 83 C spike holds NOMINAL (3187 MHz):
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 83000;
+        // 2-sample upward burst debounce: a single transient 76 C spike holds NOMINAL (3187 MHz):
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 76000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_NOMINAL && tgov.turbo_up_streak == 1u && tgov.target_khz[2] == 3187200u);
-        // Cooling back below 82 C resets burst debounce streak:
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 79000;
+        // Cooling back below 75 C resets burst debounce streak:
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 73000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_NOMINAL && tgov.turbo_up_streak == 0u);
 
-        // Smooth multi-step ramp 82..94 C (2 consecutive samples per tier step):
-        const int ramp_temps[] = { 82000, 84000, 86000, 88000, 90000, 92000, 94000 };
+        // Smooth multi-step ramp 75..94 C (2 consecutive samples per tier step):
+        const int ramp_temps[] = { 75000, 78000, 81000, 84000, 87000, 90000, 94000 };
         uint32_t prev_prime = tgov.target_khz[2];
         uint32_t prev_gold  = tgov.target_khz[1];
         unsigned distinct_prime_steps = 0u;
@@ -301,13 +301,13 @@ int main(void) {
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_SEVERE && tgov.target_row[2] >= 1u);
 
-        // Ramp exit hysteresis: cooling to 76 C stays WARM; cooling to 74 C (< 75 C) restores full 3.19 GHz boost!
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 76000;
+        // Ramp exit hysteresis: cooling to 71 C stays WARM; cooling to 69 C (< 70 C) restores full 3.19 GHz boost!
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 71000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_WARM);
 
-        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 74000;
+        tsnap.tsens0_mc[THM_S0_CPU7_TOP] = 69000;
         thm_summarize_snapshot(&tsnap);
         thm_governor_step_profile(&tgov, &tsnap, dense, dom_full, THM_PROFILE_TURBO);
         CHECK(tgov.tier == THM_TIER_NOMINAL);
@@ -453,10 +453,10 @@ int main(void) {
         CHECK(dgov.tier == THM_TIER_NOMINAL && dgov.turbo_up_streak == 1u);
         thm_governor_step_profile(&dgov, &hot, luts, NULL, THM_PROFILE_TURBO);
         CHECK(dgov.tier == THM_TIER_WARM && dgov.cool_streak == 0u && dgov.turbo_up_streak == 0u);
-        // 3 cool samples (< 75 C clear) hold WARM (no 250 ms flap):
+        // 3 cool samples (< 70 C clear) hold WARM (no 250 ms flap):
         struct thm_snapshot cool = hot;
-        cool.max_cpu_mc = 74000;
-        cool.max_soc_mc = 74000;
+        cool.max_cpu_mc = 69000;
+        cool.max_soc_mc = 69000;
         for (unsigned k = 0; k < 3u; ++k) {
             thm_governor_step_profile(&dgov, &cool, luts, NULL, THM_PROFILE_TURBO);
             CHECK(dgov.tier == THM_TIER_WARM && dgov.cool_streak == k + 1u);
