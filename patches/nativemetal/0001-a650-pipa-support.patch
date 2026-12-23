@@ -263,7 +263,7 @@ index a9f979b..db2cdb2 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..6665fed 100644
+index ad89251..9581573 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,389 @@ public:
@@ -842,44 +842,86 @@ index ad89251..6665fed 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +1073,34 @@ public:
-         if (__builtin_expect(need > batch_.words.capacity(), 0)) {
-             grow_words_slow(need);
+@@ -546,14 +1067,71 @@ public:
+                     break;
+             }
          }
--        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
--        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
+-        const NmEmitStatus st = claim_ib1_words(1u + count);
+-        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+-        const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
+-        if (__builtin_expect(need > batch_.words.capacity(), 0)) {
+-            grow_words_slow(need);
 +        if (limits_.chip_id == NM_ADRENO650_CHIP_ID && opcode == CP_EVENT_WRITE7 && count > 0u) {
 +            uint32_t ev = payload[0] & 0xFFu;
 +            const uint32_t irq = payload[0] & 0x80000000u;
 +            const bool write_en = (count >= 4u) && ((payload[0] & (1u << 27)) != 0u);
++            if (!write_en && ev == 0x1Fu) {
++                // A7XX CCU_END_RESOLVE_GROUP (0x1F) does not exist on A6XX; drop cleanly
++                // (never remap to PC_CCU_INVALIDATE_COLOR which discards dirty CCU lines).
++                return NM_EMIT_OK;
++            }
++            bool expand_a6xx_ts = false;
 +            if (write_en && (ev == 0x01u || ev == 0x31u || ev == 0x32u || ev == 0x33u)) {
 +                ev = 0x04u; // A6XX CACHE_FLUSH_TS (4-dword timestamp write)
-+            } else if (!write_en && (ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au ||
-+                                     ev == 0x1Cu || ev == 0x1Du || ev == 0x20u || ev == 0x21u ||
-+                                     ev == 0x32u || ev == 0x35u)) {
-+                // On A6XX, 0x16 is RB_DONE_TS (4-dword write packet!), NOT a 1-dword event.
-+                // Map all 1-dword A7XX flush/clean/fence events (and any count<4 *_TS) to
-+                // A6XX CACHE_FLUSH (0x06), which is a genuine 1-dword non-TS event.
++            } else if (!write_en && (ev == 0x21u || ev == 0x1Du)) {
++                // A7XX CCU_CLEAN_COLOR (0x21) / CCU_FLUSH_COLOR (0x1D) ->
++                // A6XX PC_CCU_FLUSH_COLOR_TS (0x1D, 4-dword CP_EVENT_WRITE with scratch VA).
++                ev = 0x1Du;
++                expand_a6xx_ts = true;
++            } else if (!write_en && (ev == 0x20u || ev == 0x1Cu)) {
++                // A7XX CCU_CLEAN_DEPTH (0x20) / CCU_FLUSH_DEPTH (0x1C) ->
++                // A6XX PC_CCU_FLUSH_DEPTH_TS (0x1C, 4-dword CP_EVENT_WRITE with scratch VA).
++                ev = 0x1Cu;
++                expand_a6xx_ts = true;
++            } else if (!write_en && (ev == 0x1Au || ev == 0x35u)) {
++                // A7XX CCU_RESOLVE_CLEAN (0x1A) / SUBPASS_FENCE (0x35) ->
++                // A6XX PC_CCU_RESOLVE_TS (0x1A, 4-dword CP_EVENT_WRITE with scratch VA).
++                ev = 0x1Au;
++                expand_a6xx_ts = true;
++            } else if (!write_en && (ev == 0x04u || ev == 0x14u || ev == 0x16u ||
++                                     ev == 0x31u || ev == 0x32u)) {
++                // UCHE clean/flush (CACHE_CLEAN 0x31 / CACHE_FLUSH7 0x32) -> A6XX CACHE_FLUSH (0x06).
 +                ev = 0x06u;
-+            } else if (!write_en && ev == 0x1Eu) {
-+                ev = 0x18u; // A7XX CCU_INVALIDATE_DEPTH -> A6XX PC_CCU_INV_DEPTH
-+            } else if (!write_en && ev == 0x1Fu) {
-+                ev = 0x19u; // A7XX CCU_INVALIDATE_COLOR -> A6XX PC_CCU_INV_COLOR
 +            } else if (!write_en && ev == 0x33u) {
 +                ev = 0x31u; // A7XX CACHE_INVALIDATE7 -> A6XX CACHE_INVALIDATE
 +            }
++            // Note: CCU_RESOLVE (0x1E), PC_CCU_INVALIDATE_DEPTH (0x18), and
++            // PC_CCU_INVALIDATE_COLOR (0x19) share identical 1-dword IDs on A6XX & A7XX.
++            const uint32_t out_count = expand_a6xx_ts ? 4u : count;
++            const NmEmitStatus st = claim_ib1_words(1u + out_count);
++            if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++            const size_t need = batch_.words.size() + 1u + static_cast<size_t>(out_count);
++            if (__builtin_expect(need > batch_.words.capacity(), 0)) {
++                grow_words_slow(need);
++            }
 +            const uint32_t w0 = ev | irq;
-+            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), static_cast<uint16_t>(count)));
++            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), static_cast<uint16_t>(out_count)));
 +            batch_.words.push_back(w0);
-+            if (count > 1u) batch_.words.insert(batch_.words.end(), payload + 1, payload + count);
++            if (expand_a6xx_ts) {
++                // Permanently mapped R+W kernel GPU scratch page (GpuScratchIova = 0x02202000 + 0xF80).
++                constexpr uint64_t kA650EventTsScratchVa = 0x02202F80ULL;
++                batch_.words.push_back(static_cast<uint32_t>(kA650EventTsScratchVa & 0xFFFFFFFFULL));
++                batch_.words.push_back(static_cast<uint32_t>(kA650EventTsScratchVa >> 32u));
++                batch_.words.push_back(0u);
++            } else if (count > 1u) {
++                batch_.words.insert(batch_.words.end(), payload + 1, payload + count);
++            }
 +        } else {
++            const NmEmitStatus st = claim_ib1_words(1u + count);
++            if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++            const size_t need = batch_.words.size() + 1u + static_cast<size_t>(count);
++            if (__builtin_expect(need > batch_.words.capacity(), 0)) {
++                grow_words_slow(need);
++            }
 +            batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
 +            if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
-+        }
+         }
+-        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
+-        if (count > 0u) batch_.words.insert(batch_.words.end(), payload, payload + count);
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1231,7 @@ public:
+@@ -684,6 +1262,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -888,10 +930,42 @@ index ad89251..6665fed 100644
      // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
      // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index daae07a..a365d29 100644
+index daae07a..8f36326 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -3984,6 +3984,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -500,7 +500,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+                                const NmA740GmemTilePlan *gmem_plan,
+                                uint32_t fb_fetch_mask,
+                                std::vector<uint32_t> &out_words,
+-                               uint32_t &out_num_tex) {
++                               uint32_t &out_num_tex,
++                               uint64_t gmem_base = NM_ADRENO740_GMEM_BASE) {
+     out_words.clear();
+     out_num_tex = 0u;
+     if (fb_fetch_mask == 0u || rp.color_count == 0u) {
+@@ -545,7 +546,10 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+                 g_pm4_last_tag = "fb_gmem_pitch";
+                 return false;
+             }
+-            tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            const uint64_t gmem_va = gmem_base + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            // nm_a740_pack_texture_descriptor rejects gpu_va == 0; pass a 64B-aligned placeholder
++            // when A650 GMEM base+offset == 0 and patch dst[4..5] below.
++            tp.gpu_va = (gmem_va != 0ULL) ? gmem_va : 0x40ULL;
+             tp.width = rp.render_width;
+             tp.height = rp.render_height;
+             tp.depth_or_layers = 1u;
+@@ -598,6 +602,9 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+                 dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+             }
+             dst[3] = 0u;
++            const uint64_t gmem_va = gmem_base + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            dst[4] = static_cast<uint32_t>(gmem_va & 0xFFFFFFFFULL);
++            dst[5] = (dst[5] & ~0x1FFFFu) | static_cast<uint32_t>((gmem_va >> 32u) & 0x1FFFFULL);
+         }
+     }
+     out_num_tex = num_tex;
+@@ -3984,6 +3991,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
                      const uint32_t gmem_end_ci = facts.end;
                      uint64_t pending_fb_probe_sig = 0ULL;
@@ -908,7 +982,7 @@ index daae07a..a365d29 100644
                      if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                          // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                          // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
-@@ -4469,11 +4479,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4469,11 +4486,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          int32_t gmem_lrz_reuse_slot = -1;
                          uint8_t gmem_lrz_init_prev_dir = 0u;
                          const bool gmem_lrz_tile_ok =
@@ -922,7 +996,33 @@ index daae07a..a365d29 100644
                          if (!sDisableLrzGmem &&
                              !raster_order_feedback &&
                              (rp.sample_count <= 1u) &&
-@@ -7519,6 +7530,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -5811,8 +5829,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         bool fb_fetch_gmem_unsupported = false;
+                         if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
+                             const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
++                            const uint64_t fb_gmem_base =
++                                (limits.chip_id == NM_ADRENO650_CHIP_ID) ? 0ULL : NM_ADRENO740_GMEM_BASE;
+                             if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
+-                                                           gmem_fb_desc_words, gmem_fb_tex_count)) {
++                                                           gmem_fb_desc_words, gmem_fb_tex_count,
++                                                           fb_gmem_base)) {
+                                 fb_fetch_gmem_unsupported = true;
+                             } else {
+                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
+@@ -6393,8 +6414,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             // pack GMEM FB-fetch descriptors now so GMEM executes cleanly.
+                             if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
+                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
++                                const uint64_t fb_gmem_base =
++                                    (limits.chip_id == NM_ADRENO650_CHIP_ID) ? 0ULL : NM_ADRENO740_GMEM_BASE;
+                                 if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
+-                                                               gmem_fb_desc_words, gmem_fb_tex_count)) {
++                                                               gmem_fb_desc_words, gmem_fb_tex_count,
++                                                               fb_gmem_base)) {
+                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                                 }
+                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
+@@ -7519,6 +7543,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          return e && e[0] != '\0' && e[0] != '0';
                      }();
                      const bool lrz_pass_env_ok =
@@ -931,10 +1031,20 @@ index daae07a..a365d29 100644
                      if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                          if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
 diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
-index 54bd9d0..15ccb23 100644
+index 54bd9d0..6168c37 100644
 --- a/cpp/pm4-a740/src/gmem_a740.cpp
 +++ b/cpp/pm4-a740/src/gmem_a740.cpp
-@@ -1529,6 +1529,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+@@ -1182,7 +1182,8 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+ 
+     bool dummy_dis = false;
+     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
+-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
++    const uint64_t gmem_base = writer.is_a650() ? 0ULL : NM_ADRENO740_GMEM_BASE;
++    const uint64_t gmem_va = gmem_base + static_cast<uint64_t>(gmem_offset);
+ 
+     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
+     const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+@@ -1529,6 +1530,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
      const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
      const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
      const uint32_t usable_gmem_bytes =
@@ -942,7 +1052,7 @@ index 54bd9d0..15ccb23 100644
          (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
      uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
  
-@@ -2448,10 +2449,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+@@ -2448,10 +2450,12 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
      if (st != NM_EMIT_OK) return st;
      st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = draw_pitch - NM_A740_VSC_PAD_BYTES));
      if (st != NM_EMIT_OK) return st;
@@ -960,10 +1070,12 @@ index 54bd9d0..15ccb23 100644
      // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
      // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index b62dcef..922aa09 100644
+index b62dcef..8d80d46 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -421,7 +421,10 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
+@@ -419,9 +419,12 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
+         if (st != NM_EMIT_OK) return st;
+         concurrent_bin_active_ = false;
      }
 +    if (is_a650() && is_final_segment) {
 +        a650_reset_mrt_ubwc_state();
@@ -1081,7 +1193,10 @@ index b62dcef..922aa09 100644
      if (split_clr_sync) {
          st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
          if (st != NM_EMIT_OK) return st;
-@@ -1557,7 +1623,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1554,10 +1620,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+         !dirty_ccu_or_blit ||
+         (!sDisableHazardSpFastSync && !is_explicit_untracked &&
+          (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
 -    const bool heap_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
 -    const bool tex_ccu_ok_for_sp = is_a750() ? !dirty_ccu_or_blit : ccu_ok_for_sp;
 +    const bool heap_ok_for_sp = (is_a750() || is_a650()) ? !dirty_ccu_or_blit : ccu_ok_for_sp;
@@ -1092,7 +1207,10 @@ index b62dcef..922aa09 100644
          sp_buffer_stages &&
          !is_indirect_read &&
          ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u) &&
-@@ -1738,7 +1804,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+@@ -1735,10 +1801,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+         ((flush_writes &&
+           (!fast_sync ||
+            (fast_ccu
 -                ? ((src_has_shader || (is_a750() && want_ccu_clean)) &&
 +                ? ((src_has_shader || ((is_a750() || is_a650()) && want_ccu_clean)) &&
                     (has_dirty_uche || (exact_dirty_domains_disabled() && ((resource_hints & 1u) != 0u))))
@@ -1477,7 +1595,7 @@ index 846f918..be8bd4e 100644
          // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
          //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..3717f7f 100644
+index a2e0ced..aea469f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1241,7 +1241,63 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -1975,7 +2093,7 @@ index a5be5f6..20930f6 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..893fcbf 100644
+index 662199a..986037b 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -615,15 +615,44 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
