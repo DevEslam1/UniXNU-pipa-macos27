@@ -266,7 +266,7 @@ diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/
 index ad89251..6665fed 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -332,11 +332,391 @@ public:
+@@ -332,11 +332,389 @@ public:
          }();
          return sDisabled;
      }
@@ -540,14 +540,12 @@ index ad89251..6665fed 100644
 +        if (orig_reg >= 0x8822u && orig_reg <= 0x885au && ((orig_reg - 0x8822u) % 8u) == 0u) {
 +            const uint32_t i = (orig_reg - 0x8822u) / 8u;
 +            const bool is_tile63 = (((val >> 8u) & 3u) == 3u);
-+            // Clear any stale flag address from a prior pass on this MRT slot before
-+            // this pass's RB_MRT_FLAG_ADDR(i) write (if UBWC-enabled) arrives.
-+            a650_mrt_flag_nz_mask_ = static_cast<uint8_t>(a650_mrt_flag_nz_mask_ & ~(1u << i));
-+            a650_mrt_flag_addr_[i] = 0ULL;
 +            if (is_tile63) {
 +                a650_mrt_tile63_mask_ = static_cast<uint8_t>(a650_mrt_tile63_mask_ | (1u << i));
 +            } else {
 +                a650_mrt_tile63_mask_ = static_cast<uint8_t>(a650_mrt_tile63_mask_ & ~(1u << i));
++                a650_mrt_flag_nz_mask_ = static_cast<uint8_t>(a650_mrt_flag_nz_mask_ & ~(1u << i));
++                a650_mrt_flag_addr_[i] = 0ULL;
 +            }
 +            const uint8_t desired = static_cast<uint8_t>(a650_mrt_tile63_mask_ & a650_mrt_flag_nz_mask_);
 +            if (a650_rb_render_cntl_seen_ && desired != a650_emitted_flag_mrts_) {
@@ -658,7 +656,7 @@ index ad89251..6665fed 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +732,178 @@ public:
+@@ -352,35 +730,178 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -844,7 +842,7 @@ index ad89251..6665fed 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -552,8 +1075,34 @@ public:
+@@ -552,8 +1073,34 @@ public:
          if (__builtin_expect(need > batch_.words.capacity(), 0)) {
              grow_words_slow(need);
          }
@@ -881,7 +879,7 @@ index ad89251..6665fed 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1233,7 @@ public:
+@@ -684,6 +1231,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -967,7 +965,7 @@ index b62dcef..922aa09 100644
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -421,7 +421,10 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
      }
-+    if (is_a650()) {
++    if (is_a650() && is_final_segment) {
 +        a650_reset_mrt_ubwc_state();
 +    }
      if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
