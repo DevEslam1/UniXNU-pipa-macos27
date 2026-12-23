@@ -71,17 +71,18 @@ volatile uint64_t pipa_swpac_ldapr;
 volatile uint64_t pipa_swpac_fcma;
 volatile uint64_t pipa_swpac_flagm;
 volatile uint64_t pipa_swpac_frintts;
-static volatile uint32_t gUnhandledEl0LogCount;
+static volatile uint32_t gUnhandledEl0Count;
+static volatile uint32_t gUnhandledEl0Insn;
+static volatile uint64_t gUnhandledEl0Pc;
 
-static inline void logUnhandledEl0Undef(uint64_t pc, uint32_t insn, uint64_t esr, int is_el1) {
+// Strictly lock-free: never call IOLog/kprintf from sleh_synchronous exception context.
+static inline void recordUnhandledEl0Undef(uint64_t pc, uint32_t insn, int is_el1) {
     if (is_el1) return;
     // Skip deliberate software traps (UDF #imm16 = 0x0000xxxx, BRK #imm16 = 0xD4200000..0xD43FFFE0)
     if ((insn & 0xFFFF0000U) == 0x00000000U || (insn & 0xFFE0001FU) == 0xD4200000U) return;
-    uint32_t n = __atomic_fetch_add(&gUnhandledEl0LogCount, 1U, __ATOMIC_RELAXED);
-    if (n < 16U) {
-        IOLog("PipaSwPac: unhandled el0 undef #%u pc=0x%llx insn=0x%08x esr=0x%llx\n",
-              n + 1U, static_cast<unsigned long long>(pc), insn, static_cast<unsigned long long>(esr));
-    }
+    __atomic_store_n(&gUnhandledEl0Insn, insn, __ATOMIC_RELAXED);
+    __atomic_store_n(&gUnhandledEl0Pc, pc, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gUnhandledEl0Count, 1U, __ATOMIC_RELAXED);
 }
 volatile uint64_t pipa_swpac_pstate;
 volatile uint64_t pipa_swpac_sha3;
@@ -118,18 +119,36 @@ const char *modeName(enum swpac_mode m) {
 }
 
 void updateRow(void) {
-    snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-             "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu va=%llu/%llu/%llu m=%s",
-             static_cast<unsigned long long>(pipa_swpac_el0_traps),
-             static_cast<unsigned long long>(pipa_swpac_patched),
-             static_cast<unsigned long long>(pipa_swpac_ldapr),
-             static_cast<unsigned long long>(pipa_swpac_fcma),
-             static_cast<unsigned long long>(pipa_swpac_flagm),
-             static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
-             static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
-             static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
-             static_cast<unsigned long long>(pipa_swpac_el0_va_hi),
-             modeName(gCfg.mode));
+    const uint32_t uh = __atomic_load_n(&gUnhandledEl0Count, __ATOMIC_RELAXED);
+    if (uh) {
+        snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
+                 "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu ft=%llu uh=%u:%08x@%llx m=%s",
+                 static_cast<unsigned long long>(pipa_swpac_el0_traps),
+                 static_cast<unsigned long long>(pipa_swpac_patched),
+                 static_cast<unsigned long long>(pipa_swpac_ldapr),
+                 static_cast<unsigned long long>(pipa_swpac_fcma),
+                 static_cast<unsigned long long>(pipa_swpac_flagm),
+                 static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
+                 static_cast<unsigned long long>(pipa_swpac_frintts),
+                 uh,
+                 __atomic_load_n(&gUnhandledEl0Insn, __ATOMIC_RELAXED),
+                 static_cast<unsigned long long>(__atomic_load_n(&gUnhandledEl0Pc, __ATOMIC_RELAXED)),
+                 modeName(gCfg.mode));
+    } else {
+        snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
+                 "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu ft=%llu va=%llu/%llu/%llu m=%s",
+                 static_cast<unsigned long long>(pipa_swpac_el0_traps),
+                 static_cast<unsigned long long>(pipa_swpac_patched),
+                 static_cast<unsigned long long>(pipa_swpac_ldapr),
+                 static_cast<unsigned long long>(pipa_swpac_fcma),
+                 static_cast<unsigned long long>(pipa_swpac_flagm),
+                 static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
+                 static_cast<unsigned long long>(pipa_swpac_frintts),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
+                 static_cast<unsigned long long>(pipa_swpac_el0_va_hi),
+                 modeName(gCfg.mode));
+    }
 }
 
 void loadBootKeys(void) {
@@ -407,7 +426,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
-        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) logUnhandledEl0Undef(pc, insn, esr, is_el1);
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) recordUnhandledEl0Undef(pc, insn, is_el1);
         return 0;
     }
 
@@ -419,7 +438,7 @@ extern "C" int pipa_swpac_handle_sleh_ctx(void *arm_saved_state, void *arm_neon_
             __asm__ volatile("ic ivau, %0\n\tdsb ish\n\tisb" :: "r"(pc) : "memory");
             return 1;
         }
-        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) logUnhandledEl0Undef(pc, insn, esr, is_el1);
+        if (ec == SWPAC_ESR_EC_UNCATEGORIZED) recordUnhandledEl0Undef(pc, insn, is_el1);
         return 0;
     }
     if (__builtin_expect(d.priv_el1 && !is_el1, 0)) return 0;
