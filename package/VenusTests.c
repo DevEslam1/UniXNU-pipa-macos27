@@ -601,6 +601,124 @@ static void test_sm8250_iris_gen1_fixes(void) {
     CHECK(mi.error_type == 0x05u && mi.filled_len == 0u && mi.timestamp_us == 123456ULL);
 }
 
+static void test_iris_gen1_0191_0194_0201(void) {
+    // 0191: encode requested visible size (1280x720 -> buf 1280x736, crop 1280x720, HFI gets 1280x720)
+    struct venus_enc_geometry eg;
+    CHECK(venus_enc_calc_geometry(1280u, 720u, 0u, 0u, &eg) == 0);
+    CHECK(eg.buf_w == 1280u && eg.buf_h == 736u);
+    CHECK(eg.crop_w == 1280u && eg.crop_h == 720u);
+    CHECK(eg.scale_w == 1280u && eg.scale_h == 720u);
+    CHECK(eg.is_scaled == 0);
+    uint32_t hw = 0u, hh = 0u;
+    venus_enc_frame_size_for_hfi(&eg, &hw, &hh);
+    CHECK(hw == 1280u && hh == 720u);
+
+    // Non-aligned width (1000x500 -> buf 1024x512, crop 1000x500, scaled when output=640x360)
+    CHECK(venus_enc_calc_geometry(1000u, 500u, 1000u, 500u, &eg) == 0);
+    CHECK(eg.buf_w == 1024u && eg.buf_h == 512u && eg.is_scaled == 0);
+    CHECK(venus_enc_calc_geometry(1000u, 500u, 640u, 360u, &eg) == 0);
+    CHECK(eg.is_scaled == 1 && eg.scale_w == 640u && eg.scale_h == 360u);
+    CHECK(venus_enc_calc_geometry(32u, 32u, 0u, 0u, &eg) == -22);
+
+    // 0194: display-delay / output order controls on HFI Gen1
+    uint32_t order = 0u;
+    CHECK(venus_dec_display_delay_order(0, 1, 0u, &order) == 0); // client unset -> leave fw default
+    CHECK(venus_dec_display_delay_order(1, 0, 0u, &order) == 1 && order == HFI_OUTPUT_ORDER_DISPLAY);
+    CHECK(venus_dec_display_delay_order(1, 1, 0u, &order) == 1 && order == HFI_OUTPUT_ORDER_DECODE);
+    CHECK(venus_dec_display_delay_order(1, 1, 1u, &order) == -22); // non-zero delay unsupported on Gen1
+    struct venus_hfi_session_prop_u32_pkt oo;
+    CHECK(venus_pkt_session_set_output_order(&oo, 0x101u, HFI_OUTPUT_ORDER_DECODE) == 0);
+    CHECK(oo.shdr.hdr.pkt_type == HFI_CMD_SESSION_SET_PROPERTY);
+    CHECK(oo.property == HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER);
+    CHECK(oo.value == HFI_OUTPUT_ORDER_DECODE);
+    CHECK(venus_pkt_session_set_output_order(&oo, 0x101u, 0xdeadbeefu) == -22);
+
+    // 0195: VP9 non-secure session predicate + 16 KiB output extradata FTB
+    CHECK(venus_vp9_needs_nonsecure_init(HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_VP9) == 1);
+    CHECK(venus_vp9_needs_nonsecure_init(HFI_SESSION_TYPE_DEC, HFI_VIDEO_CODEC_H264) == 0);
+    CHECK(venus_vp9_needs_nonsecure_init(HFI_SESSION_TYPE_ENC, HFI_VIDEO_CODEC_VP9) == 0);
+    struct venus_hfi_session_ftb_pkt ftb;
+    CHECK(venus_pkt_session_ftb_with_extradata(&ftb, 0x103u, 0u, 0x94000000ULL, 3133440u,
+                                               0x94500000ULL, VENUS_VP9_EXTRADATA_SIZE, 9u) == 0);
+    CHECK(ftb.extradata_buffer == 0x94500000u && ftb.data == VENUS_VP9_EXTRADATA_SIZE);
+    CHECK(venus_pkt_session_ftb_with_extradata(&ftb, 0x103u, 0u, 0x94000000ULL, 3133440u,
+                                               0xe0000000ULL, VENUS_VP9_EXTRADATA_SIZE, 9u) == -22);
+
+    // 0196: error completion zeroes filled_len while preserving timestamp_us
+    struct venus_hfi_msg_info mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.error_type = 0x05u;
+    mi.filled_len = 4096u;
+    mi.timestamp_us = 987654ULL;
+    uint32_t flen = 999u;
+    uint64_t pts = 0ULL;
+    venus_completion_preserve_pts(&mi, &flen, &pts);
+    CHECK(flen == 0u && pts == 987654ULL);
+    mi.error_type = HFI_ERR_NONE;
+    venus_completion_preserve_pts(&mi, &flen, &pts);
+    CHECK(flen == 4096u && pts == 987654ULL);
+
+    // 0201: Gen1 10-bit capture state + plane constraints (256B P010 vs 128B NV12)
+    CHECK(venus_capture_state_from_bit_depth(HFI_BIT_DEPTH_8) == HFI_BIT_DEPTH_8);
+    CHECK(venus_capture_state_from_bit_depth(HFI_BIT_DEPTH_10) == HFI_BIT_DEPTH_10);
+    CHECK(venus_capture_state_from_bit_depth((uint32_t)HFI_BIT_DEPTH_10 << 16) == HFI_BIT_DEPTH_10);
+
+    struct venus_plane_constraints pc;
+    struct venus_hfi_session_prop_constraints_pkt pcp;
+    CHECK(venus_capture_constraints_init(HFI_COLOR_FORMAT_NV12, &pc) == 0);
+    CHECK(pc.buffer_type == HFI_BUFFER_OUTPUT2 && pc.num_planes == 2u);
+    CHECK(pc.plane_format[0].stride_multiples == 128u && pc.plane_format[1].stride_multiples == 128u);
+    CHECK(pc.plane_format[0].min_plane_buffer_height_multiple == 32u);
+    CHECK(pc.plane_format[1].min_plane_buffer_height_multiple == 16u);
+
+    CHECK(venus_capture_constraints_init(HFI_COLOR_FORMAT_P010, &pc) == 0);
+    CHECK(pc.plane_format[0].stride_multiples == 256u && pc.plane_format[1].stride_multiples == 256u);
+    CHECK(pc.plane_format[0].max_stride == 8192u && pc.plane_format[0].buffer_alignment == 256u);
+    CHECK(venus_pkt_session_set_plane_constraints(&pcp, 0x101u, &pc) == 0);
+    CHECK(pcp.property == HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO);
+    CHECK(pcp.info.plane_format[0].stride_multiples == 256u);
+    CHECK(venus_capture_constraints_init(HFI_COLOR_FORMAT_YUV420_TP10_UBWC, &pc) == -22);
+}
+
+static void test_sm8250_dma_and_smmu_safety(void) {
+    // SM8250 DMA window checks & dma-noncoherent key
+    CHECK(strcmp(smmu_dma_noncoherent_key(), "dma-noncoherent") == 0);
+    CHECK(SM8250_DMA_ADDR_LIMIT == 0xe0000000ULL);
+    CHECK(sm8250_dma_window_valid(0x90000000ULL, 0x1000ULL, SM8250_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE) == 1);
+    CHECK(sm8250_dma_window_valid(0x90000100ULL, 0x1000ULL, SM8250_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE) == 0);
+    CHECK(sm8250_dma_window_valid(0xdffff000ULL, 0x1000ULL, SM8250_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE) == 1);
+    CHECK(sm8250_dma_window_valid(0xdffff000ULL, 0x2000ULL, SM8250_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE) == 0);
+    CHECK(sm8250_dma_window_valid(0xe0000000ULL, 0x1000ULL, SM8250_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE) == 0);
+    CHECK(venus_dma_buffer_valid(0x90000000ULL, 4096ULL) == 1);
+    CHECK(venus_dma_buffer_valid(0x90000080ULL, 4096ULL) == 0);
+
+    // 0200: large IOVA alignment capped at 2 MiB for SM8250 Venus only
+    CHECK(sm8250_iova_align_bytes(0x01000000ULL, 1) == (2ULL * 1024ULL * 1024ULL));
+    CHECK(sm8250_iova_align_bytes(0x01000000ULL, 0) == 0x01000000ULL);
+    CHECK(sm8250_iova_align_bytes(0x00020000ULL, 1) == 0x00020000ULL);
+
+    // SMMU bank index bounds & SID collision checks
+    CHECK(smmu_bank_index_valid(73u, 74u, 128u) == 1);
+    CHECK(smmu_bank_index_valid(74u, 74u, 128u) == 0);
+    CHECK(smmu_bank_index_valid(0u, 1u, 128u) == 0);
+    CHECK(smmu_bank_index_valid(0u, 128u, 128u) == 0); // (128+128)*4K > 0xd0000
+
+    uint32_t smr_venus_mask = 0x80000000u | (VENUS_SMMU_SID_MASK << 16) | VENUS_SMMU_SID_PRIMARY;
+    uint32_t smr_venus_sec  = 0x80000000u | VENUS_SMMU_SID_SECONDARY;
+    uint32_t smr_ufs        = 0x80000000u | 0x5a3u;
+    CHECK(smmu_sid_collision(smr_venus_mask, smr_venus_sec) == 1);
+    CHECK(smmu_sid_collision(smr_venus_mask, smr_ufs) == 0);
+    CHECK(smmu_sid_collision(0u, smr_venus_sec) == 0); // invalid SMR never collides
+
+    struct mock_smmu smmu;
+    init_pipa_smmu(&smmu);
+    struct smmu_io sio = { &smmu, mock_smmu_rd, mock_smmu_wr };
+    CHECK(smmu_validate_bypass_bank(&sio, 73u, 74u, 128u) == NULL);
+    smmu.sctlr[73] = 1u;
+    CHECK(smmu_validate_bypass_bank(&sio, 73u, 74u, 128u) != NULL);
+    CHECK(smmu_validate_bypass_bank(&sio, 80u, 74u, 128u) != NULL);
+}
+
 int main(void) {
     test_hardware_constants();
     test_stage1_snapshot_gating();
@@ -610,6 +728,8 @@ int main(void) {
     test_hfi_queues_and_packets();
     test_nv12_and_opp_scaling();
     test_sm8250_iris_gen1_fixes();
+    test_iris_gen1_0191_0194_0201();
+    test_sm8250_dma_and_smmu_safety();
 
     if (g_failures) {
         fprintf(stderr, "VenusTests: %d failure(s)\n", g_failures);

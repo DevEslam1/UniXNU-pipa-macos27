@@ -83,4 +83,74 @@ static inline const char *smmu_configure_bypass(const struct smmu_io *io, const 
         return "SMMU stream mapping readback";
     return 0;
 }
+
+// SM8250 Platform DMA window & IOVA alignment helpers.
+//   - DMA ceiling: 0xE0000000ULL (maakiopus/linux-pipa-patches 0088-media-venus-add-SM8250-secure-CP-layout.patch,
+//     core.c sm8250_res.dma_mask = 0xe0000000 - 1).
+//   - Large IOVA alignment cap: 2 MiB (9 + PAGE_SHIFT = 21) restricted to qcom,sm8250-venus only
+//     (0200-iommu-restrict-large-IOVA-alignment-workaround-to-SM.patch). Other DMA devices retain natural alignment.
+//   - Non-coherent DMA metadata key: "dma-noncoherent" (patches/xnu-12377/11-iodmacommand-dma-noncoherent.patch).
+#define SM8250_DMA_ADDR_LIMIT           0xe0000000ULL
+#define SM8250_DMA_MASK                 (SM8250_DMA_ADDR_LIMIT - 1ULL)
+#define SM8250_DMA_PAGE_SIZE            4096ULL
+#define SM8250_IOVA_MAX_ALIGN_SHIFT     21u
+#define SM8250_IOVA_MAX_ALIGN_BYTES     (1ULL << SM8250_IOVA_MAX_ALIGN_SHIFT)
+
+static inline const char *smmu_dma_noncoherent_key(void) {
+    return "dma-noncoherent";
+}
+
+static inline int sm8250_dma_window_valid(uint64_t dma_addr, uint64_t bytes,
+                                          uint64_t limit, uint64_t page_align) {
+    if (!bytes || !limit || dma_addr >= limit) return 0;
+    if (bytes > limit - dma_addr) return 0;
+    if (page_align > 1ULL) {
+        if ((page_align & (page_align - 1ULL)) != 0ULL) return 0;
+        if ((dma_addr & (page_align - 1ULL)) != 0ULL) return 0;
+    }
+    return 1;
+}
+
+static inline uint64_t sm8250_iova_align_bytes(uint64_t size, int is_sm8250_venus) {
+    if (size <= SM8250_DMA_PAGE_SIZE) return SM8250_DMA_PAGE_SIZE;
+    uint64_t align = SM8250_DMA_PAGE_SIZE;
+    uint64_t cap = is_sm8250_venus ? SM8250_IOVA_MAX_ALIGN_BYTES : (1ULL << 62);
+    while (align < size && align < cap) {
+        align <<= 1;
+    }
+    return align;
+}
+
+static inline int smmu_bank_index_valid(unsigned bank, unsigned num_banks, unsigned global_pages) {
+    if (num_banks < 2u || num_banks > 128u || bank >= num_banks) return 0;
+    if (global_pages == 0u || global_pages > 128u) return 0;
+    if ((global_pages + num_banks) * 4096u > 0xd0000u) return 0;
+    return 1;
+}
+
+static inline int smmu_sid_collision(uint32_t smr_a, uint32_t smr_b) {
+    if (!(smr_a & 0x80000000u) || !(smr_b & 0x80000000u)) return 0;
+    uint32_t id_a = smr_a & 0x7fffu;
+    uint32_t id_b = smr_b & 0x7fffu;
+    uint32_t mask_a = (smr_a >> 16) & 0x7fffu;
+    uint32_t mask_b = (smr_b >> 16) & 0x7fffu;
+    uint32_t common_bits = ~(mask_a | mask_b) & 0x7fffu;
+    return ((id_a ^ id_b) & common_bits) == 0u;
+}
+
+static inline const char *smmu_validate_bypass_bank(const struct smmu_io *io,
+                                                    unsigned bank,
+                                                    unsigned num_banks,
+                                                    unsigned global_pages) {
+    if (!io || !io->rd) return "SMMU io callbacks missing";
+    if (!smmu_bank_index_valid(bank, num_banks, global_pages)) return "SMMU bank index out of bounds";
+    unsigned cb = (global_pages + bank) * 4096u;
+    uint32_t sctlr = io->rd(io->ctx, cb);
+    uint32_t cbar  = io->rd(io->ctx, 0x1000u + 4u * bank);
+    uint32_t cba2r = io->rd(io->ctx, 0x1800u + 4u * bank);
+    if (sctlr != 0u) return "SMMU bypass bank SCTLR nonzero";
+    if (cbar != 0x10000u) return "SMMU bypass bank CBAR mismatch";
+    if ((cba2r & ~1u) != 0u || (cba2r & 1u) == 0u) return "SMMU bypass bank CBA2R not VA64";
+    return 0;
+}
 #endif

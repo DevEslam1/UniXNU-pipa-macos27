@@ -118,7 +118,34 @@ static inline int battery_temp_raw_stable(uint16_t a, uint16_t b) {
 }
 
 static inline int battery_temp_deci_kelvin(int centi_c) {
-    return (centi_c / 10) + 2731;
+    return (centi_c + (centi_c >= 0 ? 5 : -5)) / 10 + 2731;
+}
+
+// Normalize SMB5 USBIN_RT_STS plugin bit to boolean 0/1 (matches linux-pipa-patches 0207).
+static inline int battery_online(uint8_t usbin_rt_sts) {
+    return (usbin_rt_sts & BAT_SMB_USBIN_PLUGIN) ? 1 : 0;
+}
+
+// Plausible learned full-charge capacity (mAh) with safe fallback to BAT_DESIGN_MAH (8840 mAh).
+// Matches linux-pipa-patches 0206 (qcom_fg reports CHARGE_FULL and CHARGE_NOW from design capacity when
+// SRAM learned capacity is unavailable or in read-only mode).
+static inline unsigned battery_charge_full_mah(unsigned learned_mah, int learned_valid) {
+    if (learned_valid && learned_mah >= 4000u && learned_mah <= 12000u) return learned_mah;
+    return BAT_DESIGN_MAH;
+}
+
+static inline unsigned battery_charge_now_mah(unsigned charge_full_mah, unsigned percent) {
+    if (percent > 100u) percent = 100u;
+    return (unsigned)(((unsigned long long)charge_full_mah * (unsigned long long)percent) / 100ULL);
+}
+
+// Preserve last-known-good telemetry on transient sample_now() failures; report gauge failure only
+// after BAT_CONSECUTIVE_FAIL_LIMIT consecutive misses (or if no valid sample has ever been read).
+#define BAT_CONSECUTIVE_FAIL_LIMIT 3u
+
+static inline int battery_should_report_failure(unsigned consecutive_failures, int has_valid_sample) {
+    if (!has_valid_sample) return 1;
+    return consecutive_failures >= BAT_CONSECUTIVE_FAIL_LIMIT ? 1 : 0;
 }
 
 // True when SMB5 watchdog is armed on USB plugin and external VBUS is present (requires 0x216:0x43 pet).
@@ -157,6 +184,21 @@ static inline unsigned battery_adapter_watts(int external, int voltage_mv, int c
     if (watts < 5u) watts = 5u;
     if (watts > 33u) watts = 33u;
     return watts;
+}
+
+// Compute real AdapterDetails.Watts from measured VBUS (mV) and IBUS (mA) when available (e.g. BQ25970/SC8551 ADC),
+// falling back to battery_adapter_watts(vbat, ibat) otherwise. Never hard-forces 33 W.
+static inline unsigned battery_adapter_watts_measured(int external, int vbus_mv, int ibus_ma,
+                                                      int fallback_vbat_mv, int fallback_ibat_ma) {
+    if (!external) return 0u;
+    if (vbus_mv > 0 && ibus_ma > 0) {
+        unsigned long long mw = ((unsigned long long)vbus_mv * (unsigned long long)ibus_ma) / 1000ULL;
+        unsigned watts = (unsigned)((mw + 500ULL) / 1000ULL);
+        if (watts < 5u) watts = 5u;
+        if (watts > 33u) watts = 33u;
+        return watts;
+    }
+    return battery_adapter_watts(external, fallback_vbat_mv, fallback_ibat_ma);
 }
 
 // Change-gated IORegistry telemetry cache for NativeBattery (avoids repeated OSNumber/OSDictionary

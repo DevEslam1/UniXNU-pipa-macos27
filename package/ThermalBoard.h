@@ -445,8 +445,8 @@ static inline unsigned thm_turbo_domain_pct_cap_eshed(enum thm_tier tier, int co
     if (tier >= THM_TIER_CRITICAL) return 30u;
     if (tier == THM_TIER_NOMINAL) return 100u;
 
-    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  72u,  92u,  88u };
-    static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  50u,  76u,  80u };
+    static const unsigned kPhase1Start[THM_EPSS_DOMAINS] = {  88u,  98u,  90u };
+    static const unsigned kPhase1End[THM_EPSS_DOMAINS]   = {  55u,  80u,  80u };
     static const unsigned kPhase2End[THM_EPSS_DOMAINS]   = {  45u,  50u,  45u };
 
     if (control_temp_mc <= THM_ESHED_MID_MC) {
@@ -910,6 +910,79 @@ static inline uint32_t thm_ddr_target_ib_kbps(uint32_t d1_khz, uint32_t d1_max_k
     if (pct < 20u) pct = 20u;
     if (pct > 100u) pct = 100u;
     return (uint32_t)(((uint64_t)THM_SM8250_DDR_MAX_IB_KBPS * pct) / 100u);
+}
+
+// ============================================================================
+// 5. TSENS Hardware Threshold IRQ Readiness, Safe SROT Mask & Aux Thermistors
+// ============================================================================
+
+// GIC INTIDs (32 + SPI) from sm8250.dtsi / pipa.dts:
+#define THM_TSENS0_IRQ_UPLOW_INTID      (32u + THM_TSENS0_IRQ_UPLOW_SPI)  // 538
+#define THM_TSENS1_IRQ_UPLOW_INTID      (32u + THM_TSENS1_IRQ_UPLOW_SPI)  // 539
+#define THM_TSENS0_IRQ_CRIT_INTID       (32u + THM_TSENS0_IRQ_CRIT_SPI)   // 540
+#define THM_TSENS1_IRQ_CRIT_INTID       (32u + THM_TSENS1_IRQ_CRIT_SPI)   // 541
+
+// Resolve SROT sensor enable mask explicitly; sets *used_fallback = 1 when SROT reads back 0
+// so callers log the fallback instead of silently assuming 0xFFFF / 0x01FF.
+static inline uint32_t thm_tsens_srot_en_resolve(uint32_t srot_ctrl, uint32_t fallback_mask, int *used_fallback) {
+    uint32_t en = (srot_ctrl >> THM_SROT_CTRL_SENSOR_EN_SHIFT) & THM_SROT_CTRL_SENSOR_EN_MASK;
+    if (en == 0u) {
+        if (used_fallback) *used_fallback = 1;
+        return fallback_mask;
+    }
+    if (used_fallback) *used_fallback = 0;
+    return en;
+}
+
+// Check whether a TSENS controller's TM_INT_EN register has upper/lower or crit IRQ armed
+// and whether any sensors are unmasked.
+static inline int thm_tsens_irq_ready(uint32_t tm_int_en, uint32_t uplow_mask, uint32_t crit_mask, uint32_t sensor_mask) {
+    if ((tm_int_en & 0x7u) == 0u) return 0;
+    uint32_t unmasked = ((~uplow_mask) | (~crit_mask)) & sensor_mask;
+    return unmasked != 0u ? 1 : 0;
+}
+
+// Return maximum temperature across CPU, GPU, and all SoC (MEM/WLAN/Video/Camera/AOSS TSENS1) hotspots.
+static inline int32_t thm_max_temp_mc(int32_t cpu_mc, int32_t gpu_mc, int32_t soc_mc) {
+    int32_t m = cpu_mc;
+    if (gpu_mc > m) m = gpu_mc;
+    if (soc_mc > m) m = soc_mc;
+    return m;
+}
+
+// PMIC die (PM8150B SPMI ADC) & board skin thermistor telemetry abstraction with safe fallback.
+#define THM_AUX_MIN_MC                  (-30000)
+#define THM_AUX_MAX_MC                  125000
+
+struct thm_aux_therms {
+    int pmic_die_valid;
+    int32_t pmic_die_mc;
+    int skin_valid;
+    int32_t skin_mc;
+};
+
+static inline int thm_aux_plausible_mc(int32_t mc) {
+    return (mc >= THM_AUX_MIN_MC && mc <= THM_AUX_MAX_MC) ? 1 : 0;
+}
+
+static inline void thm_aux_update_pmic_die(struct thm_aux_therms *aux, int read_ok, int32_t mc) {
+    if (!aux) return;
+    if (read_ok && thm_aux_plausible_mc(mc)) {
+        aux->pmic_die_valid = 1;
+        aux->pmic_die_mc = mc;
+    } else {
+        aux->pmic_die_valid = 0;
+    }
+}
+
+static inline void thm_aux_update_skin(struct thm_aux_therms *aux, int read_ok, int32_t mc) {
+    if (!aux) return;
+    if (read_ok && thm_aux_plausible_mc(mc)) {
+        aux->skin_valid = 1;
+        aux->skin_mc = mc;
+    } else {
+        aux->skin_valid = 0;
+    }
 }
 
 #endif  // PIPA_THERMAL_BOARD_H

@@ -162,6 +162,50 @@ int main(void) {
         CHECK(fc_telemetry_is_dirty(&fcc, &sample, 1) == 1); // pump toggle -> dirty
     }
 
+    // Stage 3/4 watchdog petting (must pet unconditionally in stage >= 3, even when CHG_EN=0):
+    CHECK(fc_watchdog_needs_pet(0u) == 0);
+    CHECK(fc_watchdog_needs_pet(1u) == 0);
+    CHECK(fc_watchdog_needs_pet(2u) == 0);
+    CHECK(fc_watchdog_needs_pet(3u) == 1);
+    CHECK(fc_watchdog_needs_pet(4u) == 1);
+
+    // SMB5 online 0/1 normalization (0207), ICL encoding (0037/0061), FCC (0094), and input_suspend bypass (0095):
+    CHECK(FC_SMB_PIPA_FCC_RAW == 0x72u);
+    CHECK(FC_PIPA_5V3A_OP_SINK_UW == 15000000u);
+    CHECK(fc_smb_online(0x00u) == 0);
+    CHECK(fc_smb_online(FC_SMB_USBIN_PLUGIN_BIT) == 1);
+    CHECK(fc_smb_online(0xFFu) == 1);
+    CHECK(fc_smb_encode_icl_ma(0u) == 0u);
+    CHECK(fc_smb_encode_icl_ma(500u) == 10u);
+    CHECK(fc_smb_encode_icl_ma(3000u) == 60u);
+    CHECK(fc_smb_encode_icl_ma(6000u) == 99u);  // clamped to 4950 mA / 50 mA
+
+    {
+        uint8_t cmd_il = 0xffu, chg_en = 0xffu;
+        CHECK(fc_compute_input_suspend_regs(FC_SUSPEND_NONE, &cmd_il, &chg_en) == 0);
+        CHECK(cmd_il == 0u && chg_en == FC_SMB_CHG_ENABLE_BIT);
+        CHECK(fc_compute_input_suspend_regs(FC_SUSPEND_USB, &cmd_il, &chg_en) == 0);
+        CHECK(cmd_il == FC_SMB_USBIN_SUSPEND_BIT && chg_en == FC_SMB_CHG_ENABLE_BIT);
+        CHECK(fc_compute_input_suspend_regs(FC_SUSPEND_BYPASS, &cmd_il, &chg_en) == 0);
+        CHECK(cmd_il == 0u && chg_en == 0u);
+        CHECK(fc_compute_input_suspend_regs(99, &cmd_il, &chg_en) != 0);
+    }
+
+    // advertised_ma enforcement & pump gating:
+    CHECK(fc_effective_icl_ma(0, 3000u, 0, FC_SUSPEND_NONE) == 0u);
+    CHECK(fc_effective_icl_ma(1, 500u, 0, FC_SUSPEND_NONE) == 500u);
+    CHECK(fc_effective_icl_ma(1, 1500u, 0, FC_SUSPEND_NONE) == 1500u);
+    CHECK(fc_effective_icl_ma(1, 3000u, 0, FC_SUSPEND_NONE) == 3000u);
+    CHECK(fc_effective_icl_ma(1, 0u, 0, FC_SUSPEND_NONE) == 3000u);
+    CHECK(fc_effective_icl_ma(1, 6000u, 0, FC_SUSPEND_NONE) == FC_SMB_ICL_MAX_MA);
+    CHECK(fc_effective_icl_ma(1, 3000u, 1, FC_SUSPEND_NONE) == 500u);       // thermal bypass caps ICL
+    CHECK(fc_effective_icl_ma(1, 3000u, 0, FC_SUSPEND_BYPASS) == 500u);     // bypass mode
+    CHECK(fc_effective_icl_ma(1, 3000u, 0, FC_SUSPEND_USB) == 0u);          // USB suspend
+    CHECK(fc_advertised_allows_pump(0u, FC_SUSPEND_NONE) == 1);
+    CHECK(fc_advertised_allows_pump(500u, FC_SUSPEND_NONE) == 0);           // 500 mA blocks 2:1 pump
+    CHECK(fc_advertised_allows_pump(1500u, FC_SUSPEND_NONE) == 1);
+    CHECK(fc_advertised_allows_pump(3000u, FC_SUSPEND_BYPASS) == 0);        // bypass blocks 2:1 pump
+
     // Thermal charging bypass hysteresis (SoC 47C/43C, die 90C/80C):
     {
         CHECK(fc_thermal_charge_bypass(38000, 450, 0) == 0);   // cool -> allow
@@ -173,6 +217,6 @@ int main(void) {
         CHECK(fc_thermal_charge_bypass(38000, 800, 1) == 0);   // die <= 80C -> bypass OFF
     }
 
-    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS + thermal bypass)");
+    puts("PASS: pipa fast-charge (SM8250 i2c16, BQ25970/SC8551/NU2105 thresholds, integer ADC, 33W PPS + wdog + ICL + thermal bypass)");
     return 0;
 }

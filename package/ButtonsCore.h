@@ -42,15 +42,81 @@ static inline int buttons_debounce_step(struct buttons_debounce *d, uint32_t mas
     return 0;
 }
 
-// Adaptive button SPMI polling cadence: 10 ms while any key is held/debouncing (or synthetic power-at active),
-// 40 ms when all keys are released and stable (cuts idle SPMI observer wakeups by 4x: 100 Hz -> 25 Hz).
-#define BTN_POLL_ACTIVE_MS 10u
-#define BTN_POLL_IDLE_MS   40u
+// Default ON (0 bytes in kernel_args) with explicit `pipa-buttons=0` kill-switch; `pipa-buttons=1` remains compatible.
+static inline int buttons_default_enabled(int has_explicit, unsigned explicit_val) {
+    return has_explicit ? (explicit_val != 0u) : 1;
+}
 
-static inline unsigned buttons_poll_interval_ms(const struct buttons_debounce *d, unsigned power_at_pending) {
+// Adaptive button SPMI polling cadence:
+//   - 10 ms while any key is held/debouncing (or synthetic power-at active)
+//   - 40 ms when released and stable (polling mode: 100 Hz -> 25 Hz)
+//   - 250 ms when released, stable, and SPMI IRQ wake hook is attached (4 Hz safety backstop)
+#define BTN_POLL_ACTIVE_MS   10u
+#define BTN_POLL_IDLE_MS     40u
+#define BTN_POLL_IRQ_IDLE_MS 250u
+
+static inline unsigned buttons_poll_interval_ms_ex(const struct buttons_debounce *d,
+                                                   unsigned power_at_pending,
+                                                   unsigned irq_attached) {
     if (power_at_pending || !d) return BTN_POLL_ACTIVE_MS;
     if (d->stable != 0u || d->candidate != d->stable) return BTN_POLL_ACTIVE_MS;
-    return BTN_POLL_IDLE_MS;
+    return irq_attached ? BTN_POLL_IRQ_IDLE_MS : BTN_POLL_IDLE_MS;
+}
+
+static inline unsigned buttons_poll_interval_ms(const struct buttons_debounce *d, unsigned power_at_pending) {
+    return buttons_poll_interval_ms_ex(d, power_at_pending, 0u);
+}
+
+// Event classification for press, release, long-press, and Power+VolDown combo.
+#define BTN_LONG_PRESS_MS 700u
+
+enum btn_event_kind {
+    BTN_EVT_NONE = 0,
+    BTN_EVT_PRESS = 1,
+    BTN_EVT_RELEASE = 2,
+    BTN_EVT_LONG_PRESS = 3,
+    BTN_EVT_COMBO_RESET = 4,
+};
+
+struct btn_classifier {
+    uint32_t last_mask;
+    uint32_t press_ms;
+    uint8_t  long_fired;
+    uint8_t  wake_pending;
+};
+
+static inline enum btn_event_kind buttons_classify_event(struct btn_classifier *c,
+                                                         uint32_t new_mask,
+                                                         uint32_t dt_ms) {
+    if (!c) return BTN_EVT_NONE;
+    if (new_mask != c->last_mask) {
+        uint32_t prev = c->last_mask;
+        c->last_mask = new_mask;
+        c->press_ms = 0u;
+        c->long_fired = 0u;
+        if (new_mask == 0u) {
+            c->wake_pending = 0u;
+            return BTN_EVT_RELEASE;
+        }
+        if ((new_mask & BTN_POWER) != 0u) {
+            c->wake_pending = 1u;
+        }
+        if ((new_mask & (BTN_POWER | BTN_VOLUME_DOWN)) == (BTN_POWER | BTN_VOLUME_DOWN)) {
+            return BTN_EVT_COMBO_RESET;
+        }
+        return (new_mask & ~prev) ? BTN_EVT_PRESS : BTN_EVT_RELEASE;
+    }
+    if (new_mask != 0u) {
+        if (c->press_ms < 0xFFFFFFFFu - dt_ms) c->press_ms += dt_ms;
+        if (!c->long_fired && c->press_ms >= BTN_LONG_PRESS_MS) {
+            c->long_fired = 1u;
+            if ((new_mask & (BTN_POWER | BTN_VOLUME_DOWN)) == (BTN_POWER | BTN_VOLUME_DOWN)) {
+                return BTN_EVT_COMBO_RESET;
+            }
+            return BTN_EVT_LONG_PRESS;
+        }
+    }
+    return BTN_EVT_NONE;
 }
 
 #endif

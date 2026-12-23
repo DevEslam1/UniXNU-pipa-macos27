@@ -475,7 +475,12 @@ int main(void) {
 
     // Closed-loop LMh feedback & d2 e-shed Phase 1 boundary tests
     {
-        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 75000, 2u, 1) == 88u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 75000, 0u, 1) == 88u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 75000, 1u, 1) == 98u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 75000, 2u, 1) == 90u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 89000, 0u, 1) == 55u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 89000, 1u, 1) == 80u);
+        CHECK(thm_turbo_domain_pct_cap_eshed(THM_TIER_WARM, 89000, 2u, 1) == 80u);
         struct thm_governor_state lgov;
         memset(&lgov, 0, sizeof(lgov));
         lgov.tier = THM_TIER_NOMINAL;
@@ -610,8 +615,44 @@ int main(void) {
         // 10. Safety invariants untouched
         CHECK(THM_TURBO_HARD_CLAMP_MC == 95000);
         CHECK(THM_OVERTEMP_SOC_MC == 108000);
+
+        // 11. TSENS GIC INTIDs 538..541, SROT zero-mask fallback flag, IRQ readiness, max_soc_mc, aux thermistors:
+        CHECK(THM_TSENS0_IRQ_UPLOW_INTID == 538u);
+        CHECK(THM_TSENS1_IRQ_UPLOW_INTID == 539u);
+        CHECK(THM_TSENS0_IRQ_CRIT_INTID == 540u);
+        CHECK(THM_TSENS1_IRQ_CRIT_INTID == 541u);
+        {
+            int fb = 0;
+            CHECK(thm_tsens_srot_en_resolve(0u, 0xFFFFu, &fb) == 0xFFFFu && fb == 1);
+            CHECK(thm_tsens_srot_en_resolve(0u, 0x01FFu, &fb) == 0x01FFu && fb == 1);
+            uint32_t ctrl = (0x00FFu << THM_SROT_CTRL_SENSOR_EN_SHIFT) | THM_SROT_CTRL_TSENS_EN;
+            CHECK(thm_tsens_srot_en_resolve(ctrl, 0xFFFFu, &fb) == 0x00FFu && fb == 0);
+        }
+        CHECK(thm_tsens_irq_ready(0u, 0u, 0u, 0xFFFFu) == 0);
+        CHECK(thm_tsens_irq_ready(0x7u, 0xFFFFu, 0xFFFFu, 0xFFFFu) == 0);
+        CHECK(thm_tsens_irq_ready(0x2u, 0xFFFEu, 0xFFFFu, 0xFFFFu) == 1);
+        CHECK(thm_tsens_irq_ready(0x4u, 0xFFFFu, 0x00FFu, 0x01FFu) == 1);
+        // max_soc_mc hotspot dominates CPU/GPU:
+        CHECK(thm_max_temp_mc(50000, 48000, 72000) == 72000);
+        CHECK(thm_max_temp_mc(65000, 48000, 62000) == 65000);
+        CHECK(thm_max_temp_mc(50000, 68000, 62000) == 68000);
+        // PMIC die / board skin thermistor abstraction with safe fallback:
+        {
+            struct thm_aux_therms aux;
+            memset(&aux, 0, sizeof(aux));
+            thm_aux_update_pmic_die(&aux, 1, 45000);
+            CHECK(aux.pmic_die_valid == 1 && aux.pmic_die_mc == 45000);
+            thm_aux_update_pmic_die(&aux, 0, 45000);
+            CHECK(aux.pmic_die_valid == 0);
+            thm_aux_update_pmic_die(&aux, 1, 200000);  // implausible -> invalid
+            CHECK(aux.pmic_die_valid == 0);
+            thm_aux_update_skin(&aux, 1, 36500);
+            CHECK(aux.skin_valid == 1 && aux.skin_mc == 36500);
+            thm_aux_update_skin(&aux, 1, -50000);      // implausible -> invalid
+            CHECK(aux.skin_valid == 0);
+        }
     }
 
-    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + kIOPMOverTemp)");
+    puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, IRQ 538-541, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + aux + kIOPMOverTemp)");
     return 0;
 }

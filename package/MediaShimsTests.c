@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PipaVenus.h"
 #include "VenusBoard.h"
+#include "../userland-shims/media/PipaVenusVTShim.c"
 
 #include <assert.h>
 #include <stdio.h>
@@ -134,6 +135,41 @@ int main(void) {
     assert(pipa_cam_validate_stream(&creq, &rear) == 0);
     creq.fps = 60u;
     assert(pipa_cam_validate_stream(&creq, &rear) == -4);
+
+    // 10. VTShim software fallback, display-delay (0194), P010/NV12 layout (0201), and error-PTS (0196)
+    struct pipa_vt_bridge br = { 0 };
+    assert(pipa_vt_should_fallback_sw(&br) == 1);
+    br.connected = 1;
+    br.caps = caps;
+    br.caps.hfi_ready = 0u;
+    assert(pipa_vt_should_fallback_sw(&br) == 1);
+    br.caps.hfi_ready = 1u;
+    assert(pipa_vt_should_fallback_sw(&br) == 0);
+
+    int decode_order = -1;
+    assert(pipa_vt_validate_display_delay(0, 1, 0u, &decode_order) == 0 && decode_order == 0);
+    assert(pipa_vt_validate_display_delay(1, 1, 0u, &decode_order) == 1 && decode_order == 1);
+    assert(pipa_vt_validate_display_delay(1, 0, 0u, &decode_order) == 1 && decode_order == 0);
+    assert(pipa_vt_validate_display_delay(1, 1, 2u, &decode_order) == -22);
+
+    uint32_t ys = 0u, ysl = 0u, uvo = 0u, tot = 0u;
+    assert(pipa_vt_calc_linear_plane_layout(PIPA_VENUS_PIXFMT_NV12, 1920u, 1080u, &ys, &ysl, &uvo, &tot) == 0);
+    assert(ys == 1920u && ysl == 1088u && uvo == 1920u * 1088u && (tot & 4095u) == 0u);
+    assert(pipa_vt_calc_linear_plane_layout(PIPA_VENUS_PIXFMT_P010, 1920u, 1080u, &ys, &ysl, &uvo, &tot) == 0);
+    assert(ys == 3840u && ysl == 1088u && uvo == 3840u * 1088u && (tot & 4095u) == 0u);
+    assert(pipa_vt_calc_linear_plane_layout(0x51433130u, 1920u, 1080u, &ys, &ysl, &uvo, &tot) == -7); // reject QC10
+
+    struct pipa_venus_completion comp = {
+        .pkt_type = HFI_MSG_SESSION_FILL_BUFFER,
+        .session_id = 1u,
+        .tag = 77u,
+        .filled_len = 8192u,
+        .error_type = 5u,
+        .flags = 0u,
+        .pts_us = 456789ULL,
+    };
+    pipa_vt_normalize_completion(&comp);
+    assert(comp.filled_len == 0u && comp.pts_us == 456789ULL);
 
     puts("PASS: MediaShimsTests");
     return 0;

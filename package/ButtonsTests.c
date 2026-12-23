@@ -36,6 +36,26 @@ int main(void) {
     CHECK(!buttons_debounce_step(&d, 0, 2) && buttons_debounce_step(&d, 0, 2));
     CHECK(buttons_poll_interval_ms(&d, 0) == BTN_POLL_IDLE_MS);
 
-    puts("PASS: pipa buttons (decoding and debounce)");
+    // Default-ON (0 bytes in kernel_args) with explicit pipa-buttons=0 kill-switch; pipa-buttons=1 remains compatible.
+    CHECK(buttons_default_enabled(0, 0u) == 1);
+    CHECK(buttons_default_enabled(1, 0u) == 0);
+    CHECK(buttons_default_enabled(1, 1u) == 1);
+
+    // IRQ-attached idle backoff reduces idle wakeups from 40 ms (25 Hz) to 250 ms (4 Hz).
+    CHECK(buttons_poll_interval_ms_ex(&d, 0, 1) == BTN_POLL_IRQ_IDLE_MS);
+    CHECK(buttons_poll_interval_ms_ex(&d, 1, 1) == BTN_POLL_ACTIVE_MS);
+
+    // Event classification: press, release, long-press (once per hold >= 700 ms), Power+VolDown combo.
+    struct btn_classifier cls = {0, 0, 0, 0};
+    CHECK(buttons_classify_event(&cls, 0u, 40u) == BTN_EVT_NONE);
+    CHECK(buttons_classify_event(&cls, BTN_POWER, 10u) == BTN_EVT_PRESS && cls.wake_pending == 1u);
+    CHECK(buttons_classify_event(&cls, BTN_POWER, 690u) == BTN_EVT_NONE);
+    CHECK(buttons_classify_event(&cls, BTN_POWER, 10u) == BTN_EVT_LONG_PRESS);
+    CHECK(buttons_classify_event(&cls, BTN_POWER, 100u) == BTN_EVT_NONE); // fired once
+    CHECK(buttons_classify_event(&cls, 0u, 10u) == BTN_EVT_RELEASE && cls.wake_pending == 0u);
+    CHECK(buttons_classify_event(&cls, BTN_POWER | BTN_VOLUME_DOWN, 10u) == BTN_EVT_COMBO_RESET);
+    CHECK(buttons_classify_event(&cls, 0u, 10u) == BTN_EVT_RELEASE);
+
+    puts("PASS: pipa buttons (default-ON/kill-switch, decoding, debounce, event classify, IRQ backoff)");
     return 0;
 }

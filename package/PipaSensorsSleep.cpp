@@ -109,6 +109,15 @@ SensorsState gSens;
 SleepState gSleep;
 struct sens_telemetry_cache gSensTelCache = {};
 struct sleep_telemetry_cache gSleepTelCache = {};
+struct sleep_wakeup_stats gWakeStats = {};
+struct sleep_hook_registry gHooks = {};
+volatile uint64_t gWarmResumePa = 0ULL;
+struct sleep_rpmh_stat gAosdBefore = {};
+struct sleep_rpmh_stat gCxsdBefore = {};
+struct sleep_rpmh_delta gAosdDelta = {};
+struct sleep_rpmh_delta gCxsdDelta = {};
+bool gHaveAosdBefore = false;
+bool gHaveCxsdBefore = false;
 PipaSensors *gSensSvc = nullptr;
 PipaSleep *gSleepSvc = nullptr;
 
@@ -171,6 +180,10 @@ int hallCheckTlmmIrq(void) {
     if (lidSt & 1u) wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_LID * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
     if (folSt & 1u) wr32(gSens.tlmmNorth.va, SENS_GPIO_HALL_FOLIO * SENS_GPIO_STRIDE + SENS_GPIO_INTR_STATUS_OFF, 0u);
     if ((lidSt | folSt) & 1u) {
+        uint32_t wakeSrc = SLEEP_WAKE_NONE;
+        if (lidSt & 1u) wakeSrc |= SLEEP_WAKE_LID_HALL;
+        if (folSt & 1u) wakeSrc |= SLEEP_WAKE_FOLIO_HALL;
+        (void)sleep_wakeup_record(&gWakeStats, wakeSrc);
         __atomic_fetch_add(&gSens.hallIrqCount, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&gSens.hallWake, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&gSens.hallWake);
@@ -312,10 +325,18 @@ void PipaSleep::publishTelemetry(void) {
     setProperty("PSCIVersion", static_cast<uint64_t>(gSleep.psciVer), 32);
     setProperty("PSCIFeaturesMask", static_cast<uint64_t>(gSleep.featMask), 32);
     setProperty("PowerCollapseEnabled", gSleep.powerdownAllowed);
-    setProperty("WarmResumeRegistered", false);
+    setProperty("WarmResumeRegistered", __atomic_load_n(&gWarmResumePa, __ATOMIC_ACQUIRE) != 0ULL);
     setProperty("IdleGovernorProfile", gSleep.perfMode ? "perf" : "balanced");
     setProperty("AOSDCount", static_cast<uint64_t>(aosdCnt), 32);
     setProperty("CXSDCount", static_cast<uint64_t>(cxsdCnt), 32);
+    setProperty("AOSDDeltaCount", static_cast<uint64_t>(gAosdDelta.count_delta), 32);
+    setProperty("CXSDDeltaCount", static_cast<uint64_t>(gCxsdDelta.count_delta), 32);
+    setProperty("AOSDDeltaUs", static_cast<uint64_t>(gAosdDelta.us_delta), 64);
+    setProperty("CXSDDeltaUs", static_cast<uint64_t>(gCxsdDelta.us_delta), 64);
+    setProperty("WakeupMask", static_cast<uint64_t>(gWakeStats.enabled_mask), 32);
+    setProperty("LastWakeSource", static_cast<uint64_t>(gWakeStats.last_source), 32);
+    setProperty("WakeupCount", static_cast<uint64_t>(gWakeStats.total_wakes), 32);
+    setProperty("HooksRegistered", static_cast<uint64_t>(gHooks.registered_count), 32);
     setProperty("IdleEntries", static_cast<uint64_t>(idleEnt), 32);
     setProperty("ShallowPicks", static_cast<uint64_t>(shPicks), 32);
     setProperty("ClusterPicks", static_cast<uint64_t>(clPicks), 32);
@@ -468,16 +489,24 @@ extern "C" int pipa_sleep_enter_cpu_idle(unsigned cpu_id, uint32_t expected_idle
 #endif
         return PSCI_RET_SUCCESS;
     }
-    // Deep CPU/cluster power-collapse requires a registered physical warm-resume entry point from ArmCpu;
-    // when invoked without one, stay in safe PSCI retention suspend (0x00000000) rather than hanging.
-    int64_t r = psciSmc(PSCI_FN64_CPU_SUSPEND, SM8250_PSCI_WFI_STANDBY, 0, 0);
+    // Deep CPU/cluster power-collapse (0x40000004 / 0x4100c244) is strictly gated behind a verified
+    // non-zero, 4-byte-aligned physical warm-resume entry point; otherwise stay in safe PSCI retention standby.
+    uint64_t warmPa = __atomic_load_n(&gWarmResumePa, __ATOMIC_ACQUIRE);
+    uint32_t safeState = psci_select_safe_suspend_state(dec.power_state,
+                                                        gSleep.powerdownAllowed ? 1 : 0,
+                                                        warmPa);
+    uint64_t entryArg = psci_ext_is_powerdown(safeState) ? warmPa : 0ULL;
+    int64_t r = psciSmc(PSCI_FN64_CPU_SUSPEND, safeState, entryArg, 0);
     return static_cast<int>(r);
 }
 
-extern "C" void pipa_sleep_probe(void) {
+extern "C" __attribute__((minsize)) void pipa_sleep_probe(void) {
     static int started = 0;
     if (started) return;
     started = 1;
+
+    sleep_wakeup_init(&gWakeStats, SLEEP_WAKE_DEFAULT_MASK);
+    sleep_hooks_init(&gHooks);
 
     uint32_t rawStage = 0u, extraArg = 0u;
     int hasExplicit = PE_parse_boot_argn("pipa-sleep", &rawStage, sizeof rawStage) != 0;
@@ -538,6 +567,14 @@ extern "C" void pipa_sleep_probe(void) {
 
     // Stage 2 / 3: enable shallow standby (stage 2) or power-collapse policy (stage 3) and publish IOKit PipaSleep.
     gSleep.powerdownAllowed = (stage >= 3u) && ((fmask & (1u << 0)) != 0u);
+    const OSSymbol *sleepName = OSSymbol::withCStringNoCopy("PipaSleep");
+    const OSMetaClass *sleepMeta = sleepName ? OSMetaClass::getMetaClassWithName(sleepName) : nullptr;
+    if (sleepName) sleepName->release();
+    if (!sleepMeta) {
+        pipa_sleep_error = -41;
+        updateSleepRow("meta-missing");
+        return;
+    }
     PipaSleep *svc = new PipaSleep;
     IOService *parent = IOService::getResourceService();
     if (svc && parent && svc->init() && svc->attach(parent) && svc->start(parent)) {
@@ -550,6 +587,60 @@ extern "C" void pipa_sleep_probe(void) {
         pipa_sleep_error = -40;
         updateSleepRow("iokit-fail");
     }
+}
+
+extern "C" __attribute__((minsize))
+int pipa_sleep_register_hook(enum sleep_subsys_id id, const char *name,
+                             sleep_hook_fn suspend, sleep_hook_fn resume, void *ctx) {
+    int rc = sleep_hooks_register(&gHooks, id, name, suspend, resume, ctx);
+    if (rc == 0 && gSleepSvc) gSleepSvc->publishTelemetry();
+    return rc;
+}
+
+extern "C" __attribute__((minsize))
+void pipa_sleep_set_warm_resume_pa(uint64_t phys_addr) {
+    __atomic_store_n(&gWarmResumePa, (phys_addr & 3ULL) == 0ULL ? phys_addr : 0ULL, __ATOMIC_RELEASE);
+    if (gSleepSvc) gSleepSvc->publishTelemetry();
+}
+
+extern "C" __attribute__((minsize))
+void pipa_sleep_record_wakeup(uint32_t wake_src) {
+    (void)sleep_wakeup_record(&gWakeStats, wake_src);
+    if (gSleepSvc) gSleepSvc->publishTelemetry();
+}
+
+extern "C" __attribute__((minsize))
+int pipa_sleep_prepare_suspend(void) {
+    readRpmhStats();
+    gHaveAosdBefore = gSleep.haveAosd;
+    gHaveCxsdBefore = gSleep.haveCxsd;
+    if (gHaveAosdBefore) gAosdBefore = gSleep.aosd;
+    if (gHaveCxsdBefore) gCxsdBefore = gSleep.cxsd;
+
+    int rc = sleep_hooks_suspend_all(&gHooks);
+    if (rc != 0) {
+        (void)sleep_hooks_resume_all(&gHooks);
+        return rc;
+    }
+    return 0;
+}
+
+extern "C" __attribute__((minsize))
+int pipa_sleep_complete_resume(uint32_t wake_src) {
+    int rc = sleep_hooks_resume_all(&gHooks);
+    readRpmhStats();
+    if (gHaveAosdBefore && gSleep.haveAosd) {
+        (void)sleep_rpmh_stat_delta(&gAosdBefore, &gSleep.aosd, &gAosdDelta);
+    }
+    if (gHaveCxsdBefore && gSleep.haveCxsd) {
+        (void)sleep_rpmh_stat_delta(&gCxsdBefore, &gSleep.cxsd, &gCxsdDelta);
+    }
+    if (wake_src != SLEEP_WAKE_NONE) {
+        (void)sleep_wakeup_record(&gWakeStats, wake_src);
+    }
+    if (gSleepSvc) gSleepSvc->publishTelemetry();
+    updateSleepRow("resume");
+    return rc;
 }
 
 static struct sens_imu_als_sample gLiveImuAls = {};

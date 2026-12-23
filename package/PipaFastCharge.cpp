@@ -110,6 +110,10 @@ struct FastChargeCtx {
     struct fc_telemetry tel = {};
     struct fc_telemetry_cache telCache = {};
     int pumpEnabled = 0;
+    int vbusPresent = 0;
+    uint32_t advertisedMa = 0u;
+    uint32_t effectiveIclMa = 0u;
+    int inputSuspendMode = FC_SUSPEND_NONE;
     PipaFastChargeService *svc = nullptr;
 };
 
@@ -237,7 +241,7 @@ void updateRow() {
              (gFc.tel.tdie_deci_c >= 0 ? gFc.tel.tdie_deci_c : -gFc.tel.tdie_deci_c) % 10);
 }
 
-void attachService() {
+__attribute__((minsize)) void attachService() {
     static int loaded = 0;
     if (!loaded) {
         void *h = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -315,21 +319,29 @@ void fastchargeThread(void *, wait_result_t) {
             int socMc = (&pipa_thermal_max_temp_mc) ? pipa_thermal_max_temp_mc() : 0;
             thermalBypass = fc_thermal_charge_bypass(socMc, gFc.tel.tdie_deci_c, thermalBypass);
             native_fastcharge_stats[14] = thermalBypass;
-            int allow = (gFc.stageReq >= 4u && !thermalBypass) ? fc_safety_allow_pump(gFc.vendor, &gFc.tel) : 0;
+            const int vbusOk = gFc.tel.adapter_present || gFc.vbusPresent;
+            gFc.effectiveIclMa = fc_effective_icl_ma(vbusOk, gFc.advertisedMa,
+                                                     thermalBypass, gFc.inputSuspendMode);
+            native_fastcharge_stats[15] = static_cast<int32_t>(gFc.effectiveIclMa);
+            int allow = (gFc.stageReq >= 4u && !thermalBypass &&
+                         fc_advertised_allows_pump(gFc.advertisedMa, gFc.inputSuspendMode))
+                            ? fc_safety_allow_pump(gFc.vendor, &gFc.tel)
+                            : 0;
             if (allow != gFc.pumpEnabled) {
                 if (fc_set_pump_enable(&io, allow) == 0) {
                     gFc.pumpEnabled = allow;
                     IOLog("PipaFastCharge: CHG_EN -> %d (%s)\n", allow, native_fastcharge_row);
                 }
             }
-            // Pet 30 s hardware watchdog via CTRL1 write when active:
-            if (gFc.pumpEnabled) {
-                (void)cbWrite8(&gFc, BQ_I2C_ADDR, BQ_REG_CTRL1, BQ_CTRL1_FSW_500KHZ | BQ_CTRL1_WD_30S);
-            }
         } else if (gFc.pumpEnabled) {
             // I2C read error while pumping -> fail-safe disable immediately
             (void)fc_set_pump_enable(&io, 0);
             gFc.pumpEnabled = 0;
+        }
+        // Pet 30 s hardware watchdog unconditionally whenever stage >= 3 is active (including stage 3 CHG_EN=0)
+        // so the charge-pump controller never resets or latches off.
+        if (fc_watchdog_needs_pet(native_fastcharge_stage_done)) {
+            (void)cbWrite8(&gFc, BQ_I2C_ADDR, BQ_REG_CTRL1, BQ_CTRL1_FSW_500KHZ | BQ_CTRL1_WD_30S);
         }
         updateRow();
         if (gFc.svc && fc_telemetry_is_dirty(&gFc.telCache, &gFc.tel, gFc.pumpEnabled)) {
@@ -345,13 +357,41 @@ extern "C" int pipa_fastcharge_pump_active(void) {
     return gFc.pumpEnabled ? 1 : 0;
 }
 
-extern "C" void pipa_fastcharge_notify_vbus(int vbus_present, uint32_t advertised_ma) {
-    (void)advertised_ma;
-    if (!vbus_present && gFc.pumpEnabled && gFc.i2c16.va) {
+extern "C" int pipa_fastcharge_get_vbus_ibus(int *vbus_mv, int *ibus_ma) {
+    if (!gFc.i2cReady || native_fastcharge_stage_done < 2u) return -1;
+    if (gFc.tel.vbus_mv <= 0) return -2;
+    if (vbus_mv) *vbus_mv = gFc.tel.vbus_mv;
+    if (ibus_ma) *ibus_ma = gFc.tel.ibus_ma;
+    return 0;
+}
+
+extern "C" int pipa_fastcharge_set_input_suspend(int mode) {
+    uint8_t cmdIl = 0u, chgEn = 0u;
+    int rc = fc_compute_input_suspend_regs(mode, &cmdIl, &chgEn);
+    if (rc != 0) return rc;
+    gFc.inputSuspendMode = mode;
+    if (mode != FC_SUSPEND_NONE && gFc.pumpEnabled && gFc.i2c16.va) {
         struct fc_io io = { &gFc, cbRead8, cbWrite8 };
         (void)fc_set_pump_enable(&io, 0);
         gFc.pumpEnabled = 0;
-        IOLog("PipaFastCharge: USB-C VBUS dropped -> immediate fail-safe CHG_EN=0\n");
+        IOLog("PipaFastCharge: input_suspend=%d -> CHG_EN=0\n", mode);
+    }
+    return 0;
+}
+
+extern "C" void pipa_fastcharge_notify_vbus(int vbus_present, uint32_t advertised_ma) {
+    gFc.vbusPresent = vbus_present ? 1 : 0;
+    gFc.advertisedMa = vbus_present ? advertised_ma : 0u;
+    gFc.effectiveIclMa = fc_effective_icl_ma(gFc.vbusPresent, gFc.advertisedMa,
+                                             native_fastcharge_stats[14], gFc.inputSuspendMode);
+    native_fastcharge_stats[15] = static_cast<int32_t>(gFc.effectiveIclMa);
+    const int dropPump = (!vbus_present || !fc_advertised_allows_pump(gFc.advertisedMa, gFc.inputSuspendMode));
+    if (dropPump && gFc.pumpEnabled && gFc.i2c16.va) {
+        struct fc_io io = { &gFc, cbRead8, cbWrite8 };
+        (void)fc_set_pump_enable(&io, 0);
+        gFc.pumpEnabled = 0;
+        IOLog("PipaFastCharge: USB-C VBUS=%d adv=%umA -> immediate fail-safe CHG_EN=0\n",
+              vbus_present, advertised_ma);
     }
 }
 

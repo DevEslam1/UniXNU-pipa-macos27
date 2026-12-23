@@ -521,4 +521,85 @@ static inline int fc_thermal_charge_bypass(int soc_temp_mc, int tdie_deci_c, int
     return 0;
 }
 
+// ============================================================================
+// 4. SMB5 Input Current Limit (ICL) & input_suspend Bypass Helpers
+//    Verified against maakiopus/linux-pipa-patches 0037, 0061, 0094, 0095, 0207
+// ============================================================================
+
+#define FC_SMB_PPID_CHGR                0x210u
+#define FC_SMB_PPID_USBIN               0x213u
+#define FC_SMB_CHG_ENABLE_CMD           0x42u   // CHGR 0x42 bit 0 (0037, 0095)
+#define FC_SMB_CHG_ENABLE_BIT           (1u << 0)
+#define FC_SMB_FAST_CHG_CURR_CFG        0x61u   // CHGR 0x61 (0037, 0094)
+#define FC_SMB_PIPA_FCC_RAW             0x72u   // 0094: FAST_CHARGE_CURRENT_CFG = 0x72
+#define FC_SMB_USBIN_RT_STS             0x10u   // USBIN 0x310 relative to 0x1000 (0037, 0207)
+#define FC_SMB_USBIN_PLUGIN_BIT         (1u << 4)
+#define FC_SMB_USBIN_CMD_IL             0x40u   // USBIN 0x340 relative to 0x1000 (0037, 0095)
+#define FC_SMB_USBIN_SUSPEND_BIT        (1u << 0)
+#define FC_SMB_USBIN_ICL_CFG            0x70u   // USBIN 0x370 relative to 0x1000 (0037)
+#define FC_SMB_ICL_STEP_MA              50u     // 0037: CURRENT_SCALE_FACTOR = 50000 uA
+#define FC_SMB_ICL_MAX_MA               4950u   // 0037: max 4950000 uA
+#define FC_PIPA_5V3A_OP_SINK_UW         15000000u  // 0061: 5V/3A = 15W
+#define FC_PUMP_MIN_ADVERTISED_MA       1500u   // minimum advertised input current before allowing 2:1 pump
+
+enum fc_input_suspend_mode {
+    FC_SUSPEND_NONE   = 0,  // USB active, charging enabled (0095 val=0)
+    FC_SUSPEND_USB    = 1,  // USB input suspended, charging bit set (0095 val=1)
+    FC_SUSPEND_BYPASS = 2,  // USB active (system power), charging disabled (0095 val=2)
+};
+
+// Always pet the 30 s hardware watchdog (BQ_REG_CTRL1) whenever stage >= 3 is active,
+// even when CHG_EN=0, so the pump controller never resets or latches off in stage 3.
+static inline int fc_watchdog_needs_pet(unsigned stage_done) {
+    return stage_done >= 3u ? 1 : 0;
+}
+
+// Normalize SMB5 USBIN_RT_STS plugin bit to 0/1 (matches linux-pipa-patches 0207).
+static inline int fc_smb_online(uint8_t usbin_rt_sts) {
+    return (usbin_rt_sts & FC_SMB_USBIN_PLUGIN_BIT) ? 1 : 0;
+}
+
+// Encode USBIN input current limit (mA) for SMB5 USBIN_CURRENT_LIMIT_CFG (50 mA/LSB, max 4950 mA).
+static inline uint8_t fc_smb_encode_icl_ma(uint32_t ma) {
+    if (ma > FC_SMB_ICL_MAX_MA) ma = FC_SMB_ICL_MAX_MA;
+    return (uint8_t)(ma / FC_SMB_ICL_STEP_MA);
+}
+
+// Compute SMB5 register values for input_suspend mode (matches linux-pipa-patches 0095).
+static inline int fc_compute_input_suspend_regs(int mode, uint8_t *usbin_cmd_il_val, uint8_t *chg_en_val) {
+    if (!usbin_cmd_il_val || !chg_en_val) return -1;
+    if (mode == FC_SUSPEND_BYPASS) {
+        *usbin_cmd_il_val = 0u;
+        *chg_en_val = 0u;
+        return 0;
+    }
+    if (mode == FC_SUSPEND_USB) {
+        *usbin_cmd_il_val = FC_SMB_USBIN_SUSPEND_BIT;
+        *chg_en_val = FC_SMB_CHG_ENABLE_BIT;
+        return 0;
+    }
+    if (mode == FC_SUSPEND_NONE) {
+        *usbin_cmd_il_val = 0u;
+        *chg_en_val = FC_SMB_CHG_ENABLE_BIT;
+        return 0;
+    }
+    return -2;
+}
+
+// Enforce advertised_ma, 5V/3A sink floor/ceiling, thermal bypass, and input_suspend mode.
+static inline uint32_t fc_effective_icl_ma(int vbus_present, uint32_t advertised_ma,
+                                           int thermal_bypass, int input_suspend_mode) {
+    if (!vbus_present || input_suspend_mode == FC_SUSPEND_USB) return 0u;
+    if (thermal_bypass || input_suspend_mode == FC_SUSPEND_BYPASS) return 500u;
+    uint32_t limit = (advertised_ma > 0u) ? advertised_ma : 3000u;
+    if (limit > FC_SMB_ICL_MAX_MA) limit = FC_SMB_ICL_MAX_MA;
+    return limit;
+}
+
+static inline int fc_advertised_allows_pump(uint32_t advertised_ma, int input_suspend_mode) {
+    if (input_suspend_mode != FC_SUSPEND_NONE) return 0;
+    if (advertised_ma > 0u && advertised_ma < FC_PUMP_MIN_ADVERTISED_MA) return 0;
+    return 1;
+}
+
 #endif  // PIPA_FASTCHARGE_BOARD_H

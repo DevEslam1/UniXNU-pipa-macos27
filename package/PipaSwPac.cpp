@@ -137,14 +137,13 @@ void updateRow(void) {
                  modeName(gCfg.mode));
     } else {
         snprintf(pipa_swpac_row, sizeof pipa_swpac_row,
-                 "swpac: el0=%llu rw=%llu lrc=%llu fc=%llu fm=%llu fj=%llu ft=%llu va=%llu/%llu/%llu m=%s",
+                 "swpac: el0=%llu rw=%llu lrc=%llu s3=%llu ld=%llu ps=%llu va=%llu/%llu/%llu m=%s",
                  static_cast<unsigned long long>(pipa_swpac_el0_traps),
                  static_cast<unsigned long long>(pipa_swpac_patched),
                  static_cast<unsigned long long>(pipa_swpac_ldapr),
-                 static_cast<unsigned long long>(pipa_swpac_fcma),
-                 static_cast<unsigned long long>(pipa_swpac_flagm),
-                 static_cast<unsigned long long>(pipa_swpac_fjcvtzs),
-                 static_cast<unsigned long long>(pipa_swpac_frintts),
+                 static_cast<unsigned long long>(pipa_swpac_sha3),
+                 static_cast<unsigned long long>(pipa_swpac_ldraa),
+                 static_cast<unsigned long long>(pipa_swpac_pstate),
                  static_cast<unsigned long long>(pipa_swpac_el0_va_lo),
                  static_cast<unsigned long long>(pipa_swpac_el0_va_dsc),
                  static_cast<unsigned long long>(pipa_swpac_el0_va_hi),

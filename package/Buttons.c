@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// pipa's power and volume keys for the HID input (drivers/ShengHidInput: native_buttons_set_sink, report 2), `pipa-buttons=1`.
-// A kernel thread reads the PM8150 PON's and GPIO6's RT_STS registers through the SPMI arbiter's observer channels every 10 ms
-// (reads only; nothing in the PMIC is configured), debounces over two reads and passes every change of the pressed set to the
-// sink. The keys and registers are in ButtonsCore.h. The arbiter is the one BootRamoops.c already uses for the restart (version
-// 5, EE 0); that file keeps its own copy of the read for its write path, which runs once at boot_progress_start and at the
-// restart. Built with the kernel's C flags into the display archive (build-native-legacy-display.py), started by
-// LegacyDisplayProbe.cpp's late probe. Not yet run on the tablet.
+// pipa's power and volume keys for the HID input (drivers/ShengHidInput: native_buttons_set_sink, report 2).
+// Default ON (0 bytes in kernel_args) with explicit `pipa-buttons=0` kill-switch (`pipa-buttons=1` remains compatible).
+// A kernel thread reads the PM8150 PON's and GPIO6's RT_STS registers through the SPMI arbiter's observer channels
+// (10 ms active, 40 ms idle polling, 250 ms idle with SPMI IRQ hook attached; reads only), debounces over two reads,
+// classifies press/release/long-press/combo events, and passes every change of the pressed set to the sink.
 #include <stdint.h>
 #include "ButtonsCore.h"
 
@@ -31,6 +29,8 @@ extern int snprintf(char *, unsigned long, const char *, ...);
 char native_buttons_row[120];
 volatile uint32_t native_buttons_changes, native_buttons_mask;
 volatile int native_buttons_error;
+static volatile uint32_t buttons_irq_attached;
+static volatile uint32_t buttons_irq_wake;
 
 static void (*volatile sink)(void *, uint32_t);
 static void *volatile sink_context;
@@ -86,6 +86,7 @@ static void buttons_thread(void *parameter, int wait_result) {
     native_buttons_changes = 1;
     if (rc) {native_buttons_error = -5; return;}
     struct buttons_debounce d = {0, 0, 0};
+    struct btn_classifier cls = {0, 0, 0, 0};
     uint32_t errors = 0;
     // pipa-power-at=<seconds>: one synthesized power press this long after the probe starts, through the same sink the real key uses,
     // so a round can leave the tablet with the display off (iPadOS locks on a power press) instead of burning the panel.
@@ -94,7 +95,10 @@ static void buttons_thread(void *parameter, int wait_result) {
     uint32_t ticks = 0;
     unsigned powerSent = 0;
     for (;;) {
-        IOSleep(buttons_poll_interval_ms(&d, (powerAt && !powerSent) ? 1u : 0u));
+        unsigned irqAttached = __atomic_load_n(&buttons_irq_attached, __ATOMIC_ACQUIRE);
+        unsigned intervalMs = buttons_poll_interval_ms_ex(&d, (powerAt && !powerSent) ? 1u : 0u, irqAttached);
+        IOSleep(intervalMs);
+        __atomic_store_n(&buttons_irq_wake, 0u, __ATOMIC_RELEASE);
         if (powerAt && !powerSent && ++ticks >= powerAt * (1000u / POLL_MS)) {
             powerSent = 1;
             void (*cb)(void *, uint32_t) = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
@@ -108,22 +112,41 @@ static void buttons_thread(void *parameter, int wait_result) {
             native_buttons_changes = native_buttons_changes + 1;
         }
         if (read8(pon, BTN_RT_STS, &pon_sts) || read8(gpio, BTN_RT_STS, &gpio_sts)) {++errors; continue;}
-        if (!buttons_debounce_step(&d, buttons_mask(pon_sts, gpio_sts), 2)) continue;
-        native_buttons_mask = d.stable;
-        void (*callback)(void *, uint32_t) = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
-        if (callback) callback(__atomic_load_n(&sink_context, __ATOMIC_ACQUIRE), d.stable);
-        snprintf(native_buttons_row, sizeof native_buttons_row, "keys %s%s%s(mask %x)%s, pon %02x gpio6 %02x, read errors %u",
-                 (d.stable & BTN_POWER) ? "power " : "", (d.stable & BTN_VOLUME_UP) ? "volume-up " : "",
-                 (d.stable & BTN_VOLUME_DOWN) ? "volume-down " : "", d.stable, callback ? "" : " no sink", pon_sts, gpio_sts, errors);
+        int changed = buttons_debounce_step(&d, buttons_mask(pon_sts, gpio_sts), 2);
+        enum btn_event_kind evt = buttons_classify_event(&cls, d.stable, intervalMs);
+        if (!changed && evt == BTN_EVT_NONE) continue;
+        if (changed) {
+            native_buttons_mask = d.stable;
+            void (*callback)(void *, uint32_t) = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
+            if (callback) callback(__atomic_load_n(&sink_context, __ATOMIC_ACQUIRE), d.stable);
+        }
+        const char *evtName = (evt == BTN_EVT_COMBO_RESET) ? "combo" :
+                              (evt == BTN_EVT_LONG_PRESS)  ? "long"  :
+                              (evt == BTN_EVT_PRESS)       ? "press" :
+                              (evt == BTN_EVT_RELEASE)     ? "rel"   : "chg";
+        snprintf(native_buttons_row, sizeof native_buttons_row,
+                 "keys %s %s%s%s(mask %x)%s, pon %02x gpio6 %02x, err %u irq %u",
+                 evtName,
+                 (d.stable & BTN_POWER) ? "power " : "",
+                 (d.stable & BTN_VOLUME_UP) ? "volume-up " : "",
+                 (d.stable & BTN_VOLUME_DOWN) ? "volume-down " : "",
+                 d.stable, __atomic_load_n(&sink, __ATOMIC_ACQUIRE) ? "" : " no sink",
+                 pon_sts, gpio_sts, errors, irqAttached);
         native_buttons_changes = native_buttons_changes + 1;
     }
 }
 
+void native_buttons_on_spmi_irq(void) {
+    __atomic_store_n(&buttons_irq_attached, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&buttons_irq_wake, 1u, __ATOMIC_RELEASE);
+}
+
+__attribute__((minsize))
 void native_buttons_probe(void) {
     static int started;
-    unsigned on = 1;
-    PE_parse_boot_argn("pipa-buttons", &on, sizeof on);
-    if (started || !on) return;
+    unsigned explicitVal = 1u;
+    int hasExplicit = (PE_parse_boot_argn("pipa-buttons", &explicitVal, sizeof explicitVal) != 0);
+    if (started || !buttons_default_enabled(hasExplicit, explicitVal)) return;
     started = 1;
     void *thread = 0;
     if (kernel_thread_start(buttons_thread, 0, &thread) == 0) thread_deallocate(thread);

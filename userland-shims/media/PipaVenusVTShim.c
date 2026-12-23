@@ -169,3 +169,61 @@ int pipa_vt_bridge_destroy_session(struct pipa_vt_bridge *br, uint32_t session_i
     return -2;
 #endif
 }
+
+// Returns 1 when VideoToolbox must fall back to software decode (disconnected or HFI inactive).
+int pipa_vt_should_fallback_sw(const struct pipa_vt_bridge *br) {
+    if (!br || !br->connected || !br->caps.hfi_ready) return 1;
+    if (pipa_venus_validate_caps(&br->caps) != 0) return 1;
+    return 0;
+}
+
+// iris-gen1 0194: SM8250 HFI Gen1 only accepts display_delay == 0.
+// Returns 0 to keep firmware default (client_set == 0), 1 with *out_decode_order set, or -22 on invalid args.
+int pipa_vt_validate_display_delay(int client_set, int enable, uint32_t delay, int *out_decode_order) {
+    if (!out_decode_order || delay != 0u) return -22;
+    if (!client_set) {
+        *out_decode_order = 0;
+        return 0;
+    }
+    *out_decode_order = enable ? 1 : 0;
+    return 1;
+}
+
+// iris-gen1 0173/0201: compute linear NV12 (128B stride) or P010 (256B stride on width*2) geometry.
+// Rejects UBWC / TP10 formats and out-of-range dimensions.
+int pipa_vt_calc_linear_plane_layout(uint32_t pixfmt, uint32_t width, uint32_t height,
+                                     uint32_t *out_y_stride, uint32_t *out_y_scanlines,
+                                     uint32_t *out_uv_offset, uint32_t *out_total_bytes) {
+    if (!out_y_stride || !out_y_scanlines || !out_uv_offset || !out_total_bytes) return -22;
+    if (width < 64u || height < 64u || width > PIPA_VENUS_MAX_WIDTH || height > 2304u) return -22;
+    uint32_t stride_raw = 0u;
+    uint32_t stride_align = 0u;
+    if (pixfmt == PIPA_VENUS_PIXFMT_NV12) {
+        stride_raw = width;
+        stride_align = 128u;
+    } else if (pixfmt == PIPA_VENUS_PIXFMT_P010) {
+        stride_raw = width * 2u;
+        stride_align = 256u;
+    } else {
+        return -7; // Reject UBWC / QC08 / QC10 / TP10
+    }
+    uint32_t y_stride = (stride_raw + stride_align - 1u) & ~(stride_align - 1u);
+    uint32_t y_scanlines = (height + 31u) & ~31u;
+    uint32_t uv_scanlines = (((height + 1u) / 2u) + 15u) & ~15u;
+    uint32_t y_bytes = y_stride * y_scanlines;
+    uint32_t uv_bytes = y_stride * uv_scanlines;
+    uint32_t total = (y_bytes + uv_bytes + 4095u) & ~4095u;
+    *out_y_stride = y_stride;
+    *out_y_scanlines = y_scanlines;
+    *out_uv_offset = y_bytes;
+    *out_total_bytes = total;
+    return 0;
+}
+
+// iris-gen1 0196: zero filled_len on error completions while preserving pts_us.
+void pipa_vt_normalize_completion(struct pipa_venus_completion *comp) {
+    if (!comp) return;
+    if (comp->error_type != 0u) {
+        comp->filled_len = 0u;
+    }
+}

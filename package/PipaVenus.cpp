@@ -40,6 +40,8 @@ extern "C" {
 #include "VenusBoard.h"
 #include "ExtraDriversPolicy.h"
 
+extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                  uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 extern uint64_t vm_first_phys __attribute__((weak_import));
 extern uint64_t vm_last_phys __attribute__((weak_import));
@@ -65,6 +67,8 @@ constexpr unsigned kMaxSessions = 16u;
 constexpr unsigned kCompletionRingCap = 64u;
 constexpr uint32_t kHfiPerQueueBytes = 4096u;
 constexpr uint32_t kHfiPollLoops = 4000u;
+constexpr uint32_t kVenusIrqStormLimit = 1024u;
+constexpr uint64_t kVenusIrqStormWindowUs = 100000ULL; // 100 ms
 
 struct Region {
     OSSharedPtr<IOMemoryMap> keep;
@@ -76,6 +80,8 @@ struct VenusSessionSlot {
     bool active = false;
     bool configured = false;
     bool started = false;
+    bool displayDelayClientSet = false;
+    bool displayDelayEnable = false;
     uint32_t sessionId = 0;
     uint32_t domain = 0;   // HFI_SESSION_TYPE_DEC / HFI_SESSION_TYPE_ENC
     uint32_t codec = 0;    // HFI_VIDEO_CODEC_H264 / HEVC / VP9 / VP8
@@ -83,8 +89,10 @@ struct VenusSessionSlot {
     uint32_t height = 0;
     uint32_t fps = 30;
     uint32_t colorFmt = HFI_COLOR_FORMAT_NV12;
+    uint32_t bitDepth = HFI_BIT_DEPTH_8;
     uint32_t oppHz = VENUS_OPP_SVS_LOW_HZ;
     struct venus_nv12_layout nv12 = {};
+    struct venus_enc_geometry encGeom = {};
 };
 
 struct VenusState {
@@ -107,6 +115,11 @@ struct VenusState {
 
     bool hfiReady = false;
     bool pilAuthed = false;
+    bool irqAttached = false;
+    volatile uint32_t irqPending = 0;
+    uint32_t irqStormDrops = 0;
+    uint32_t irqBurstCount = 0;
+    uint64_t irqBurstStartAbs = 0;
     uint32_t hwVersion = 0;
     uint32_t nextSessionId = 0x100u;
     VenusSessionSlot sessions[kMaxSessions];
@@ -227,13 +240,56 @@ ScmRes scmCall(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t
     return out;
 }
 
-void formatRow(unsigned row, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+__attribute__((minsize, format(printf, 2, 3)))
+void formatRow(unsigned row, const char *fmt, ...);
 void formatRow(unsigned row, const char *fmt, ...) {
     if (row >= 4u) return;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(native_venus_rows[row], sizeof native_venus_rows[row], fmt, ap);
     va_end(ap);
+}
+
+// Hardware SPI 174 (INTID 206) ISR with storm guard.
+// Clears A2H interrupt and marks pending work for lock-safe HFI queue drain;
+// masks A2H momentarily and increments irqStormDrops if burst exceeds kVenusIrqStormLimit.
+void venusIrqHandler(void *) {
+    if (!gVenus.mmio.va) return;
+    uint64_t nowAbs = mach_absolute_time();
+    uint64_t nowUs = 0;
+    absolutetime_to_nanoseconds(nowAbs, &nowUs);
+    nowUs /= 1000ULL;
+
+    if (gVenus.irqBurstStartAbs == 0ULL || (nowUs - gVenus.irqBurstStartAbs) > kVenusIrqStormWindowUs) {
+        gVenus.irqBurstStartAbs = nowUs;
+        gVenus.irqBurstCount = 1u;
+    } else if (++gVenus.irqBurstCount > kVenusIrqStormLimit) {
+        uint32_t mask = rd32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK);
+        wr32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK, mask | VENUS_WRAPPER_INTR_A2H);
+        gVenus.irqStormDrops++;
+        __atomic_store_n(&gVenus.irqPending, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    struct venus_io io = { &gVenus, venusIoRd, venusIoWr, venusIoDelayUs };
+    uint32_t st = venus_iris2_ack_irq(&io);
+    if (st & (VENUS_WRAPPER_INTR_A2H | VENUS_WRAPPER_INTR_A2HWD_V6)) {
+        gVenus.irqCount++;
+        __atomic_store_n(&gVenus.irqPending, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+__attribute__((minsize))
+bool attachVenusIrq() {
+    if (gVenus.irqAttached) return true;
+    if (&armcpu_spi_attach == nullptr || !gVenus.mmio.va) return false;
+    uint32_t readback = 0u;
+    uint64_t router = ~0ULL;
+    if (armcpu_spi_attach(VENUS_GIC_INTID, false, venusIrqHandler, nullptr, &readback, &router) == kIOReturnSuccess) {
+        gVenus.irqAttached = true;
+        return true;
+    }
+    return false;
 }
 
 int pushCompletionLocked(const struct venus_hfi_msg_info &mi) {
@@ -300,6 +356,7 @@ void hfiDrainMessagesLocked(const struct venus_io &io) {
     }
 }
 
+__attribute__((minsize))
 int pilLoadAndAuthVenus(const uint8_t *fw, size_t fwSize) {
     // 1. Refuse to load if video_mem (0x86e00000+0x500000) overlaps XNU's managed RAM
     if (&vm_first_phys && &vm_last_phys &&
@@ -375,6 +432,7 @@ int pilLoadAndAuthVenus(const uint8_t *fw, size_t fwSize) {
     return 0;
 }
 
+__attribute__((minsize))
 int initHfiAndSysHandshake(const struct venus_io &io) {
     // Allocate HFI queue table + 3x4 KiB rings strictly below VENUS_DMA_ADDR_LIMIT (0xe0000000)
     const uint32_t qBytes = venus_align_up(venus_hfi_table_header_bytes() + kHfiPerQueueBytes * VENUS_IFACEQ_NUM, 4096u);
@@ -470,6 +528,10 @@ public:
         setProperty("PasId", static_cast<uint64_t>(VENUS_PAS_ID), 32);
         setProperty("GicIntId", static_cast<uint64_t>(VENUS_GIC_INTID), 32);
         setProperty("HfiReady", gVenus.hfiReady);
+        setProperty(smmu_dma_noncoherent_key(), kOSBooleanTrue);
+        setProperty("DisplayDelaySupport", true);
+        setProperty("DisplayDelayMax", static_cast<uint64_t>(0u), 32);
+        setProperty("IrqAttached", gVenus.irqAttached);
         registerService();
         return true;
     }
@@ -597,8 +659,13 @@ public:
             slot->height = req.height;
             slot->fps = req.fps;
             slot->colorFmt = hfiFmt;
+            // iris-gen1 0201: publish decoded bit depth before selecting P010/NV12 capture format.
+            slot->bitDepth = (hfiFmt == HFI_COLOR_FORMAT_P010) ? HFI_BIT_DEPTH_10 : HFI_BIT_DEPTH_8;
             slot->oppHz = opp;
             slot->nv12 = layout;
+            if (slot->domain == HFI_SESSION_TYPE_ENC) {
+                (void)venus_enc_calc_geometry(req.width, req.height, 0u, 0u, &slot->encGeom);
+            }
             slot->configured = true;
 
             if (gVenus.hfiReady) {
@@ -607,15 +674,42 @@ public:
                 struct venus_hfi_session_hdr cmd;
                 uint32_t rawBuf = (slot->domain == HFI_SESSION_TYPE_DEC) ? HFI_BUFFER_OUTPUT : HFI_BUFFER_INPUT;
                 // iris-gen1 0195: SM8250 VP9 decode requires explicit non-secure session before LOAD_RESOURCES.
-                if (slot->domain == HFI_SESSION_TYPE_DEC && slot->codec == HFI_VIDEO_CODEC_VP9) {
+                if (venus_vp9_needs_nonsecure_init(slot->domain, slot->codec)) {
                     struct venus_hfi_session_prop_u32_pkt sec;
                     venus_pkt_session_set_secure(&sec, req.session_id, 0u);
                     (void)hfiSendCmdLocked(io, &sec, false);
                 }
-                venus_pkt_session_set_framesize(&fsz, req.session_id, rawBuf, req.width, req.height);
+                // iris-gen1 0194: preserve firmware default output order unless client explicitly sets control.
+                if (slot->domain == HFI_SESSION_TYPE_DEC) {
+                    uint32_t order = 0u;
+                    if (venus_dec_display_delay_order(slot->displayDelayClientSet ? 1 : 0,
+                                                      slot->displayDelayEnable ? 1 : 0,
+                                                      0u, &order) == 1) {
+                        struct venus_hfi_session_prop_u32_pkt oo;
+                        if (venus_pkt_session_set_output_order(&oo, req.session_id, order) == 0) {
+                            (void)hfiSendCmdLocked(io, &oo, false);
+                        }
+                    }
+                }
+                // iris-gen1 0191: on encoder send visible requested crop size, not aligned buffer size.
+                uint32_t hfiW = req.width;
+                uint32_t hfiH = req.height;
+                if (slot->domain == HFI_SESSION_TYPE_ENC) {
+                    venus_enc_frame_size_for_hfi(&slot->encGeom, &hfiW, &hfiH);
+                }
+                venus_pkt_session_set_framesize(&fsz, req.session_id, rawBuf, hfiW, hfiH);
                 (void)hfiSendCmdLocked(io, &fsz, false);
                 if (venus_pkt_session_set_format(&cf, req.session_id, rawBuf, hfiFmt) == 0) {
                     (void)hfiSendCmdLocked(io, &cf, false);
+                }
+                // iris-gen1 0173/0201: send requested 256B P010 / 128B NV12 plane stride constraints.
+                if (slot->domain == HFI_SESSION_TYPE_DEC) {
+                    struct venus_plane_constraints pc;
+                    struct venus_hfi_session_prop_constraints_pkt pcp;
+                    if (venus_capture_constraints_init(hfiFmt, &pc) == 0 &&
+                        venus_pkt_session_set_plane_constraints(&pcp, req.session_id, &pc) == 0) {
+                        (void)hfiSendCmdLocked(io, &pcp, false);
+                    }
                 }
                 if (!slot->started) {
                     venus_pkt_session_cmd(&cmd, req.session_id, HFI_CMD_SESSION_LOAD_RESOURCES);
@@ -687,16 +781,27 @@ public:
                 break;
             }
             if (gVenus.hfiReady) {
-                uint32_t st = venus_iris2_ack_irq(&io);
-                if (st & VENUS_WRAPPER_INTR_A2H) gVenus.irqCount++;
+                if (__atomic_exchange_n(&gVenus.irqPending, 0u, __ATOMIC_ACQUIRE) != 0u || !gVenus.irqAttached) {
+                    uint32_t st = venus_iris2_ack_irq(&io);
+                    if (st & VENUS_WRAPPER_INTR_A2H) gVenus.irqCount++;
+                }
                 hfiDrainMessagesLocked(io);
+                if (gVenus.irqAttached && gVenus.irqStormDrops != 0u && gVenus.mmio.va) {
+                    uint32_t mask = rd32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK);
+                    if (mask & VENUS_WRAPPER_INTR_A2H) {
+                        wr32(gVenus.mmio.va, VENUS_REG_WRAPPER_INTR_MASK, mask & ~VENUS_WRAPPER_INTR_A2H);
+                    }
+                }
             }
             struct venus_hfi_msg_info mi;
             if (!popCompletionLocked(mi)) { ret = kIOReturnNotFound; break; }
-            // iris-gen1 0196: preserve pts_us even on error buffers.
+            // iris-gen1 0196: zero payload on error buffers while preserving pts_us.
+            uint32_t filledLen = 0u;
+            uint64_t ptsUs = 0ULL;
+            venus_completion_preserve_pts(&mi, &filledLen, &ptsUs);
             struct pipa_venus_completion comp = {
-                mi.pkt_type, mi.session_id, mi.tag, mi.filled_len,
-                mi.error_type, mi.flags, mi.timestamp_us
+                mi.pkt_type, mi.session_id, mi.tag, filledLen,
+                mi.error_type, mi.flags, ptsUs
             };
             memcpy(args->structureOutput, &comp, sizeof(comp));
             args->structureOutputSize = sizeof(comp);
@@ -865,12 +970,26 @@ extern "C" void pipa_venus_probe(void) {
         return;
     }
 
-    formatRow(2, "venus s3 ok pas=%u span=%x hfi_da=%x ver=%x",
-              VENUS_PAS_ID, gVenus.elfInfo.load_span, gVenus.ring.base_da, gVenus.hwVersion);
+    // Attach hardware SPI 174 (INTID 206) IRQ; fall back cleanly to polling if attach fails.
+    bool irqOk = attachVenusIrq();
+    formatRow(2, "venus s3 ok pas=%u span=%x hfi_da=%x ver=%x irq=%s",
+              VENUS_PAS_ID, gVenus.elfInfo.load_span, gVenus.ring.base_da, gVenus.hwVersion,
+              irqOk ? "hw" : "poll");
     native_venus_stage_done = 3u;
     if (stage < 4u) return;
 
     // ---- Stage 4: Publish PipaVenusService + PipaVenusUserClient ----
+    // PipaVenus.cpp is compiled in the first-pass archive with standard __mod_init_func;
+    // verify OSMetaClass registration instead of re-invoking preModLoad/static_init.
+    const OSSymbol *svcSym = OSSymbol::withCStringNoCopy("PipaVenusService");
+    const OSMetaClass *svcMeta = svcSym ? OSMetaClass::getMetaClassWithName(svcSym) : nullptr;
+    if (svcSym) svcSym->release();
+    if (!svcMeta) {
+        native_venus_error = -49;
+        formatRow(3, "venus s4 err=-49 PipaVenusService OSMetaClass not registered");
+        return;
+    }
+
     if (!gVenusService) {
         PipaVenusService *svc = OSTypeAlloc(PipaVenusService);
         if (svc && svc->init()) {
@@ -889,6 +1008,7 @@ extern "C" void pipa_venus_probe(void) {
         formatRow(3, "venus s4 err=-50 IOService publish failed");
         return;
     }
-    formatRow(3, "venus s4 ok svc=PipaVenusService codecs=H264,HEVC,VP9 irq=%u", VENUS_GIC_INTID);
+    formatRow(3, "venus s4 ok svc=PipaVenusService codecs=H264,HEVC,VP9 irq=%u(%s)",
+              VENUS_GIC_INTID, irqOk ? "hw" : "poll");
     native_venus_stage_done = 4u;
 }

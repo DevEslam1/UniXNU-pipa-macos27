@@ -28,6 +28,7 @@
 #include "NativeBatteryBoard.h"
 
 extern "C" int pipa_fastcharge_pump_active(void) __attribute__((weak_import));
+extern "C" int pipa_fastcharge_get_vbus_ibus(int *vbus_mv, int *ibus_ma) __attribute__((weak_import));
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 uint64_t ml_io_map(uint64_t phys_addr, uint64_t size);
@@ -57,6 +58,7 @@ void native_battery_static_init(void) __asm__("__GLOBAL__sub_I_NativeBattery.cpp
 
 struct battery_sample {
     unsigned percent, stage, charge_enable, wd_en_cfg, wd_cfg, soc_raw, temp_step;
+    unsigned charge_full_mah, charge_now_mah, cycle_count;
     int voltage_mv, current_ma, temp_centi_c, temp_error;
     bool present, external, charging, full, temp_valid, temp_sram;
 };
@@ -64,6 +66,7 @@ struct battery_sample {
 static battery_sample gSample;
 static unsigned gMode = 1;
 static unsigned gFailures;
+static bool gHasValidSample;
 
 char native_battery_row[120];
 volatile unsigned native_battery_changes;
@@ -180,7 +183,7 @@ static int fg_sram_read16(uint16_t word, uint16_t *value, unsigned *step) {
 }
 
 // The SRAM word as hexadecimal, once per distinct value: only a word whose decoded value is impossible is reported.
-static void log_temp_raw(uint16_t raw, int centi) {
+__attribute__((minsize)) static void log_temp_raw(uint16_t raw, int centi) {
     static int last = -1;
     if ((int)raw == last) return;
     last = (int)raw;
@@ -263,11 +266,14 @@ static int sample_now(battery_sample *s) {
     s->voltage_mv = battery_voltage_uv(vbat) / 1000;
     s->percent = battery_effective_percent(battery_percent(soc[0]), s->voltage_mv);
     s->current_ma = -battery_current_ua(ibat) / 1000;
+    s->charge_full_mah = battery_charge_full_mah(0u, 0);  // fallback to BAT_DESIGN_MAH (0206: no learned cap in qcom_fg)
+    s->charge_now_mah = battery_charge_now_mah(s->charge_full_mah, s->percent);
+    s->cycle_count = 0u;
     s->stage = stage & 7u;
     s->charge_enable = enable & 1u;
     s->wd_en_cfg = wd51;
     s->wd_cfg = wd;
-    s->external = (usbin & BAT_SMB_USBIN_PLUGIN) != 0;
+    s->external = battery_online(usbin) != 0;
     // Pet SMB5 bark/bite watchdog (0x216:0x43) when armed on plugin so charging does not halt after 16-24 s.
     if (gMode == 1 && gMiscCh && battery_wdog_needs_pet(wd51, s->external ? 1 : 0)) {
         (void)write8(gMiscCh, BAT_SMB_WDOG_PET, BAT_SMB_WDOG_PET_BIT);
@@ -346,18 +352,25 @@ void NativeBattery::update(const battery_sample &s) {
     setNumber(fAvgTimeToEmpty, s.charging ? (long long)BAT_TIME_UNKNOWN : (long long)avgMinutes);
     setNumber(fAvgTimeToFull, s.charging ? (long long)avgMinutes : (long long)BAT_TIME_UNKNOWN);
     setNumber(fInstantTimeToEmpty, s.charging ? (long long)BAT_TIME_UNKNOWN : (long long)instMinutes);
-    setNumber(fCycleCount, 0);
+    const unsigned fullMah = s.charge_full_mah ? s.charge_full_mah : BAT_DESIGN_MAH;
+    const unsigned nowMah = s.present ? (s.charge_now_mah ? s.charge_now_mah : battery_charge_now_mah(fullMah, s.percent)) : 0u;
+    setNumber(fCycleCount, s.cycle_count);
     if (s.external) {
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             const bool fcActive = (&pipa_fastcharge_pump_active != nullptr && pipa_fastcharge_pump_active() != 0);
-            unsigned watts = battery_adapter_watts(1, s.voltage_mv, fEmaCurrentMa);
-            if (fcActive && watts < 33u) watts = 33u;
-            int magMa = fEmaCurrentMa < 0 ? -fEmaCurrentMa : fEmaCurrentMa;
+            int vbusMv = 0, ibusMa = 0;
+            const bool hasBus = (&pipa_fastcharge_get_vbus_ibus != nullptr &&
+                                 pipa_fastcharge_get_vbus_ibus(&vbusMv, &ibusMa) == 0 &&
+                                 vbusMv > 0 && ibusMa > 0);
+            unsigned watts = battery_adapter_watts_measured(1, hasBus ? vbusMv : 0, hasBus ? ibusMa : 0,
+                                                            s.voltage_mv, fEmaCurrentMa);
+            int magMa = hasBus ? ibusMa : (fEmaCurrentMa < 0 ? -fEmaCurrentMa : fEmaCurrentMa);
+            int repVoltMv = hasBus ? vbusMv : (s.voltage_mv > 0 ? s.voltage_mv : 5000);
             OSNumber *nWatts = OSNumber::withNumber((unsigned long long)watts, 32);
             OSNumber *nCur = OSNumber::withNumber((unsigned long long)magMa, 32);
-            OSNumber *nVolt = OSNumber::withNumber((unsigned long long)(s.voltage_mv > 0 ? s.voltage_mv : 5000), 32);
-            OSString *desc = OSString::withCString(fcActive ? "USB-C 33W Fast Charger" : "USB-C Power Adapter");
+            OSNumber *nVolt = OSNumber::withNumber((unsigned long long)repVoltMv, 32);
+            OSString *desc = OSString::withCString(fcActive ? "USB-C Fast Charger" : "USB-C Power Adapter");
             if (nWatts) { adapter->setObject("Watts", nWatts); nWatts->release(); }
             if (nCur) { adapter->setObject("Current", nCur); nCur->release(); }
             if (nVolt) { adapter->setObject("Voltage", nVolt); nVolt->release(); }
@@ -372,9 +385,9 @@ void NativeBattery::update(const battery_sample &s) {
     setPSProperty(fFullyCharged, s.full ? kOSBooleanTrue : kOSBooleanFalse);
     setNumber(fDesignCapacity, BAT_DESIGN_MAH);
     setNumber(fInstantAmperage, s.current_ma);
-    setNumber(fRawCurrentCap, s.present ? ((long long)s.percent * BAT_DESIGN_MAH / 100) : 0);
-    setNumber(fRawMaxCap, BAT_DESIGN_MAH);
-    setNumber(fNominalCap, BAT_DESIGN_MAH);
+    setNumber(fRawCurrentCap, nowMah);
+    setNumber(fRawMaxCap, fullMah);
+    setNumber(fNominalCap, fullMah);
 #if defined(XNU_TARGET_OS_OSX) || (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
     if (s.temp_valid) setNumber(fTemperature, battery_temp_deci_kelvin(s.temp_centi_c));
 #else
@@ -466,7 +479,7 @@ static void publish_row(const battery_sample &s) {
 
 // The interleaved-memory status registers, once per distinct failure: which step stopped the SRAM temperature read and
 // what the gauge's memory interface reported at that moment.
-static void log_temp_failure(const battery_sample &s) {
+__attribute__((minsize)) static void log_temp_failure(const battery_sample &s) {
     static int last_error = 1, last_step = 1;
     if (s.temp_valid || (s.temp_error == last_error && (int)s.temp_step == last_step)) return;
     last_error = s.temp_error;
@@ -541,10 +554,14 @@ static void battery_thread(void *argument, int result) {
     for (;;) {
         battery_sample sample = {};
         if (sample_now(&sample)) {
-            native_battery_error = -1;
-            if (!gFailures++) {
-                snprintf(native_battery_row, sizeof native_battery_row, "no sample, the gauge did not answer");
-                native_battery_changes = native_battery_changes + 1;
+            ++gFailures;
+            if (battery_should_report_failure(gFailures, gHasValidSample ? 1 : 0)) {
+                native_battery_error = -1;
+                if (gFailures == 1u || gFailures == BAT_CONSECUTIVE_FAIL_LIMIT) {
+                    snprintf(native_battery_row, sizeof native_battery_row,
+                             "no sample, the gauge did not answer (miss %u)", gFailures);
+                    native_battery_changes = native_battery_changes + 1;
+                }
             }
         } else {
             bool changed = first || sample.percent != gSample.percent || sample.charging != gSample.charging ||
@@ -554,6 +571,7 @@ static void battery_thread(void *argument, int result) {
                            sample.temp_error != gSample.temp_error || sample.temp_step != gSample.temp_step;
             first = false;
             gSample = sample;
+            gHasValidSample = true;
             gFailures = 0;
             native_battery_error = 0;
             log_temp_failure(sample);

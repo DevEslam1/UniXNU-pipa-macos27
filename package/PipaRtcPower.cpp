@@ -28,6 +28,9 @@ volatile uint32_t *gSpmiCore = nullptr;
 volatile uint32_t *gSpmiCnfg = nullptr;
 volatile uint32_t *gRtcObs = nullptr;
 volatile uint32_t *gSdam2Obs = nullptr;
+volatile uint32_t *gSdam2Chnl = nullptr;
+volatile uint32_t *gAlarmObs = nullptr;
+volatile uint32_t *gAlarmChnl = nullptr;
 uint32_t gSdamRtcOffset = 0u;
 uint32_t gApidCount = 0;
 int gHasReset2 = 0;
@@ -47,6 +50,7 @@ inline int64_t psciSmc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
     return static_cast<int64_t>(x0);
 }
 
+__attribute__((minsize))
 volatile uint32_t *mapPageOffset(uint64_t phys) {
     uint64_t page = phys & ~0xFFFULL;
     uint64_t off = phys & 0xFFFULL;
@@ -55,6 +59,7 @@ volatile uint32_t *mapPageOffset(uint64_t phys) {
     return reinterpret_cast<volatile uint32_t *>(va + off);
 }
 
+__attribute__((minsize))
 int spmiFindApid(uint16_t ppid) {
     if (!gSpmiCore || !gSpmiCnfg) return -1;
     int found = -1;
@@ -66,6 +71,12 @@ int spmiFindApid(uint16_t ppid) {
         }
     }
     return found;
+}
+
+__attribute__((minsize))
+int spmiApidOwnedByEe0(int apid) {
+    if (!gSpmiCnfg || apid < 0 || static_cast<uint32_t>(apid) >= gApidCount) return 0;
+    return (gSpmiCnfg[(RTCP_SPMI_CNFG_OWNER + 4u * static_cast<uint32_t>(apid)) / 4u] & 7u) == 0u ? 1 : 0;
 }
 
 int spmiReadByte(volatile uint32_t *obs, uint8_t reg, uint8_t *outVal) {
@@ -82,6 +93,21 @@ int spmiReadByte(volatile uint32_t *obs, uint8_t reg, uint8_t *outVal) {
     return -3;
 }
 
+__attribute__((minsize))
+int spmiWriteByte(volatile uint32_t *chnl, uint8_t reg, uint8_t val) {
+    if (!chnl) return -1;
+    chnl[RTCP_SPMI_WDATA0 / 4u] = val;
+    chnl[RTCP_SPMI_CMD / 4u] = static_cast<uint32_t>(reg) << 4;
+    for (uint32_t poll = 0; poll < 50000u; ++poll) {
+        uint32_t st = chnl[RTCP_SPMI_STATUS / 4u];
+        if (st & 1u) {
+            if (st & 0xFF00u) return -2;
+            return 0;
+        }
+    }
+    return -3;
+}
+
 int spmiReadU32(volatile uint32_t *obs, uint8_t baseReg, uint32_t *outVal) {
     uint8_t b[4] = {};
     for (uint8_t i = 0; i < 4u; ++i) {
@@ -92,6 +118,33 @@ int spmiReadU32(volatile uint32_t *obs, uint8_t baseReg, uint32_t *outVal) {
     return 0;
 }
 
+__attribute__((minsize))
+int spmiWriteU32(volatile uint32_t *chnl, uint8_t baseReg, uint32_t val) {
+    uint8_t b[4] = {};
+    rtcp_encode_u32_le(val, b);
+    for (uint8_t i = 0; i < 4u; ++i) {
+        int rc = spmiWriteByte(chnl, static_cast<uint8_t>(baseReg + i), b[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+// Write and readback-verify PM8150 SDAM2 `rtc_offset@bc` (4 bytes LE) so wall-clock updates persist across reboots.
+__attribute__((minsize))
+int rtc_sdam2_write_offset(uint32_t rawRtc, uint32_t newOffset) {
+    if (!gSdam2Chnl || !gSdam2Obs) return -1;
+    if (!rtcp_validate_sdam2_write(rawRtc, newOffset)) return -2;
+    int rc = spmiWriteU32(gSdam2Chnl, RTCP_SDAM2_RTC_OFFSET_REG, newOffset);
+    if (rc != 0) return rc;
+    uint32_t readback = 0u;
+    rc = spmiReadU32(gSdam2Obs, RTCP_SDAM2_RTC_OFFSET_REG, &readback);
+    if (rc != 0) return rc;
+    if (readback != newOffset) return -4;
+    gSdamRtcOffset = newOffset;
+    return 0;
+}
+
+__attribute__((minsize))
 int pipaPsciHaltRestart(unsigned int type) {
     uint32_t fn = rtcp_select_halt_fn(type, gHasReset2);
     if (fn == RTCP_PSCI_SYSTEM_OFF && gHasSystemOff) {
@@ -109,10 +162,13 @@ int pipaPsciHaltRestart(unsigned int type) {
     return -1;
 }
 
+__attribute__((minsize))
 void publishTelemetry(uint32_t epoch, int rtcEn, const char *note) {
     snprintf(native_rtcpower_row, sizeof(native_rtcpower_row),
-             "RTCP ep=%u en=%d psci=off:%d/rst:%d/rst2:%d err=%d %s",
-             epoch, rtcEn, gHasSystemOff, gHasSystemReset, gHasReset2,
+             "RTCP ep=%u en=%d sdam=%d alm=%d psci=off:%d/rst:%d/rst2:%d err=%d %s",
+             epoch, rtcEn, gSdam2Chnl ? 2 : (gSdam2Obs ? 1 : 0),
+             gAlarmChnl ? 2 : (gAlarmObs ? 1 : 0),
+             gHasSystemOff, gHasSystemReset, gHasReset2,
              native_rtcpower_error, note ? note : "");
     IOService *root = IOService::getPlatform();
     if (!root) return;
@@ -122,6 +178,8 @@ void publishTelemetry(uint32_t epoch, int rtcEn, const char *note) {
         svc->setName("PipaRtcPower");
         svc->setProperty("RtcEpochSec", static_cast<unsigned long long>(epoch), 32);
         svc->setProperty("RtcEnabled", rtcEn ? kOSBooleanTrue : kOSBooleanFalse);
+        svc->setProperty("Sdam2Writable", gSdam2Chnl ? kOSBooleanTrue : kOSBooleanFalse);
+        svc->setProperty("RtcAlarmPresent", gAlarmObs ? kOSBooleanTrue : kOSBooleanFalse);
         svc->setProperty("PsciSystemOffSupported", gHasSystemOff ? kOSBooleanTrue : kOSBooleanFalse);
         svc->setProperty("PsciSystemResetSupported", gHasSystemReset ? kOSBooleanTrue : kOSBooleanFalse);
         svc->setProperty("PsciSystemReset2Supported", gHasReset2 ? kOSBooleanTrue : kOSBooleanFalse);
@@ -151,10 +209,33 @@ extern "C" int pipa_rtc_read_epoch(uint32_t *out_sec) {
     return -4;
 }
 
-extern "C" void pipa_rtcpower_probe(void) {
-    unsigned en = 0u;
-    PE_parse_boot_argn("pipa-rtcpower", &en, sizeof(en));
-    if (!en) return;
+extern "C" __attribute__((minsize)) int pipa_rtc_set_epoch(uint32_t epoch_sec) {
+    if (!gRtcObs || !gSdam2Chnl || !gSdam2Obs) return -1;
+    uint32_t rawRtc = 0u;
+    int rc = spmiReadU32(gRtcObs, RTCP_RTC_READ_DATA0, &rawRtc);
+    if (rc != 0) return rc;
+    uint32_t newOff = 0u;
+    if (rtcp_compute_sdam2_offset(rawRtc, epoch_sec, &newOff) != 0) return -2;
+    rc = rtc_sdam2_write_offset(rawRtc, newOff);
+    if (rc == 0) native_rtcpower_epoch = rtcp_effective_epoch(rawRtc, newOff);
+    return rc;
+}
+
+extern "C" __attribute__((minsize)) int pipa_rtc_alarm_program(uint32_t alarm_epoch_sec) {
+    if (!gAlarmChnl || !gAlarmObs || !rtcp_epoch_plausible(alarm_epoch_sec)) return -1;
+    // Convert desired Unix epoch back to raw PM8150 RTC counter space using SDAM2 offset.
+    uint32_t rawAlarm = alarm_epoch_sec - gSdamRtcOffset;
+    int rc = spmiWriteByte(gAlarmChnl, RTCP_RTC_ALARM_CTRL, 0u);
+    if (rc != 0) return rc;
+    rc = spmiWriteU32(gAlarmChnl, RTCP_RTC_ALARM_DATA0, rawAlarm);
+    if (rc != 0) return rc;
+    return spmiWriteByte(gAlarmChnl, RTCP_RTC_ALARM_CTRL, RTCP_RTC_ALARM_CTRL_ENABLE);
+}
+
+extern "C" __attribute__((minsize)) void pipa_rtcpower_probe(void) {
+    unsigned explicitVal = 1u;
+    int hasExplicit = (PE_parse_boot_argn("pipa-rtcpower", &explicitVal, sizeof(explicitVal)) != 0);
+    if (!rtcp_default_enabled(hasExplicit, explicitVal)) return;
 
     // 1. Probe PSCI 1.0 shutdown/reset features via SMC.
     int64_t ver = psciSmc(RTCP_PSCI_VERSION, 0, 0, 0);
@@ -197,15 +278,27 @@ extern "C" void pipa_rtcpower_probe(void) {
     uint8_t ctrl = 0;
     int rtcEn = (spmiReadByte(gRtcObs, RTCP_RTC_CTRL, &ctrl) == 0 && (ctrl & RTCP_RTC_CTRL_ENABLE)) ? 1 : 0;
 
-    // 2b. Optional PM8150 SDAM2 rtc_offset@bc (read-only; linux-pipa-patches 0205).
+    // 2b. PM8150 SDAM2 rtc_offset@bc (read/write channel only when owned by EE 0; linux-pipa-patches 0205).
     int sdamApid = spmiFindApid(RTCP_PM8150_SDAM2_PPID);
     if (sdamApid >= 0) {
         gSdam2Obs = mapPageOffset(RTCP_SPMI_OBSRVR + RTCP_SPMI_OBS_STRIDE * static_cast<uint64_t>(sdamApid));
+        if (spmiApidOwnedByEe0(sdamApid)) {
+            gSdam2Chnl = mapPageOffset(RTCP_SPMI_CHNLS + RTCP_SPMI_CHNL_STRIDE * static_cast<uint64_t>(sdamApid));
+        }
         if (gSdam2Obs) {
             uint32_t off = 0u;
             if (spmiReadU32(gSdam2Obs, RTCP_SDAM2_RTC_OFFSET_REG, &off) == 0) {
                 gSdamRtcOffset = off;
             }
+        }
+    }
+
+    // 2c. Optional PM8150 RTC_ALARM (PPID 0x0061, pm8941_rtc_regs).
+    int almApid = spmiFindApid(RTCP_PM8150_RTC_ALARM_PPID);
+    if (almApid >= 0) {
+        gAlarmObs = mapPageOffset(RTCP_SPMI_OBSRVR + RTCP_SPMI_OBS_STRIDE * static_cast<uint64_t>(almApid));
+        if (spmiApidOwnedByEe0(almApid)) {
+            gAlarmChnl = mapPageOffset(RTCP_SPMI_CHNLS + RTCP_SPMI_CHNL_STRIDE * static_cast<uint64_t>(almApid));
         }
     }
 

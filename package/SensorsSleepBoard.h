@@ -603,4 +603,192 @@ static inline int sleep_telemetry_is_dirty(struct sleep_telemetry_cache *c,
     return 1;
 }
 
+// ---- Wakeup-Source Accounting, Ordered Suspend/Resume Hooks, Warm-Resume Gating & RPMh Deltas ----
+// Nanosic 8030 keyboard folio wake pin (patches/pipa-local/0241-arm64-dts-qcom-pipa-describe-the-Nanosic-status-line.patch).
+#define SLEEP_GPIO_NANOSIC_STATUS   46u
+
+// Wakeup source bitmask (verified: ButtonsCore.h kpdpwr, Linux 0052 GPIO 110, PM8150 RTC_ALARM 0x0061, Linux 0241 GPIO 46).
+#define SLEEP_WAKE_NONE             0u
+#define SLEEP_WAKE_POWER_KEY        (1u << 0)
+#define SLEEP_WAKE_LID_HALL         (1u << 1)
+#define SLEEP_WAKE_RTC_ALARM        (1u << 2)
+#define SLEEP_WAKE_NANOSIC          (1u << 3)
+#define SLEEP_WAKE_FOLIO_HALL       (1u << 4)
+#define SLEEP_WAKE_DEFAULT_MASK     (SLEEP_WAKE_POWER_KEY | SLEEP_WAKE_LID_HALL | \
+                                     SLEEP_WAKE_RTC_ALARM | SLEEP_WAKE_NANOSIC | \
+                                     SLEEP_WAKE_FOLIO_HALL)
+
+struct sleep_wakeup_stats {
+    uint32_t enabled_mask;
+    uint32_t last_source;
+    uint32_t total_wakes;
+    uint32_t ignored_wakes;
+    uint32_t per_source[5];
+};
+
+static inline void sleep_wakeup_init(struct sleep_wakeup_stats *ws, uint32_t enabled_mask) {
+    if (!ws) return;
+    ws->enabled_mask  = enabled_mask & SLEEP_WAKE_DEFAULT_MASK;
+    ws->last_source   = SLEEP_WAKE_NONE;
+    ws->total_wakes   = 0u;
+    ws->ignored_wakes = 0u;
+    for (unsigned i = 0; i < 5u; ++i) ws->per_source[i] = 0u;
+}
+
+static inline int sleep_wakeup_is_allowed(const struct sleep_wakeup_stats *ws, uint32_t src_mask) {
+    if (!ws || src_mask == SLEEP_WAKE_NONE) return 0;
+    return ((ws->enabled_mask & src_mask) != 0u) ? 1 : 0;
+}
+
+static inline int sleep_wakeup_record(struct sleep_wakeup_stats *ws, uint32_t src_mask) {
+    if (!ws || src_mask == SLEEP_WAKE_NONE) return 0;
+    uint32_t allowed = src_mask & ws->enabled_mask;
+    if (allowed == 0u) {
+        ws->ignored_wakes++;
+        return 0;
+    }
+    ws->last_source = allowed;
+    ws->total_wakes++;
+    for (unsigned i = 0; i < 5u; ++i) {
+        if (allowed & (1u << i)) ws->per_source[i]++;
+    }
+    return 1;
+}
+
+// Ordered peripheral suspend/resume hook registry:
+//   Suspend runs forward (0..6): Display -> Audio -> USB -> Wi-Fi -> BT -> Input -> UFS.
+//   Resume runs reverse (6..0):  UFS -> Input -> BT -> Wi-Fi -> USB -> Audio -> Display.
+enum sleep_subsys_id {
+    SLEEP_SUBSYS_DISPLAY = 0,
+    SLEEP_SUBSYS_AUDIO   = 1,
+    SLEEP_SUBSYS_USB     = 2,
+    SLEEP_SUBSYS_WIFI    = 3,
+    SLEEP_SUBSYS_BT      = 4,
+    SLEEP_SUBSYS_INPUT   = 5,
+    SLEEP_SUBSYS_UFS     = 6,
+    SLEEP_SUBSYS_COUNT   = 7,
+};
+
+typedef int (*sleep_hook_fn)(void *ctx);
+
+struct sleep_hook_entry {
+    const char   *name;
+    sleep_hook_fn suspend;
+    sleep_hook_fn resume;
+    void         *ctx;
+    uint8_t       registered;
+};
+
+struct sleep_hook_registry {
+    struct sleep_hook_entry entries[SLEEP_SUBSYS_COUNT];
+    uint32_t suspended_mask;
+    uint32_t registered_count;
+    int      last_error;
+    int      last_error_subsys;
+};
+
+static inline void sleep_hooks_init(struct sleep_hook_registry *reg) {
+    if (!reg) return;
+    reg->suspended_mask = 0u;
+    reg->registered_count = 0u;
+    reg->last_error = 0;
+    reg->last_error_subsys = -1;
+    for (unsigned i = 0; i < SLEEP_SUBSYS_COUNT; ++i) {
+        reg->entries[i].name = NULL;
+        reg->entries[i].suspend = NULL;
+        reg->entries[i].resume = NULL;
+        reg->entries[i].ctx = NULL;
+        reg->entries[i].registered = 0u;
+    }
+}
+
+static inline int sleep_hooks_register(struct sleep_hook_registry *reg,
+                                       enum sleep_subsys_id id,
+                                       const char *name,
+                                       sleep_hook_fn suspend,
+                                       sleep_hook_fn resume,
+                                       void *ctx) {
+    if (!reg || (unsigned)id >= SLEEP_SUBSYS_COUNT) return -1;
+    if (!reg->entries[id].registered) reg->registered_count++;
+    reg->entries[id].name = name;
+    reg->entries[id].suspend = suspend;
+    reg->entries[id].resume = resume;
+    reg->entries[id].ctx = ctx;
+    reg->entries[id].registered = 1u;
+    return 0;
+}
+
+static inline int sleep_hooks_suspend_all(struct sleep_hook_registry *reg) {
+    if (!reg) return -1;
+    reg->last_error = 0;
+    reg->last_error_subsys = -1;
+    for (unsigned i = 0; i < SLEEP_SUBSYS_COUNT; ++i) {
+        if (!reg->entries[i].registered) continue;
+        if (reg->entries[i].suspend) {
+            int rc = reg->entries[i].suspend(reg->entries[i].ctx);
+            if (rc != 0) {
+                reg->last_error = rc;
+                reg->last_error_subsys = (int)i;
+                return rc;
+            }
+        }
+        reg->suspended_mask |= (1u << i);
+    }
+    return 0;
+}
+
+static inline int sleep_hooks_resume_all(struct sleep_hook_registry *reg) {
+    if (!reg) return -1;
+    int first_err = 0;
+    for (int i = (int)SLEEP_SUBSYS_COUNT - 1; i >= 0; --i) {
+        if ((reg->suspended_mask & (1u << (unsigned)i)) == 0u) continue;
+        if (reg->entries[i].registered && reg->entries[i].resume) {
+            int rc = reg->entries[i].resume(reg->entries[i].ctx);
+            if (rc != 0 && first_err == 0) {
+                first_err = rc;
+                reg->last_error = rc;
+                reg->last_error_subsys = i;
+            }
+        }
+        reg->suspended_mask &= ~(1u << (unsigned)i);
+    }
+    return first_err;
+}
+
+// Strict warm-resume entry-point gate: never enter CPU_PC/CLUSTER_PC without a verified,
+// non-zero, 4-byte-aligned physical warm-resume entry point.
+static inline int psci_can_enter_powerdown(int powerdown_allowed, uint64_t warm_resume_pa) {
+    return (powerdown_allowed && warm_resume_pa != 0ULL && (warm_resume_pa & 3ULL) == 0ULL) ? 1 : 0;
+}
+
+static inline uint32_t psci_select_safe_suspend_state(uint32_t requested_state,
+                                                      int powerdown_allowed,
+                                                      uint64_t warm_resume_pa) {
+    if (psci_ext_is_powerdown(requested_state) &&
+        !psci_can_enter_powerdown(powerdown_allowed, warm_resume_pa)) {
+        return SM8250_PSCI_WFI_STANDBY;
+    }
+    return requested_state;
+}
+
+// RPMh stats (AOSD/CXSD) residency delta telemetry across a suspend/resume cycle.
+struct sleep_rpmh_delta {
+    uint32_t count_delta;
+    uint64_t ticks_delta;
+    uint64_t us_delta;
+};
+
+static inline int sleep_rpmh_stat_delta(const struct sleep_rpmh_stat *before,
+                                        const struct sleep_rpmh_stat *after,
+                                        struct sleep_rpmh_delta *out) {
+    if (!before || !after || !out) return -1;
+    if (before->stat_type != after->stat_type) return -2;
+    out->count_delta = (after->count >= before->count) ? (after->count - before->count) : 0u;
+    out->ticks_delta = (after->accumulated_ticks >= before->accumulated_ticks)
+                           ? (after->accumulated_ticks - before->accumulated_ticks)
+                           : 0ULL;
+    out->us_delta = sleep_xo_ticks_to_us(out->ticks_delta);
+    return 0;
+}
+
 #endif

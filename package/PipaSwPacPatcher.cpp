@@ -201,37 +201,66 @@ static bool isSafeStandaloneUiProcess(void) {
     proc_selfname(comm, static_cast<int>(sizeof(comm)));
     switch (comm[0]) {
     case 'W':
-        return commEq(comm, "WindowServer") || commEq(comm, "WallpaperAgent") || commEq(comm, "WebContent");
+        return commEq(comm, "WindowServer") || commEq(comm, "WallpaperAgent") ||
+               commEq(comm, "WallpaperImageE") || commEq(comm, "WallpaperAerial") ||
+               commEq(comm, "WebContent");
     case 'D':
         return commEq(comm, "Dock");
     case 'F':
         return commEq(comm, "Finder");
     case 'C':
-        return commEq(comm, "ControlCenter") || commEq(comm, "CoreServicesUIA");
+        return commEq(comm, "ControlCenter") || commEq(comm, "CoreServicesUIA") ||
+               commEq(comm, "Calendar");
     case 'S':
         return commEq(comm, "SystemUIServer") || commEq(comm, "Spotlight") ||
                commEq(comm, "Safari") || commEq(comm, "System Settings");
     case 'l':
         return commEq(comm, "loginwindow");
     case 'N':
-        return commEq(comm, "NotificationCen");
+        return commEq(comm, "NotificationCen") || commEq(comm, "Notes");
     case 'c':
         return commEq(comm, "com.apple.WebKi");
     case 'T':
-        return commEq(comm, "Terminal");
+        return commEq(comm, "Terminal") || commEq(comm, "TextEdit");
     case 'A':
-        return commEq(comm, "Activity Monito");
+        return commEq(comm, "Activity Monito") || commEq(comm, "AppStore");
+    case 'M':
+        return commEq(comm, "MTLCompilerServ") || commEq(comm, "Music") ||
+               commEq(comm, "Mail") || commEq(comm, "Messages") || commEq(comm, "Maps");
+    case 'P':
+        return commEq(comm, "Photos") || commEq(comm, "Preview");
+    case 'Q':
+        return commEq(comm, "QuickLookUIServ");
     default:
         return false;
     }
 }
 
+volatile uint32_t gBlockedVaLoHits = 0u;
+char gBlockedVaLoComm[16] = {0};
+
+void noteBlockedVaLo(void) {
+    uint32_t n = __atomic_fetch_add(&gBlockedVaLoHits, 1u, __ATOMIC_RELAXED) + 1u;
+    if ((n & 0x3ffu) == 1u) {
+        char comm[16] = {0};
+        proc_selfname(comm, static_cast<int>(sizeof(comm)));
+        for (size_t i = 0; i < sizeof(gBlockedVaLoComm) - 1u; ++i) {
+            gBlockedVaLoComm[i] = comm[i];
+            if (comm[i] == '\0') break;
+        }
+        gBlockedVaLoComm[sizeof(gBlockedVaLoComm) - 1u] = '\0';
+    }
+}
+
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "en=%u tot=%u ui=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ref(op=%u c=%u f=%u[%u/%u/%u/%u])",
+             "en=%u tot=%u ui=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ps=%u blk=%u:%s ref(op=%u c=%u f=%u[%u/%u/%u/%u])",
              gPatcherEnabled, gStats.patched_total, gStandalonePatched,
              gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
              gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr,
+             gStats.patched_pstate,
+             __atomic_load_n(&gBlockedVaLoHits, __ATOMIC_RELAXED),
+             gBlockedVaLoComm[0] ? gBlockedVaLoComm : "-",
              gStats.refused_opcode, gStats.refused_cas, gStats.refused_fault,
              gFaultPar, gFaultBounds, gFaultCs, gFaultAlias);
 }
@@ -347,6 +376,9 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         }
     }
     if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {
+        if (va >= SWPAC_EL0_STANDALONE_MIN && va < SWPAC_EL0_SHARED_CACHE_MIN) {
+            noteBlockedVaLo();
+        }
         return SWPAC_PATCH_ERR_DISABLED;
     }
 

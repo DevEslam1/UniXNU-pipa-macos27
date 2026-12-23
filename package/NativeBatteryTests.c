@@ -71,7 +71,28 @@ int main(void) {
     puts("PASS: pipa battery (SOC, voltage, current, temperature, charge stage)");
         // Verify macOS deci-Kelvin conversion and SMB5 watchdog pet gating (pipa-mainline/linux + NativeBatteryReview.md)
     CHECK(battery_temp_deci_kelvin(2500) == 2981);
+    CHECK(battery_temp_deci_kelvin(2505) == 2982);   // +25.05 C rounds up to 298.2 K
+    CHECK(battery_temp_deci_kelvin(2504) == 2981);   // +25.04 C rounds down to 298.1 K
+    CHECK(battery_temp_deci_kelvin(-105) == 2720);   // -1.05 C rounds away from zero to 272.0 K
+    CHECK(battery_temp_deci_kelvin(-104) == 2721);   // -1.04 C rounds to 272.1 K
     CHECK(battery_temp_deci_kelvin(0) == 2731);
+    // Online 0/1 normalization (linux-pipa-patches 0207):
+    CHECK(battery_online(0x00u) == 0);
+    CHECK(battery_online(BAT_SMB_USBIN_PLUGIN) == 1);
+    CHECK(battery_online(0xFFu) == 1);
+    // CHARGE_FULL / CHARGE_NOW with safe fallback to BAT_DESIGN_MAH (linux-pipa-patches 0206):
+    CHECK(battery_charge_full_mah(0u, 0) == BAT_DESIGN_MAH);
+    CHECK(battery_charge_full_mah(1000u, 1) == BAT_DESIGN_MAH);    // implausible low -> fallback
+    CHECK(battery_charge_full_mah(20000u, 1) == BAT_DESIGN_MAH);   // implausible high -> fallback
+    CHECK(battery_charge_full_mah(8500u, 1) == 8500u);             // valid learned cap
+    CHECK(battery_charge_now_mah(8840u, 50u) == 4420u);
+    CHECK(battery_charge_now_mah(8840u, 100u) == 8840u);
+    CHECK(battery_charge_now_mah(8840u, 120u) == 8840u);           // clamped
+    // Consecutive-failure LKG preservation:
+    CHECK(battery_should_report_failure(1u, 0) == 1);              // no valid sample yet -> report immediately
+    CHECK(battery_should_report_failure(1u, 1) == 0);              // transient miss -> preserve LKG
+    CHECK(battery_should_report_failure(2u, 1) == 0);
+    CHECK(battery_should_report_failure(3u, 1) == 1);              // 3rd consecutive miss -> report failure
     CHECK(battery_wdog_needs_pet(BAT_SMB_WD_EN_ON_PLUGIN, 1) == 1);
     CHECK(battery_wdog_needs_pet(BAT_SMB_WD_EN_ON_PLUGIN, 0) == 0);
     CHECK(battery_wdog_needs_pet(0x00u, 1) == 0);
@@ -86,6 +107,12 @@ int main(void) {
     CHECK(battery_adapter_watts(1, 4200,  500) == 5u);       // 5 W floor when plugged in
     CHECK(battery_adapter_watts(1, 4200, 3500) == 15u);      // 14.7 W -> 15 W
     CHECK(battery_adapter_watts(1, 9000, 4000) == 33u);      // clamped to 33 W max
+    // Measured VBUS*IBUS AdapterDetails.Watts (no hard-forced 33 W):
+    CHECK(battery_adapter_watts_measured(0, 9000, 3000, 4200, 2000) == 0u);
+    CHECK(battery_adapter_watts_measured(1, 9000, 2000, 4200, 1000) == 18u);   // 9V * 2A = 18W
+    CHECK(battery_adapter_watts_measured(1, 11000, 3000, 4200, 1000) == 33u);  // 11V * 3A = 33W
+    CHECK(battery_adapter_watts_measured(1, 5000, 1500, 4200, 1000) == 8u);    // 5V * 1.5A = 7.5W -> 8W
+    CHECK(battery_adapter_watts_measured(1, 0, 0, 4200, 3500) == 15u);         // fallback to vbat*ibat
     // Dirty-gated telemetry cache (hysteresis: 5 mV, 15 mA, 0.25 C; immediate on SOC/charger/stage change):
     {
         struct bat_telemetry_cache bc = {0};

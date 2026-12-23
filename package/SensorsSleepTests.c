@@ -20,6 +20,23 @@ static void put_le64(uint8_t *p, uint64_t v) {
     put_le32(p + 4, (uint32_t)(v >> 32));
 }
 
+static int g_hook_log[32];
+static unsigned g_hook_log_len;
+static int g_hook_fail_id = -1;
+
+static int test_hook_suspend(void *ctx) {
+    int id = *(const int *)ctx;
+    if (id == g_hook_fail_id) return -19;
+    g_hook_log[g_hook_log_len++] = id;
+    return 0;
+}
+
+static int test_hook_resume(void *ctx) {
+    int id = *(const int *)ctx;
+    g_hook_log[g_hook_log_len++] = 100 + id;
+    return 0;
+}
+
 int main(void) {
     // 1. Verify SLPI/SSC remoteproc, memory, PAS ID, IPCC, and SMEM facts (sm8250.dtsi + pipamainline.dts).
     CHECK(SENS_SLPI_BASE == 0x05c00000ULL && SENS_SLPI_SIZE == 0x4000ULL);
@@ -202,6 +219,84 @@ int main(void) {
         CHECK(sleep_telemetry_is_dirty(&slcache, 0x10001u, 0xfu, 1, 1, 2u, 4u, 101u, 80u, 10u, 10u) == 1);
     }
 
-    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0 0x40000004/0x4100c244, rpmh-stats, perf idle governor)");
+    // 8. Wakeup-source accounting (power key, lid Hall GPIO 110, RTC alarm, Nanosic GPIO 46, folio Hall GPIO 121).
+    {
+        CHECK(SLEEP_GPIO_NANOSIC_STATUS == 46u);
+        struct sleep_wakeup_stats ws;
+        sleep_wakeup_init(&ws, SLEEP_WAKE_POWER_KEY | SLEEP_WAKE_LID_HALL | SLEEP_WAKE_RTC_ALARM | SLEEP_WAKE_NANOSIC);
+        CHECK(sleep_wakeup_is_allowed(&ws, SLEEP_WAKE_LID_HALL) == 1);
+        CHECK(sleep_wakeup_is_allowed(&ws, SLEEP_WAKE_FOLIO_HALL) == 0);
+        CHECK(sleep_wakeup_record(&ws, SLEEP_WAKE_FOLIO_HALL) == 0 && ws.ignored_wakes == 1u && ws.total_wakes == 0u);
+        CHECK(sleep_wakeup_record(&ws, SLEEP_WAKE_POWER_KEY) == 1 && ws.last_source == SLEEP_WAKE_POWER_KEY);
+        CHECK(sleep_wakeup_record(&ws, SLEEP_WAKE_LID_HALL) == 1 && ws.per_source[1] == 1u);
+        CHECK(sleep_wakeup_record(&ws, SLEEP_WAKE_RTC_ALARM) == 1 && ws.per_source[2] == 1u);
+        CHECK(sleep_wakeup_record(&ws, SLEEP_WAKE_NANOSIC) == 1 && ws.per_source[3] == 1u && ws.total_wakes == 4u);
+    }
+
+    // 9. Ordered peripheral suspend/resume hook registry (forward suspend, strict reverse resume, rollback on error).
+    {
+        int ctxs[SLEEP_SUBSYS_COUNT];
+        for (int i = 0; i < SLEEP_SUBSYS_COUNT; ++i) ctxs[i] = i;
+
+        struct sleep_hook_registry reg;
+        sleep_hooks_init(&reg);
+        CHECK(reg.registered_count == 0u && reg.suspended_mask == 0u);
+        CHECK(sleep_hooks_register(&reg, SLEEP_SUBSYS_COUNT, "bad", test_hook_suspend, test_hook_resume, NULL) == -1);
+        for (int i = 0; i < SLEEP_SUBSYS_COUNT; ++i) {
+            CHECK(sleep_hooks_register(&reg, (enum sleep_subsys_id)i, "sub",
+                                       test_hook_suspend, test_hook_resume, &ctxs[i]) == 0);
+        }
+        CHECK(reg.registered_count == SLEEP_SUBSYS_COUNT);
+
+        // Full cycle: suspend 0..6, resume 6..0.
+        g_hook_log_len = 0u;
+        g_hook_fail_id = -1;
+        CHECK(sleep_hooks_suspend_all(&reg) == 0);
+        CHECK(reg.suspended_mask == ((1u << SLEEP_SUBSYS_COUNT) - 1u));
+        CHECK(sleep_hooks_resume_all(&reg) == 0);
+        CHECK(reg.suspended_mask == 0u);
+        CHECK(g_hook_log_len == 2u * SLEEP_SUBSYS_COUNT);
+        for (int i = 0; i < SLEEP_SUBSYS_COUNT; ++i) {
+            CHECK(g_hook_log[i] == i);
+            CHECK(g_hook_log[SLEEP_SUBSYS_COUNT + i] == 100 + (SLEEP_SUBSYS_COUNT - 1 - i));
+        }
+
+        // Failure at USB (2) leaves only 0..1 suspended; resume rolls back 1 then 0.
+        g_hook_log_len = 0u;
+        g_hook_fail_id = SLEEP_SUBSYS_USB;
+        CHECK(sleep_hooks_suspend_all(&reg) == -19);
+        CHECK(reg.last_error_subsys == SLEEP_SUBSYS_USB);
+        CHECK(reg.suspended_mask == ((1u << SLEEP_SUBSYS_DISPLAY) | (1u << SLEEP_SUBSYS_AUDIO)));
+        CHECK(sleep_hooks_resume_all(&reg) == 0);
+        CHECK(reg.suspended_mask == 0u);
+        CHECK(g_hook_log_len == 4u);
+        CHECK(g_hook_log[0] == SLEEP_SUBSYS_DISPLAY && g_hook_log[1] == SLEEP_SUBSYS_AUDIO);
+        CHECK(g_hook_log[2] == 100 + SLEEP_SUBSYS_AUDIO && g_hook_log[3] == 100 + SLEEP_SUBSYS_DISPLAY);
+    }
+
+    // 10. Strict warm-resume gating for CPU_PC (0x40000004) / CLUSTER_PC (0x4100C244).
+    CHECK(psci_can_enter_powerdown(1, 0ULL) == 0);
+    CHECK(psci_can_enter_powerdown(1, 0x80000002ULL) == 0); // unaligned PA rejected
+    CHECK(psci_can_enter_powerdown(0, 0x80001000ULL) == 0); // powerdown disabled
+    CHECK(psci_can_enter_powerdown(1, 0x80001000ULL) == 1); // valid aligned PA
+    CHECK(psci_select_safe_suspend_state(SM8250_PSCI_CPU_PC, 1, 0ULL) == SM8250_PSCI_WFI_STANDBY);
+    CHECK(psci_select_safe_suspend_state(SM8250_PSCI_CLUSTER_PC, 1, 0x80000001ULL) == SM8250_PSCI_WFI_STANDBY);
+    CHECK(psci_select_safe_suspend_state(SM8250_PSCI_CPU_PC, 1, 0x80001000ULL) == SM8250_PSCI_CPU_PC);
+    CHECK(psci_select_safe_suspend_state(SM8250_PSCI_CLUSTER_PC, 1, 0x80001000ULL) == SM8250_PSCI_CLUSTER_PC);
+    CHECK(psci_select_safe_suspend_state(SM8250_PSCI_WFI_STANDBY, 0, 0ULL) == SM8250_PSCI_WFI_STANDBY);
+
+    // 11. RPMh AOSD/CXSD delta math across suspend/resume.
+    {
+        struct sleep_rpmh_stat b = { SLEEP_STAT_TYPE_AOSD, 10u, 0ULL, 0ULL, 19200000ULL, 1000000ULL };
+        struct sleep_rpmh_stat a = { SLEEP_STAT_TYPE_AOSD, 13u, 0ULL, 0ULL, 57600000ULL, 3000000ULL };
+        struct sleep_rpmh_stat bad = { SLEEP_STAT_TYPE_CXSD, 13u, 0ULL, 0ULL, 57600000ULL, 3000000ULL };
+        struct sleep_rpmh_delta d = {0};
+        CHECK(sleep_rpmh_stat_delta(&b, &a, &d) == 0);
+        CHECK(d.count_delta == 3u && d.ticks_delta == 38400000ULL && d.us_delta == 2000000ULL);
+        CHECK(sleep_rpmh_stat_delta(&a, &b, &d) == 0 && d.count_delta == 0u && d.ticks_delta == 0ULL);
+        CHECK(sleep_rpmh_stat_delta(&b, &bad, &d) == -2);
+    }
+
+    puts("PASS: pipa sensors & PSCI sleep board (SLPI PAS 12, Hall GPIOs 110/121, PSCI 1.0, rpmh-stats delta, wakeup masks, hooks, warm-resume gate)");
     return 0;
 }

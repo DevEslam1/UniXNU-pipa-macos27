@@ -81,6 +81,19 @@ Comparing `NativeBattery.cpp` against `UniXNU-sheng/package/ShengBattery.cpp` (w
 
 ---
 
-## 3. Ready-to-Apply Patch Summary (Coordinated with `@repo-boot`)
+## 3. Resolution Status (Section 4 Track A — Current HEAD)
 
-`package/NativeBattery.cpp` and `package/NativeBatteryBoard.h` were intentionally left unmodified during this audit to avoid file collisions with `@repo-boot`. If approved, the verified fixes above (Key/Value `TransportType`/`Type`, boolean `FullyCharged`, `wd51` read + opt-in `0x216:0x43` watchdog pet, macOS 27 `AppleRaw*` / `InstantAmperage` / deci-Kelvin `Temperature`, first-sample `publish_row`, and 3x dual-read retry) can be applied cleanly in a single commit alongside `NativeBatteryTests.c` extensions for `wd51`/`wd53` decoding.
+All findings above plus `maakiopus/linux-pipa-patches` parity items have been **implemented and host-tested** in `package/NativeBatteryBoard.h`, `package/NativeBattery.cpp`, and `package/NativeBatteryTests.c`:
+
+| Finding / Parity Item | Resolution in Current HEAD | Status |
+| --- | --- | --- |
+| Finding 1: `TransportType` / `Type` keys & boolean `FullyCharged` | Separate `fTransportKey`/`fTransport`, `fTypeKey`/`fType`, and `kOSBooleanTrue`/`kOSBooleanFalse` for `FullyCharged` | FIXED |
+| Finding 2: SMB5 watchdog `0x216:0x51` & `0x216:0x43` pet | Reads `wd51` + `wd53`, pets `0x216:0x43` when armed on plugin in mode 1 (strictly read-only in `pipa-battery=2`) | FIXED |
+| Finding 3: macOS 27 `IOPMPowerSource` keys & deci-Kelvin rounding | Publishes `InstantAmperage`, `AppleRawCurrentCapacity`, `AppleRawMaxCapacity`, `NominalChargeCapacity`, `AvgTimeToEmpty`, `AvgTimeToFull`, `InstantTimeToEmpty`, `CycleCount`, `AdapterDetails`; `battery_temp_deci_kelvin()` uses nearest-tenth rounding `(centi_c + (centi_c >= 0 ? 5 : -5)) / 10 + 2731` | FIXED |
+| Finding 4: Dual-read tear, `FullyCharged` at 100%, LKG preservation | 3x dual-read tear retry; `s.full` handles `TERMINATE`/`INHIBIT`/`DISABLE` at 100%; consecutive-miss threshold (`BAT_CONSECUTIVE_FAIL_LIMIT = 3`) preserves last-known-good telemetry on transient `sample_now()` failures | FIXED |
+| `0206`: `CHARGE_FULL` / `CHARGE_NOW` reporting | `battery_charge_full_mah()` & `battery_charge_now_mah()` with safe fallback to `BAT_DESIGN_MAH` (`8840 mAh`) when SRAM learned capacity is unavailable or in read-only mode | FIXED |
+| `0207`: `online` boolean 0/1 | `battery_online(usbin_rt_sts)` normalizes `USBIN_PLUGIN_RT_STS` (`1 << 4`) to `0` or `1` | FIXED |
+| `0092`: Stuck at 1% SOC | `battery_effective_percent()` clamps 0–1% to 2% when `voltage_mv > 3700` | FIXED |
+| `0056`: Inverted charging current | `current_ma = -battery_current_ua(ibat) / 1000` (positive = charging for `IOPMPowerSource`) | FIXED |
+| Real `AdapterDetails.Watts` | `battery_adapter_watts_measured()` computes real wattage from live `pipa_fastcharge_get_vbus_ibus()` (`vbus_mv * ibus_ma`) with fallback to `vbat * ibat`; removed hard-forced `>= 33u` floor | FIXED |
+| Prelink size budget | Cold diagnostic helpers (`log_temp_raw`, `log_temp_failure`) marked `__attribute__((minsize))` | FIXED |

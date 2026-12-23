@@ -52,6 +52,7 @@ struct thm_telemetry_cache gTelCache;
 struct thm_l3_gov_state gL3Gov;
 struct thm_util_gov_state gUtilGov;
 struct thm_epss_lut gL3Lut;
+struct thm_aux_therms gAuxTherms;
 volatile uint32_t *gEpssL3 = nullptr;
 int gL3Valid = 0;
 int gL3WriteEnabled = 1;
@@ -98,6 +99,12 @@ void PipaThermalService::publishTelemetry(const struct thm_snapshot &snap,
     setU32("PrimeActualMHz", static_cast<int64_t>(gov.actual_khz[2] / 1000u));
     setU32("EFirstShed", static_cast<int64_t>(gov.e_first_shed));
     setU32("OverTempActive", static_cast<int64_t>(gOvertemp.active));
+    if (gAuxTherms.pmic_die_valid) {
+        setU32("PmicDieMilliC", gAuxTherms.pmic_die_mc);
+    }
+    if (gAuxTherms.skin_valid) {
+        setU32("BoardSkinMilliC", gAuxTherms.skin_mc);
+    }
     if (gL3Valid && gL3Lut.count > 0u && gL3Gov.cur_row < gL3Lut.count) {
         setU32("L3TargetMHz", static_cast<int64_t>(gL3Lut.freq_khz[gL3Gov.cur_row] / 1000u));
     }
@@ -200,11 +207,16 @@ void readEpssLuts() {
 }
 
 void sampleSensors(struct thm_snapshot *snap) {
+    static int loggedFallback = 0;
     memset(snap, 0, sizeof(*snap));
-    uint32_t s0En = gTsens0Srot ? ((gTsens0Srot[THM_SROT_CTRL_OFF / 4u] >> THM_SROT_CTRL_SENSOR_EN_SHIFT) & THM_SROT_CTRL_SENSOR_EN_MASK) : 0xFFFFu;
-    uint32_t s1En = gTsens1Srot ? ((gTsens1Srot[THM_SROT_CTRL_OFF / 4u] >> THM_SROT_CTRL_SENSOR_EN_SHIFT) & THM_SROT_CTRL_SENSOR_EN_MASK) : 0x01FFu;
-    if (s0En == 0u) s0En = 0xFFFFu;
-    if (s1En == 0u) s1En = 0x01FFu;
+    int fb0 = 0, fb1 = 0;
+    uint32_t s0En = gTsens0Srot ? thm_tsens_srot_en_resolve(gTsens0Srot[THM_SROT_CTRL_OFF / 4u], 0xFFFFu, &fb0) : 0xFFFFu;
+    uint32_t s1En = gTsens1Srot ? thm_tsens_srot_en_resolve(gTsens1Srot[THM_SROT_CTRL_OFF / 4u], 0x01FFu, &fb1) : 0x01FFu;
+    if ((fb0 || fb1) && !loggedFallback) {
+        loggedFallback = 1;
+        IOLog("PipaThermal: SROT sensor enable mask read 0 (fb0=%d fb1=%d), using fallback 0x%04x/0x%04x\n",
+              fb0, fb1, s0En, s1En);
+    }
 
     for (unsigned i = 0; i < THM_TSENS0_SENSORS; ++i) {
         if (!(s0En & (1u << i))) continue;
@@ -223,6 +235,21 @@ void sampleSensors(struct thm_snapshot *snap) {
         }
     }
     thm_summarize_snapshot(snap);
+}
+
+__attribute__((minsize)) void checkTsensIrqReadiness() {
+    if (!gTsens0Tm || !gTsens1Tm) return;
+    int r0 = thm_tsens_irq_ready(gTsens0Tm[THM_TM_INT_EN_OFF / 4u],
+                                 gTsens0Tm[THM_TM_UPLOW_INT_MASK_OFF / 4u],
+                                 gTsens0Tm[THM_TM_CRIT_INT_MASK_OFF / 4u],
+                                 0xFFFFu);
+    int r1 = thm_tsens_irq_ready(gTsens1Tm[THM_TM_INT_EN_OFF / 4u],
+                                 gTsens1Tm[THM_TM_UPLOW_INT_MASK_OFF / 4u],
+                                 gTsens1Tm[THM_TM_CRIT_INT_MASK_OFF / 4u],
+                                 0x01FFu);
+    IOLog("PipaThermal: TSENS IRQ readiness tsens0(INTID %u/%u)=%d tsens1(INTID %u/%u)=%d\n",
+          THM_TSENS0_IRQ_UPLOW_INTID, THM_TSENS0_IRQ_CRIT_INTID, r0,
+          THM_TSENS1_IRQ_UPLOW_INTID, THM_TSENS1_IRQ_CRIT_INTID, r1);
 }
 
 void applyEpssTargets(const struct thm_governor_state &gov) {
@@ -261,6 +288,7 @@ void thermalThread(void *, wait_result_t) {
               maj0, min0, stp0, gTsens0Srot[THM_SROT_CTRL_OFF / 4u],
               maj1, min1, stp1, gTsens1Srot[THM_SROT_CTRL_OFF / 4u]);
     }
+    checkTsensIrqReadiness();
     readEpssLuts();
     if (gLmhFeedbackEnabled) {
         thm_lmh_seed_initial_caps(&gGov, gLuts);
@@ -355,6 +383,8 @@ void thermalThread(void *, wait_result_t) {
         uint32_t pollMs = thm_poll_interval_ms(gProfile, gGov.tier, snap.max_soc_mc);
 
         int32_t battMc = (&native_battery_temp_mc) ? native_battery_temp_mc : 0;
+        thm_aux_update_pmic_die(&gAuxTherms, 0, 0);  // no direct SPMI ADC channel mapped yet -> safe invalid fallback
+        thm_aux_update_skin(&gAuxTherms, battMc != 0 ? 1 : 0, battMc);
         if (thm_overtemp_step(&gOvertemp, snap.max_soc_mc, battMc, pollMs)) {
             IOLog("PipaThermal: SUSTAINED OVERTEMP (soc=%d.%dC batt=%d.%dC) -> signaling kIOPMOverTemp\n",
                   snap.max_soc_mc / 1000, (snap.max_soc_mc >= 0 ? snap.max_soc_mc : -snap.max_soc_mc) % 1000 / 100,
@@ -377,7 +407,8 @@ void thermalThread(void *, wait_result_t) {
 extern "C" int32_t pipa_thermal_max_temp_mc(void) {
     int32_t cpu_mc = __atomic_load_n(&native_thermal_stats[1], __ATOMIC_ACQUIRE);
     int32_t gpu_mc = __atomic_load_n(&native_thermal_stats[2], __ATOMIC_ACQUIRE);
-    return (gpu_mc > cpu_mc) ? gpu_mc : cpu_mc;
+    int32_t soc_mc = __atomic_load_n(&native_thermal_stats[3], __ATOMIC_ACQUIRE);
+    return thm_max_temp_mc(cpu_mc, gpu_mc, soc_mc);
 }
 
 extern "C" void pipa_thermal_probe(void) {

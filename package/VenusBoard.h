@@ -302,19 +302,27 @@ extern "C" {
 #define HFI_PROPERTY_SYS_IDLE_INDICATOR         0x4u
 #define HFI_PROPERTY_SYS_IMAGE_VERSION          0x6u
 #define HFI_PROPERTY_PARAM_FRAME_SIZE           0x1001u
+#define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO 0x1002u
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_FMT_SEL 0x1003u
 #define HFI_PROPERTY_PARAM_SECURE_SESSION       0x1011u
 #define HFI_PROPERTY_PARAM_WORK_MODE            0x1015u
 #define HFI_PROPERTY_PARAM_WORK_ROUTE           0x1017u
 #define HFI_PROPERTY_PARAM_BUFFER_COUNT_ACTUAL  0x201001u
+#define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO 0x201009u
 #define HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL   0x20100cu
 #define HFI_PROPERTY_CONFIG_FRAME_RATE          0x2001u
 #define HFI_PROPERTY_CONFIG_VENC_TARGET_BITRATE 0x2006001u
 
-// Linear formats ONLY (no UBWC 4.0 enabled). P010 from iris-gen1 patch 0173.
+// iris-gen1 0194-media-iris-support-decoder-display-delay-controls-on.patch
+#define HFI_OUTPUT_ORDER_DISPLAY                0x1000001u
+#define HFI_OUTPUT_ORDER_DECODE                 0x1000002u
+#define HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER    0x1203005u
+
+// Linear formats ONLY (no UBWC 4.0 enabled). P010 & TP10 from iris-gen1 patches 0173/0201.
 #define HFI_COLOR_FORMAT_NV12                   0x0002u
 #define HFI_COLOR_FORMAT_P010                   0x4003u
 #define HFI_COLOR_FORMAT_NV12_UBWC              0x8002u // defined only to reject
+#define HFI_COLOR_FORMAT_YUV420_TP10_UBWC       0xc002u // defined only to reject
 
 #define HFI_BIT_DEPTH_LUMA_MASK                 0x0000ffffu
 #define HFI_BIT_DEPTH_CHROMA_MASK               0xffff0000u
@@ -726,9 +734,11 @@ static inline int venus_power_clocks_enable(const struct venus_io *io, struct ve
 // ============================================================================
 
 static inline int venus_dma_range_valid(uint64_t dma_addr, uint64_t bytes) {
-    if (!bytes || dma_addr >= VENUS_DMA_ADDR_LIMIT) return 0;
-    if (bytes > VENUS_DMA_ADDR_LIMIT - dma_addr) return 0;
-    return 1;
+    return sm8250_dma_window_valid(dma_addr, bytes, VENUS_DMA_ADDR_LIMIT, 1ULL);
+}
+
+static inline int venus_dma_buffer_valid(uint64_t dma_addr, uint64_t bytes) {
+    return sm8250_dma_window_valid(dma_addr, bytes, VENUS_DMA_ADDR_LIMIT, SM8250_DMA_PAGE_SIZE);
 }
 
 struct venus_smmu_result {
@@ -1456,6 +1466,172 @@ static inline uint32_t venus_select_opp_hz(uint32_t width, uint32_t height, uint
     if (load <= 489600ULL)  return VENUS_OPP_SVS_HZ;      // <= 1080p@60
     if (load <= 1036800ULL) return VENUS_OPP_SVS_L1_HZ;   // <= 4K@30
     return VENUS_OPP_NOM_HZ;                              // <= 4K@60+
+}
+
+// ============================================================================
+// 13. iris-gen1 Patch Parity Helpers (0191, 0194, 0195, 0196, 0201)
+// ============================================================================
+
+// 0194-media-iris-support-decoder-display-delay-controls-on.patch:
+// Preserve firmware default unless client explicitly sets the control.
+// SM8250 HFI Gen1 only supports delay == 0 (decode-order output when enabled).
+static inline int venus_dec_display_delay_order(int client_set, int enable, uint32_t delay, uint32_t *out_order) {
+    if (!out_order) return -22;
+    if (delay != 0u) return -22;
+    if (!client_set) return 0;
+    *out_order = enable ? HFI_OUTPUT_ORDER_DECODE : HFI_OUTPUT_ORDER_DISPLAY;
+    return 1;
+}
+
+static inline int venus_pkt_session_set_output_order(struct venus_hfi_session_prop_u32_pkt *p,
+                                                     uint32_t session_id, uint32_t order) {
+    if (!p || !session_id) return -22;
+    if (order != HFI_OUTPUT_ORDER_DISPLAY && order != HFI_OUTPUT_ORDER_DECODE) return -22;
+    memset(p, 0, sizeof(*p));
+    p->shdr.hdr.size = (uint32_t)sizeof(*p);
+    p->shdr.hdr.pkt_type = HFI_CMD_SESSION_SET_PROPERTY;
+    p->shdr.session_id = session_id;
+    p->num_properties = 1u;
+    p->property = HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER;
+    p->value = order;
+    return 0;
+}
+
+// 0195-media-iris-fix-SM8250-VP9-firmware-session-and-buffe.patch:
+// Declare non-secure VP9 sessions before LOAD_RESOURCES and optionally attach 16 KiB extradata on FTB.
+static inline int venus_vp9_needs_nonsecure_init(uint32_t domain, uint32_t codec) {
+    return (domain == HFI_SESSION_TYPE_DEC && codec == HFI_VIDEO_CODEC_VP9) ? 1 : 0;
+}
+
+static inline int venus_pkt_session_ftb_with_extradata(struct venus_hfi_session_ftb_pkt *p,
+                                                       uint32_t session_id, uint32_t stream_id,
+                                                       uint64_t dma_addr, uint32_t alloc_len,
+                                                       uint64_t extradata_da, uint32_t extradata_size,
+                                                       uint32_t tag) {
+    if (extradata_size != 0u && !venus_dma_range_valid(extradata_da, extradata_size)) return -22;
+    int rc = venus_pkt_session_ftb(p, session_id, stream_id, dma_addr, alloc_len, tag);
+    if (rc != 0) return rc;
+    p->extradata_buffer = (uint32_t)extradata_da;
+    p->data = extradata_size;
+    return 0;
+}
+
+// 0196-media-iris-Preserve-timestamps-on-error-buffers.patch:
+// Zero filled_len on error buffers while preserving the firmware-reported timestamp_us.
+static inline void venus_completion_preserve_pts(const struct venus_hfi_msg_info *mi,
+                                                 uint32_t *out_filled_len,
+                                                 uint64_t *out_pts_us) {
+    if (!mi) return;
+    if (out_filled_len) {
+        *out_filled_len = (mi->error_type != HFI_ERR_NONE) ? 0u : mi->filled_len;
+    }
+    if (out_pts_us) {
+        *out_pts_us = mi->timestamp_us;
+    }
+}
+
+// 0191-media-iris-encode-the-requested-size-not-the-aligned.patch:
+// Keep macroblock/128x32 alignment strictly for buffer layout; default crop and CAPTURE to
+// the requested visible size, mark scaling only when output != crop, and send crop to HFI.
+struct venus_enc_geometry {
+    uint32_t req_w;
+    uint32_t req_h;
+    uint32_t buf_w;
+    uint32_t buf_h;
+    uint32_t crop_w;
+    uint32_t crop_h;
+    uint32_t scale_w;
+    uint32_t scale_h;
+    int is_scaled;
+};
+
+static inline int venus_enc_calc_geometry(uint32_t in_w, uint32_t in_h,
+                                          uint32_t out_w, uint32_t out_h,
+                                          struct venus_enc_geometry *out) {
+    memset(out, 0, sizeof(*out));
+    if (in_w < 64u || in_h < 64u || in_w > 4096u || in_h > 2304u) return -22;
+    uint32_t eff_out_w = out_w ? out_w : in_w;
+    uint32_t eff_out_h = out_h ? out_h : in_h;
+    if (eff_out_w < 64u || eff_out_h < 64u || eff_out_w > 4096u || eff_out_h > 2304u) return -22;
+
+    out->req_w = in_w;
+    out->req_h = in_h;
+    out->buf_w = venus_align_up(in_w, 128u);
+    out->buf_h = venus_align_up(in_h, 32u);
+    out->crop_w = in_w;
+    out->crop_h = in_h;
+    out->scale_w = eff_out_w;
+    out->scale_h = eff_out_h;
+    out->is_scaled = (eff_out_w != out->crop_w || eff_out_h != out->crop_h) ? 1 : 0;
+    return 0;
+}
+
+static inline void venus_enc_frame_size_for_hfi(const struct venus_enc_geometry *g,
+                                                uint32_t *out_w, uint32_t *out_h) {
+    if (!g) return;
+    if (out_w) *out_w = g->crop_w;
+    if (out_h) *out_h = g->crop_h;
+}
+
+// 0201-media-iris-fix-Gen1-10-bit-capture-state-and-stride.patch (with 0173 plane constraints):
+// Update decoded bit depth before selecting P010/NV12 capture format, and serialize caller-supplied
+// plane constraints (256B stride multiple for P010, 128B for NV12).
+struct venus_plane_format {
+    uint32_t stride_multiples;
+    uint32_t max_stride;
+    uint32_t min_plane_buffer_height_multiple;
+    uint32_t buffer_alignment;
+};
+
+struct venus_plane_constraints {
+    uint32_t buffer_type;
+    uint32_t num_planes;
+    struct venus_plane_format plane_format[2];
+};
+
+struct venus_hfi_session_prop_constraints_pkt {
+    struct venus_hfi_session_hdr shdr;
+    uint32_t num_properties;
+    uint32_t property;
+    struct venus_plane_constraints info;
+};
+
+static inline uint32_t venus_capture_state_from_bit_depth(uint32_t bit_depth_word) {
+    uint32_t luma = bit_depth_word & HFI_BIT_DEPTH_LUMA_MASK;
+    uint32_t chroma = (bit_depth_word & HFI_BIT_DEPTH_CHROMA_MASK) >> 16;
+    return (luma == HFI_BIT_DEPTH_10 || chroma == HFI_BIT_DEPTH_10) ? HFI_BIT_DEPTH_10 : HFI_BIT_DEPTH_8;
+}
+
+static inline int venus_capture_constraints_init(uint32_t color_fmt,
+                                                 struct venus_plane_constraints *out) {
+    if (!out || !venus_color_fmt_is_linear(color_fmt)) return -22;
+    memset(out, 0, sizeof(*out));
+    uint32_t stride_mul = (color_fmt == HFI_COLOR_FORMAT_P010) ? 256u : 128u;
+    out->buffer_type = HFI_BUFFER_OUTPUT2;
+    out->num_planes = 2u;
+    out->plane_format[0].stride_multiples = stride_mul;
+    out->plane_format[0].max_stride = 8192u;
+    out->plane_format[0].min_plane_buffer_height_multiple = 32u;
+    out->plane_format[0].buffer_alignment = 256u;
+    out->plane_format[1].stride_multiples = stride_mul;
+    out->plane_format[1].max_stride = 8192u;
+    out->plane_format[1].min_plane_buffer_height_multiple = 16u;
+    out->plane_format[1].buffer_alignment = 256u;
+    return 0;
+}
+
+static inline int venus_pkt_session_set_plane_constraints(struct venus_hfi_session_prop_constraints_pkt *p,
+                                                          uint32_t session_id,
+                                                          const struct venus_plane_constraints *in) {
+    if (!p || !session_id || !in) return -22;
+    memset(p, 0, sizeof(*p));
+    p->shdr.hdr.size = (uint32_t)sizeof(*p);
+    p->shdr.hdr.pkt_type = HFI_CMD_SESSION_SET_PROPERTY;
+    p->shdr.session_id = session_id;
+    p->num_properties = 1u;
+    p->property = HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO;
+    p->info = *in;
+    return 0;
 }
 
 #ifdef __cplusplus
