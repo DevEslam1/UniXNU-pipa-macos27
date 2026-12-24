@@ -140,6 +140,8 @@ int a650_ir3_validate(const a650_ir3_program_t *prog) {
     if (prog->insn_count == 0u || prog->insn_count > A650_IR3_MAX_INSTRUCTIONS) return -22;
     if ((prog->insn_count % 4u) != 0u) return -22;
     if (prog->instrlen_blocks != prog->insn_count / 4u) return -22;
+    if (prog->full_regs > 63u || prog->half_regs > 63u ||
+        (prog->full_regs + ((prog->half_regs + 1u) / 2u)) > 64u) return -7;  // -E2BIG
 
     int found_end = 0;
     for (uint32_t i = 0; i < prog->insn_count; ++i) {

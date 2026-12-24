@@ -10,7 +10,7 @@ index 6d0e82a..98844f5 100644
  #include <unistd.h>
  
  #include <IOKit/IOKitLib.h>
-@@ -56,8 +57,81 @@ static struct {
+@@ -56,8 +57,89 @@ static struct {
     uint32_t last_fence;
     NativeAdrenoAbiDeviceInfo info;
     NativeAdrenoAbiParams params;
@@ -20,6 +20,7 @@ index 6d0e82a..98844f5 100644
 +   uint32_t max_fence;
 +   uint64_t submit_entered;
 +   uint64_t submit_active[32];
++   uint32_t submit_active_overflow;
  } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
  
 +/* t970-bo-safe=<n> on the boot line (kern.bootargs, read once): how a freed BO's lease ends.
@@ -53,6 +54,8 @@ index 6d0e82a..98844f5 100644
 +static uint64_t
 +darwin_oldest_active_submit(void)
 +{
++   if (dw.submit_active_overflow)
++      return 0;
 +   uint64_t oldest = UINT64_MAX;
 +   for (unsigned i = 0; i < ARRAY_SIZE(dw.submit_active); ++i)
 +      if (dw.submit_active[i] && dw.submit_active[i] < oldest)
@@ -61,7 +64,7 @@ index 6d0e82a..98844f5 100644
 +}
 +
 +/* One submission's stay in darwin_queue_submit, for the t970-bo-safe stamps. More submissions at once than slots (none seen: the
-+ * device's submit_mutex serializes all but the semaphore waits) are counted as one that never ends until a slot frees, so a BO
++ * device's submit_mutex serializes all but the semaphore waits) are counted via submit_active_overflow so a BO
 + * freed meanwhile waits rather than being stamped short. */
 +struct darwin_submit_scope {
 +   unsigned slot = UINT32_MAX;
@@ -75,14 +78,19 @@ index 6d0e82a..98844f5 100644
 +            slot = i;
 +            break;
 +         }
++      if (slot == UINT32_MAX)
++         ++dw.submit_active_overflow;
 +      pthread_mutex_unlock(&dw.lock);
 +   }
 +   ~darwin_submit_scope()
 +   {
-+      if (slot == UINT32_MAX)
-+         return;
 +      pthread_mutex_lock(&dw.lock);
-+      dw.submit_active[slot] = 0;
++      if (slot == UINT32_MAX) {
++         if (dw.submit_active_overflow)
++            --dw.submit_active_overflow;
++      } else {
++         dw.submit_active[slot] = 0;
++      }
 +      pthread_mutex_unlock(&dw.lock);
 +   }
 +   darwin_submit_scope(const darwin_submit_scope &) = delete;
@@ -160,7 +168,7 @@ index 6d0e82a..98844f5 100644
  /* Submissions that took more than one kernel submission: [0] such submissions, [1] cuts made where a command buffer begins, [2] cuts
   * made inside a command stream (no command buffer began within reach), [3] the most indirect buffers one submission had.
   */
-@@ -1215,6 +1317,11 @@ darwin_submit_add_entries(struct tu_device *device, void *_submit,
+@@ -1215,6 +1325,15 @@ darwin_submit_add_entries(struct tu_device *device, void *_submit,
     NativeAdrenoAbiSubmitBuffer *cmds = (NativeAdrenoAbiSubmitBuffer *)
        util_dynarray_grow(&submit->commands, NativeAdrenoAbiSubmitBuffer, num_entries);
     for (unsigned i = 0; i < num_entries; i++) {
@@ -168,6 +176,10 @@ index 6d0e82a..98844f5 100644
 +      if (!bo || !bo->darwin_handle || p_atomic_read(&((struct tu_bo *)bo)->refcnt) <= 0) {
 +         if (!submit->stale++)
 +            submit->stale_handle = bo ? bo->darwin_handle : 0;
++      }
++      if (!bo) {
++         cmds[i] = (NativeAdrenoAbiSubmitBuffer) {};
++         continue;
 +      }
        cmds[i] = (NativeAdrenoAbiSubmitBuffer) {
           .handle = entries[i].bo->darwin_handle,

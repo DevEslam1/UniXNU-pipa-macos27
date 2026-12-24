@@ -1682,10 +1682,10 @@ index 846f918..f7e1af1 100644
          .event = ZPASS_DONE,
          .write_sample_count = true,
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 9177001..6b15448 100644
+index 9177001..19e2912 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1286,7 +1286,65 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
+@@ -1286,7 +1286,55 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
  // Default OFF on Adreno 740 (0x43050a01 / unknown) so ANGLE/Skia/Steam MTLStorageModeShared render targets
  // use direct CPU linear replaceRegion:/getBytes: instead of unordered cross-queue _internalUploadQueue A2D
  // blits over shared 64x16 UBWC tiles (while Private/Memoryless RTs keep UBWC 4.0 ON), and ON on A750.
@@ -1717,16 +1717,6 @@ index 9177001..6b15448 100644
 +    return sEnabled;
 +}
 +
-+static inline BOOL nm_v2_a650_scanout_ubwc_enabled(void) {
-+    static BOOL sEnabled = NO;
-+    static dispatch_once_t once;
-+    dispatch_once(&once, ^{
-+        const char *e = getenv("NATIVE_METAL_A650_SCANOUT_UBWC");
-+        sEnabled = (e == nullptr || e[0] != '0');
-+    });
-+    return sEnabled;
-+}
-+
 +// Adreno 650 (a6xx_gen3): has_8bpp_ubwc=False, and ib_writer strips RB_DEPTH_BUFFER_INFO
 +// tilemode/losslesscompen. Restrict A650 private UBWC 4.0 to verified 32/64/128-bit color formats.
 +static inline BOOL nm_v2_a650_private_ubwc_format_ok(MTLPixelFormat pf) {
@@ -1751,7 +1741,7 @@ index 9177001..6b15448 100644
      const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_RT_UBWC");
      if (e != nullptr && e[0] != '\0') {
          return (strcmp(e, "0") == 0) ? YES : NO;
-@@ -1305,6 +1363,31 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
+@@ -1305,6 +1353,31 @@ static inline uint32_t nm_v2_air_compile_flags(uint32_t chipId,
                                                 id<MTLDevice> airDev,
                                                 BOOL isFragment,
                                                 uint32_t rasterSampleCount) {
@@ -1783,7 +1773,7 @@ index 9177001..6b15448 100644
      uint32_t flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
      const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
      if (singleSampleMode) {
-@@ -1574,7 +1657,8 @@ static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen
+@@ -1574,7 +1647,8 @@ static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen
  
  // Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
  // PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
@@ -1793,7 +1783,7 @@ index 9177001..6b15448 100644
                                                      uint32_t *outPerItem,
                                                      uint32_t *outPerSp,
                                                      uint64_t *outTotalBo) {
-@@ -1599,7 +1683,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+@@ -1599,7 +1673,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
          return NO;
      }
      const uint32_t perSp = (uint32_t)perSp64;
@@ -1803,7 +1793,29 @@ index 9177001..6b15448 100644
      // Cap per-process PVT_MEM scratch BO to 256 MiB (8192 B/fiber * 4096 fibers * 6 SPs = 192 MiB
      // required by Cyberpunk 2077's max-spill compute shader at 6656 B/fiber on 14 GiB OPD2404).
      // Cap per-process PVT_MEM scratch BO to 256 MiB on >=10 GiB visible RAM systems (matching
-@@ -5086,13 +5171,15 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+@@ -2385,6 +2460,21 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
+     return clamped;
+ }
+ 
++static inline BOOL nm_v2_a650_scanout_ubwc_enabled(NmV2Device *dev) {
++    static int sEnvOverride = -1;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("NATIVE_METAL_A650_SCANOUT_UBWC");
++        if (e != nullptr && e[0] != '\0') {
++            sEnvOverride = (e[0] != '0') ? 1 : 0;
++        }
++    });
++    if (sEnvOverride >= 0) {
++        return sEnvOverride != 0;
++    }
++    return nm_v2_dpu_ubwc_scanout_mode(dev) > 0;
++}
++
+ static bool nm_v2_trace_dpu_ios() {
+     static const bool enabled=[] {
+         const char *s=getenv("NATIVE_METAL_LOG_DPU_IOS");
+@@ -5086,13 +5176,15 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
              return existing;
          }
          NmV2ResourceInfo info{};
@@ -1826,7 +1838,7 @@ index 9177001..6b15448 100644
              return nil;
          }
          NMV2TransientBO *bo = [[NMV2TransientBO alloc] init];
-@@ -10698,6 +10785,32 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
+@@ -10698,6 +10790,32 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
  #ifndef NM_V2_ADVERTISE_EXTENDED_XR10
  #define NM_V2_ADVERTISE_EXTENDED_XR10 TARGET_OS_OSX
  #endif
@@ -1859,7 +1871,7 @@ index 9177001..6b15448 100644
  #ifndef NM_V2_XR10_PANEL_LAYOUT
  #define NM_V2_XR10_PANEL_LAYOUT nullptr
  #endif
-@@ -18067,7 +18180,8 @@ static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc
+@@ -18067,7 +18185,8 @@ static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc
  
  // Shared Mesa fd6_layout.c:291-324 TILE6_3 (TILE_ALL) 3D mip-pyramid layout helper used identically
  // by newTextureWithDescriptor:, heapTextureSizeAndAlignWithDescriptor:, and NMV2Heap.
@@ -1869,7 +1881,7 @@ index 9177001..6b15448 100644
      static const BOOL sEnable = []() {
          const char *e1 = getenv("NATIVE_METAL_DISABLE_3D_TILED");
          const char *e2 = getenv("NATIVE_METAL_DISABLE_TILED_MIPS");
-@@ -18249,6 +18363,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -18249,6 +18368,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                          BOOL is3D,
                                                          NSUInteger slices,
                                                          uint32_t chipId) {
@@ -1877,7 +1889,7 @@ index 9177001..6b15448 100644
      static const BOOL sDisableHeapTiled = []() {
          const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
          return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-@@ -18433,6 +18548,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -18433,6 +18553,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                                          BOOL is3D,
                                                          NSUInteger slices,
                                                          uint32_t chipId) {
@@ -1885,7 +1897,7 @@ index 9177001..6b15448 100644
      static const BOOL sDisableHeapDepthUbwc = []() {
          const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_DEPTH_UBWC");
          const char *e2 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
-@@ -18500,7 +18616,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -18500,7 +18621,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
          if (isDepthStencil || sampleCount > 1) {
              return nil;
          }
@@ -1894,7 +1906,7 @@ index 9177001..6b15448 100644
              !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
              nm_v2_compute_3d_tiled63_mip_layout(desc, fmt, mips, &mipLayout)) {
              layout = NM_LAYOUT_TILED_6_3;
-@@ -18524,7 +18640,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -18524,7 +18645,7 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
              return nil;
          }
      } else if (is3D && !isDepthStencil && sampleCount == 1 &&
@@ -1903,7 +1915,7 @@ index 9177001..6b15448 100644
                 desc.width >= 16 && desc.height >= 16 && slices <= 2048 &&
                 !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
          NmA740Tiled63Layout tiled{};
-@@ -28398,19 +28514,43 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28398,19 +28519,43 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                  continue;
              }
              if (p.isSsbo == 2u) {
@@ -1954,7 +1966,7 @@ index 9177001..6b15448 100644
                      leaseTargetInBatch(patchBatch, live.res);
                      const uint64_t remain = std::min<uint64_t>(live.remain, kMaxSsboBytes);
                      if (nm_a740_pack_buffer_descriptor(va, remain, dstDesc) != NM_EMIT_OK) {
-@@ -29072,7 +29212,8 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
+@@ -29072,7 +29217,8 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
                  sCsConcCnt.load(std::memory_order_relaxed),
                  nm_v2_concurrent_cs_enabled() ? 1 : 0);
      }
@@ -1964,7 +1976,7 @@ index 9177001..6b15448 100644
          (void)nm_v2_batch_set_compute_concurrent(_batch, 1u);
      }
      return enc;
-@@ -29532,7 +29673,16 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+@@ -29532,7 +29678,16 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
          const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
          sForceSysmem = (env != nullptr && env[0] == '1');
      });
@@ -1982,7 +1994,7 @@ index 9177001..6b15448 100644
      rp.sample_count = 1;
      uint32_t passSampleCount = 0;
      uint32_t passApiSampleCount = 0;
-@@ -33822,7 +33972,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -33822,7 +33977,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  - (void)insertCompressedTextureReinterpretationFlush {}
  - (void)insertUncompressedToCompressedFlush {}
  - (void)endEncoding {
@@ -1992,7 +2004,7 @@ index 9177001..6b15448 100644
          (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
      }
      for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
-@@ -34218,7 +34369,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34218,7 +34374,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
      _lastCsBindlessPso = nil;
      _tier2HeapsBound = NO;
      _hasLastDpWords = NO;
@@ -2002,7 +2014,7 @@ index 9177001..6b15448 100644
          (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 1u);
      }
  }
-@@ -35012,7 +35164,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -35012,7 +35169,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
                                                    slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff,
                                                    NO, _pipeline->_uboSlotSizes[slot])
@@ -2019,7 +2031,7 @@ index 9177001..6b15448 100644
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
                              _cmdBuf->_error = nm_make_error(
-@@ -35077,8 +35237,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -35077,8 +35242,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      const NmEmitStatus pst = isUbo
                          ? nm_a740_pack_ubo_descriptor(tbVa, sz,
                                                        slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
@@ -2038,7 +2050,7 @@ index 9177001..6b15448 100644
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
                              _cmdBuf->_error = nm_make_error(
-@@ -37395,7 +37563,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37395,7 +37568,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                        nullptr, YES, declUboSz)
                              : (isUbo
                                  ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
@@ -2049,7 +2061,7 @@ index 9177001..6b15448 100644
                          if (pst != NM_EMIT_OK) {
                              [self _recordError:NM_V2_ERR_INVALID_ARG
                                         message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
-@@ -39800,6 +39970,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -39800,6 +39975,7 @@ static inline Class nm_v2_device_superclass(void) {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -2057,7 +2069,7 @@ index 9177001..6b15448 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750 (NativeMetal V2)"
          : @"Qualcomm Adreno 740 (NativeMetal V2)";
-@@ -39848,6 +40019,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -39848,6 +40024,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -2065,7 +2077,7 @@ index 9177001..6b15448 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
          ? @"Qualcomm Adreno 750"
          : @"Qualcomm Adreno 740";
-@@ -39875,6 +40047,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -39875,6 +40052,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -2073,7 +2085,7 @@ index 9177001..6b15448 100644
      return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-@@ -40064,14 +40237,28 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40064,14 +40242,28 @@ static inline Class nm_v2_device_superclass(void) {
  - (BOOL)supports2DLinearTexArraySPI { return YES; }
  - (BOOL)supportsTextureSwizzle { return YES; }
  - (BOOL)supportsSRGBwrites { return YES; }
@@ -2105,7 +2117,7 @@ index 9177001..6b15448 100644
  - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
  - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
  - (BOOL)supportsDepthClipMode { return YES; }
-@@ -40083,7 +40270,10 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40083,7 +40275,10 @@ static inline Class nm_v2_device_superclass(void) {
  - (BOOL)supportsFragmentBufferWrites { return YES; }
  - (BOOL)supportsRenderMemoryBarrier { return YES; }
  - (BOOL)supportsComputeMemoryBarrier { return YES; }
@@ -2117,7 +2129,7 @@ index 9177001..6b15448 100644
  - (BOOL)supportsCombinedMSAAStoreAndResolveAction { return YES; }
  - (BOOL)supportsViewportAndScissorArray { return YES; }
  - (BOOL)supportsArrayOfTextures { return YES; }
-@@ -40337,6 +40527,10 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40337,6 +40532,10 @@ static inline Class nm_v2_device_superclass(void) {
  - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
  - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
@@ -2128,7 +2140,7 @@ index 9177001..6b15448 100644
      switch (gpuFamily) {
          case MTLGPUFamilyCommon1:
          case MTLGPUFamilyCommon2:
-@@ -41002,7 +41196,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -41002,7 +41201,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
              nm_v2_log_nil_tex("newTextureWithDescriptor:", "3d_mips_unsupported", desc, fmt, 0);
              return nil;
          }
@@ -2137,7 +2149,7 @@ index 9177001..6b15448 100644
              !nm_v2_is_depth_stencil_format(fmt) &&
              !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
              nm_v2_compute_3d_tiled63_mip_layout(desc, fmt, mips, &mipLayout)) {
-@@ -41125,7 +41319,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -41125,7 +41324,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                           MTLTextureUsagePixelFormatView)) == 0));
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
@@ -2152,7 +2164,7 @@ index 9177001..6b15448 100644
          (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
          mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
-@@ -41428,6 +41628,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -41428,6 +41633,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
              desc.width <= 512 && desc.height <= 512;
          NmA740Ubwc4MipLayout ubwcMip{};
          if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
@@ -2163,7 +2175,7 @@ index 9177001..6b15448 100644
              isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
              nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
              desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&
-@@ -41551,7 +41755,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -41551,7 +41760,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      // v268: Single-mip 3D color textures >= 16x16 use TILE6_3 (TILE_ALL) macrotile layout
      // so trilinear saml.3d raymarch fetches get 2D spatial cache locality per Z-slice!
      if (is3D && !isDepthStencil && sampleCount == 1 && mips == 1 &&
@@ -2172,15 +2184,15 @@ index 9177001..6b15448 100644
          desc.width >= 16 && desc.height >= 16 && layers <= 2048 &&
          !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
          NmA740Tiled63Layout tiled{};
-@@ -42257,6 +42461,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -42257,6 +42466,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
          const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
          const BOOL geomUbwcScanoutEligible =
-+            (nm_v2_state_chip_id(st) != NM_ADRENO650_CHIP_ID || nm_v2_a650_scanout_ubwc_enabled()) &&
++            (nm_v2_state_chip_id(st) != NM_ADRENO650_CHIP_ID || nm_v2_a650_scanout_ubwc_enabled(st->_dev)) &&
              (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
               (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
               bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
-@@ -43341,7 +43546,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -43341,7 +43551,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      if (is3D && mips > 1) {
          NmV2LinearMipLayout ml3d{};
          if (sampleCount == 1 && !nm_v2_is_depth_stencil_format(fmt)) {
@@ -2189,7 +2201,7 @@ index 9177001..6b15448 100644
                  !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
                  nm_v2_compute_3d_tiled63_mip_layout(desc, fmt, mips, &ml3d)) {
                  return MTLSizeAndAlign{ (NSUInteger)ml3d.total_bo_bytes, 4096u };
-@@ -43355,7 +43560,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -43355,7 +43565,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
      const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
      if (is3D && !isDepthStencil && sampleCount == 1 &&
@@ -2198,7 +2210,7 @@ index 9177001..6b15448 100644
          desc.width >= 16 && desc.height >= 16 && slices <= 2048 &&
          !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
          NmA740Tiled63Layout tiled{};
-@@ -46113,7 +46318,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46113,7 +46323,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
      if (fn->_pvtmemSizeBytes > 0u) {
          uint64_t pvtTotalBo = 0ULL;
@@ -2207,7 +2219,7 @@ index 9177001..6b15448 100644
              if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
              return nil;
          }
-@@ -47067,7 +47272,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47067,7 +47277,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (vsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;
@@ -2216,7 +2228,7 @@ index 9177001..6b15448 100644
              !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perItem:perItem perWave:vsFn->_pvtmemPerWave])) {
              nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
              nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
-@@ -47082,7 +47287,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47082,7 +47292,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      if (fsFn->_pvtmemSizeBytes > 0u) {
          uint32_t perItem = 0u, perSp = 0u;
          uint64_t totalBo = 0ULL;

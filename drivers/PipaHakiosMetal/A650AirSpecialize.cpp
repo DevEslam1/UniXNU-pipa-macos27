@@ -49,7 +49,7 @@ static llvm::Constant *materialize_constant(llvm::Type *ty, const a650_fn_const_
     if (auto *vty = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
         unsigned n = vty->getNumElements();
         llvm::Type *elem = vty->getElementType();
-        if (elem->isFloatTy() && n * 4u <= fc.byte_len) {
+        if (elem->isFloatTy() && fc.byte_len <= A650_FN_CONST_MAX_BYTES && n <= fc.byte_len / 4u) {
             std::vector<llvm::Constant *> elems;
             elems.reserve(n);
             for (unsigned i = 0; i < n; ++i) {
@@ -59,7 +59,7 @@ static llvm::Constant *materialize_constant(llvm::Type *ty, const a650_fn_const_
             }
             return llvm::ConstantVector::get(elems);
         }
-        if (elem->isIntegerTy(32) && n * 4u <= fc.byte_len) {
+        if (elem->isIntegerTy(32) && fc.byte_len <= A650_FN_CONST_MAX_BYTES && n <= fc.byte_len / 4u) {
             std::vector<llvm::Constant *> elems;
             elems.reserve(n);
             for (unsigned i = 0; i < n; ++i) {
@@ -158,6 +158,8 @@ int specialize_air_module_constants(llvm::Module &mod,
             if (!br || !br->isConditional()) continue;
             if (auto *cond = llvm::dyn_cast<llvm::ConstantInt>(br->getCondition())) {
                 llvm::BasicBlock *target = cond->isOne() ? br->getSuccessor(0) : br->getSuccessor(1);
+                llvm::BasicBlock *dead = cond->isOne() ? br->getSuccessor(1) : br->getSuccessor(0);
+                if (dead != target) dead->removePredecessor(&bb);
                 llvm::BranchInst::Create(target, br);
                 br->eraseFromParent();
                 stats.branches_folded++;

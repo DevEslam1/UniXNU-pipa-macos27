@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoABI.h b/NativeAdrenoABI.h
-index 4e38f10..9209577 100644
+index 4e38f10..ced3931 100644
 --- a/NativeAdrenoABI.h
 +++ b/NativeAdrenoABI.h
 @@ -13,6 +13,7 @@
@@ -28,7 +28,7 @@ index 4e38f10..9209577 100644
      NativeAdrenoAbiMetadataBytes = 64,
      NativeAdrenoAbiMaxQueues = 8
  };
-@@ -41,7 +53,18 @@ struct NativeAdrenoAbiParams {
+@@ -41,7 +53,19 @@ struct NativeAdrenoAbiParams {
      uint64_t max_bo_bytes;
  };
  enum {
@@ -41,14 +41,15 @@ index 4e38f10..9209577 100644
 +    NativeAdrenoParamsStatusPage = 32,         /* M4.9 R2-1: RO shared fence/status page via IOConnectMapMemory64(NativeAdrenoStatusPageType) */
 +    NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21: variable-packed SubmitManifestFlex (up to 32 IBs + 160 24B HasCpuTags accesses, <= 4080 B) */
 +    NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
-+    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
++    NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
++    NativeAdrenoParamsDpuUbwcScanout = (2u << 10) /* Bits 10..11: DPU UBWC 4.0 scanout mode (2 = all) when native_dpu_ubwc_ready() is true */
 +};
 +enum {
 +    NativeAdrenoMapFlagRequireUncached = 1     /* BoMap reserved flag: require imported RW non-coherent (wb=0, sh=2) BO to have ownerUncached()==true, else kIOReturnUnsupported */
  };
  struct NativeAdrenoAbiBoAlloc {
      uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
-@@ -72,19 +95,40 @@ struct NativeAdrenoAbiBoMapReply {
+@@ -72,19 +96,40 @@ struct NativeAdrenoAbiBoMapReply {
  struct NativeAdrenoAbiBoFree {
      uint64_t handle;
  };
@@ -91,7 +92,7 @@ index 4e38f10..9209577 100644
  struct NativeAdrenoAbiMetadata {
      uint64_t handle;              /* object identity */
      uint32_t bytes;               /* set: length; get: requested capacity */
-@@ -114,6 +158,22 @@ struct NativeAdrenoAbiBoCpuUnmap {
+@@ -114,6 +159,22 @@ struct NativeAdrenoAbiBoCpuUnmap {
      uint32_t token;               /* exactly the token returned by map */
      uint32_t reserved;            /* zero */
  };
@@ -114,7 +115,7 @@ index 4e38f10..9209577 100644
  struct NativeAdrenoAbiQueue {
      uint64_t queue;               /* zero for create, an open id for close */
  };
-@@ -144,22 +204,109 @@ struct NativeAdrenoAbiDeviceInfo {
+@@ -144,22 +205,109 @@ struct NativeAdrenoAbiDeviceInfo {
      uint32_t flags;
      uint32_t reserved;            /* zero */
  };
@@ -1202,7 +1203,7 @@ index 0b1791c..c6c0a86 100644
  };
  #endif
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index fe15901..a52ef42 100644
+index fe15901..b190be2 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -19,6 +19,11 @@
@@ -1259,11 +1260,11 @@ index fe15901..a52ef42 100644
 -static const struct {uint64_t start,bytes;} kClientWindows[NativeAdrenoMaxClients]={
 -    {0x20000000ull,0x40000000ull},{0x60000000ull,0x0AAA9000ull},{0x6AAA9000ull,0x0AAA9000ull},{0x75552000ull,0x0AAA9000ull}};
 +enum : unsigned {NativeAdrenoMaxClients=NativeAdrenoClientAllocator::MaxClients};
-+/* Reserve the top 128 MiB [0xF8000000, 0x100000000) exclusively for PipaHakiosMetalBridge. */
++/* Keep NativeAdreno inside [0x04000000, 0x78000000) so it never overlaps PipaHakiosMetalBridge [0x78000000, 0x80000000). */
 +enum : uint64_t {
 +    NativeAdrenoDefaultVaStart=0x04000000ull,
-+    NativeAdrenoDefaultVaBytes=0xF4000000ull,
-+    NativeAdrenoVaCeiling=0xF8000000ull
++    NativeAdrenoDefaultVaBytes=0x74000000ull,
++    NativeAdrenoVaCeiling=0x78000000ull
 +};
  
  namespace {
@@ -3168,7 +3169,7 @@ index de4f3a0..5049fc8 100644
       * leaves every job and reference exactly as they were. */
      IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
 diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
-index b27b05a..7c9bf48 100644
+index b27b05a..8acc71b 100644
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
 @@ -1,5 +1,6 @@
@@ -3261,7 +3262,7 @@ index b27b05a..7c9bf48 100644
 -    params->flags=NativeAdrenoParamsHostImport;params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
 +    params->flags=NativeAdrenoParamsHostImport;
 +    if(&native_dpu_ubwc_ready && native_dpu_ubwc_ready())
-+        params->flags|=(2u<<10);
++        params->flags|=NativeAdrenoParamsDpuUbwcScanout;
 +    params->max_bo_bytes=UINT64_C(1)<<NativeAdrenoAbiMaxBoBytesShift;
      return kIOReturnSuccess;
  }

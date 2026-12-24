@@ -439,8 +439,8 @@ static inline int hmb_va_client_open(hmb_va_quota_mgr_t *m, hmb_client_tier_t ti
 
 static inline int hmb_va_client_reserve(hmb_va_quota_mgr_t *m, int cid, uint64_t bytes) {
     if (!m || cid < 0 || (uint32_t)cid >= HMB_MAX_CONCURRENT_CLIENTS || !m->client_alive[cid]) return -22;
-    if (m->client_used[cid] + bytes > m->client_quota[cid]) return -12;
-    if (m->allocated_bytes + bytes > m->total_aperture) return -12;
+    if (bytes > m->client_quota[cid] - m->client_used[cid]) return -12;
+    if (bytes > m->total_aperture - m->allocated_bytes) return -12;
     m->client_used[cid] += bytes;
     m->allocated_bytes += bytes;
     return 0;
@@ -596,12 +596,35 @@ static inline void hmb_free_iova(hmb_client_t *c, uint64_t iova, uint64_t size) 
     if (!c || iova < HMB_A650_VA_START || size == 0ULL) return;
     uint64_t aligned = (size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
     uint64_t span = aligned + HMB_PAGE_SIZE;
-    if (iova + span == c->next_va) {
-        c->next_va = iova;
+    uint64_t start = iova;
+    // Coalesce with any adjacent free_va ranges (both before and after).
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (uint32_t i = 0u; i < c->free_va_count; ++i) {
+            uint64_t fs = c->free_va[i].start;
+            uint64_t fp = c->free_va[i].span;
+            if (fs + fp == start) {
+                start = fs;
+                span += fp;
+                c->free_va[i] = c->free_va[--c->free_va_count];
+                merged = 1;
+                break;
+            }
+            if (start + span == fs) {
+                span += fp;
+                c->free_va[i] = c->free_va[--c->free_va_count];
+                merged = 1;
+                break;
+            }
+        }
+    }
+    if (start + span == c->next_va) {
+        c->next_va = start;
         return;
     }
     if (c->free_va_count < HMB_MAX_BOS) {
-        c->free_va[c->free_va_count].start = iova;
+        c->free_va[c->free_va_count].start = start;
         c->free_va[c->free_va_count].span = span;
         c->free_va_count++;
     }
@@ -881,6 +904,7 @@ static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *o
             ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
             c->cache_flushes++;
         }
+        if (bo->phys_addr == 0ULL || bo->phys_addr > UINT64_MAX - bo->offset) return -22;
         pa = bo->phys_addr + bo->offset;
         if (w == 0u)    w  = bo->width;
         if (h == 0u)    h  = bo->height;

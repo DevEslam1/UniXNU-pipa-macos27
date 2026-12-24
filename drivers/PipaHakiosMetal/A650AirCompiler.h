@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define A650_METALLIB_MAGIC             0x424C544Du  // "MTLB" little-endian
-#define A650_IR3_MAX_INSTRUCTIONS       2048u
+#define A650_IR3_MAX_INSTRUCTIONS       2032u  // 127 icache blocks * 16 insns (A650_INSTR_CACHE_SIZE = 127)
 #define A650_IR3_MAX_NAME               64u
 
 // Real Adreno a6xx cat0 `nop` and `end` bit-patterns (Mesa src/freedreno/ir3/instr-a3xx.h):

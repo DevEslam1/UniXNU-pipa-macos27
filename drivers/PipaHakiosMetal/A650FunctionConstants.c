@@ -185,7 +185,8 @@ int a650_fn_const_deserialize(const void *buf, size_t len, a650_fn_const_set_t *
     for (uint32_t i = 0u; i < out->count; ++i) {
         const a650_fn_const_t *e = &out->entries[i];
         uint8_t expected_sz = a650_const_type_size((a650_const_type_t)e->type);
-        if (expected_sz == 0u || e->byte_len != expected_sz || e->byte_len > A650_FN_CONST_MAX_BYTES) {
+        if (expected_sz == 0u || e->byte_len != expected_sz || e->byte_len > A650_FN_CONST_MAX_BYTES ||
+            (e->has_name != 0u && memchr(e->name, '\0', A650_FN_CONST_MAX_NAME) == NULL)) {
             a650_fn_const_init(out);
             return -22;
         }

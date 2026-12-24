@@ -177,11 +177,13 @@ static volatile uint32_t gCachedDpuArgsLoaded = 0u;
 
 static inline void loadCachedDpuBootArgs(bool forceReload = false) {
     if (!forceReload && __atomic_load_n(&gCachedDpuArgsLoaded, __ATOMIC_ACQUIRE) != 0u) return;
-    unsigned scanout = 0u, ubwc = 0u, xr10 = 0u;
+    unsigned scanout = 0u, ubwc = 0u, xr10 = 0u, caFb8bit = 0u;
     unsigned layers = DPU6_ML_MAX_LAYERS;
     PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
     PE_parse_boot_argn("dpu-ubwc", &ubwc, sizeof(ubwc));
     PE_parse_boot_argn("dpu-xr10", &xr10, sizeof(xr10));
+    PE_parse_boot_argn("ca-fb-8bit", &caFb8bit, sizeof(caFb8bit));
+    if (caFb8bit != 0u) xr10 = 0u;
     PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers));
     if (layers < 1u) layers = 1u;
     if (layers > DPU6_ML_MAX_LAYERS) layers = DPU6_ML_MAX_LAYERS;
@@ -771,9 +773,9 @@ volatile uint32_t gUbwcModeFlips = 0u;
 // Programs INTF1/INTF2 panel format (8bpc vs 10bpc XR10), VIG0/VIG1 linear or UBWC 4.0 SSPP
 // addresses/strides (SSPP_SRC0_ADDR=0x14, SRC2_ADDR=0x1c, YSTRIDE0=0x24, YSTRIDE1=0x28,
 // UBWC_STATIC_CTRL=0x44=BIT(30) per Linux dpu_hw_sspp.c:329), and CTL0_FLUSH=0x3 at 0x01018.
-extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width, uint32_t height,
-                                                 uint32_t stride, uint32_t fourcc,
-                                                 const dpu6_ubwc_info_t *ubwc) {
+static int pipa_display_dpu6_present_scanout_locked(uint64_t fb_pa, uint32_t width, uint32_t height,
+                                                    uint32_t stride, uint32_t fourcc,
+                                                    const dpu6_ubwc_info_t *ubwc) {
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) {
         return -19;
     }
@@ -793,8 +795,6 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
                                                (uint64_t)stride * (uint64_t)height)) {
         return -22;
     }
-
-    if (gDisp.lock) IOLockLock(gDisp.lock);
     int rc = 0;
     const bool want_ten_bit = (ten_bit != 0);
     if (want_ten_bit || (gDisp.last_ten_bit_valid && gDisp.last_ten_bit != want_ten_bit)) {
@@ -866,6 +866,14 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
         }
         if (rc == 0) rc = dpu6_present_linear(&guard, &mmio, fb_pa, width, height, stride, 0);
     }
+    return rc;
+}
+
+extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width, uint32_t height,
+                                                 uint32_t stride, uint32_t fourcc,
+                                                 const dpu6_ubwc_info_t *ubwc) {
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    const int rc = pipa_display_dpu6_present_scanout_locked(fb_pa, width, height, stride, fourcc, ubwc);
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     return rc;
 }
@@ -1520,8 +1528,8 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         }
     }
     int rc = -22;
+    dpu6_ubwc_info_t u = {};
     if (l.ubwc.active) {
-        dpu6_ubwc_info_t u = {};
         u.active = 1u;
         u.ubwc_version = DPU6_UBWC_VERSION;
         u.highest_bank_bit = DPU6_UBWC_HIGHEST_BANK_BIT;
@@ -1531,28 +1539,11 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         u.pixel_pitch = l.ubwc.pixelPitch;
         u.flag_pitch = l.ubwc.flagPitch;
         u.total_bytes = l.ubwc.totalBytes;
-        rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, &u);
-        if (rc == 0 && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
-            uint32_t lin_u = gDisp.saved_linear_unpack_valid ? gDisp.saved_linear_unpack[0] : 0u;
-            uint32_t ubwc_u = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(lin_u) : 0u;
-            const uint32_t s0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_SIZE);
-            const uint32_t s1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_SIZE);
-            const uint32_t x0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_XY);
-            const uint32_t x1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_XY);
-            const uint32_t f0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT);
-            const uint32_t o0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE);
-            const uint32_t fl = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
-            IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u unpack=%08x->%08x)\n",
-                  (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes, lin_u, ubwc_u);
-            IOLog("PipaDisplay: UBWC4 pipe diag vig0(sz=%08x xy=%08x fmt=%08x op=%08x) vig1(sz=%08x xy=%08x) ctl_flush_post=0x%08x fc=%u\n",
-                  s0, x0, f0, o0, s1, x1, fl, fc_before);
-        }
-    } else {
-        rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
     }
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    rc = pipa_display_dpu6_present_scanout_locked(iova, l.geom.sw, l.geom.sh, stride, l.format,
+                                                  l.ubwc.active ? &u : nullptr);
     if (rc == 0) {
-        if (outLatchHint) *outLatchHint = mach_absolute_time();
-        if (gDisp.lock) IOLockLock(gDisp.lock);
         dpu6_ml_surface_key_t key = dpu6ToMlKey(l.surface);
         if (key.iova == 0u) key.iova = static_cast<uint32_t>(iova);
         dpu6_ml_busy_arm(&gDpu6Ml.busy, &key, 1u);
@@ -1561,7 +1552,25 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
         __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
-        if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    }
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    if (rc == 0 && l.ubwc.active && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
+        uint32_t lin_u = gDisp.saved_linear_unpack_valid ? gDisp.saved_linear_unpack[0] : 0u;
+        uint32_t ubwc_u = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(lin_u) : 0u;
+        const uint32_t s0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_SIZE);
+        const uint32_t s1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_SIZE);
+        const uint32_t x0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_XY);
+        const uint32_t x1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_XY);
+        const uint32_t f0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT);
+        const uint32_t o0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE);
+        const uint32_t fl = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+        IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u unpack=%08x->%08x)\n",
+              (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes, lin_u, ubwc_u);
+        IOLog("PipaDisplay: UBWC4 pipe diag vig0(sz=%08x xy=%08x fmt=%08x op=%08x) vig1(sz=%08x xy=%08x) ctl_flush_post=0x%08x fc=%u\n",
+              s0, x0, f0, o0, s1, x1, fl, fc_before);
+    }
+    if (rc == 0) {
+        if (outLatchHint) *outLatchHint = mach_absolute_time();
 
         const uint32_t n = __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
         if (l.ubwc.active) __atomic_fetch_add(&gDiagPresentUbwc, 1u, __ATOMIC_RELAXED);
