@@ -151,6 +151,8 @@ struct DisplayCtx {
     pipa_disp_state_t state;
     PipaDisplayService *service;
     uint32_t last_intf_fmt;
+    bool last_ten_bit;
+    bool last_ten_bit_valid;
     uint32_t saved_linear_unpack[2];
     bool saved_linear_unpack_valid;
     bool last_was_ubwc;
@@ -794,9 +796,10 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
 
     if (gDisp.lock) IOLockLock(gDisp.lock);
     int rc = 0;
-    if (ten_bit || (gDisp.last_intf_fmt != 0u && gDisp.last_intf_fmt != dpu6_select_intf_panel_format(0))) {
+    const bool want_ten_bit = (ten_bit != 0);
+    if (want_ten_bit || (gDisp.last_ten_bit_valid && gDisp.last_ten_bit != want_ten_bit)) {
         uint32_t intf_fmt = dpu6_select_intf_panel_format(ten_bit);
-        if (intf_fmt != gDisp.last_intf_fmt) {
+        if (!gDisp.last_ten_bit_valid || gDisp.last_ten_bit != want_ten_bit || intf_fmt != gDisp.last_intf_fmt) {
             uint32_t sspp_fmt = dpu6_select_sspp_format(ten_bit);
             uint32_t sspp_unpack = dpu6_select_sspp_unpack(ten_bit);
             rc = dpu6_guarded_wr32(&guard, &mmio, DPU6_INTF1_OFF + DPU6_INTF_PANEL_FORMAT_REL, intf_fmt);
@@ -815,6 +818,8 @@ extern "C" int pipa_display_dpu6_present_scanout(uint64_t fb_pa, uint32_t width,
                     (void)dops.send_dcs(dops.ctx, DISP_MIPI_DSI_PPS_TX, pps, sizeof(pps));
                 }
                 gDisp.last_intf_fmt = intf_fmt;
+                gDisp.last_ten_bit = want_ten_bit;
+                gDisp.last_ten_bit_valid = true;
             }
         }
     }
@@ -1514,11 +1519,6 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
             }
         }
     }
-    __atomic_store_n(&gLastFlipFlushMask, DPU6_CTL_FLUSH_DUAL_VIG, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
-    __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
     int rc = -22;
     if (l.ubwc.active) {
         dpu6_ubwc_info_t u = {};
@@ -1550,14 +1550,17 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
     } else {
         rc = pipa_display_dpu6_present_scanout(iova, l.geom.sw, l.geom.sh, stride, l.format, nullptr);
     }
-    if (rc != 0) {
-        __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
-    } else {
+    if (rc == 0) {
         if (outLatchHint) *outLatchHint = mach_absolute_time();
         if (gDisp.lock) IOLockLock(gDisp.lock);
         dpu6_ml_surface_key_t key = dpu6ToMlKey(l.surface);
         if (key.iova == 0u) key.iova = static_cast<uint32_t>(iova);
         dpu6_ml_busy_arm(&gDpu6Ml.busy, &key, 1u);
+        __atomic_store_n(&gLastFlipFlushMask, DPU6_CTL_FLUSH_DUAL_VIG, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
         if (gDisp.lock) IOLockUnlock(gDisp.lock);
 
         const uint32_t n = __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
@@ -1973,12 +1976,16 @@ void dpu6DirectScanoutInit(void) {
     const ArmSmmu4KStatus st = ArmSmmu4KProgramDisabledContext(&kDpu6SmmuIo, DPU6_SMMU_CB_INDEX, &ctx, 1000u, &prog);
     if (st != ArmSmmu4KSuccess) {
         IOLog("PipaDisplay: apps_smmu CB4 program failed (status=%u phase=%u)\n", (unsigned)st, prog.phase);
+        releaseContiguous(gDpu6Smmu.black);
+        releaseContiguous(gDpu6Smmu.tables);
         return;
     }
     smmuTlbiAsid(smmu, DPU6_SMMU_ASID);
     const uint32_t sctlr = smmuLoad32(smmu, cbOff);
     if ((sctlr & 1u) == 0u) {
         IOLog("PipaDisplay: apps_smmu CB4 SCTLR M=0 after enable (0x%08x)\n", sctlr);
+        releaseContiguous(gDpu6Smmu.black);
+        releaseContiguous(gDpu6Smmu.tables);
         return;
     }
 
@@ -2011,6 +2018,9 @@ void dpu6DirectScanoutInit(void) {
     if (regRc != 0) {
         IOLog("PipaDisplay: native_dpu_register_backend failed (%d)\n", regRc);
         gDpu6Smmu.ready = false;
+        smmuStore32(smmu, cbOff, sctlr & ~1u);
+        releaseContiguous(gDpu6Smmu.black);
+        releaseContiguous(gDpu6Smmu.tables);
         return;
     }
     gDpu6Smmu.backendRegistered = true;

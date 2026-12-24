@@ -1104,13 +1104,10 @@ int pipa_hm_cmd_call_ib2(pipa_hm_cmdbuf_t *cb, uint64_t ib2_iova, uint32_t ib2_d
 }
 
 int pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq) {
-    if (!cb) return -22;
+    // On A650, 1-word CACHE_FLUSH (0x06) does not flush CCU color caches to DRAM; require a valid ts_iova.
+    if (!cb || ts_iova == 0ULL) return -22;
     // WFI-free fine-grained color CCU flush (avoids full pipeline stall between independent passes).
     if (cb->pm4.count + 5u > cb->pm4.cap) return -12;
-    if (ts_iova != 0ULL) {
-        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
-    } else {
-        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
-    }
+    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
     return cb->pm4.overflow ? -12 : 0;
 }

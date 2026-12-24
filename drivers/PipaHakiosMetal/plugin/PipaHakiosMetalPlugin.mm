@@ -418,21 +418,33 @@ PIPA_LABEL_AND_FORWARD()
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
             withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow {
     (void)level;
-    if (!pixelBytes) return;
+    if (!pixelBytes || (!_iosurface && !_cpuBacking)) return;
     uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
+    if (cpp == 0u || region.size.width == 0u || region.size.height == 0u) return;
+    if (region.size.width > SIZE_MAX / cpp || region.origin.x > SIZE_MAX / cpp) return;
     uint8_t *dstBase = NULL;
     size_t dstPitch = _bo.row_bytes;
+    NSUInteger surfW = _width;
+    NSUInteger surfH = _height;
     if (_iosurface) {
         IOSurfaceLock(_iosurface, 0, NULL);
         dstBase = (uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
         dstPitch = IOSurfaceGetBytesPerRow(_iosurface);
+        NSUInteger ioW = IOSurfaceGetWidth(_iosurface);
+        NSUInteger ioH = IOSurfaceGetHeight(_iosurface);
+        if (ioW < surfW) surfW = ioW;
+        if (ioH < surfH) surfH = ioH;
     } else {
         dstBase = (uint8_t *)_cpuBacking;
     }
-    if (dstBase) {
-        size_t copyBytes = region.size.width * cpp;
+    size_t copyBytes = (size_t)region.size.width * cpp;
+    size_t xOffBytes = (size_t)region.origin.x * cpp;
+    if (dstBase &&
+        region.origin.x < surfW && region.size.width <= surfW - region.origin.x &&
+        region.origin.y < surfH && region.size.height <= surfH - region.origin.y &&
+        copyBytes <= bytesPerRow && xOffBytes <= dstPitch && copyBytes <= dstPitch - xOffBytes) {
         for (NSUInteger y = 0; y < region.size.height; ++y) {
-            memcpy(dstBase + (region.origin.y + y) * dstPitch + region.origin.x * cpp,
+            memcpy(dstBase + (region.origin.y + y) * dstPitch + xOffBytes,
                    ((const uint8_t *)pixelBytes) + y * bytesPerRow,
                    copyBytes);
         }
@@ -537,20 +549,32 @@ PIPA_LABEL_AND_FORWARD()
     (void)bytesPerImage; (void)level; (void)slice;
     if (!pixelBytes || (!_iosurface && !_cpuBacking)) return;
     uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
+    if (cpp == 0u || region.size.width == 0u || region.size.height == 0u) return;
+    if (region.size.width > SIZE_MAX / cpp || region.origin.x > SIZE_MAX / cpp) return;
     const uint8_t *src = NULL;
-    NSUInteger srcPitch = _bo.row_bytes;
+    size_t srcPitch = _bo.row_bytes;
+    NSUInteger surfW = _width;
+    NSUInteger surfH = _height;
     if (_iosurface) {
         IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL);
         src = (const uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
         srcPitch = IOSurfaceGetBytesPerRow(_iosurface);
+        NSUInteger ioW = IOSurfaceGetWidth(_iosurface);
+        NSUInteger ioH = IOSurfaceGetHeight(_iosurface);
+        if (ioW < surfW) surfW = ioW;
+        if (ioH < surfH) surfH = ioH;
     } else {
         src = (const uint8_t *)_cpuBacking;
     }
-    if (src) {
+    size_t rowBytesCopy = (size_t)region.size.width * cpp;
+    size_t xOffBytes = (size_t)region.origin.x * cpp;
+    if (src &&
+        region.origin.x < surfW && region.size.width <= surfW - region.origin.x &&
+        region.origin.y < surfH && region.size.height <= surfH - region.origin.y &&
+        rowBytesCopy <= bytesPerRow && xOffBytes <= srcPitch && rowBytesCopy <= srcPitch - xOffBytes) {
         uint8_t *dst = (uint8_t *)pixelBytes;
-        NSUInteger rowBytesCopy = region.size.width * cpp;
-        for (NSUInteger y = 0; y < region.size.height && (region.origin.y + y) < _height; ++y) {
-            const uint8_t *srow = src + (region.origin.y + y) * srcPitch + region.origin.x * cpp;
+        for (NSUInteger y = 0; y < region.size.height; ++y) {
+            const uint8_t *srow = src + (region.origin.y + y) * srcPitch + xOffBytes;
             uint8_t *drow = dst + y * bytesPerRow;
             memcpy(drow, srow, rowBytesCopy);
         }
@@ -2184,6 +2208,7 @@ typedef struct {
     a650_suballoc_destroy(&_subAlloc);
     pipa_hm_device_close(&_hmDev);
     if (_conn) { IOServiceClose(_conn); _conn = 0; }
+    if (_acceleratorPort) { IOObjectRelease(_acceleratorPort); _acceleratorPort = 0; }
 }
 
 - (NSString *)name { return @"Qualcomm Adreno 650 (Direct Metal)"; }

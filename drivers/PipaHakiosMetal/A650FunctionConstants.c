@@ -182,6 +182,17 @@ int a650_fn_const_deserialize(const void *buf, size_t len, a650_fn_const_set_t *
         memcpy(out->entries, (const uint8_t *)buf + sizeof(hdr),
                (size_t)hdr.count * sizeof(a650_fn_const_t));
     }
-    if (a650_fn_const_hash64(out) != hdr.hash64) return -74; /* -EBADMSG */
+    for (uint32_t i = 0u; i < out->count; ++i) {
+        const a650_fn_const_t *e = &out->entries[i];
+        uint8_t expected_sz = a650_const_type_size((a650_const_type_t)e->type);
+        if (expected_sz == 0u || e->byte_len != expected_sz || e->byte_len > A650_FN_CONST_MAX_BYTES) {
+            a650_fn_const_init(out);
+            return -22;
+        }
+    }
+    if (a650_fn_const_hash64(out) != hdr.hash64) {
+        a650_fn_const_init(out);
+        return -74; /* -EBADMSG */
+    }
     return 0;
 }

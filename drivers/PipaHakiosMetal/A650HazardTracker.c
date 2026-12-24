@@ -24,19 +24,29 @@ void a650_hazard_init(a650_hazard_tracker_t *t) {
     memset(t, 0, sizeof(*t));
 }
 
+#define A650_SLOT_EMPTY     0u
+#define A650_SLOT_USED      1u
+#define A650_SLOT_TOMBSTONE 2u
+
 static a650_hazard_slot_t *find_or_alloc_slot(a650_hazard_tracker_t *t, uint32_t bo_handle) {
     uint32_t idx = hash_bo(bo_handle);
+    a650_hazard_slot_t *first_tomb = NULL;
     a650_hazard_slot_t *evict = NULL;
     for (uint32_t step = 0; step < A650_HAZARD_SLOTS; ++step) {
         a650_hazard_slot_t *s = &t->slots[(idx + step) & A650_HAZARD_MASK];
-        if (s->occupied && s->bo_handle == bo_handle) {
+        if (s->occupied == A650_SLOT_USED && s->bo_handle == bo_handle) {
             return s;
         }
-        if (!s->occupied) {
-            memset(s, 0, sizeof(*s));
-            s->bo_handle = bo_handle;
-            s->occupied = 1u;
-            return s;
+        if (s->occupied == A650_SLOT_TOMBSTONE) {
+            if (!first_tomb) first_tomb = s;
+            continue;
+        }
+        if (s->occupied == A650_SLOT_EMPTY) {
+            a650_hazard_slot_t *dst = first_tomb ? first_tomb : s;
+            memset(dst, 0, sizeof(*dst));
+            dst->bo_handle = bo_handle;
+            dst->occupied = A650_SLOT_USED;
+            return dst;
         }
         if (!evict &&
             fence_is_retired(s->last_write_fence, t->last_retired_fence) &&
@@ -44,11 +54,11 @@ static a650_hazard_slot_t *find_or_alloc_slot(a650_hazard_tracker_t *t, uint32_t
             evict = s;
         }
     }
-    /* Table full: reclaim an already-retired slot or overwrite hashed home slot. */
-    a650_hazard_slot_t *victim = evict ? evict : &t->slots[idx];
+    /* Table full: reclaim first tombstone, an already-retired slot, or hashed home slot. */
+    a650_hazard_slot_t *victim = first_tomb ? first_tomb : (evict ? evict : &t->slots[idx]);
     memset(victim, 0, sizeof(*victim));
     victim->bo_handle = bo_handle;
-    victim->occupied = 1u;
+    victim->occupied = A650_SLOT_USED;
     return victim;
 }
 
@@ -181,9 +191,10 @@ void a650_hazard_forget_bo(a650_hazard_tracker_t *t, uint32_t bo_handle) {
     uint32_t idx = hash_bo(bo_handle);
     for (uint32_t step = 0; step < A650_HAZARD_SLOTS; ++step) {
         a650_hazard_slot_t *s = &t->slots[(idx + step) & A650_HAZARD_MASK];
-        if (!s->occupied) return;
-        if (s->bo_handle == bo_handle) {
+        if (s->occupied == A650_SLOT_EMPTY) return;
+        if (s->occupied == A650_SLOT_USED && s->bo_handle == bo_handle) {
             memset(s, 0, sizeof(*s));
+            s->occupied = A650_SLOT_TOMBSTONE;
             return;
         }
     }

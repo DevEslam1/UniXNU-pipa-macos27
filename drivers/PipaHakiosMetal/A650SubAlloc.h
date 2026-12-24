@@ -25,6 +25,7 @@ typedef struct a650_suballoc_slab {
     size_t       offset;
     uint32_t     last_fence;
     uint8_t      active;
+    uint8_t      dirty;
 } a650_suballoc_slab_t;
 
 typedef struct a650_suballoc_slice {
