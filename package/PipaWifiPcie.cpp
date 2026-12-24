@@ -65,7 +65,6 @@ int nw_wifi_bss_count(void) __attribute__((weak_import));
 int nw_wifi_bss_get(int i, struct nw_bss_info *out) __attribute__((weak_import));
 int nw_wifi_scan(const uint8_t *ssid, size_t len) __attribute__((weak_import));
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) __attribute__((weak_import));
-void nw_wifi_disconnect(void) __attribute__((weak_import));
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) __attribute__((weak_import));
 int nw_wifi_step(void) __attribute__((weak_import));
 void nw_wifi_irq_mode(int delivered) __attribute__((weak_import));
@@ -1196,8 +1195,6 @@ const uint8_t *addonFile(const char *name, size_t *size) {
     *size = 0;
     return nullptr;
 }
-static volatile uint32_t gResumeRxBaseline = 0u;
-static volatile uint32_t gResumeCheckPending = 0u;
 void wifiAutoJoin(void *, wait_result_t) {
     char ssid[33] = {}, psk[65] = {};
     size_t length = 0;
@@ -1220,15 +1217,6 @@ void wifiAutoJoin(void *, wait_result_t) {
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
         downRounds = st.state == NW_STA_UP ? 0u : downRounds + 1u;
-        if (st.state == NW_STA_UP && __atomic_exchange_n(&gResumeCheckPending, 0u, __ATOMIC_ACQ_REL)) {
-            const uint32_t rxNow = __atomic_load_n(&gWifi.rxFrames, __ATOMIC_RELAXED);
-            if (rxNow == __atomic_load_n(&gResumeRxBaseline, __ATOMIC_RELAXED) && &nw_wifi_disconnect) {
-                IOLog("PipaWifiPcie: resume link UP but RX stalled (%u); forcing reconnect\n", rxNow);
-                nw_wifi_disconnect();
-                downRounds = 1u;
-                continue;
-            }
-        }
         const int n = nw_wifi_bss_count();
         // Detailed scan lines only early in the boot: the RAM log is small and this loop no longer ends.
         if (round < 110u && (static_cast<unsigned>(n) != lastCount || (round % 6u) == 0u)) {
@@ -2238,11 +2226,7 @@ extern "C" int pipa_wifi_resume(void) {
     if (&nw_wifi_status_get) {
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
-        if (st.state == NW_STA_UP) {
-            __atomic_store_n(&gResumeRxBaseline, __atomic_load_n(&gWifi.rxFrames, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
-            __atomic_store_n(&gResumeCheckPending, 1u, __ATOMIC_RELEASE);
-            wifiEvLinkUpdate(&st);
-        }
+        if (st.state == NW_STA_UP) wifiEvLinkUpdate(&st);
     }
     signalWorkerWake();
     IOLog("PipaWifiPcie: resume (count=%u)\n", gWifiPm.resume_count);
