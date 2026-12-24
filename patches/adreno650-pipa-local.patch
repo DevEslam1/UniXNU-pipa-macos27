@@ -537,7 +537,7 @@ index 0b1791c..724d3c6 100644
  };
  #endif
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index fe15901..5a59cba 100644
+index fe15901..07ccddc 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -19,6 +19,10 @@
@@ -789,16 +789,16 @@ index fe15901..5a59cba 100644
 +                    record->closes=record->closes+1;record->slot=0xff;
 +                    if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
 +                }
-             }
-         }
++            }
++        }
 +        if(live_ && status) {
 +            /* Failed releaseAll or unreleasable BO: quarantine core in deferred queue so the
 +             * user-client object does not leak and the slot can be reclaimed after completion
 +             * or GPU reset, without ever freeing memory the GPU may still access. */
 +            if(g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_)) {
 +                core_=nullptr;live_=false;closing_=false;va_start_=va_bytes_=0;
-+            }
-+        }
+             }
+         }
 +        (void)reapDeferredLocked(false);
 +        IOLockUnlock(g.lock);
      }
@@ -983,7 +983,32 @@ index fe15901..5a59cba 100644
      if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
          static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
          const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-@@ -695,6 +863,9 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -684,17 +852,31 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+         connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
+         native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
+     }
+-    /* limit caps the connections granted to each process name, so one process that crashes on every launch cannot loop forever, and cannot use
+-     * up the others' opens; a process other than the render server gets at most eight per boot. */
++    /* limit caps the connections granted to each process name inside a rolling 60 s window, so one
++     * process that crashes on every launch cannot loop forever, while normal relaunches recover after 60 s. */
+     const unsigned cap=strncmp(opener,"backboardd",sizeof opener)?(limit && limit<8?limit:8):limit;
++    static struct {uint64_t start_us; uint32_t count;} gClientRate[8];
++    const uint64_t now_us=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+     IOLockLock(g.lock);
+     NativeAdrenoClientRecord *record=kernel?nullptr:clientRecord(opener);
+-    const bool capped=cap && record && record->opens>=cap;
++    unsigned rate_idx=8;
++    if(record)rate_idx=unsigned(record-native_adreno_client_log);
++    bool capped=false;
++    if(cap && rate_idx<8) {
++        if(now_us && (gClientRate[rate_idx].start_us==0 || now_us-gClientRate[rate_idx].start_us>=60000000ull)) {
++            gClientRate[rate_idx].start_us=now_us;
++            gClientRate[rate_idx].count=0;
++        }
++        capped=gClientRate[rate_idx].count>=cap;
++    }
+     IOLockUnlock(g.lock);
+     IOReturn refusal=kIOReturnSuccess;
      if(capped)refusal=kIOReturnBusy;
      else if(!connection->mount(kernel))refusal=kIOReturnBusy;   /* every slot taken */
      if(refusal) {
@@ -993,7 +1018,19 @@ index fe15901..5a59cba 100644
          connection->release();
          native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
          IOLockLock(g.lock);
-@@ -745,6 +916,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -703,7 +885,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+         return refusal;
+     }
+     IOLockLock(g.lock);
+-    if(record)record->opens=record->opens+1;
++    if(record) {
++        record->opens=record->opens+1;
++        if(rate_idx<8)gClientRate[rate_idx].count=gClientRate[rate_idx].count+1;
++    }
+     IOLockUnlock(g.lock);
+     native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
+     *handler=connection;
+@@ -745,6 +930,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
          return kIOReturnNoMemory;
      }
      g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
@@ -1007,7 +1044,7 @@ index fe15901..5a59cba 100644
      g.service=service;g.published=true;
      service->setName("NativeAdrenoGpu");
      service->registerService();
-@@ -759,3 +937,43 @@ extern "C" IOService *native_adreno_published_service()
+@@ -759,3 +951,43 @@ extern "C" IOService *native_adreno_published_service()
  {
      return g.service;
  }
