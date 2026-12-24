@@ -120,3 +120,35 @@ All changes in Patches 49–51 were strictly inside `patches/nativemetal/0001-a6
   - Verified on-device (`boot_id=9c4bd2c3`): `el0` traps dropped from **`1.95B` → `469M`** (prior to the `comm[16]` fix), `t0` sustained at `1804/2419/2841 MHz` (`lmh=0`), temps dropped from `79.9–81.8°C` → **`45.1–65.2°C` CPU / `40.9–46.7°C` GPU**, `0` crashes, `0` `CS_KILL`.
 - **Upstream `UniXNU` synced to `6a8a363`** (`ArmDTPlatform` `8491e98`, `XnuPrelink` `0ac4483`), local 4 KiB patches re-applied cleanly via `--3way`, `GopFramebuffer` left untouched.
 - **Latest `boot.img` flashed on `boot_b`:** `197,851,136 B` (headroom `3,475,456 B`, `sha256=02309570bd2e748952f0483770edb93b4a1c7ae423031440c8cba21494586e08`).
+
+## GPU & Display Parity Update (2026-12-25, commits `b17b635`..`e41b99e`)
+
+Closed the remaining software parity gaps between `UniXNU-pipa-macos27` (SM8250 / Adreno 650) and upstream `UniXNU` across Display, Kernel GPU, and Userland Metal:
+
+### 1. Display (`DPU v6.0` 4-Layer Dual-LM + `GopFramebuffer` `06b3fbf` ABI v2)
+- Expanded `package/Dpu6BackendBoard.h` SMMU table to **8 slots × 32 MiB (`256 MiB` / 133 pages)** and added `dpu6_ctl_flush_latched_mask` + ABI v2 capabilities.
+- Added pure-C11 **`package/Dpu6MultiLayerBoard.h`** (4-layer Dual-LM hardware scanout) and **`package/Dpu6MultiLayerTests.c`** wired into `package/PipaDisplay.cpp` and `scripts/run-all-host-tests.sh`.
+- Fixed all 5 ABI v2 signature mismatches in `package/PipaDisplay.cpp` against real `UniXNU/GopFramebuffer` `06b3fbf` (`NativeDpuBackend.h`) and bumped `.gitmodules` + `drivers/GopFramebuffer` from `xVanTuring` `14c7dff` to **`UniXNU/GopFramebuffer` `main` @ `06b3fbf`**.
+- Updated `patches/gopframebuffer/0001-*.patch` & `0002-*.patch` to apply cleanly on `06b3fbf` and wired automatic staging into `build/gopframebuffer/src` inside `scripts/build-gop-legacy-display.py`.
+
+### 2. Kernel `Adreno650` (`patches/adreno650-pipa-local.patch`, 36 files)
+- **Locking & Reset Safety:** Fixed `AGXDeviceUserClient::mount()` `g.lock` self-deadlock by releasing `oldMailbox` outside the lock; fixed `forceReleaseAfterReset()` hung-BO `device_references_` reclaim and deferred-queue overflow / `clientRecord` tracking (reclaim runs via `submit->setPostReset` under the already-held `g.lock`, never re-locking inside `gpuRestart()`).
+- **Upstream `Adreno740` Backports:**
+  - `7bc4d61`: A6xx `CP_SET_MARKER(0x101)` IFPC disable at start of `emitPrologue` (`RingA6xxPrologueWords = 8`) and `CP_SET_MARKER(0x100)` at end of `emitFramedFence`.
+  - `b3244e0` & `1b48524`: Exported `native_adreno_both_rings_fences()` and `native_adreno_submit_count()`.
+  - `cecd849`: Ported `IOAccelSurface` & `IOSurfaceSendRight` GL drawable broker (open types `0` / `0x20`, selectors `2..22`, dedicated `gGlSurfaceLock`, pure-C++ `NativeAdrenoGlSurfaceTable.h` + `tests/test_gl_surface_host.cpp`).
+  - `63d501e`: Skip diagnostic MACF probe when provider declares `NativeSandboxGrantProcess`.
+  - `6093143`: Bounded transient `ArmSmmu4KStateMismatch` retry (`64 × 3 µs`) + `native_adreno_smmu_observe_diag[12]` in `NativeAdrenoVm.cpp`.
+- **SM8250 Safety Invariant:** `native_adreno_owned_coherent` remains **`0`** (excluded `1a52bb3`).
+
+### 3. Userland `NativeMetal V2` (`patches/nativemetal/0001-a650-pipa-support.patch` on `UniXNU/NativeMetal` `9a01f21`)
+- Rebased cleanly onto upstream **`9a01f21`** (including PRs #111/#114/#115/#123/#124/#125 — `ca-triple-buffer` default, `air-cache` Seatbelt fix, bounded `ir3` retries, and bi-planar YCbCr → BGRA8 CSC shadow).
+- Reverted `A6XX_TPL1_DBG_ECO_CNTL1` from `0x00000700u` back to **`0x00000724u`** (`ib_writer.cpp`) to restore `t0 u0`.
+- Enabled **`supportsIndirectDrawAndDispatch`** (`CP_DRAW_INDIRECT_MULTI` `0x2a` & `CP_EXEC_CS_INDIRECT` `0x41` verified A6xx-compatible), **`supportsBGR10A2`** & **`isRGB10A2GammaSupported`** (still gated by `!nm_v2_ca_fb_8bit_enabled()`), and **A740-parity MSAA 2x/4x** (`supportsTextureSampleCount:` `1/2/4`, `supportsCombinedMSAAStoreAndResolveAction`, using `nm_v2_single_sample_enabled()` which defaults `YES` on A650/A740 and allows `NATIVE_METAL_SINGLE_SAMPLE=0` for native 2x/4x MSAA).
+- Plumbed `gen6_conservative_argbuf` (`air_to_nir_cabi.cpp` → `air_to_nir.cpp`: routes `as=1` dynamic SSBOs to LSU mode `3`, blocks `FMT6_8_UINT` on A650) and enabled explicit opt-in **`NATIVE_METAL_TIER2_ARGBUF=1`** on A650 (default `OFF` for WindowServer boot safety).
+- **Intentionally kept `OFF` on A650 HW:** `supportsNonUniformThreadgroupSize` (A6xx lacks `SP_CS_NDRANGE_7` `0xa9df` and early-return before `bar` deadlocks A6xx workgroup barriers), LRZ (A7xx registers), and precompiled PSO SDS IB2s.
+
+### Verification
+- **Host Suites:** `39/39` C11 suites + `4/4` `PipaHakiosMetal` suites + `15/15` Python SW-PAC/board checks (`scripts/run-all-host-tests.sh`) PASS; `8/8` `Adreno650` C++17 host tests (`-Wall -Wextra -Werror`, including `test_gl_surface_host`) PASS.
+- **Patch Integrity:** `patches/adreno650-pipa-local.patch`, `patches/gopframebuffer/0001..0002`, and `patches/nativemetal/0001-a650-pipa-support.patch` all verified with `git apply --check` on their exact upstream bases.
+- **Device Build Pull Command:** `git pull && git submodule sync -- drivers/GopFramebuffer && git submodule update --init --recursive drivers/GopFramebuffer` (build `NativeMetal` from upstream `9a01f21` + `0001-a650-pipa-support.patch` with `-DNM_AIR_HAS_MESA=1`).
