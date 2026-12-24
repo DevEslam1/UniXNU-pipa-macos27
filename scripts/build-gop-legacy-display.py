@@ -490,7 +490,8 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
         if _use_macos27_gpu:
             gpu_src=ROOT/'kits/pipa/GpuProbe.cpp'
             gpu_o=fp_dir/'GpuProbe.o'
-            _cxx(gpu_src,gpu_o,extra=(
+            _adreno_hdrs=('-I',str(ROOT/'build/adreno650/src')) if (ROOT/'build/adreno650/src').is_dir() else ()
+            _cxx(gpu_src,gpu_o,extra=_adreno_hdrs+(
                 '-I',str(device_dir/'drivers/Adreno650'),
                 '-I',str(ROOT/'drivers/Adreno650'),
                 '-I',str(ROOT/'kits/ArmSmmu4K'),
@@ -2094,7 +2095,8 @@ run([str(probe_source) if str(arg)==str(source) else str(probe_obj) if str(arg)=
 # in libAdreno650.a, scripts/build-adreno650.py), and the GMU firmware: a650_gmu.bin of the tablet's vendor
 # partition (/firmware), kept outside Git in .cache/firmware/gpu (PIPA_GMU_FIRMWARE overrides it).
 gpu_source=ROOT/'kits/pipa/GpuProbe.cpp';gpu_obj=touch_dir/'GpuProbe.o'
-gpu_includes=['-I',str(ROOT/'drivers/Adreno650'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'kits/AdrenoFirmware'),
+_adreno_hdrs=(['-I',str(ROOT/'build/adreno650/src')] if (ROOT/'build/adreno650/src').is_dir() else [])
+gpu_includes=_adreno_hdrs+['-I',str(ROOT/'drivers/Adreno650'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'kits/AdrenoFirmware'),
               '-I',str(ROOT/'kits/AdrenoPM4')]
 run([str(gpu_source) if str(arg)==str(source) else str(gpu_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     touch_includes+gpu_includes,cwd=r['directory'])
