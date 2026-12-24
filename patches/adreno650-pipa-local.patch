@@ -3227,10 +3227,10 @@ index 0000000..8acc9cf
 +#endif
 diff --git a/NativeAdrenoDeferredReclaim.h b/NativeAdrenoDeferredReclaim.h
 new file mode 100644
-index 0000000..64a9a8e
+index 0000000..65e0227
 --- /dev/null
 +++ b/NativeAdrenoDeferredReclaim.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,69 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef NATIVE_ADRENO_DEFERRED_RECLAIM_H
 +#define NATIVE_ADRENO_DEFERRED_RECLAIM_H
@@ -3275,6 +3275,8 @@ index 0000000..64a9a8e
 +
 +    template <typename TryReleaseFn, typename OnReclaimedFn>
 +    uint32_t reap(bool gpu_reset, TryReleaseFn &&try_release, OnReclaimedFn &&on_reclaimed) {
++        if (reaping_) return 0;
++        reaping_ = true;
 +        uint32_t reclaimed = 0;
 +        for (size_t i = 0; i < MaxEntries; ++i) {
 +            if (!entries_[i].used) continue;
@@ -3286,6 +3288,7 @@ index 0000000..64a9a8e
 +                ++reclaimed;
 +            }
 +        }
++        reaping_ = false;
 +        return reclaimed;
 +    }
 +
@@ -3294,6 +3297,7 @@ index 0000000..64a9a8e
 +private:
 +    NativeAdrenoDeferredEntry entries_[MaxEntries]{};
 +    size_t count_ = 0;
++    bool reaping_ = false;
 +};
 +#endif
 diff --git a/NativeAdrenoMailboxBackoff.h b/NativeAdrenoMailboxBackoff.h
@@ -3594,10 +3598,10 @@ index 0000000..7cddb2f
 +}
 diff --git a/tests/test_deferred_reclaim_host.cpp b/tests/test_deferred_reclaim_host.cpp
 new file mode 100644
-index 0000000..4d2945d
+index 0000000..ac7db97
 --- /dev/null
 +++ b/tests/test_deferred_reclaim_host.cpp
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,68 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Host unit test for NativeAdrenoDeferredReclaim (Item C: deferred cleanup after GPU reset). */
 +#include <assert.h>
@@ -3652,7 +3656,18 @@ index 0000000..4d2945d
 +    assert(c2.freed && !c3.freed);
 +    assert(slots_reclaimed == ((1u << 1) | (1u << 2)));
 +
-+    printf("PASS: test_deferred_reclaim_host (3/3 invariants)\n");
++    /* 4. Re-entrancy guard: calling reap() recursively inside on_reclaimed returns 0 cleanly. */
++    MockClientCore c4{false, false, false};
++    int reentrant_rc = -1;
++    assert(q.push(&c4, 4, 0x78000000ull, 0x08000000ull, false));
++    assert(q.reap(false, try_release, [&](const NativeAdrenoDeferredEntry &e) {
++        reentrant_rc = static_cast<int>(q.reap(true, try_release, on_reclaimed));
++        on_reclaimed(e);
++    }) == 1);
++    assert(reentrant_rc == 0);
++    assert(c4.freed && !c3.freed);
++
++    printf("PASS: test_deferred_reclaim_host (4/4 invariants incl. re-entrancy guard)\n");
 +    return 0;
 +}
 diff --git a/tests/test_mailbox_backoff_host.cpp b/tests/test_mailbox_backoff_host.cpp
