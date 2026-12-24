@@ -3169,7 +3169,7 @@ index de4f3a0..5049fc8 100644
       * leaves every job and reference exactly as they were. */
      IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
 diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
-index b27b05a..8acc71b 100644
+index b27b05a..1be0a61 100644
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
 @@ -1,5 +1,6 @@
@@ -3208,6 +3208,15 @@ index b27b05a..8acc71b 100644
  NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
  {
      const uint32_t index=entries_?index_.find(handle):UINT32_MAX;
+@@ -82,7 +92,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
+     entries_=IONewData(Entry,NativeAdrenoClientMaxObjects);
+     if(!entries_)return kIOReturnNoMemory;
+     memset(entries_,0,sizeof(Entry)*NativeAdrenoClientMaxObjects);
+-    if(!index_.allocate()) {IODeleteData(entries_,Entry,NativeAdrenoClientMaxObjects);return kIOReturnNoMemory;}
++    if(!index_.allocate()) {IODeleteData(entries_,Entry,NativeAdrenoClientMaxObjects);entries_=nullptr;return kIOReturnNoMemory;}
+     entry_count_=NativeAdrenoClientMaxObjects;free_hint_=0;live_=0;
+     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
+     next_handle_=1;open_=true;
 @@ -118,6 +128,12 @@ IOReturn NativeAdrenoUserClient::close()
      open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
      return kIOReturnSuccess;
@@ -3651,7 +3660,7 @@ index 0000000..4791302
 +};
 +#endif
 diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
-index 2041489..7d7c201 100644
+index 2041489..9c9df37 100644
 --- a/NativeAdrenoVm.cpp
 +++ b/NativeAdrenoVm.cpp
 @@ -3,7 +3,7 @@
@@ -3739,7 +3748,7 @@ index 2041489..7d7c201 100644
 +    for(const auto &r:regions_)if(r.state && r.state->context_offset){cb=(size_t)r.state->context_offset;break;}
 +    if(!cb) {
 +        uint32_t idr1=0;
-+        if(io_.read32(io_.cookie,0x20,&idr1))return false;
++        if(io_.read32(io_.cookie,0x24,&idr1))return false;
 +        const unsigned pageshift=(idr1&(1u<<31))?16u:12u;
 +        const unsigned numpage=1u<<(((idr1>>28)&7u)+1u);
 +        cb=(size_t(numpage)+streams_->bank)<<pageshift;
@@ -3784,15 +3793,26 @@ index 2041489..7d7c201 100644
      poisoned_=true;result_.operation=status;result_.complete=false;
      for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
      for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
-@@ -128,7 +206,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
-     if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);return kIOReturnNoMemory;}
+@@ -125,15 +203,15 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
+         return kIOReturnBadArgument;
+     ranges_=IONewData(ArmSmmu4KRange,capacity);if(!ranges_)return kIOReturnNoMemory;
+     mappings_=IONewData(Mapping,NativeAdrenoVmMaxObjects);
+-    if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);return kIOReturnNoMemory;}
++    if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);ranges_=nullptr;return kIOReturnNoMemory;}
      memset(mappings_,0,sizeof(Mapping)*NativeAdrenoVmMaxObjects);
-     if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);return kIOReturnNoMemory;}
+-    if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);return kIOReturnNoMemory;}
 -    free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));
++    if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);ranges_=nullptr;IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);mappings_=nullptr;return kIOReturnNoMemory;}
 +    free_hint_=0;high_=0;readonly_cleaned_=0;readonly_cursor_=0;readonly_sweep_active_=false;memset(class_spans_,0,sizeof(class_spans_));
      capacity_=capacity;io_=*io;context_=context;streams_=streams;budget_=budget;
      if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
      for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
+         if(NativeAdrenoBindSmmuVisibility(regions_[i].tables,&visibility_[i])!=kIOReturnSuccess) {
+-            IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
++            IODeleteData(ranges_,ArmSmmu4KRange,capacity_);ranges_=nullptr;IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);mappings_=nullptr;capacity_=0;index_.release();
+             regions_[0]={};regions_[1]={};return kIOReturnBadArgument;
+         }
+     }
 @@ -146,7 +224,9 @@ IOReturn NativeAdrenoVm::detach()
      if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
      if(!attached_)return kIOReturnNotReady;

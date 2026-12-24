@@ -202,10 +202,19 @@ volatile uint32_t gVblankLastUnexpSt = 0u;
 volatile uint64_t gLastVblankAbs = 0ull;
 void (*volatile gVblankCb)(void *) = nullptr;
 void *volatile gVblankCtx = nullptr;
+static IOSimpleLock *gVblankIntrLock = nullptr;
+
+static inline void vblankIntrEnModify(uint32_t setBits, uint32_t clearBits) {
+    IOInterruptState istate = 0;
+    if (gVblankIntrLock) istate = IOSimpleLockLockDisableInterrupt(gVblankIntrLock);
+    uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
+    *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = (en & ~clearBits) | setBits;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (gVblankIntrLock) IOSimpleLockUnlockEnableInterrupt(gVblankIntrLock, istate);
+}
 
 void vblankApplyHw(bool enable) {
     if (!gDisp.dpu.va || !gDisp.state.clocks_safe || !gDisp.mdss_mapped) return;
-    uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
     if (enable) {
         // Clear any stale INTF1_VSYNC edge unless a flip is pending AND fc already advanced.
         const uint32_t pending = __atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE);
@@ -214,13 +223,13 @@ void vblankApplyHw(bool enable) {
         if (dpu6_vblank_should_clear_on_arm(pending, fc_now, fc_flip) != 0) {
             *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
         }
-        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en | DISP_DPU_INTR_INTF1_VSYNC;
+        vblankIntrEnModify(DISP_DPU_INTR_INTF1_VSYNC, 0u);
     } else {
-        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
+        vblankIntrEnModify(0u, DISP_DPU_INTR_INTF1_VSYNC);
         *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_VSYNC;
         __atomic_store_n(&gFlipIrqArmed, 0u, __ATOMIC_RELEASE);
+        __asm__ volatile("dsb sy" ::: "memory");
     }
-    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 // Hardware MDSS/DPU VSync IRQ handler (GIC SPI 83 / INTID 115, SM8250 DPU 6.0 INTF1_VSYNC bit 27).
@@ -243,9 +252,7 @@ void dispVsyncIrq(void *) {
                     if (dpu6_should_disarm_vsync_after_latch(
                             __atomic_load_n(&gVblankWanted, __ATOMIC_ACQUIRE),
                             __atomic_load_n(&gFlipIrqArmed, __ATOMIC_ACQUIRE)) != 0) {
-                        const uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
-                        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
-                        __asm__ volatile("dsb sy" ::: "memory");
+                        vblankIntrEnModify(0u, DISP_DPU_INTR_INTF1_VSYNC);
                         __atomic_store_n(&gFlipIrqArmed, 0u, __ATOMIC_RELEASE);
                     }
                 }
@@ -259,9 +266,7 @@ void dispVsyncIrq(void *) {
         __atomic_store_n(&gVblankLastUnexpSt, st, __ATOMIC_RELAXED);
         if (++gVsyncIrqStorm > 100000u) {
         // Storm guard: mask INTF1 VSync if an unexpected level interrupt repeats without clearing.
-        uint32_t en = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN);
-        *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_EN) = en & ~DISP_DPU_INTR_INTF1_VSYNC;
-        __asm__ volatile("dsb sy" ::: "memory");
+        vblankIntrEnModify(0u, DISP_DPU_INTR_INTF1_VSYNC);
             __atomic_store_n(&gVblankFaulted, 1u, __ATOMIC_RELEASE);
             gVsyncIrqAttached = false;
         }
@@ -547,6 +552,7 @@ void displayWorker(void *, wait_result_t) {
     if (stage > 4u) stage = 4u;
 
     gDisp.lock = IOLockAlloc();
+    if (!gVblankIntrLock) gVblankIntrLock = IOSimpleLockAlloc();
 
     // Always map GCC + DISPCC + TLMM first (Phase-A guard prevents touching DISPCC unless GCC AHB is live).
     if (!mapRegion(DISP_GCC_BASE, DISP_GCC_SIZE, gDisp.gcc) ||
@@ -1464,7 +1470,6 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
                                   layers[0].geom.sh == DPU6_PANEL_HEIGHT;
 
     const uint32_t fc_before = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
-    const uint32_t vsync_irq_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
 
     // Multi-layer path (or transitioning back from multi-layer to 1-layer cleanly via Dpu6MultiLayerBoard)
     if (!singleFullscreen || gDpu6MlUsed) {
@@ -1515,18 +1520,6 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         stride = DPU6_BOOT_FB_STRIDE;
     }
 
-    if (l.ubwc.active && gDisp.last_was_ubwc) {
-        const uint32_t e0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
-        const uint32_t e1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
-        if ((e0 | e1) != 0u) {
-            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_UBWC_ERR_STATUS) = DPU6_UBWC_ERR_CLEAR;
-            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_UBWC_ERR_STATUS) = DPU6_UBWC_ERR_CLEAR;
-            __atomic_fetch_add(&gUbwcErrCount, 1u, __ATOMIC_RELAXED);
-            if (__atomic_fetch_add(&gUbwcErrLogged, 1u, __ATOMIC_RELAXED) < 4u) {
-                IOLog("PipaDisplay: UBWC_ERR_STATUS vig0=0x%08x vig1=0x%08x (cleared)\n", e0, e1);
-            }
-        }
-    }
     int rc = -22;
     dpu6_ubwc_info_t u = {};
     if (l.ubwc.active) {
@@ -1540,7 +1533,24 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         u.flag_pitch = l.ubwc.flagPitch;
         u.total_bytes = l.ubwc.totalBytes;
     }
+    uint32_t ubwcErr0 = 0u, ubwcErr1 = 0u;
+    bool logFirstUbwc = false;
+    uint32_t lin_u = 0u, ubwc_u = 0u, s0 = 0u, s1 = 0u, x0 = 0u, x1 = 0u, f0 = 0u, o0 = 0u, fl = 0u;
+    uint32_t sl_fc_before = fc_before;
+    uint32_t intr_st = 0u;
     if (gDisp.lock) IOLockLock(gDisp.lock);
+    if (l.ubwc.active && gDisp.last_was_ubwc) {
+        const uint32_t e0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
+        const uint32_t e1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
+        if ((e0 | e1) != 0u) {
+            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_UBWC_ERR_STATUS) = DPU6_UBWC_ERR_CLEAR;
+            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_UBWC_ERR_STATUS) = DPU6_UBWC_ERR_CLEAR;
+            __atomic_fetch_add(&gUbwcErrCount, 1u, __ATOMIC_RELAXED);
+            ubwcErr0 = e0; ubwcErr1 = e1;
+        }
+    }
+    sl_fc_before = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+    const uint32_t sl_vsync_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
     rc = pipa_display_dpu6_present_scanout_locked(iova, l.geom.sw, l.geom.sh, stride, l.format,
                                                   l.ubwc.active ? &u : nullptr);
     if (rc == 0) {
@@ -1548,26 +1558,37 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         if (key.iova == 0u) key.iova = static_cast<uint32_t>(iova);
         dpu6_ml_busy_arm(&gDpu6Ml.busy, &key, 1u);
         __atomic_store_n(&gLastFlipFlushMask, DPU6_CTL_FLUSH_DUAL_VIG, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipFrameCount, sl_fc_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipVsyncIrq, sl_vsync_before, __ATOMIC_RELEASE);
         __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
+        if (l.ubwc.active && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
+            logFirstUbwc = true;
+            lin_u = gDisp.saved_linear_unpack_valid ? gDisp.saved_linear_unpack[0] : 0u;
+            ubwc_u = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(lin_u) : 0u;
+            s0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_SIZE);
+            s1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_SIZE);
+            x0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_XY);
+            x1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_XY);
+            f0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT);
+            o0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE);
+            fl = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+        }
+        intr_st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
+        if (intr_st & DISP_DPU_INTR_INTF1_UNDERRUN) {
+            __atomic_fetch_add(&gDiagUnderruns, 1u, __ATOMIC_RELAXED);
+            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
+        }
     }
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
-    if (rc == 0 && l.ubwc.active && __atomic_exchange_n(&gUbwcPresentLogged, 1u, __ATOMIC_RELAXED) == 0u) {
-        uint32_t lin_u = gDisp.saved_linear_unpack_valid ? gDisp.saved_linear_unpack[0] : 0u;
-        uint32_t ubwc_u = gDisp.saved_linear_unpack_valid ? dpu6_swap_rb_unpack(lin_u) : 0u;
-        const uint32_t s0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_SIZE);
-        const uint32_t s1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_SIZE);
-        const uint32_t x0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_XY);
-        const uint32_t x1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_SRC_XY);
-        const uint32_t f0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT);
-        const uint32_t o0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE);
-        const uint32_t fl = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
+    if ((ubwcErr0 | ubwcErr1) != 0u && __atomic_fetch_add(&gUbwcErrLogged, 1u, __ATOMIC_RELAXED) < 4u) {
+        IOLog("PipaDisplay: UBWC_ERR_STATUS vig0=0x%08x vig1=0x%08x (cleared)\n", ubwcErr0, ubwcErr1);
+    }
+    if (logFirstUbwc) {
         IOLog("PipaDisplay: first UBWC4 scanout frame presented (iova=0x%llx off=%u pitch=%u fpitch=%u bytes=%u unpack=%08x->%08x)\n",
               (unsigned long long)iova, u.pixel_offset, u.pixel_pitch, u.flag_pitch, u.total_bytes, lin_u, ubwc_u);
         IOLog("PipaDisplay: UBWC4 pipe diag vig0(sz=%08x xy=%08x fmt=%08x op=%08x) vig1(sz=%08x xy=%08x) ctl_flush_post=0x%08x fc=%u\n",
-              s0, x0, f0, o0, s1, x1, fl, fc_before);
+              s0, x0, f0, o0, s1, x1, fl, sl_fc_before);
     }
     if (rc == 0) {
         if (outLatchHint) *outLatchHint = mach_absolute_time();
@@ -1582,12 +1603,6 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
             if (slotIdx < DPU6_SLOT_COUNT) slotBit = (1u << slotIdx);
         }
         __atomic_fetch_or(&gDiagIovaMask, slotBit, __ATOMIC_RELAXED);
-
-        uint32_t intr_st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
-        if (intr_st & DISP_DPU_INTR_INTF1_UNDERRUN) {
-            __atomic_fetch_add(&gDiagUnderruns, 1u, __ATOMIC_RELAXED);
-            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
-        }
         if (n == 10u || n == 60u || n == 200u || n == 400u || (n % 1000u) == 0u) {
             const uint32_t cdp = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u);
             const uint32_t qos = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x74u);
@@ -1722,14 +1737,14 @@ uint32_t dpu6BackendGetRefreshRate(void *) {
     return gDisp.state.active_hz ? gDisp.state.active_hz : 120u;
 }
 
-uint32_t dpu6BackendFrameCounter(void *) {
+[[maybe_unused]] uint32_t dpu6BackendFrameCounter(void *) {
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return 0u;
     const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
     __asm__ volatile("dsb sy" ::: "memory");
     return fc;
 }
 
-void dpu6BackendReserveScanout(void *, const native_dpu::SurfaceKey *keys, uint32_t count) {
+[[maybe_unused]] void dpu6BackendReserveScanout(void *, const native_dpu::SurfaceKey *keys, uint32_t count) {
     dpu6_ml_surface_key_t mlKeys[DPU6_ML_MAX_LAYERS];
     uint32_t n = (count > DPU6_ML_MAX_LAYERS) ? DPU6_ML_MAX_LAYERS : count;
     for (uint32_t i = 0u; i < n; ++i) {

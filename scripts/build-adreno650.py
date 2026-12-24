@@ -27,7 +27,7 @@ if local_patch is not None:
     shutil.copytree(driver, staged_driver, ignore=shutil.ignore_patterns('.git'))
     already = subprocess.run(['patch', '-p1', '--batch', '-R', '--dry-run', '-i', str(local_patch)],
                              cwd=staged_driver, capture_output=True, text=True)
-    if already.returncode == 0:
+    if already.returncode == 0 and (staged_driver / 'NativeAdrenoViewLifetime.h').is_file():
         print(f'{local_patch.name} already applied identically in {driver}')
     else:
         res = subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(local_patch)],

@@ -119,6 +119,7 @@ struct KernelOpsCtx {
     task_t task;
     uint32_t *next_fence;
     uint64_t *faults;
+    IOLock *lock;
 };
 
 int kernAllocBo(void *, uint64_t size, uint32_t, uint64_t *phys_out, void **backing_out) {
@@ -264,10 +265,13 @@ int kernSubmitIbs(void *vctx, const uint64_t *ib_addrs, const uint32_t *ib_dword
     return 0;
 }
 
-int kernWaitFence(void *, uint32_t fence, uint64_t timeout_us /* nanoseconds */) {
+int kernWaitFence(void *opaque, uint32_t fence, uint64_t timeout_us /* nanoseconds */) {
     if (&pipa_gpu_wait_fence != nullptr) {
+        auto *ctx = static_cast<KernelOpsCtx *>(opaque);
+        if (ctx && ctx->lock) IOLockUnlock(ctx->lock);
         // The bridge passes nanoseconds; the ring takes microseconds.
         const int rc = pipa_gpu_wait_fence(fence, (timeout_us + 999ULL) / 1000ULL);
+        if (ctx && ctx->lock) IOLockLock(ctx->lock);
         if (rc != -19) return rc;
     }
     return 0;
@@ -378,6 +382,7 @@ bool PipaHakiosMetalUserClient::start(IOService *provider) {
     ctx->task = fTask;
     ctx->next_fence = &fNextFence;
     ctx->faults = &fFaults;
+    ctx->lock = fLock;
     fOps.ctx              = ctx;
     fOps.alloc_bo         = kernAllocBo;
     fOps.lookup_iosurface = kernLookupIoSurface;
@@ -462,8 +467,36 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
                                                    IOExternalMethodArguments *args,
                                                    IOExternalMethodDispatch *, OSObject *, void *) {
     if (!args || !args->structureInput || !fLock) return kIOReturnBadArgument;
-    uint8_t buf[96];
     size_t sz = args->structureInputSize;
+    if (selector == HMB_SEL_SHADER_CACHE_V3) {
+        const size_t maxScSz = sizeof(hmb_shader_cache_v3_hdr_t) + 4096u;
+        if (sz < sizeof(hmb_shader_cache_v3_hdr_t) || sz > maxScSz) return kIOReturnBadArgument;
+        const auto *inBytes = static_cast<const uint8_t *>(args->structureInput);
+        hmb_shader_cache_v3_hdr_t hdrCopy;
+        memcpy(&hdrCopy, inBytes, sizeof(hdrCopy));
+        const size_t avail = sz - sizeof(hmb_shader_cache_v3_hdr_t);
+        int rc = -19;
+        IOLockLock(fLock);
+        if (!fClosing && fState) {
+            if (avail == 0u) {
+                rc = hmb_shader_cache_v3_validate(&hdrCopy);
+            } else if (hdrCopy.payload_bytes > avail) {
+                rc = -22;
+            } else {
+                rc = hmb_shader_cache_v3_validate_full(
+                    &hdrCopy, inBytes + sizeof(hmb_shader_cache_v3_hdr_t), avail);
+            }
+            native_hakios_metal_stats[rc == 0 ? 8u : 9u]++;
+            publishTelemetry();
+        }
+        IOLockUnlock(fLock);
+        if (rc == 0 && args->structureOutput && args->structureOutputSize >= sizeof(hdrCopy)) {
+            memcpy(args->structureOutput, &hdrCopy, sizeof(hdrCopy));
+            args->structureOutputSize = sizeof(hdrCopy);
+        }
+        return (rc == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+    uint8_t buf[96];
     if (sz == 0 || sz > sizeof(buf)) return kIOReturnBadArgument;
     memset(buf, 0, sizeof(buf));
     memcpy(buf, args->structureInput, sz);
@@ -471,23 +504,7 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
     IOLockLock(fLock);
     int rc = -19;
     if (!fClosing && fState) {
-        if (selector == HMB_SEL_SHADER_CACHE_V3) {
-            if (sz >= sizeof(hmb_shader_cache_v3_hdr_t)) {
-                const auto *hdr = reinterpret_cast<const hmb_shader_cache_v3_hdr_t *>(buf);
-                const size_t avail = sz - sizeof(hmb_shader_cache_v3_hdr_t);
-                if (avail == 0u) {
-                    rc = hmb_shader_cache_v3_validate(hdr);
-                } else if (hdr->payload_bytes > avail) {
-                    rc = -22;
-                } else {
-                    rc = hmb_shader_cache_v3_validate_full(
-                        hdr, buf + sizeof(hmb_shader_cache_v3_hdr_t), avail);
-                }
-                native_hakios_metal_stats[rc == 0 ? 8u : 9u]++;
-            } else {
-                rc = -22;
-            }
-        } else if (selector == HMB_SEL_GMEM_PLAN) {
+        if (selector == HMB_SEL_GMEM_PLAN) {
             if (sz >= 12u + sizeof(hmb_a650_gmem_plan_t)) {
                 const uint32_t *in = reinterpret_cast<const uint32_t *>(buf);
                 rc = hmb_a650_plan_gmem_tiles(in[0], in[1], in[2],

@@ -76,6 +76,7 @@ typedef struct pipa_hm_cmdbuf {
     uint32_t bo_handles[PIPA_HM_MAX_CMD_BOS];
     uint32_t bo_flags[PIPA_HM_MAX_CMD_BOS];
     uint32_t bo_count;
+    uint8_t blend_reads_dest_mask;
     uint32_t fence;
     int      gmem_mode;
     int      batch_started;

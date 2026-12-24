@@ -656,8 +656,10 @@ static inline int hmb_alloc_iova(hmb_client_t *c, uint64_t size, uint64_t *iova_
 
 static inline uint64_t hmb_timeout_ns(const hmb_timespec_t *ts) {
     if (!ts || ts->seconds < 0 || ts->nanoseconds < 0) return 0ULL;
-    if (ts->seconds > 60) return 60000000000ULL;
-    return (uint64_t)ts->seconds * 1000000000ULL + (uint64_t)ts->nanoseconds;
+    if (ts->seconds >= 60) return 60000000000ULL;
+    uint64_t ns = (ts->nanoseconds >= 1000000000) ? 999999999ULL : (uint64_t)ts->nanoseconds;
+    uint64_t total = (uint64_t)ts->seconds * 1000000000ULL + ns;
+    return (total > 60000000000ULL) ? 60000000000ULL : total;
 }
 
 static inline void hmb_finalize_bo_slot(hmb_client_t *c, const hmb_ops_t *ops, hmb_bo_entry_t *bo) {
@@ -708,7 +710,7 @@ static inline void hmb_client_close(hmb_client_t *c, const hmb_ops_t *ops) {
             hmb_finalize_bo_slot(c, ops, &c->bos[i]);
         }
     }
-    if (c->va_quota_mgr && c->va_quota_cid >= 0) {
+    if (gpu_idle && c->va_quota_mgr && c->va_quota_cid >= 0) {
         hmb_va_client_close(c->va_quota_mgr, c->va_quota_cid);
         c->va_quota_mgr = NULL;
         c->va_quota_cid = -1;
@@ -891,14 +893,17 @@ static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *o
 
     if (req->handle != 0u) {
         hmb_bo_entry_t *bo = hmb_find_bo(c, req->handle);
-        if (!bo) return -2;  // ENOENT
+        if (!bo || bo->retire_requested) return -2;  // ENOENT
         // Ensure GPU finished rendering into this surface before DPU scanout flips to it:
         if (bo->last_fence != 0u && ops->wait_fence) {
-            int wrc = ops->wait_fence(ops->ctx, bo->last_fence, 1000000000ULL);
+            uint32_t wait_f = bo->last_fence;
+            int wrc = ops->wait_fence(ops->ctx, wait_f, 1000000000ULL);
             if (wrc != 0) {
                 req->status = wrc;
                 return wrc;
             }
+            bo = hmb_find_bo(c, req->handle);
+            if (!bo || bo->retire_requested) return -2;
         }
         if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
             ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
@@ -1237,8 +1242,8 @@ static inline uint32_t hmb_pm4_odd_parity(uint32_t v) {
 
 static inline uint32_t hmb_pm4_pkt7_hdr(uint32_t opcode, uint32_t count) {
     uint32_t p_op  = hmb_pm4_odd_parity(opcode & 0x7Fu);
-    uint32_t p_cnt = hmb_pm4_odd_parity(count & 0x7FFFu);
-    return (7u << 28) | ((opcode & 0x7Fu) << 16) | (p_op << 23) | (count & 0x7FFFu) | (p_cnt << 15);
+    uint32_t p_cnt = hmb_pm4_odd_parity(count & 0x3FFFu);
+    return (7u << 28) | ((opcode & 0x7Fu) << 16) | (p_op << 23) | (count & 0x3FFFu) | (p_cnt << 15);
 }
 
 static inline void hmb_pt_mgr_init(hmb_pt_manager_t *m) {

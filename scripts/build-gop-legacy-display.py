@@ -124,7 +124,12 @@ if not _have_full_inputs:
             if _staged_gop.exists():
                 shutil.rmtree(_staged_gop)
             shutil.copytree(_gop_dir,_staged_gop,ignore=shutil.ignore_patterns('.git'))
+            _nld_txt=(_staged_gop/'NativeLegacyDisplay.cpp').read_text(encoding='utf-8',errors='ignore')
             for _pf in sorted(_gop_patch_dir.glob('*.patch')):
+                if 'latchtick' in _pf.name and 'polledByBackend' in _nld_txt:
+                    continue
+                if 'gpuwrote' in _pf.name and 'dpuOps->querySurfaceFences;' in _nld_txt:
+                    continue
                 _rev=subprocess.run(['patch','-p1','--dry-run','-R','--batch','-i',str(_pf)],
                                     cwd=_staged_gop,capture_output=True,text=True)
                 if _rev.returncode==0:
@@ -1663,7 +1668,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         'W void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
         'W uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
         'W void pipa_dpu_vblank_telemetry(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e, uint32_t *f, uint64_t *g) { if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; if (e) *e = 0; if (f) *f = 0; if (g) *g = 0; }\n'
-        'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
+        'W _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
         'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
         'F void native_adreno_scanout_released(void) {}\n'
         'W _Bool native_dpu_ubwc_ready(void) { return 0; }\n'

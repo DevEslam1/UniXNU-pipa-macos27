@@ -218,7 +218,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                        opc == llvm::Instruction::Mul) {
                 nir_def *lhs = get_val(inst.getOperand(0));
                 nir_def *rhs = get_val(inst.getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 if (opc == llvm::Instruction::Add)      vmap[&inst] = nir_iadd(&b, lhs, rhs);
                 else if (opc == llvm::Instruction::Sub) vmap[&inst] = nir_isub(&b, lhs, rhs);
                 else                                    vmap[&inst] = nir_imul(&b, lhs, rhs);
@@ -253,7 +256,12 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                     nir_def *a0 = get_val(call->getArgOperand(0));
                     nir_def *a1 = get_val(call->getArgOperand(1));
                     nir_def *a2 = get_val(call->getArgOperand(2));
-                    if (!a0 || !a1 || !a2) { ralloc_free(b.shader); return -ENOSYS; }
+                    if (!a0 || !a1 || !a2 ||
+                        a0->bit_size != a1->bit_size || a0->bit_size != a2->bit_size ||
+                        a0->num_components != a1->num_components || a0->num_components != a2->num_components) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
                     vmap[&inst] = nir_ffma(&b, a0, a1, a2);
                 } else {
                     // Unsupported AIR intrinsic: fail explicitly instead of emitting invalid IR3.
@@ -302,7 +310,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
             } else if (const auto *fcmp = llvm::dyn_cast<llvm::FCmpInst>(&inst)) {
                 nir_def *lhs = get_val(fcmp->getOperand(0));
                 nir_def *rhs = get_val(fcmp->getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 switch (fcmp->getPredicate()) {
                     case llvm::CmpInst::FCMP_OEQ: case llvm::CmpInst::FCMP_UEQ: vmap[&inst] = nir_feq(&b, lhs, rhs); break;
                     case llvm::CmpInst::FCMP_ONE: case llvm::CmpInst::FCMP_UNE: vmap[&inst] = nir_fneu(&b, lhs, rhs); break;
@@ -315,7 +326,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
             } else if (const auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
                 nir_def *lhs = get_val(icmp->getOperand(0));
                 nir_def *rhs = get_val(icmp->getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 switch (icmp->getPredicate()) {
                     case llvm::CmpInst::ICMP_EQ:  vmap[&inst] = nir_ieq(&b, lhs, rhs); break;
                     case llvm::CmpInst::ICMP_NE:  vmap[&inst] = nir_ine(&b, lhs, rhs); break;
@@ -329,7 +343,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 nir_def *cond = get_val(sel->getCondition());
                 nir_def *tv   = get_val(sel->getTrueValue());
                 nir_def *fv   = get_val(sel->getFalseValue());
-                if (!cond || !tv || !fv) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!cond || !tv || !fv || tv->bit_size != fv->bit_size || tv->num_components != fv->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 vmap[&inst] = nir_bcsel(&b, cond, tv, fv);
             } else if (opc == llvm::Instruction::FPTrunc) {
                 nir_def *src = get_val(inst.getOperand(0));

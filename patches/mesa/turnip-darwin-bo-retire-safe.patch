@@ -10,7 +10,7 @@ index 6d0e82a..98844f5 100644
  #include <unistd.h>
  
  #include <IOKit/IOKitLib.h>
-@@ -56,8 +57,89 @@ static struct {
+@@ -56,8 +57,91 @@ static struct {
     uint32_t last_fence;
     NativeAdrenoAbiDeviceInfo info;
     NativeAdrenoAbiParams params;
@@ -36,7 +36,8 @@ index 6d0e82a..98844f5 100644
 +darwin_bo_safe_mode(void)
 +{
 +   static int mode = -1;
-+   if (mode < 0) {
++   int cur = __atomic_load_n(&mode, __ATOMIC_RELAXED);
++   if (cur < 0) {
 +      unsigned value = 1;
 +      char args[1024] = {};
 +      size_t size = sizeof(args) - 1;
@@ -45,9 +46,10 @@ index 6d0e82a..98844f5 100644
 +         if (at)
 +            value = (unsigned)strtoul(at + strlen("t970-bo-safe="), NULL, 10);
 +      }
-+      mode = value > 2 ? 1 : (int)value;
++      cur = value > 2 ? 1 : (int)value;
++      __atomic_store_n(&mode, cur, __ATOMIC_RELAXED);
 +   }
-+   return (unsigned)mode;
++   return (unsigned)cur;
 +}
 +
 +/* Called under dw.lock: the oldest submission still inside darwin_queue_submit, UINT64_MAX when none is. */
@@ -184,13 +186,14 @@ index 6d0e82a..98844f5 100644
        cmds[i] = (NativeAdrenoAbiSubmitBuffer) {
           .handle = entries[i].bo->darwin_handle,
           .iova = entries[i].bo->iova + entries[i].offset,
-@@ -1399,6 +1506,9 @@ darwin_note_fence(uint32_t fence)
+@@ -1399,6 +1506,10 @@ darwin_note_fence(uint32_t fence)
     }
     dw.inflight[dw.inflight_count++] = fence;
     dw.last_fence = fence;
-+   /* Fences are 32-bit and wrap: newer is a positive difference. */
-+   if (!dw.max_fence || (int32_t)(fence - dw.max_fence) > 0)
-+      dw.max_fence = fence;
++   /* Fences are 32-bit and wrap: newer is a positive difference; avoid 0 sentinel. */
++   uint32_t eff_fence = fence ? fence : 1u;
++   if (!dw.max_fence || (int32_t)(eff_fence - dw.max_fence) > 0)
++      dw.max_fence = eff_fence;
  }
  
  #ifdef __APPLE__

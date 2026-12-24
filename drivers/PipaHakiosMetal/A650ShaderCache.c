@@ -67,8 +67,10 @@ int a650_scache_init(a650_scache_t *sc, const char *base_dir_override) {
 }
 
 static int format_entry_path(const a650_scache_t *sc, uint64_t hash, char *out, size_t cap, int is_tmp) {
+    static uint64_t s_tmp_seq = 0u;
     int n = is_tmp
-        ? snprintf(out, cap, "%s/%016llx.pm3c.tmp.%d", sc->dir_path, (unsigned long long)hash, (int)getpid())
+        ? snprintf(out, cap, "%s/%016llx.pm3c.tmp.%d.%llu", sc->dir_path, (unsigned long long)hash,
+                   (int)getpid(), (unsigned long long)__atomic_fetch_add(&s_tmp_seq, 1u, __ATOMIC_RELAXED))
         : snprintf(out, cap, "%s/%016llx.pm3c", sc->dir_path, (unsigned long long)hash);
     return (n > 0 && (size_t)n < cap) ? 0 : -36;
 }
@@ -78,7 +80,7 @@ int a650_scache_put(a650_scache_t *sc, uint64_t pipeline_hash, uint32_t flags,
     if (!sc || !sc->writable || !payload || payload_len == 0u || payload_len > A650_SCACHE_MAX_PAYLOAD) {
         return -22;
     }
-    char tmp_path[A650_SCACHE_MAX_PATH + 48];
+    char tmp_path[A650_SCACHE_MAX_PATH + 72];
     char dst_path[A650_SCACHE_MAX_PATH + 32];
     if (format_entry_path(sc, pipeline_hash, tmp_path, sizeof(tmp_path), 1) != 0 ||
         format_entry_path(sc, pipeline_hash, dst_path, sizeof(dst_path), 0) != 0) {

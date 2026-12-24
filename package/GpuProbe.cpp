@@ -1081,12 +1081,13 @@ static inline void fireDisplayWakeIfReady() {
     if (!ring) return;
     const uint32_t target = __atomic_load_n(&gDisplayWatchTarget, __ATOMIC_RELAXED);
     if (!ring->fencePassed(target)) return;
-    uint32_t expected = 1u;
-    if (!__atomic_compare_exchange_n(&gDisplayWatchArmed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     __atomic_fetch_add(&gDisplayWakeInFlight, 1u, __ATOMIC_ACQ_REL);
-    void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
-    void *ctx = __atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED);
-    if (cb) cb(ctx);
+    uint32_t expected = 1u;
+    if (__atomic_compare_exchange_n(&gDisplayWatchArmed, &expected, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
+        void *ctx = __atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED);
+        if (cb) cb(ctx);
+    }
     __atomic_fetch_sub(&gDisplayWakeInFlight, 1u, __ATOMIC_RELEASE);
 }
 
@@ -1431,22 +1432,35 @@ uint32_t gpuUptimeSeconds() {
     return uint32_t(ns / 1000000000ull);
 }
 
+static volatile uint32_t gBankFaultLock = 0u;
+
 int gpuBankFaultEnd(unsigned bank) {
     if (bank != 0u || !gSmmuMap) return 0;
+    while (__atomic_exchange_n(&gBankFaultLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
     const uint32_t cb = smmuBank0();
     const uint32_t fsr = smmuRead(cb + 0x58);
-    if (!(fsr & 0xc00001feu)) return 0;
+    if (!(fsr & 0xc00001feu)) {
+        __atomic_store_n(&gBankFaultLock, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
     uint32_t *f = native_pipa_gpu_fault;
     const uint32_t asid = smmuRead(cb + 0x24) >> 16, t = gpuUptimeSeconds();
-    f[1] = fsr; f[2] = smmuRead(cb + 0x60); f[3] = smmuRead(cb + 0x64);
-    f[4] = smmuRead(cb + 0x68); f[5] = smmuRead(cb + 0x6c);
-    f[6] = gpuRead(0xE19); f[7] = asid; f[8] = t;
-    if (!f[0]) { f[9] = f[2]; f[10] = f[3]; f[11] = asid; f[12] = t; }
-    f[0] = f[0] + 1;
+    const uint32_t farLo = smmuRead(cb + 0x60), farHi = smmuRead(cb + 0x64);
+    const uint32_t syn0 = smmuRead(cb + 0x68), syn1 = smmuRead(cb + 0x6c);
+    const uint32_t uche = gpuRead(0xE19);
+    f[1] = fsr; f[2] = farLo; f[3] = farHi;
+    f[4] = syn0; f[5] = syn1;
+    f[6] = uche; f[7] = asid; f[8] = t;
+    if (!f[0]) { f[9] = farLo; f[10] = farHi; f[11] = asid; f[12] = t; }
+    const uint32_t count = f[0] + 1u;
+    f[0] = count;
     if (fsr & (1u << 30)) smmuWrite(cb + 0x08, 1);  // CB_RESUME TnR: terminate stalled transaction
     smmuWrite(cb + 0x58, fsr);
+    __atomic_store_n(&gBankFaultLock, 0u, __ATOMIC_RELEASE);
     IOLog("PipaGpu: SMMU CB0 fault #%u cleared (fsr=%08x far=%08x%08x syn0=%08x uche=%08x asid=%u)\n",
-          f[0], fsr, f[3], f[2], f[4], f[6], asid);
+          count, fsr, farHi, farLo, syn0, uche, asid);
     return 1;
 }
 

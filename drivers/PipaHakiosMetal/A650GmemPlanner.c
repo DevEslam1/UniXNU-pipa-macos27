@@ -27,7 +27,8 @@ int a650_gmem_plan_pass(const a650_gmem_pass_desc_t *desc, a650_gmem_plan_t *pla
     /* Start with full framebuffer aligned to 96x16 and shrink until it fits GMEM budget. */
     uint32_t bw = align_up(desc->fb_width, A650_TILE_ALIGN_W);
     uint32_t bh = align_up(desc->fb_height, A650_TILE_ALIGN_H);
-    while ((uint64_t)bw * (uint64_t)bh * (uint64_t)bytes_per_px > gmem_budget) {
+    while (bw > A650_TILE_MAX_W || bh > A650_TILE_MAX_H ||
+           (uint64_t)bw * (uint64_t)bh * (uint64_t)bytes_per_px > gmem_budget) {
         if (bw > A650_TILE_ALIGN_W && bw >= bh) {
             bw = align_up(bw / 2u, A650_TILE_ALIGN_W);
         } else if (bh > A650_TILE_ALIGN_H) {
@@ -41,7 +42,7 @@ int a650_gmem_plan_pass(const a650_gmem_pass_desc_t *desc, a650_gmem_plan_t *pla
     uint32_t depth_bytes = desc->depth_cpp
                                ? align_up(bw * bh * desc->depth_cpp * samples, A650_GMEM_COLOR_OFFSET_ALIGN)
                                : 0u;
-    if (color_bytes + depth_bytes > A650_GMEM_TOTAL_BYTES) {
+    if (color_bytes + depth_bytes > gmem_budget) {
         plan_out->use_gmem = 0u;
         return 0;
     }

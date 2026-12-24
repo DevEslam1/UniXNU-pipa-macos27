@@ -15,6 +15,8 @@ extern "C" {
 #define A650_CCU_COUNT              3u
 #define A650_TILE_ALIGN_W           96u        /* 3 * 32 */
 #define A650_TILE_ALIGN_H           16u
+#define A650_TILE_MAX_W             1024u      /* A650 (a6xx_gen3) hardware max bin width */
+#define A650_TILE_MAX_H             1024u      /* A650 (a6xx_gen3) hardware max bin height */
 #define A650_VSC_PIPES_MAX          32u
 #define A650_GMEM_COLOR_OFFSET_ALIGN 0x4000u   /* 16 KiB CCU alignment */
 

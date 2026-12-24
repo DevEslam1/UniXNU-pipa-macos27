@@ -23,6 +23,7 @@ void a650_status_page_publish(a650_shared_status_page_t *page,
     if (!page) return;
     uint32_t s = __atomic_load_n(&page->seq, __ATOMIC_RELAXED);
     __atomic_store_n(&page->seq, s + 1u, __ATOMIC_RELEASE); /* odd = writing */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     page->flags = flags;
     page->submitted = submitted;
     page->global_retired = global_retired;
@@ -40,6 +41,7 @@ int a650_status_page_read(const a650_shared_status_page_t *page,
         uint32_t s1 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
         if (s1 & 1u) continue; /* writer active */
         memcpy(snapshot_out, page, sizeof(*snapshot_out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s2 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
         if (s1 == s2) {
             if (snapshot_out->magic != A650_STATUS_PAGE_MAGIC ||
