@@ -293,7 +293,7 @@ index ad890fe..bf63432 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..93c2658 100644
+index ad89251..009da1b 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,428 @@ public:
@@ -725,7 +725,7 @@ index ad89251..93c2658 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +769,213 @@ public:
+@@ -352,35 +769,217 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -849,10 +849,10 @@ index ad89251..93c2658 100644
 +                    }
 +                    return NM_EMIT_OK;
 +                }
-+                // On A6XX (A650), CCU_RESOLVE (0x1E) is identical on A6XX & A7XX (never alias to
-+                // PC_CCU_INVALIDATE_DEPTH 0x18). A7XX CACHE_INVALIDATE7 (0x33) -> A6XX 0x31.
-+                if (!write_en && (ev == 0x1Eu || ev == 0x33u)) {
-+                    const uint32_t mapped_ev = (ev == 0x1Eu) ? 0x1Eu : 0x31u;
++                // On A6XX (A650), CCU_RESOLVE (0x1E) and LRZ_FLUSH_INVALIDATE (0x26) are native
++                // 1-dword CP_EVENT_WRITE events. A7XX CACHE_INVALIDATE7 (0x33) -> A6XX 0x31.
++                if (!write_en && (ev == 0x1Eu || ev == 0x26u || ev == 0x33u)) {
++                    const uint32_t mapped_ev = (ev == 0x33u) ? 0x31u : ev;
 +                    break_sds_coalesce();
 +                    const NmEmitStatus st = claim_ib1_words(2u);
 +                    if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
@@ -860,6 +860,10 @@ index ad89251..93c2658 100644
 +                    if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
 +                    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 1u));
 +                    batch_.words.push_back(mapped_ev | (payload[0] & 0x80000000u));
++                    if (mapped_ev == 0x26u) {
++                        seg_had_lrz_flush_ = true;
++                        barrier_wfi_done_ = false;
++                    }
 +                    last_pkt_was_wfi_ = false;
 +                    return NM_EMIT_OK;
 +                }
@@ -946,7 +950,7 @@ index ad89251..93c2658 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -546,14 +1141,16 @@ public:
+@@ -546,14 +1145,16 @@ public:
                      break;
              }
          }
@@ -970,7 +974,7 @@ index ad89251..93c2658 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1281,7 @@ public:
+@@ -684,6 +1285,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -978,8 +982,51 @@ index ad89251..93c2658 100644
      [[nodiscard]] bool concurrent_bin_active() const { return concurrent_bin_active_; }
      // Adreno 750 Concurrent Binning BV->BR on-chip synchronization barrier (Mesa tu_cmd_buffer.cc:518-558):
      // stalls BV until BR has completed all preceding work/cache cleans before BV reads BR-produced buffers.
+@@ -1048,6 +1650,9 @@ struct NmSysmemLrzState {
+     // Cross-pass persistence metadata (-1 when intra-pass-only):
+     int32_t tracker_slot = -1;
+     bool keep_for_next_pass = false;
++    // A650 (a6xx_gen3) fast-clear direction lock: A6XX fast-clear implies 1.0f (LESS) or 0.0f (GREATER).
++    bool a650_clear_is_zero = false;
++    bool a650_clear_is_one = false;
+ };
+ 
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index f4d18ac..0911c52 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -178,6 +178,28 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count);
+ 
++/* Chip-aware variants that configure IbLimits::chip_id (e.g. 0x06050002 for Adreno 650) so
++ * precompiled PSO SDS IB2s run through full Gen6 register translation and HLSQ mirroring. */
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
++    uint32_t chip_id,
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count);
++
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
++    uint32_t chip_id,
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count);
++
+ /* Diagnostic counters for pre-VSC GMEM framebuffer-fetch guard telemetry (`nm04a` -> `nm04b`). */
+ typedef struct NmPm4FbGuardStats {
+     uint64_t gmem_kept;
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index daae07a..eb5c0d6 100644
+index daae07a..5eba6b8 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -362,6 +362,9 @@ static_assert(2u * (kProfPcN + kProfVfdN + kProfVpcN + kProfTseN + kProfRbN) + 2
@@ -1089,6 +1136,73 @@ index daae07a..eb5c0d6 100644
                          !sDisableLrz && !sys_fb_raster_order && !sys_has_any_barrier && !need_msaa_gmem_clear_prepass;
                      if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                          if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
+@@ -11217,7 +11245,8 @@ NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t b
+     return (n == rd.size()) ? NM_EMIT_OK : NM_EMIT_ERR_OUT_OF_CAPACITY;
+ }
+ 
+-NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -11233,6 +11262,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+     try {
+ #endif
+         nm::pm4::IbLimits lim{};
++        lim.chip_id = chip_id;
+         lim.max_segments = 1;
+         lim.emit_ib1_preamble = false;
+         lim.max_dwords_per_ib = 1024u;
+@@ -11264,7 +11294,20 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+ #endif
+ }
+ 
+-NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count) {
++    return nm_pm4_a740_compile_pso_draw_state_for_chip(
++        0u, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
++}
++
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
++    uint32_t chip_id,
+     const NmRenderPipelinePayload *pl,
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+@@ -11280,6 +11323,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+     try {
+ #endif
+         nm::pm4::IbLimits lim{};
++        lim.chip_id = chip_id;
+         lim.max_segments = 1;
+         lim.emit_ib1_preamble = false;
+         lim.max_dwords_per_ib = 1024u;
+@@ -11311,6 +11355,18 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
+ #endif
+ }
+ 
++NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count) {
++    return nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
++        0u, pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
++}
++
+ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->gmem_kept = nm::pm4::g_fb_guard_gmem_kept.load(std::memory_order_relaxed);
 diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
 index 54bd9d0..e6ffb89 100644
 --- a/cpp/pm4-a740/src/gmem_a740.cpp
@@ -1531,7 +1645,7 @@ index b62dcef..ee47bad 100644
  
  NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_height,
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 846f918..f7e1af1 100644
+index 846f918..4756902 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -1402,7 +1402,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
@@ -1612,21 +1726,234 @@ index 846f918..f7e1af1 100644
      NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
      if (st != NM_EMIT_OK) return st;
      st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
-@@ -4268,6 +4307,13 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -4260,6 +4299,14 @@ NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
+     return writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
+ }
+ 
++static inline bool a650_lrz_enabled() {
++    static const bool sEnabled = []() {
++        const char *e = getenv("NATIVE_METAL_A650_LRZ");
++        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
++    }();
++    return sEnabled;
++}
++
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    uint32_t lrz_scratch_bytes,
+                                    const NmRenderPassBeginPayload &rp,
+@@ -4268,6 +4315,114 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                     uint32_t saved_clear_depth_bits,
                                     bool defer_lrz_clear_event) {
      lrz_out = NmSysmemLrzState{};
-+    // A650 (A6XX) does not implement A7XX LRZ fast-clear registers (GRAS_LRZ_CNTL2,
-+    // GRAS_LRZ_DEPTH_CLEAR, GRAS_LRZ_DEPTH_BUFFER_INFO, GRAS_LRZ_CB_CNTL) or the
-+    // A7XX LRZ_CLEAR event (0x25). Leaving lrz_out.active=false keeps GRAS_LRZ_CNTL
-+    // disabled on A650 and prevents LRZ_BUSY|UCHE_BUSY GPU hangs on CP_DRAW_INDX_OFFSET.
 +    if (writer.is_a650()) {
++        if (!a650_lrz_enabled()) {
++            return NM_EMIT_OK;
++        }
++        if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
++            return NM_EMIT_OK;
++        }
++        if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
++            return NM_EMIT_OK;
++        }
++        const auto &ds = rp.depth_stencil;
++        if (ds.pixel_format == NM_FMT_STENCIL8) {
++            return NM_EMIT_OK;
++        }
++        if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
++            return NM_EMIT_OK;
++        }
++        if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
++            return NM_EMIT_OK;
++        }
++        const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
++        if (dfmt == DEPTH6_NONE) {
++            return NM_EMIT_OK;
++        }
++        const float clear_d = std::bit_cast<float>(is_reuse ? saved_clear_depth_bits : ds.clear_value[0]);
++        const bool clear_is_zero = (clear_d == 0.0f);
++        const bool clear_is_one = (clear_d == 1.0f);
++        if (!clear_is_zero && !clear_is_one) {
++            // A6XX fast-clear only encodes 1.0f (LESS) or 0.0f (GREATER); skip arbitrary clear depth.
++            return NM_EMIT_OK;
++        }
++        const uint32_t w = rp.render_width;
++        const uint32_t h = rp.render_height;
++        if (w == 0u || h == 0u) {
++            return NM_EMIT_OK;
++        }
++        const uint32_t blk_w = (w + 7u) / 8u;
++        const uint32_t blk_h = (h + 7u) / 8u;
++        const uint32_t nbx = (blk_w + 15u) / 16u;
++        const uint32_t nby = (blk_h + 3u) / 4u;
++        const uint32_t lrz_fc_bytes = (nbx * nby + 7u) / 8u;
++        if (lrz_fc_bytes == 0u || lrz_fc_bytes > 512u) {
++            return NM_EMIT_OK;
++        }
++        const uint32_t lrz_pitch = (blk_w + 31u) & ~31u;
++        const uint32_t lrz_height = (blk_h + 31u) & ~31u;
++        if (((lrz_height - 1u) >> 14u) != 0u) {
++            return NM_EMIT_OK;
++        }
++        const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
++        const uint64_t lrz_fc_off = (lrz_layer_size + 63ULL) & ~63ULL;
++        const uint64_t lrz_total_size = lrz_fc_off + 0x400ULL; // 512B FC bitmap + 512B A6XX dir/view metadata
++        if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
++            return NM_EMIT_OK;
++        }
++
++        const uint64_t lrz_va = lrz_scratch_va;
++        const uint64_t lrz_fc_va = lrz_scratch_va + lrz_fc_off;
++        const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<A6XX>({.qword = lrz_va});
++        const auto lrz_pitch_reg = GRAS_LRZ_BUFFER_PITCH(
++            A6XX,
++            .pitch = lrz_pitch * 2u,
++            .array_pitch = static_cast<uint32_t>(lrz_layer_size),
++        );
++        const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
++        const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
++            {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
++            {lrz_base.reg + 1u, static_cast<uint32_t>((lrz_base.value >> 32u) & 0xFFFFFFFFu)},
++            {lrz_pitch_reg.reg, static_cast<uint32_t>(lrz_pitch_reg.value)},
++            {lrz_fc_base.reg, static_cast<uint32_t>(lrz_fc_base.value & 0xFFFFFFFFu)},
++            {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
++        };
++        NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
++        if (st != NM_EMIT_OK) return st;
++
++        st = writer.emit_reg32(A6XX_GRAS_LRZ_VIEW_INFO(
++            .base_layer = 0u, .layer_count = 1u, .base_mip_level = 0u));
++        if (st != NM_EMIT_OK) return st;
++
++        if (!is_reuse) {
++            // Zero the 1024B A6XX LRZ fast-clear + metadata buffer via CP_MEM_WRITE (4 x 64 dwords).
++            uint32_t zero_pkt[66]{};
++            for (uint32_t chunk = 0u; chunk < 4u; ++chunk) {
++                const uint64_t dst = lrz_fc_va + static_cast<uint64_t>(chunk) * 256ULL;
++                zero_pkt[0] = static_cast<uint32_t>(dst & 0xFFFFFFFFu);
++                zero_pkt[1] = static_cast<uint32_t>((dst >> 32u) & 0xFFFFFFFFu);
++                st = writer.emit_pkt7(CP_MEM_WRITE, zero_pkt, 66u);
++                if (st != NM_EMIT_OK) return st;
++            }
++            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u);
++            if (st != NM_EMIT_OK) return st;
++            const auto ev_flush = CP_EVENT_WRITE7_0(
++                .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++            const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
++            st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_flush, 1u);
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u);
++            if (st != NM_EMIT_OK) return st;
++        }
++
++        lrz_out.a650_clear_is_zero = clear_is_zero;
++        lrz_out.a650_clear_is_one = clear_is_one;
++        lrz_out.active = true;
++        lrz_out.valid = true;
++        lrz_out.dirty = true;
++        lrz_out.last_regs_valid = false;
 +        return NM_EMIT_OK;
 +    }
      if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
          return NM_EMIT_OK;
      }
-@@ -5200,6 +5246,15 @@ NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
+@@ -4546,29 +4701,55 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+             lrz.valid = false;
+         }
+ 
+-        const bool lrz_enabled = lrz.valid && !temporary_disable_lrz;
++        bool lrz_enabled = lrz.valid && !temporary_disable_lrz;
++        if (lrz_enabled && writer.is_a650()) {
++            const bool dir_matches_clear =
++                (!greater && lrz.a650_clear_is_one) || (greater && lrz.a650_clear_is_zero);
++            if (!dir_matches_clear) {
++                lrz.valid = false;
++                lrz_enabled = false;
++            }
++        }
+         if (lrz_enabled) {
+             const bool lrz_write =
+                 z_write && !lrz.disable_write_for_rp && !draw_disable_lrz_write;
+-            const auto g_cntl = GRAS_LRZ_CNTL(
+-                A7XX,
+-                .enable = true,
+-                .lrz_write = lrz_write,
+-                .greater = greater,
+-                .z_write_enable = z_write,
+-                .dir = hw_dir,
+-                .dir_write = sDisableLrzV126 ? true : z_write,
+-                .z_func = hw_zfunc,
+-            );
+-            const auto g_cntl2 = GRAS_LRZ_CNTL2(
+-                A7XX,
+-                .disable_on_wrong_dir = true,
+-                .fc_enable = true,
+-            );
+-            const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);
+-            cntl_val = static_cast<uint32_t>(g_cntl.value);
+-            cntl2_val = static_cast<uint32_t>(g_cntl2.value);
+-            rb_val = static_cast<uint32_t>(r_cntl.value);
++            if (writer.is_a650()) {
++                const auto g_cntl = GRAS_LRZ_CNTL(A6XX,
++                    .enable = true,
++                    .lrz_write = lrz_write,
++                    .greater = greater,
++                    .z_write_enable = z_write,
++                    .dir = hw_dir,
++                    .dir_write = sDisableLrzV126 ? true : z_write,
++                    .z_func = hw_zfunc,
++                    .fc_enable = true,
++                    .disable_on_wrong_dir = true,
++                );
++                const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);
++                cntl_val = static_cast<uint32_t>(g_cntl.value);
++                cntl2_val = 0u;
++                rb_val = static_cast<uint32_t>(r_cntl.value);
++            } else {
++                const auto g_cntl = GRAS_LRZ_CNTL(
++                    A7XX,
++                    .enable = true,
++                    .lrz_write = lrz_write,
++                    .greater = greater,
++                    .z_write_enable = z_write,
++                    .dir = hw_dir,
++                    .dir_write = sDisableLrzV126 ? true : z_write,
++                    .z_func = hw_zfunc,
++                );
++                const auto g_cntl2 = GRAS_LRZ_CNTL2(
++                    A7XX,
++                    .disable_on_wrong_dir = true,
++                    .fc_enable = true,
++                );
++                const auto r_cntl = A6XX_RB_LRZ_CNTL(.enable = true);
++                cntl_val = static_cast<uint32_t>(g_cntl.value);
++                cntl2_val = static_cast<uint32_t>(g_cntl2.value);
++                rb_val = static_cast<uint32_t>(r_cntl.value);
++            }
+         }
+     } else if (do_lrz && lrz.valid && z_write) {
+         // Depth write without depth test writes arbitrary depth -> invalidate LRZ for rest of pass.
+@@ -4639,10 +4820,16 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
+     if (flush_for_reuse) {
+         // Exact Mesa tu_lrz_tiling_end (tu_lrz.cc:795-800): keep enable + fc_enable + disable_on_wrong_dir
+         // set during LRZ_FLUSH_INVALIDATE so HW writes out fast-clear + direction metadata to DDR!
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
+-        if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
+-        if (st != NM_EMIT_OK) return st;
++        if (writer.is_a650()) {
++            st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, 
++                .enable = true, .fc_enable = true, .disable_on_wrong_dir = true));
++            if (st != NM_EMIT_OK) return st;
++        } else {
++            st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
++            if (st != NM_EMIT_OK) return st;
++        }
+         const auto ev_flush = CP_EVENT_WRITE7_0(
+             .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+         const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
+@@ -5200,6 +5387,15 @@ NmEmitStatus emit_oq_begin(IbWriter &writer, uint64_t slot_va, bool need_wfi) {
      }
      NmEmitStatus st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
      if (st != NM_EMIT_OK) return st;
@@ -1642,7 +1969,7 @@ index 846f918..f7e1af1 100644
      const auto ev0 = CP_EVENT_WRITE7_0(
          .event = ZPASS_DONE,
          .write_sample_count = true,
-@@ -5216,6 +5271,37 @@ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+@@ -5216,6 +5412,37 @@ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
      if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
          return NM_EMIT_ERR_INVALID_ALIGNMENT;
      }
@@ -1681,7 +2008,7 @@ index 846f918..f7e1af1 100644
          .event = ZPASS_DONE,
          .write_sample_count = true,
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 9177001..fb7e804 100644
+index 9177001..da22b14 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1286,7 +1286,55 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -1745,16 +2072,16 @@ index 9177001..fb7e804 100644
                                                 BOOL isFragment,
                                                 uint32_t rasterSampleCount) {
 +    if (chipId == NM_ADRENO650_CHIP_ID) {
-+        // Default NM_AIR_FLAG_TIER2_ARGBUF OFF on Gen6 (A650) for WindowServer safety; allow
-+        // explicit opt-in via NATIVE_METAL_TIER2_ARGBUF=1 (Gen6 routes as=1 SSBOs via LSU mode 3).
++        // Enable NM_AIR_FLAG_TIER2_ARGBUF by default on Gen6 (A650) with gen6_conservative_argbuf
++        // (LSU mode 3 for dynamic as=1 SSBOs, blocking A7xx FMT6_8_UINT/ISAM.V); allow instant
++        // kill-switch via NATIVE_METAL_TIER2_ARGBUF=0. Matches nm_air_precompile defaults.
 +        // Match A740 single-sample MSAA lowering policy (default YES; NATIVE_METAL_SINGLE_SAMPLE=0 enables native 2x/4x).
 +        uint32_t a650Flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
 +        const BOOL a650SingleSample = nm_v2_single_sample_enabled(chipId);
 +        if (a650SingleSample) {
 +            a650Flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
 +        }
-+        const char *t2Env = getenv("NATIVE_METAL_TIER2_ARGBUF");
-+        if (t2Env && strcmp(t2Env, "1") == 0) {
++        if (nm_v2_tier2_argbuf_enabled(airDev)) {
 +            a650Flags |= NM_AIR_FLAG_TIER2_ARGBUF;
 +        }
 +        if (isFragment) {
@@ -2332,10 +2659,37 @@ index a5be5f6..20930f6 100644
      } else {
          ADRENO740_GMEM_USABLE_BYTES
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..410402f 100644
+index 662199a..b0d6616 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -615,15 +615,45 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+@@ -257,6 +257,26 @@ unsafe extern "C" {
+         out_capacity_words: u32,
+         out_word_count: *mut u32,
+     ) -> i32;
++    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
++        chip_id: u32,
++        pl: *const native_metal_schema::NmRenderPipelinePayload,
++        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
++        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
++        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
++        out_words: *mut u32,
++        out_capacity_words: u32,
++        out_word_count: *mut u32,
++    ) -> i32;
++    fn nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
++        chip_id: u32,
++        pl: *const native_metal_schema::NmRenderPipelinePayload,
++        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
++        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
++        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
++        out_words: *mut u32,
++        out_capacity_words: u32,
++        out_word_count: *mut u32,
++    ) -> i32;
+     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
+     fn nm_pm4_a740_profile_take(
+         out_entries: *mut NmPm4PassProfileEntry,
+@@ -615,15 +635,45 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
      | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
      | native_metal_schema::batch_flags::ALLOW_UBWC;
  
@@ -2383,7 +2737,7 @@ index 662199a..410402f 100644
          };
          // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
          // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
-@@ -701,7 +731,7 @@ impl DeviceInner {
+@@ -701,7 +751,7 @@ impl DeviceInner {
          if let Ok(mut p) = self.pools.lock() {
              p.checkout_plan(batch_id, chip_id)
          } else {
@@ -2392,7 +2746,7 @@ index 662199a..410402f 100644
              plan.set_ib_limits(
                  DESKTOP_MAX_DWORDS_PER_IB,
                  DESKTOP_MAX_BO_REFS_PER_IB,
-@@ -1315,7 +1345,7 @@ impl NmV2Device {
+@@ -1315,7 +1365,7 @@ impl NmV2Device {
                  p
              }
              None => {
@@ -2401,29 +2755,51 @@ index 662199a..410402f 100644
                  p.set_ib_limits(
                      DESKTOP_MAX_DWORDS_PER_IB,
                      DESKTOP_MAX_BO_REFS_PER_IB,
-@@ -4756,6 +4786,10 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+@@ -4756,6 +4806,11 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
              Err(rc) => return rc,
          };
          let d = unsafe { &*dev };
-+        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID {
-+            // A7xx precompiled SDS IB2s bypass IbWriter register translation; use inline emission on Gen6.
++        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID
++            && std::env::var("NATIVE_METAL_A650_NO_PSO_SDS").ok().as_deref() == Some("1")
++        {
 +            return NM_V2_ERR_UNSUPPORTED;
 +        }
          let Ok(g) = d.inner.lock() else {
              return NM_V2_ERR_FAULT;
          };
-@@ -4845,6 +4879,10 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+@@ -4777,7 +4832,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let st = unsafe {
+-                nm_pm4_a740_compile_pso_draw_state(
++                nm_pm4_a740_compile_pso_draw_state_for_chip(
++                    d.chip_id,
+                     &pso_pl,
+                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+@@ -4845,6 +4901,11 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
              Err(rc) => return rc,
          };
          let d = unsafe { &*dev };
-+        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID {
-+            // A7xx binning SDS IB2s are incompatible with Gen6.
++        if d.chip_id == native_metal_schema::ADRENO650_CHIP_ID
++            && std::env::var("NATIVE_METAL_A650_NO_PSO_SDS").ok().as_deref() == Some("1")
++        {
 +            return NM_V2_ERR_UNSUPPORTED;
 +        }
          let Ok(g) = d.inner.lock() else {
              return NM_V2_ERR_FAULT;
          };
-@@ -7612,8 +7650,13 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
+@@ -4866,7 +4927,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         {
+             let st = unsafe {
+-                nm_pm4_a740_compile_pso_draw_state_binning(
++                nm_pm4_a740_compile_pso_draw_state_binning_for_chip(
++                    d.chip_id,
+                     &pso_pl,
+                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+@@ -7612,8 +7674,13 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
          } else {
              Vec::new()
          };
@@ -2438,7 +2814,7 @@ index 662199a..410402f 100644
              compiler_rev: rev_str.to_string(),
              shader_abi,
              shader_content_hash: sh,
-@@ -10599,9 +10642,7 @@ fn batch_commit_impl(
+@@ -10599,9 +10666,7 @@ fn batch_commit_impl(
              next_id,
              BackendKind::XnuAdreno,
              0,
@@ -2449,7 +2825,7 @@ index 662199a..410402f 100644
          );
          replacement.set_ib_limits(
              DESKTOP_MAX_DWORDS_PER_IB,
-@@ -11061,16 +11102,22 @@ fn batch_commit_impl(
+@@ -11061,16 +11126,22 @@ fn batch_commit_impl(
                      }
                  });
                  let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
@@ -2477,7 +2853,7 @@ index 662199a..410402f 100644
                      let need_vsc_alloc = match g.vsc_bo {
                          Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
                              if has_rp {
-@@ -11096,7 +11143,13 @@ fn batch_commit_impl(
+@@ -11096,7 +11167,13 @@ fn batch_commit_impl(
                          // Binning (BV + BR), zeroing only the 8 KiB size+state tail per slot.
                          // A740: 8..64 MiB (default 8 MiB, via `NATIVE_METAL_VSC_BO_MB`), fully zeroed.
                          const A750_VSC_SLOT_STRIDE: usize = 0x2900000;
@@ -2492,7 +2868,7 @@ index 662199a..410402f 100644
                              (2 * A750_VSC_SLOT_STRIDE) as u64
                          } else {
                              static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
-@@ -11647,9 +11700,16 @@ fn batch_commit_impl(
+@@ -11647,9 +11724,16 @@ fn batch_commit_impl(
          #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
          let borrowed_pm4 = {
              static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
