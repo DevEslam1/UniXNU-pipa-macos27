@@ -1731,7 +1731,7 @@ index de4f3a0..5049fc8 100644
       * leaves every job and reference exactly as they were. */
      IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
 diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
-index b27b05a..9a85ded 100644
+index b27b05a..747f8e9 100644
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
 @@ -18,8 +18,8 @@ static void noteImportState(uint64_t handle,uint64_t state)
@@ -1989,20 +1989,24 @@ index b27b05a..9a85ded 100644
              const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
              native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
              if(*result)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
-@@ -469,7 +576,12 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+@@ -468,9 +575,14 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+     IOReturn tally_result=kIOReturnSuccess;
      Tally tally(method,&tally_result,clock);
      const size_t expected_in=inputSize(method),expected_out=outputSize(method);
-     if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
+-    if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
 -    if(input_size!=expected_in || output_size!=expected_out)return kIOReturnBadArgument;
+-    if((expected_in && !input) || (expected_out && !output))return kIOReturnBadArgument;
++    if(expected_in==SIZE_MAX || expected_out==SIZE_MAX) {tally_result=kIOReturnUnsupported;return tally_result;}
 +    const bool valid_in=input_size==expected_in ||
 +        (method==NativeAdrenoMethodSubmit && input_size==sizeof(NativeAdrenoAbiSubmitScoped)) ||
 +        (method==NativeAdrenoMethodSubmitManifestFlex &&
 +         input_size>=sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) &&
 +         input_size<=NativeAdrenoAbiMaxManifestFlexWireBytes);
-+    if(!valid_in || output_size!=expected_out)return kIOReturnBadArgument;
-     if((expected_in && !input) || (expected_out && !output))return kIOReturnBadArgument;
++    if(!valid_in || output_size!=expected_out) {tally_result=kIOReturnBadArgument;return tally_result;}
++    if((expected_in && !input) || (expected_out && !output)) {tally_result=kIOReturnBadArgument;return tally_result;}
      IOReturn status=kIOReturnSuccess;
      switch(method) {
+     case NativeAdrenoMethodQuery: {
 @@ -513,10 +625,41 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
          break;
      }
