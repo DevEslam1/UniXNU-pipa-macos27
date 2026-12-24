@@ -1362,7 +1362,7 @@ index b62dcef..0b7949e 100644
 +        const struct fd_reg_pair a650_static[] = {
 +            RB_CCU_CNTL(A6XX, .dword = 0x780c0000u),
 +            A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
-+            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000700u),
++            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000724u),
 +            A6XX_SP_DBG_ECO_CNTL(.dword = 0x01000000u),
 +            A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = 0x10001400u),
 +            A6XX_SP_NC_MODE_CNTL_2(.dword = 0u),
@@ -1437,7 +1437,7 @@ index b62dcef..0b7949e 100644
 +            RB_CCU_CNTL(A6XX, .dword = 0x780c0000u),
 +            UCHE_CACHE_WAYS(A6XX, .dword = 0x00040004u),
 +            A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
-+            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000700u),
++            A6XX_TPL1_DBG_ECO_CNTL1(.dword = 0x00000724u),
 +            A6XX_SP_CHICKEN_BITS(.eolm_enable = true, .dword = 0x10001400u),
 +            A6XX_SP_DBG_ECO_CNTL(.dword = 0x01000000u),
 +            PC_MODE_CNTL(A6XX, .dword = 0x0000001fu),

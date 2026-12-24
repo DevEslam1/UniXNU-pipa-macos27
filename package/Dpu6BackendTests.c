@@ -266,12 +266,18 @@ static void test_clock_guard_and_present(void) {
 }
 
 static void test_smmu_cb4_l3_slots_and_latch(void) {
-    CHECK(dpu6_smmu_pool_pages() == 69u);
+    CHECK(DPU6_SLOT_COUNT == 8u);
+    CHECK(DPU6_INTERNAL_SLOT_MASK == 0x00ffu);
+    CHECK(dpu6_smmu_pool_pages() == 133u);
     CHECK(dpu6_smmu_slot_iova(0u) == 0xc0000000u);
-    CHECK(dpu6_smmu_slot_iova(1u) == 0xc4000000u);
-    CHECK(dpu6_smmu_slot_iova(2u) == 0xc8000000u);
-    CHECK(dpu6_smmu_slot_iova(3u) == 0xcc000000u);
-    CHECK(dpu6_smmu_slot_iova(4u) == 0u);
+    CHECK(dpu6_smmu_slot_iova(1u) == 0xc2000000u);
+    CHECK(dpu6_smmu_slot_iova(2u) == 0xc4000000u);
+    CHECK(dpu6_smmu_slot_iova(3u) == 0xc6000000u);
+    CHECK(dpu6_smmu_slot_iova(4u) == 0xc8000000u);
+    CHECK(dpu6_smmu_slot_iova(5u) == 0xca000000u);
+    CHECK(dpu6_smmu_slot_iova(6u) == 0xcc000000u);
+    CHECK(dpu6_smmu_slot_iova(7u) == 0xce000000u);
+    CHECK(dpu6_smmu_slot_iova(8u) == 0u);
 
     static uint64_t l1[4];
     static uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2];
@@ -304,7 +310,7 @@ static void test_smmu_cb4_l3_slots_and_latch(void) {
     // Reject bad slot / unaligned / >= 36-bit OA in wire_slot_l2
     uint64_t bad_l3[DPU6_SLOT_L3_TABLES];
     for (unsigned b = 0u; b < DPU6_SLOT_L3_TABLES; ++b) bad_l3[b] = 0x101000000ULL + b * 4096ULL;
-    CHECK(dpu6_smmu_wire_slot_l2(l2, 4u, bad_l3) == -22);
+    CHECK(dpu6_smmu_wire_slot_l2(l2, 8u, bad_l3) == -22);
     bad_l3[3] += 128ULL;
     CHECK(dpu6_smmu_wire_slot_l2(l2, 0u, bad_l3) == -22);
     bad_l3[3] = DPU6_SMMU_OA_LIMIT;
@@ -317,16 +323,17 @@ static void test_smmu_cb4_l3_slots_and_latch(void) {
     }
     CHECK(dpu6_smmu_map_slot_l3(l3_slots[2], pages, 5220u, black_pa) == 0);
 
-    // Verify mapped pages translate accurately and tail [5220..8191] maps to black_pa
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 0x123u) == 0x240000123ULL);
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 5219u * 4096u + 0xabcu) ==
+    // Verify mapped pages translate accurately and tail [5220..8191] maps to black_pa (slot 2 = 0xc4000000)
+    const uint32_t s2_base = dpu6_smmu_slot_iova(2u);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, s2_base + 0x123u) == 0x240000123ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, s2_base + 5219u * 4096u + 0xabcu) ==
           0x240000000ULL + 5219ULL * 4096ULL + 0xabcULL);
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 5220u * 4096u + 0x40u) ==
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, s2_base + 5220u * 4096u + 0x40u) ==
           black_pa + 0x40ULL);
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 8191u * 4096u) == black_pa);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, s2_base + 8191u * 4096u) == black_pa);
     // Out-of-slot VA returns 0
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc8000000u + 8192u * 4096u) == 0ULL);
-    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, 0xc4000000u) == 0ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, s2_base + 8192u * 4096u) == 0ULL);
+    CHECK(dpu6_smmu_translate_slot_4k(l3_slots[2], 2u, dpu6_smmu_slot_iova(1u)) == 0ULL);
 
     // Reject count=0, count>8192, unaligned page, zero page, >= 36-bit OA page
     CHECK(dpu6_smmu_map_slot_l3(l3_slots[0], pages, 0u, black_pa) == -22);
@@ -344,6 +351,11 @@ static void test_smmu_cb4_l3_slots_and_latch(void) {
     CHECK(dpu6_ctl_flush_latched(0x00000002u) == 0);  // VIG1 still pending
     CHECK(dpu6_ctl_flush_latched(0x00000003u) == 0);  // Both pending
     CHECK(dpu6_ctl_flush_latched(0x80000000u) == 1);  // Unrelated bits don't block VIG0|VIG1 latch
+    CHECK(dpu6_ctl_flush_latched_mask(0x00000800u, (1u << 11) | (1u << 0)) == 0);
+    CHECK(dpu6_ctl_flush_latched_mask(0x00000000u, (1u << 11) | (1u << 0)) == 1);
+    CHECK((DPU6_BACKEND_CAPS_MULTI_LAYER & DPU6_CAP_MULTI_LAYER) != 0ULL);
+    CHECK((DPU6_BACKEND_CAPS_MULTI_LAYER & DPU6_CAP_SMART_DMA) != 0ULL);
+    CHECK((DPU6_BACKEND_CAPS_MULTI_LAYER & DPU6_CAP_DEFAULT_MULTI_LAYER) != 0ULL);
 
     // Verify VSync-IRQ-deferred poll gating helper (requires armed/unmasked IRQ)
     CHECK(dpu6_poll_defer_until_vsync_irq(1u, 1u, 100u, 100u) == 1);

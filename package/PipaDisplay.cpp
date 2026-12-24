@@ -34,6 +34,7 @@
 extern "C" {
 #include "DisplayBoard.h"
 #include "Dpu6BackendBoard.h"
+#include "Dpu6MultiLayerBoard.h"
 }
 
 #if defined(__has_include)
@@ -162,23 +163,30 @@ volatile bool gVsyncIrqAttached = false;
 volatile uint32_t gVsyncIrqCount = 0u;
 volatile uint32_t gLastFlipFrameCount = 0u;
 volatile uint32_t gFlipPendingLatch = 0u;
+volatile uint32_t gLastFlipFlushMask = DPU6_CTL_FLUSH_DUAL_VIG;
 volatile uint32_t gFlipIrqArmed = 0u;
 volatile uint32_t gLastFlipVsyncIrq = 0u;
 volatile uint64_t gLastLatchConfirmAbs = 0ULL;
 static uint32_t gCachedDpuScanout = 0u;
 static uint32_t gCachedDpuUbwc = 0u;
 static uint32_t gCachedDpuXr10 = 0u;
+static uint32_t gCachedDpuLayers = DPU6_ML_MAX_LAYERS;
 static volatile uint32_t gCachedDpuArgsLoaded = 0u;
 
 static inline void loadCachedDpuBootArgs(bool forceReload = false) {
     if (!forceReload && __atomic_load_n(&gCachedDpuArgsLoaded, __ATOMIC_ACQUIRE) != 0u) return;
     unsigned scanout = 0u, ubwc = 0u, xr10 = 0u;
+    unsigned layers = DPU6_ML_MAX_LAYERS;
     PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout));
     PE_parse_boot_argn("dpu-ubwc", &ubwc, sizeof(ubwc));
     PE_parse_boot_argn("dpu-xr10", &xr10, sizeof(xr10));
+    PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers));
+    if (layers < 1u) layers = 1u;
+    if (layers > DPU6_ML_MAX_LAYERS) layers = DPU6_ML_MAX_LAYERS;
     gCachedDpuScanout = scanout;
     gCachedDpuUbwc = ubwc;
     gCachedDpuXr10 = xr10;
+    gCachedDpuLayers = layers;
     __atomic_store_n(&gCachedDpuArgsLoaded, 1u, __ATOMIC_RELEASE);
 }
 volatile uint32_t gVsyncIrqStorm = 0u;
@@ -223,7 +231,7 @@ void dispVsyncIrq(void *) {
         __atomic_add_fetch(&gVsyncIrqCount, 1u, __ATOMIC_RELEASE);
         if (__atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u) {
             const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
-            if (dpu6_ctl_flush_latched(flush) != 0) {
+            if (dpu6_ctl_flush_latched_mask(flush, __atomic_load_n(&gLastFlipFlushMask, __ATOMIC_ACQUIRE)) != 0) {
                 const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
                 if (fc != __atomic_load_n(&gLastFlipFrameCount, __ATOMIC_ACQUIRE)) {
                     __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
@@ -1173,7 +1181,7 @@ struct Dpu6SmmuState {
     IOLock *lock = nullptr;
     IOMemoryMap *smmuMap = nullptr;
     uintptr_t smmuBase = 0;
-    Dpu6Buffer tables;       // 69 x 4 KiB pages: 1 L1 + 4 L2 + (4 * 16) L3
+    Dpu6Buffer tables;       // 133 x 4 KiB pages: 1 L1 + 4 L2 + (8 * 16) L3
     Dpu6Buffer black;        // 4 MiB allocation containing one 2 MiB-aligned zero buffer
     uint64_t blackPhys = 0;  // 2 MiB-aligned PA of zeroed black buffer
     uint64_t l3VirtOff[DPU6_SLOT_COUNT] = {};
@@ -1281,6 +1289,77 @@ const ArmSmmu4KIo kDpu6SmmuIo = {
 #endif
 
 #if PIPA_DPU6_HAS_BACKEND_ABI
+extern "C" void native_adreno_scanout_released(void) __attribute__((weak_import));
+
+dpu6_ml_state_t gDpu6Ml = {};
+bool gDpu6MlUsed = false;
+
+template <typename T>
+static auto dpu6KeyAnchorPaImpl(const T &k, int) -> decltype(k.anchorPa) {
+    return k.anchorPa;
+}
+template <typename T>
+static uint64_t dpu6KeyAnchorPaImpl(const T &, ...) {
+    return 0ULL;
+}
+template <typename T>
+static auto dpu6SetKeyAnchorPaImpl(T &k, uint64_t v, int) -> decltype((void)(k.anchorPa = v), void()) {
+    k.anchorPa = v;
+}
+template <typename T>
+static void dpu6SetKeyAnchorPaImpl(T &, uint64_t, ...) {}
+
+static inline dpu6_ml_surface_key_t dpu6ToMlKey(const native_dpu::SurfaceKey &k) {
+    dpu6_ml_surface_key_t out = {};
+    out.handle = k.first ? k.first : static_cast<uint64_t>(k.mappingSerial);
+    out.anchor_pa = dpu6KeyAnchorPaImpl(k, 0);
+    out.iova = k.iova;
+    return out;
+}
+
+static inline native_dpu::SurfaceKey dpu6FromMlKey(const dpu6_ml_surface_key_t &k) {
+    native_dpu::SurfaceKey out = {};
+    out.first = k.handle;
+    out.iova = k.iova;
+    dpu6SetKeyAnchorPaImpl(out, k.anchor_pa, 0);
+    return out;
+}
+
+static inline dpu6_ml_layer_t dpu6ToMlLayer(const native_dpu::LayerDesc &l, uint32_t stageIdx) {
+    dpu6_ml_layer_t out = {};
+    out.active = l.active ? 1u : 0u;
+    out.blend_mode = (stageIdx == 0u) ? DPU6_ML_BLEND_OPAQUE : DPU6_ML_BLEND_PREMULT;
+    uint64_t iova = l.iova;
+    uint32_t stride = l.stride;
+    if (iova == kSm8550BootIova && !l.ubwc.active) {
+        iova = DPU6_BOOT_FB_PA;
+        stride = DPU6_BOOT_FB_STRIDE;
+    }
+    out.iova = iova;
+    out.stride = stride;
+    out.format = l.format;
+    out.sx = l.geom.sx;
+    out.sy = l.geom.sy;
+    out.sw = l.geom.sw;
+    out.sh = l.geom.sh;
+    out.dx = l.geom.dx;
+    out.dy = l.geom.dy;
+    out.dw = l.geom.dw;
+    out.dh = l.geom.dh;
+    if (l.ubwc.active) {
+        out.ubwc.active = 1u;
+        out.ubwc.ubwc_version = DPU6_UBWC_VERSION;
+        out.ubwc.highest_bank_bit = DPU6_UBWC_HIGHEST_BANK_BIT;
+        out.ubwc.ubwc_swizzle = DPU6_UBWC_SWIZZLE;
+        out.ubwc.macrotile_mode = DPU6_UBWC_MACROTILE_MODE;
+        out.ubwc.pixel_offset = l.ubwc.pixelOffset;
+        out.ubwc.pixel_pitch = l.ubwc.pixelPitch;
+        out.ubwc.flag_pitch = l.ubwc.flagPitch;
+        out.ubwc.total_bytes = l.ubwc.totalBytes;
+    }
+    return out;
+}
+
 bool dpu6BackendStart(void *, uint32_t width, uint32_t height, uint32_t hz) {
     (void)hz;
     if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return false;
@@ -1290,8 +1369,16 @@ bool dpu6BackendStart(void *, uint32_t width, uint32_t height, uint32_t hz) {
               width, height, DPU6_PANEL_WIDTH, DPU6_PANEL_HEIGHT);
         return false;
     }
-    IOLog("PipaDisplay: SM8250 DPU v6.0 direct-scanout backend started (%ux%u @ %u Hz)\n",
-          width, height, gDisp.state.active_hz ? gDisp.state.active_hz : 120u);
+    dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
+    dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    memset(&gDpu6Ml, 0, sizeof(gDpu6Ml));
+    const int mlRc = dpu6_ml_init(&gDpu6Ml, &guard, &mmio, width, height);
+    gDpu6MlUsed = false;
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    IOLog("PipaDisplay: SM8250 DPU v6.0 direct-scanout backend started (%ux%u @ %u Hz, ml=%d src_split=%u maxLayers=%u slots=%u)\n",
+          width, height, gDisp.state.active_hz ? gDisp.state.active_hz : 120u,
+          mlRc == 0 ? 1 : 0, (unsigned)gDpu6Ml.src_split, gCachedDpuLayers, DPU6_SLOT_COUNT);
     return true;
 }
 
@@ -1300,53 +1387,114 @@ void dpu6BackendStop(void *) {
     dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
     dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
     if (gDisp.lock) IOLockLock(gDisp.lock);
-    if (gDisp.last_was_ubwc) {
-        if (gDisp.saved_linear_unpack_valid) {
-            (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG0_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[0]);
-            (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG1_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[1]);
-        }
-        (void)dpu6_clear_ubwc_ctrl(&guard, &mmio);
+    if (gDpu6MlUsed && gDpu6Ml.initialized) {
+        (void)dpu6_ml_restore_gop(&gDpu6Ml, &guard, &mmio);
+        dpu6_ml_busy_reset(&gDpu6Ml.busy);
+        gDpu6MlUsed = false;
         gDisp.last_was_ubwc = false;
+    } else {
+        if (gDisp.last_was_ubwc) {
+            if (gDisp.saved_linear_unpack_valid) {
+                (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG0_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[0]);
+                (void)dpu6_guarded_wr32(&guard, &mmio, DPU6_VIG1_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN, gDisp.saved_linear_unpack[1]);
+            }
+            (void)dpu6_clear_ubwc_ctrl(&guard, &mmio);
+            gDisp.last_was_ubwc = false;
+        }
+        (void)dpu6_present_linear(&guard, &mmio, DPU6_BOOT_FB_PA, DPU6_PANEL_WIDTH,
+                                  DPU6_PANEL_HEIGHT, DPU6_BOOT_FB_STRIDE, 0);
     }
-    (void)dpu6_present_linear(&guard, &mmio, DPU6_BOOT_FB_PA, DPU6_PANEL_WIDTH,
-                              DPU6_PANEL_HEIGHT, DPU6_BOOT_FB_STRIDE, 0);
+    __atomic_store_n(&gLastFlipFlushMask, DPU6_CTL_FLUSH_DUAL_VIG, __ATOMIC_RELEASE);
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     IOLog("PipaDisplay: DPU6 backend stopped, restored home GOP FB 0x%x\n", DPU6_BOOT_FB_PA);
 }
 
 bool dpu6BackendCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
-    if (!layers || layerCount != 1u) return false;
-    const auto &l = layers[0];
-    if (!l.active || l.geom.scaled()) return false;
-    if (l.geom.sw != DPU6_PANEL_WIDTH || l.geom.sh != DPU6_PANEL_HEIGHT) return false;
-    const bool xr10_ok = (gCachedDpuXr10 != 0u) && (dpu6_is_xr10_format(l.format) != 0);
-    if (l.format != native_dpu::kFmtBgra8 && !xr10_ok) return false;
-    if (l.ubwc.active) {
-        if (!native_dpu_ubwc_ready()) return false;
-        dpu6_ubwc_info_t u = {};
-        u.active = 1u;
-        u.ubwc_version = DPU6_UBWC_VERSION;
-        u.highest_bank_bit = DPU6_UBWC_HIGHEST_BANK_BIT;
-        u.ubwc_swizzle = DPU6_UBWC_SWIZZLE;
-        u.macrotile_mode = DPU6_UBWC_MACROTILE_MODE;
-        u.pixel_offset = l.ubwc.pixelOffset;
-        u.pixel_pitch = l.ubwc.pixelPitch;
-        u.flag_pitch = l.ubwc.flagPitch;
-        u.total_bytes = l.ubwc.totalBytes;
-        return dpu6_ubwc4_validate(&u, l.geom.sw, l.geom.sh) == 1;
+    if (!layers || layerCount == 0u || layerCount > gCachedDpuLayers) return false;
+    const int allowUbwc = native_dpu_ubwc_ready() ? 1 : 0;
+    const int allowXr10 = (gCachedDpuXr10 != 0u) ? 1 : 0;
+    if (layerCount == 1u) {
+        const auto &l = layers[0];
+        if (!l.active || l.geom.scaled()) return false;
+        // Fullscreen single-layer fast validation (also supports sub-rect when ML is initialized)
+        if (l.geom.dx == 0u && l.geom.dy == 0u &&
+            l.geom.sw == DPU6_PANEL_WIDTH && l.geom.sh == DPU6_PANEL_HEIGHT) {
+            const bool xr10_ok = (allowXr10 != 0) && (dpu6_is_xr10_format(l.format) != 0);
+            if (l.format != native_dpu::kFmtBgra8 && !xr10_ok) return false;
+            if (l.ubwc.active) {
+                if (!allowUbwc) return false;
+                dpu6_ml_layer_t ml = dpu6ToMlLayer(l, 0u);
+                return dpu6_ubwc4_validate(&ml.ubwc, l.geom.sw, l.geom.sh) == 1;
+            }
+            return l.stride >= l.geom.sw * 4u && l.stride <= DPU6_SSPP_MAX_STRIDE &&
+                   (l.stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) == 0u;
+        }
     }
-    return l.stride >= l.geom.sw * 4u && l.stride <= DPU6_SSPP_MAX_STRIDE &&
-           (l.stride & (DPU6_SSPP_ADDR_ALIGN - 1u)) == 0u;
+    if (!gDpu6Ml.initialized) return false;
+    dpu6_ml_layer_t mlLayers[DPU6_ML_MAX_LAYERS];
+    for (uint32_t i = 0u; i < layerCount; ++i) {
+        mlLayers[i] = dpu6ToMlLayer(layers[i], i);
+    }
+    dpu6_ml_plan_t plan;
+    return dpu6_ml_plan(&gDpu6Ml, mlLayers, layerCount, allowUbwc, allowXr10, &plan) == 0;
 }
 
-bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount,
-                        bool fastFlip, uint64_t *outLatchHint) {
-    (void)fastFlip;
-    if (!layers || layerCount != 1u) return false;
-    const auto &l = layers[0];
-    if (!l.active) return false;
+bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                                      uint32_t backgroundArgb, bool fastFlip, uint64_t *outLatchHint) {
+    if (!layers || layerCount == 0u || layerCount > gCachedDpuLayers) return false;
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return false;
 
-    // Remap GopFramebuffer's hardcoded SM8550 boot FB IOVA (0xb8000000) to SM8250's real home FB (0x9c000000).
+    const bool singleFullscreen = (layerCount == 1u) && layers[0].active &&
+                                  !layers[0].geom.scaled() &&
+                                  layers[0].geom.dx == 0u && layers[0].geom.dy == 0u &&
+                                  layers[0].geom.sw == DPU6_PANEL_WIDTH &&
+                                  layers[0].geom.sh == DPU6_PANEL_HEIGHT;
+
+    const uint32_t fc_before = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+    const uint32_t vsync_irq_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
+
+    // Multi-layer path (or transitioning back from multi-layer to 1-layer cleanly via Dpu6MultiLayerBoard)
+    if (!singleFullscreen || gDpu6MlUsed) {
+        if (!gDpu6Ml.initialized) return false;
+        dpu6_ml_layer_t mlLayers[DPU6_ML_MAX_LAYERS];
+        dpu6_ml_surface_key_t keys[DPU6_ML_MAX_LAYERS];
+        for (uint32_t i = 0u; i < layerCount; ++i) {
+            mlLayers[i] = dpu6ToMlLayer(layers[i], i);
+            keys[i] = dpu6ToMlKey(layers[i].surface);
+            if (keys[i].iova == 0u) keys[i].iova = static_cast<uint32_t>(mlLayers[i].iova);
+        }
+        const int allowUbwc = native_dpu_ubwc_ready() ? 1 : 0;
+        const int allowXr10 = (gCachedDpuXr10 != 0u) ? 1 : 0;
+        dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
+        dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
+
+        __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
+
+        if (gDisp.lock) IOLockLock(gDisp.lock);
+        const int rc = dpu6_ml_present(&gDpu6Ml, &guard, &mmio, mlLayers, layerCount,
+                                       backgroundArgb, allowUbwc, allowXr10, fastFlip ? 1 : 0);
+        if (rc == 0) {
+            gDpu6MlUsed = (layerCount > 1u) || !singleFullscreen;
+            gDisp.last_was_ubwc = (gDpu6Ml.ubwc_pipe_mask != 0u);
+            __atomic_store_n(&gLastFlipFlushMask, gDpu6Ml.last_flush_mask, __ATOMIC_RELEASE);
+            dpu6_ml_busy_arm(&gDpu6Ml.busy, keys, layerCount);
+        }
+        if (gDisp.lock) IOLockUnlock(gDisp.lock);
+
+        if (rc != 0) {
+            __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+            return false;
+        }
+        if (outLatchHint) *outLatchHint = mach_absolute_time();
+        __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
+
+    // Legacy 1-layer fullscreen path (zero regression vs verified single-layer hardware bring-up)
+    const auto &l = layers[0];
     uint64_t iova = l.iova;
     uint32_t stride = l.stride;
     if (iova == kSm8550BootIova && !l.ubwc.active) {
@@ -1354,10 +1502,7 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         stride = DPU6_BOOT_FB_STRIDE;
     }
 
-    const uint32_t fc_before = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
-        ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT)
-        : 0u;
-    if (l.ubwc.active && gDisp.last_was_ubwc && gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe) {
+    if (l.ubwc.active && gDisp.last_was_ubwc) {
         const uint32_t e0 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
         const uint32_t e1 = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG1_OFF + DPU6_SSPP_UBWC_ERR_STATUS);
         if ((e0 | e1) != 0u) {
@@ -1369,7 +1514,7 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
             }
         }
     }
-    const uint32_t vsync_irq_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gLastFlipFlushMask, DPU6_CTL_FLUSH_DUAL_VIG, __ATOMIC_RELEASE);
     __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
     __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
     __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
@@ -1409,31 +1554,31 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
     } else {
         if (outLatchHint) *outLatchHint = mach_absolute_time();
+        if (gDisp.lock) IOLockLock(gDisp.lock);
+        dpu6_ml_surface_key_t key = dpu6ToMlKey(l.surface);
+        if (key.iova == 0u) key.iova = static_cast<uint32_t>(iova);
+        dpu6_ml_busy_arm(&gDpu6Ml.busy, &key, 1u);
+        if (gDisp.lock) IOLockUnlock(gDisp.lock);
 
         const uint32_t n = __atomic_add_fetch(&gDiagPresentTotal, 1u, __ATOMIC_RELAXED);
         if (l.ubwc.active) __atomic_fetch_add(&gDiagPresentUbwc, 1u, __ATOMIC_RELAXED);
         else __atomic_fetch_add(&gDiagPresentLin, 1u, __ATOMIC_RELAXED);
 
-        uint32_t slotBit = (1u << 4);
+        uint32_t slotBit = (1u << DPU6_SLOT_COUNT);
         if (iova >= DPU6_VA_SLOT_WINDOW_LO && iova < DPU6_VA_SLOT_WINDOW_HI) {
             const uint32_t slotIdx = static_cast<uint32_t>((iova - DPU6_VA_SLOT_WINDOW_LO) / DPU6_SLOT_STRIDE_BYTES);
-            if (slotIdx < 4u) slotBit = (1u << slotIdx);
+            if (slotIdx < DPU6_SLOT_COUNT) slotBit = (1u << slotIdx);
         }
         __atomic_fetch_or(&gDiagIovaMask, slotBit, __ATOMIC_RELAXED);
 
-        uint32_t intr_st = 0u;
-        if (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe) {
-            intr_st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
-            if (intr_st & DISP_DPU_INTR_INTF1_UNDERRUN) {
-                __atomic_fetch_add(&gDiagUnderruns, 1u, __ATOMIC_RELAXED);
-                *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
-            }
+        uint32_t intr_st = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_STATUS);
+        if (intr_st & DISP_DPU_INTR_INTF1_UNDERRUN) {
+            __atomic_fetch_add(&gDiagUnderruns, 1u, __ATOMIC_RELAXED);
+            *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTR_CLEAR) = DISP_DPU_INTR_INTF1_UNDERRUN;
         }
         if (n == 10u || n == 60u || n == 200u || n == 400u || (n % 1000u) == 0u) {
-            const uint32_t cdp = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
-                ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u) : 0u;
-            const uint32_t qos = (gDisp.dpu.va && gDisp.mdss_mapped && gDisp.state.clocks_safe)
-                ? *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x74u) : 0u;
+            const uint32_t cdp = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x134u);
+            const uint32_t qos = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_VIG0_OFF + 0x74u);
             IOLog("PipaDisplay: UBWC4 runtime diag n=%u ubwc=%u lin=%u flips=%u maps=%u notes=%u clears=%u(%u/%u/%u) poll=%u/%u/%u underrun=%u intr=0x%08x cdp=0x%08x qos=0x%08x iovas=0x%x err=%u\n",
                   n,
                   __atomic_load_n(&gDiagPresentUbwc, __ATOMIC_RELAXED),
@@ -1455,6 +1600,11 @@ bool dpu6BackendPresent(void *, const native_dpu::LayerDesc *layers, uint32_t la
         }
     }
     return rc == 0;
+}
+
+bool dpu6BackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                        bool fastFlip, uint64_t *outLatchHint) {
+    return dpu6BackendPresentWithBackground(ctx, layers, layerCount, 0xff000000u, fastFlip, outLatchHint);
 }
 
 extern "C" __attribute__((minsize)) int pipa_display_suspend(void) {
@@ -1499,6 +1649,11 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
     __atomic_fetch_add(&gDiagPollCalls, 1u, __ATOMIC_RELAXED);
     const bool pending = __atomic_load_n(&gFlipPendingLatch, __ATOMIC_ACQUIRE) != 0u;
     if (!pending) {
+        int released = 0;
+        if (gDisp.lock) IOLockLock(gDisp.lock);
+        released = dpu6_ml_busy_latch(&gDpu6Ml.busy);
+        if (gDisp.lock) IOLockUnlock(gDisp.lock);
+        if (released && &native_adreno_scanout_released) native_adreno_scanout_released();
         if (outConfirmAbs) {
             const uint64_t confirm = __atomic_load_n(&gLastLatchConfirmAbs, __ATOMIC_ACQUIRE);
             *outConfirmAbs = confirm ? confirm : mach_absolute_time();
@@ -1523,7 +1678,8 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
     }
     const uint32_t flush = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DPU6_CTL0_FLUSH);
     __asm__ volatile("dsb sy" ::: "memory");
-    if (dpu6_ctl_flush_latched(flush) == 0) {
+    const uint32_t wantFlush = __atomic_load_n(&gLastFlipFlushMask, __ATOMIC_ACQUIRE);
+    if (dpu6_ctl_flush_latched_mask(flush, wantFlush) == 0) {
         __atomic_fetch_add(&gDiagPollFlushBusy, 1u, __ATOMIC_RELAXED);
         return false;
     }
@@ -1537,6 +1693,11 @@ bool dpu6BackendPollLatched(void *, uint64_t *outConfirmAbs) {
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&gLastLatchConfirmAbs, now, __ATOMIC_RELEASE);
     __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
+    int released = 0;
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    released = dpu6_ml_busy_latch(&gDpu6Ml.busy);
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    if (released && &native_adreno_scanout_released) native_adreno_scanout_released();
     if (outConfirmAbs) *outConfirmAbs = now;
     return true;
 }
@@ -1547,6 +1708,49 @@ bool dpu6BackendSetRefreshRate(void *, uint32_t hz) {
 
 uint32_t dpu6BackendGetRefreshRate(void *) {
     return gDisp.state.active_hz ? gDisp.state.active_hz : 120u;
+}
+
+uint32_t dpu6BackendFrameCounter(void *) {
+    if (!gDisp.started || !gDisp.state.clocks_safe || !gDisp.mdss_mapped || !gDisp.dpu.va) return 0u;
+    const uint32_t fc = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return fc;
+}
+
+void dpu6BackendReserveScanout(void *, const native_dpu::SurfaceKey *keys, uint32_t count) {
+    dpu6_ml_surface_key_t mlKeys[DPU6_ML_MAX_LAYERS];
+    uint32_t n = (count > DPU6_ML_MAX_LAYERS) ? DPU6_ML_MAX_LAYERS : count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        mlKeys[i] = dpu6ToMlKey(keys[i]);
+    }
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    dpu6_ml_busy_reserve(&gDpu6Ml.busy, keys ? mlKeys : nullptr, keys ? n : 0u);
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+}
+
+bool dpu6BackendScanoutBusy(void *, uint64_t surfaceKey) {
+    if (surfaceKey == 0ULL) return false;
+    dpu6_ml_surface_key_t mlKey = {};
+    mlKey.handle = surfaceKey;
+    mlKey.anchor_pa = surfaceKey;
+    if (surfaceKey <= 0xffffffffULL) mlKey.iova = static_cast<uint32_t>(surfaceKey);
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    const bool busy = dpu6_ml_busy_contains(&gDpu6Ml.busy, &mlKey) != 0;
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    return busy;
+}
+
+uint32_t dpu6BackendActiveScanoutKeys(void *, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
+    if (!outKeys || maxKeys == 0u) return 0u;
+    dpu6_ml_surface_key_t mlKeys[DPU6_ML_BUSY_MAX_KEYS];
+    const uint32_t cap = (maxKeys > DPU6_ML_BUSY_MAX_KEYS) ? DPU6_ML_BUSY_MAX_KEYS : maxKeys;
+    if (gDisp.lock) IOLockLock(gDisp.lock);
+    const uint32_t n = dpu6_ml_busy_active_keys(&gDpu6Ml.busy, mlKeys, cap);
+    if (gDisp.lock) IOLockUnlock(gDisp.lock);
+    for (uint32_t i = 0u; i < n; ++i) {
+        outKeys[i] = dpu6FromMlKey(mlKeys[i]);
+    }
+    return n;
 }
 
 extern "C" bool pipa_adreno_fences(uint32_t *outSubmitted, uint32_t *outRetired) __attribute__((weak_import));
@@ -1564,6 +1768,19 @@ bool dpu6BackendQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint3
     return false;
 }
 
+template <typename T>
+static auto dpu6FillAbiV2Impl(T *ops, uint32_t maxLayers, int)
+    -> decltype((void)ops->presentWithBackground, void()) {
+    ops->abiVersion = 2u;
+    ops->presentWithBackground = dpu6BackendPresentWithBackground;
+    ops->frameCounter = dpu6BackendFrameCounter;
+    ops->reserveScanout = dpu6BackendReserveScanout;
+    ops->internalSlotMask = DPU6_INTERNAL_SLOT_MASK;
+    ops->defaultMaxLayers = maxLayers;
+}
+template <typename T>
+static void dpu6FillAbiV2Impl(T *, uint32_t, ...) {}
+
 NativeDpuBackendOps gPipaDpu6Ops = {
     native_dpu::kBackendAbiVersion,
     static_cast<uint32_t>(sizeof(NativeDpuBackendOps)),
@@ -1577,9 +1794,9 @@ NativeDpuBackendOps gPipaDpu6Ops = {
     dpu6BackendBlank,
     dpu6BackendPollLatched,
     dpu6BackendQuerySurfaceFences,
+    dpu6BackendScanoutBusy,
     nullptr,
-    nullptr,
-    nullptr,
+    dpu6BackendActiveScanoutKeys,
     dpu6BackendSetRefreshRate,
     dpu6BackendGetRefreshRate,
     nullptr,
@@ -1672,7 +1889,7 @@ void dpu6DirectScanoutInit(void) {
         smmuTlbiAsid(smmu, DPU6_SMMU_ASID);
     }
 
-    // 3. Allocate 69-page (276 KiB) page-table pool (1 L1 + 4 L2 + 64 L3) and 2 MiB-aligned black buffer.
+    // 3. Allocate 133-page (532 KiB) page-table pool (1 L1 + 4 L2 + 128 L3) and 2 MiB-aligned black buffer.
     const uint64_t poolBytes = static_cast<uint64_t>(dpu6_smmu_pool_pages()) * DPU6_SMMU_PAGE_BYTES;
     if (!allocContiguous(gDpu6Smmu.tables, poolBytes, DPU6_SMMU_OA_LIMIT)) {
         IOLog("PipaDisplay: failed to allocate %llu-byte SMMU table pool\n", (unsigned long long)poolBytes);
@@ -1694,7 +1911,7 @@ void dpu6DirectScanoutInit(void) {
     cleanToPoc(blackVirt, DPU6_SMMU_BLOCK_BYTES);
     memset(gDpu6Smmu.tables.virt, 0, poolBytes);
 
-    // 4. Build and independently verify the 32-bit 2 MiB block map, then wire 4 x 16 L3 slot tables.
+    // 4. Build and independently verify the 32-bit 2 MiB block map, then wire 8 x 16 L3 slot tables.
     uint64_t *l1 = reinterpret_cast<uint64_t *>(gDpu6Smmu.tables.virt);
     uint64_t (*l2)[DPU6_SMMU_BLOCKS_PER_L2] =
         reinterpret_cast<uint64_t (*)[DPU6_SMMU_BLOCKS_PER_L2]>(gDpu6Smmu.tables.virt + DPU6_SMMU_PAGE_BYTES);
@@ -1781,6 +1998,10 @@ void dpu6DirectScanoutInit(void) {
     if (gCachedDpuXr10 != 0u) {
         gPipaDpu6Ops.capabilities |= DPU6_CAP_10BIT_L10R;
     }
+    if (gCachedDpuLayers > 1u) {
+        gPipaDpu6Ops.capabilities |= DPU6_BACKEND_CAPS_MULTI_LAYER;
+    }
+    dpu6FillAbiV2Impl(&gPipaDpu6Ops, gCachedDpuLayers, 0);
     gDpu6Smmu.ready = true;
     const int regRc = native_dpu_register_backend(&gPipaDpu6Ops);
     if (regRc != 0) {

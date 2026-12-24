@@ -1,8 +1,8 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index a2acae6..d76f925 100644
+index e964961..2286314 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -1360,16 +1360,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -2107,12 +2107,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          if(!latchRequest)return;
          const uint64_t latchNow=mach_absolute_time();
          uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
@@ -11,19 +11,15 @@ index a2acae6..d76f925 100644
 +        uint32_t flush=0;
 +        bool pending=false;
 +        bool polledByBackend=false;
-         if(backendActive) {
-             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
-                 if(ops->pollLatched) {
-                     uint64_t backendConfirm=0;
-                     pending=!ops->pollLatched(ops->context,&backendConfirm);
-+                    polledByBackend=true;
-                 }
-             }
-         }
+         const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+         if(backendActive && ops && ops->pollLatched) {
+             uint64_t backendConfirm=0;
+             pending=!ops->pollLatched(ops->context,&backendConfirm);
++            polledByBackend=true;
++        }
 +        if(!polledByBackend) {
 +            flush=mdp[kCtlFlush/4];
 +            pending=(flush&0x3)!=0;
-+        }
-         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
-         const bool late=ns>=50000000ull;
-         if(pending && !late){armLatchTimer(false);return;}
+         }
+         if(!pending && ml && ml->pendingHasCounter && nativeDpuBackendHasV2(ops) && ops->frameCounter) {
+             const uint32_t fcNow=ops->frameCounter(ops->context);

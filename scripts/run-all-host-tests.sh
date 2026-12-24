@@ -19,6 +19,7 @@ C11_TESTS=(
   DisplayPortTests
   DisplayTests
   Dpu6BackendTests
+  Dpu6MultiLayerTests
   ExtraDriversPolicyTests
   FastChargeTests
   GesturesTests

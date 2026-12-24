@@ -114,13 +114,16 @@ extern "C" {
 
 // Backend capability bits (matching NativeDpuBackend.h enum CapBits)
 #define DPU6_CAP_MULTI_LAYER        (1ULL << 0)
+#define DPU6_CAP_SMART_DMA          (1ULL << 1)
 #define DPU6_CAP_10BIT_L10R         (1ULL << 4)
 #define DPU6_CAP_UBWC_DIRECT        (1ULL << 6)
 #define DPU6_CAP_UBWC_COMPANION     (1ULL << 7)
 #define DPU6_CAP_FAST_FLIP          (1ULL << 8)
 #define DPU6_CAP_SMMU_LEAF_AUDIT    (1ULL << 9)
 #define DPU6_CAP_DYNAMIC_REFRESH    (1ULL << 10)
+#define DPU6_CAP_DEFAULT_MULTI_LAYER (1ULL << 12)
 #define DPU6_BACKEND_CAPS_UBWC4     (DPU6_CAP_UBWC_DIRECT | DPU6_CAP_UBWC_COMPANION | DPU6_CAP_FAST_FLIP)
+#define DPU6_BACKEND_CAPS_MULTI_LAYER (DPU6_CAP_MULTI_LAYER | DPU6_CAP_SMART_DMA | DPU6_CAP_DEFAULT_MULTI_LAYER)
 
 // ============================================================================
 // 2. Apps SMMU CB4 Configuration & 32-bit Identity/Black/Slot-Window Map
@@ -303,35 +306,36 @@ static inline uint64_t dpu6_smmu_translate_32bit(
     return (desc & DPU6_SMMU_OA_MASK_2M) | (uint64_t)(va & (uint32_t)(DPU6_SMMU_BLOCK_BYTES - 1ULL));
 }
 
-// 4-slot L3 4 KiB surface mapping window inside [0xc0000000, 0xd0000000) (256 MiB):
-//   - 4 slots x 64 MiB stride (slot s starts at 0xc0000000 + s * 0x04000000)
+// 8-slot L3 4 KiB surface mapping window inside [0xc0000000, 0xd0000000) (256 MiB):
+//   - 8 slots x 32 MiB stride (slot s starts at 0xc0000000 + s * 0x02000000)
+//   - Supports 4-layer double-buffered multi-layer scanout (4 active + 4 preparing/armed).
 //   - Each slot maps up to 8192 x 4 KiB pages (32 MiB = 16 L3 tables x 512 entries),
 //     matching GopFramebuffer NativeLegacyDisplay's 8192-page directPages limit.
-//   - Tail L3 entries [count..8191] point to black_4k_pa and the upper 32 MiB of each
-//     64 MiB slot stride remains 2 MiB black block descriptors, so stray fetches never fault.
-#define DPU6_SLOT_COUNT             4u
-#define DPU6_SLOT_STRIDE_BYTES      0x04000000ULL  // 64 MiB stride per slot
+//   - Tail L3 entries [count..8191] point to black_4k_pa, so stray fetches never fault.
+#define DPU6_SLOT_COUNT             8u
+#define DPU6_INTERNAL_SLOT_MASK     ((1u << DPU6_SLOT_COUNT) - 1u) // 0x00ffu (8 slots)
+#define DPU6_SLOT_STRIDE_BYTES      0x02000000ULL  // 32 MiB stride per slot (8 x 32 MiB = 256 MiB)
 #define DPU6_SLOT_L3_TABLES         16u            // 16 x 2 MiB = 32 MiB mapped per slot
 #define DPU6_SLOT_L3_ENTRIES        512u           // 512 x 4 KiB per L3 table
 #define DPU6_SLOT_MAX_PAGES         (DPU6_SLOT_L3_TABLES * DPU6_SLOT_L3_ENTRIES) // 8192
 #define DPU6_SMMU_L2_SLOT_GIGABYTE  3u             // 0xc0000000..0xffffffff sits in L2[3]
-#define DPU6_SMMU_L2_SLOT_STRIDE    32u            // 64 MiB / 2 MiB blocks per slot stride
+#define DPU6_SMMU_L2_SLOT_STRIDE    16u            // 32 MiB / 2 MiB blocks per slot stride
 #define DPU6_SMMU_DESC_PAGE         3ULL           // Level-3 4 KiB page descriptor (bits[1:0]=11)
 #define DPU6_SMMU_PAGE_ATTRS        DPU6_SMMU_BLK_ATTRS
 #define DPU6_SMMU_OA_LIMIT          (1ULL << 36)   // SM8250 apps_smmu 36-bit output address width
 
-// Total 4 KiB pages required for 1 L1 + 4 L2 + (4 * 16) L3 tables = 69 pages (276 KiB).
+// Total 4 KiB pages required for 1 L1 + 4 L2 + (8 * 16) L3 tables = 133 pages (532 KiB).
 static inline uint32_t dpu6_smmu_pool_pages(void) {
     return 1u + DPU6_SMMU_L2_TABLES + (DPU6_SLOT_COUNT * DPU6_SLOT_L3_TABLES);
 }
 
-// Base 32-bit IOVA for direct-scanout slot `slot` (0..3), or 0 if out of range.
+// Base 32-bit IOVA for direct-scanout slot `slot` (0..7), or 0 if out of range.
 static inline uint32_t dpu6_smmu_slot_iova(unsigned slot) {
     if (slot >= DPU6_SLOT_COUNT) return 0u;
     return (uint32_t)(DPU6_VA_SLOT_WINDOW_LO + (uint64_t)slot * DPU6_SLOT_STRIDE_BYTES);
 }
 
-// Wire the 16 L2 entries for `slot` (0..3) in l2[3][slot*32 .. slot*32+15] to L3 tables.
+// Wire the 16 L2 entries for `slot` (0..7) in l2[3][slot*16 .. slot*16+15] to L3 tables.
 // Returns 0 on success, -22 (-EINVAL) on bad slot or unaligned/out-of-range L3 table PAs.
 static inline int dpu6_smmu_wire_slot_l2(
     uint64_t l2[DPU6_SMMU_L2_TABLES][DPU6_SMMU_BLOCKS_PER_L2],
@@ -396,9 +400,15 @@ static inline uint64_t dpu6_smmu_translate_slot_4k(
     return (desc & DPU6_SMMU_OA_MASK_4K) | (uint64_t)(off & 0xfffu);
 }
 
+// Returns 1 when SM8250 DPU6_CTL0_FLUSH (0x01018) indicates all bits in `flush_mask` have latched.
+static inline int dpu6_ctl_flush_latched_mask(uint32_t ctl_flush_reg, uint32_t flush_mask) {
+    uint32_t mask = flush_mask ? flush_mask : DPU6_CTL_FLUSH_DUAL_VIG;
+    return ((ctl_flush_reg & mask) == 0u) ? 1 : 0;
+}
+
 // Returns 1 when SM8250 DPU6_CTL0_FLUSH (0x01018) indicates both VIG0 and VIG1 have latched.
 static inline int dpu6_ctl_flush_latched(uint32_t ctl_flush_reg) {
-    return ((ctl_flush_reg & DPU6_CTL_FLUSH_DUAL_VIG) == 0u) ? 1 : 0;
+    return dpu6_ctl_flush_latched_mask(ctl_flush_reg, DPU6_CTL_FLUSH_DUAL_VIG);
 }
 
 // Returns 1 when a pending flip can defer MMIO polling until an armed hardware VSync IRQ advances.

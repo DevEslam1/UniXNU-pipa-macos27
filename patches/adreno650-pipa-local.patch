@@ -224,6 +224,304 @@ index 4e38f10..9209577 100644
 +static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared status line layout");
  #endif
  #endif
+diff --git a/NativeAdrenoAsidAllocator.h b/NativeAdrenoAsidAllocator.h
+new file mode 100644
+index 0000000..9d5a843
+--- /dev/null
++++ b/NativeAdrenoAsidAllocator.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_ASID_ALLOCATOR_H
++#define NATIVE_ADRENO_ASID_ALLOCATOR_H
++#include <stdint.h>
++
++/* 8-bit SMMU CB0 ASID allocator for future per-process GPU page tables.
++ * Reserved hardware/boot ASIDs:
++ *   0 = invalid / unallocated
++ *   1 = GMU context bank (CB1)
++ *   2 = shared legacy GPU context bank (CB0)
++ * Dynamic per-client ASIDs: 3..255 with monotonic generation for deferred TLBIASID. */
++class NativeAdrenoAsidAllocator final {
++public:
++    enum : uint16_t {
++        FirstDynamic = 3u,
++        MaxAsids = 256u
++    };
++
++    bool allocate(uint16_t *asid_out, uint32_t *gen_out = nullptr) {
++        if (!asid_out) return false;
++        for (uint16_t offset = 0u; offset < (MaxAsids - FirstDynamic); ++offset) {
++            const uint16_t cand = static_cast<uint16_t>(
++                FirstDynamic + ((cursor_ + offset) % (MaxAsids - FirstDynamic)));
++            if (!inUse(cand)) {
++                setInUse(cand, true);
++                cursor_ = static_cast<uint16_t>((cand - FirstDynamic + 1u) % (MaxAsids - FirstDynamic));
++                ++generation_;
++                *asid_out = cand;
++                if (gen_out) *gen_out = generation_;
++                return true;
++            }
++        }
++        return false;
++    }
++
++    bool release(uint16_t asid, uint32_t *tlbi_gen_out = nullptr) {
++        if (asid < FirstDynamic || asid >= MaxAsids || !inUse(asid)) return false;
++        setInUse(asid, false);
++        ++generation_;
++        if (tlbi_gen_out) *tlbi_gen_out = generation_;
++        return true;
++    }
++
++    bool isAllocated(uint16_t asid) const {
++        return asid >= FirstDynamic && asid < MaxAsids && inUse(asid);
++    }
++
++    uint32_t activeCount() const {
++        uint32_t n = 0u;
++        for (uint16_t a = FirstDynamic; a < MaxAsids; ++a) {
++            if (inUse(a)) ++n;
++        }
++        return n;
++    }
++
++private:
++    bool inUse(uint16_t asid) const {
++        return (bitmap_[asid >> 6] & (1ull << (asid & 63u))) != 0ull;
++    }
++    void setInUse(uint16_t asid, bool used) {
++        const uint64_t mask = 1ull << (asid & 63u);
++        if (used) bitmap_[asid >> 6] |= mask;
++        else bitmap_[asid >> 6] &= ~mask;
++    }
++
++    uint64_t bitmap_[4]{};
++    uint16_t cursor_ = 0u;
++    uint32_t generation_ = 0u;
++};
++#endif
+diff --git a/NativeAdrenoClientAllocator.h b/NativeAdrenoClientAllocator.h
+new file mode 100644
+index 0000000..4512c5b
+--- /dev/null
++++ b/NativeAdrenoClientAllocator.h
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_CLIENT_ALLOCATOR_H
++#define NATIVE_ADRENO_CLIENT_ALLOCATOR_H
++#include <stddef.h>
++#include <stdint.h>
++
++/* Dynamic GPU client slot and coalescing VA window allocator.
++ * Replaces the fixed 4-slot / static kClientWindows[] table so many Metal
++ * processes can coexist dynamically inside the shared GPU VA aperture.
++ *
++ * Pure C++ (no IOKit headers) so allocation, non-overlap, fallback sizing,
++ * and interval coalescing are host-testable. */
++class NativeAdrenoClientAllocator final {
++public:
++    enum : uint32_t { MaxClients = 32u };
++    enum : size_t { MaxFreeIntervals = 64u };
++    enum : uint64_t {
++        PageBytes = 4096ull,
++        RenderServerSizes = 4u,
++        ClientSizes = 3u
++    };
++
++    struct Interval {
++        uint64_t start = 0;
++        uint64_t bytes = 0;
++    };
++
++    void init(uint64_t aperture_start, uint64_t aperture_bytes) {
++        aperture_start_ = aperture_start & ~(PageBytes - 1ull);
++        aperture_bytes_ = aperture_bytes & ~(PageBytes - 1ull);
++        slots_mask_ = 0u;
++        free_count_ = 0u;
++        if (aperture_bytes_ >= PageBytes) {
++            free_[0] = {aperture_start_, aperture_bytes_};
++            free_count_ = 1u;
++        }
++    }
++
++    bool allocate(bool is_render_server, uint32_t *slot_out,
++                  uint64_t *va_start_out, uint64_t *va_bytes_out) {
++        if (!slot_out || !va_start_out || !va_bytes_out) return false;
++        *slot_out = MaxClients;
++        *va_start_out = 0;
++        *va_bytes_out = 0;
++
++        uint32_t slot = MaxClients;
++        if (is_render_server && !(slots_mask_ & 1u)) {
++            slot = 0u;
++        } else {
++            for (uint32_t i = 1u; i < MaxClients; ++i) {
++                if (!(slots_mask_ & (1u << i))) {
++                    slot = i;
++                    break;
++                }
++            }
++        }
++        if (slot >= MaxClients) return false;
++
++        static const uint64_t kRenderPrefs[RenderServerSizes] = {
++            1024ull << 20, 768ull << 20, 512ull << 20, 256ull << 20
++        };
++        static const uint64_t kClientPrefs[ClientSizes] = {
++            128ull << 20, 64ull << 20, 32ull << 20
++        };
++        const uint64_t *prefs = is_render_server ? kRenderPrefs : kClientPrefs;
++        const size_t pref_count = is_render_server ? RenderServerSizes : ClientSizes;
++
++        uint64_t chosen_start = 0, chosen_bytes = 0;
++        for (size_t p = 0; p < pref_count; ++p) {
++            if (takeVa(prefs[p], is_render_server, &chosen_start)) {
++                chosen_bytes = prefs[p];
++                break;
++            }
++        }
++        if (!chosen_bytes) return false;
++
++        slots_mask_ |= (1u << slot);
++        *slot_out = slot;
++        *va_start_out = chosen_start;
++        *va_bytes_out = chosen_bytes;
++        return true;
++    }
++
++    void release(uint32_t slot, uint64_t va_start, uint64_t va_bytes) {
++        if (slot < MaxClients) {
++            slots_mask_ &= ~(1u << slot);
++        }
++        if (va_bytes >= PageBytes) {
++            giveVa(va_start, va_bytes);
++        }
++    }
++
++    uint32_t activeClients() const {
++        uint32_t n = 0;
++        for (uint32_t i = 0; i < MaxClients; ++i) {
++            if (slots_mask_ & (1u << i)) ++n;
++        }
++        return n;
++    }
++
++    size_t freeIntervalCount() const { return free_count_; }
++
++    uint64_t totalFreeBytes() const {
++        uint64_t total = 0;
++        for (size_t i = 0; i < free_count_; ++i) total += free_[i].bytes;
++        return total;
++    }
++
++private:
++    bool takeVa(uint64_t bytes, bool from_low, uint64_t *start_out) {
++        int best = -1;
++        for (size_t i = 0; i < free_count_; ++i) {
++            if (free_[i].bytes < bytes) continue;
++            if (from_low) {
++                /* Render server takes the lowest fitting interval (0x20000000..). */
++                best = static_cast<int>(i);
++                break;
++            }
++            /* Non-render-server clients use best-fit (preferring higher intervals to keep low space contiguous). */
++            if (best < 0 || free_[i].bytes < free_[best].bytes ||
++                (free_[i].bytes == free_[best].bytes && free_[i].start > free_[best].start)) {
++                best = static_cast<int>(i);
++            }
++        }
++        if (best < 0) return false;
++
++        Interval &iv = free_[best];
++        if (from_low) {
++            *start_out = iv.start;
++            iv.start += bytes;
++            iv.bytes -= bytes;
++        } else {
++            /* Carve from the top of the interval so low space stays contiguous for render server. */
++            *start_out = iv.start + iv.bytes - bytes;
++            iv.bytes -= bytes;
++        }
++        if (iv.bytes == 0) {
++            for (size_t i = static_cast<size_t>(best); i + 1 < free_count_; ++i) {
++                free_[i] = free_[i + 1];
++            }
++            --free_count_;
++        }
++        return true;
++    }
++
++    void giveVa(uint64_t start, uint64_t bytes) {
++        size_t at = 0;
++        while (at < free_count_ && free_[at].start < start) ++at;
++        if (free_count_ >= MaxFreeIntervals) return;
++        for (size_t i = free_count_; i > at; --i) free_[i] = free_[i - 1];
++        free_[at] = {start, bytes};
++        ++free_count_;
++        /* Coalesce with next interval */
++        if (at + 1 < free_count_ && free_[at].start + free_[at].bytes == free_[at + 1].start) {
++            free_[at].bytes += free_[at + 1].bytes;
++            for (size_t i = at + 1; i + 1 < free_count_; ++i) free_[i] = free_[i + 1];
++            --free_count_;
++        }
++        /* Coalesce with previous interval */
++        if (at > 0 && free_[at - 1].start + free_[at - 1].bytes == free_[at].start) {
++            free_[at - 1].bytes += free_[at].bytes;
++            for (size_t i = at; i + 1 < free_count_; ++i) free_[i] = free_[i + 1];
++            --free_count_;
++        }
++    }
++
++    uint64_t aperture_start_ = 0;
++    uint64_t aperture_bytes_ = 0;
++    uint32_t slots_mask_ = 0;
++    Interval free_[MaxFreeIntervals]{};
++    size_t free_count_ = 0;
++};
++#endif
+diff --git a/NativeAdrenoCloseWait.h b/NativeAdrenoCloseWait.h
+new file mode 100644
+index 0000000..8acc9cf
+--- /dev/null
++++ b/NativeAdrenoCloseWait.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_CLOSE_WAIT_H
++#define NATIVE_ADRENO_CLOSE_WAIT_H
++#include <stdint.h>
++
++/* Polls a client's in-flight jobs under the driver lock and pauses *outside*
++ * the lock between polls, so clientClose() never stalls other GPU clients for
++ * up to 2 s while draining its own queue range.
++ *
++ * Pure C++ (no IOKit headers) so the lock-release invariant is host-testable. */
++template <typename LockFn, typename UnlockFn, typename PollFn, typename NowUsFn, typename IdleFn>
++inline int32_t nativeAdrenoWaitOutsideLock(int32_t timeout_status,
++                                           uint64_t timeout_us,
++                                           LockFn &&lock,
++                                           UnlockFn &&unlock,
++                                           PollFn &&poll_once_locked,
++                                           NowUsFn &&now_us,
++                                           IdleFn &&idle_unlocked)
++{
++    const uint64_t began = now_us();
++    for (;;) {
++        lock();
++        const int32_t status = poll_once_locked();
++        unlock();
++        if (status != timeout_status) {
++            return status;
++        }
++        const uint64_t elapsed = now_us() - began;
++        if (elapsed >= timeout_us) {
++            return timeout_status;
++        }
++        if (idle_unlocked()) {
++            return timeout_status;
++        }
++    }
++}
++#endif
 diff --git a/NativeAdrenoCpInit.cpp b/NativeAdrenoCpInit.cpp
 index 23cd45d..93c8dad 100644
 --- a/NativeAdrenoCpInit.cpp
@@ -339,6 +637,97 @@ index 862de46..ccbb394 100644
  /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
   * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
   * cache line), but they do take the page's own attribute. That is the Linux msm model for its WC BOs: CPU writes reach DRAM, the GPU's
+diff --git a/NativeAdrenoDeferredReclaim.h b/NativeAdrenoDeferredReclaim.h
+new file mode 100644
+index 0000000..6d16337
+--- /dev/null
++++ b/NativeAdrenoDeferredReclaim.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_DEFERRED_RECLAIM_H
++#define NATIVE_ADRENO_DEFERRED_RECLAIM_H
++#include <stddef.h>
++#include <stdint.h>
++
++/* Deferred cleanup queue for client cores whose teardown (releaseAll) failed
++ * due to a stalled GPU job or an unreleasable BO.
++ *
++ * Invariant: memory the GPU may still access is NEVER freed. Entries keep
++ * their slot/VA reservation until either:
++ *   1. A later non-blocking poll succeeds because the GPU finished the job, or
++ *   2. The board notifies a verified GPU reset (gpu_reset == true), after
++ *      which no GPU DMA is in flight and non-quarantined BOs can be unmapped
++ *      and freed safely.
++ *
++ * Pure C++ (no IOKit headers) so the state machine is host-testable. */
++struct NativeAdrenoDeferredEntry {
++    void *core = nullptr;
++    uint32_t slot = 0;
++    uint64_t va_start = 0;
++    uint64_t va_bytes = 0;
++    bool kernel = false;
++    bool used = false;
++    uint32_t peak_mib = 0;
++    char name[16]{};
++};
++
++class NativeAdrenoDeferredReclaim final {
++public:
++    enum : size_t { MaxEntries = 32 };
++
++    bool push(void *core, uint32_t slot, uint64_t va_start, uint64_t va_bytes, bool kernel,
++              const char *name = nullptr, uint32_t peak_mib = 0) {
++        if (!core) return false;
++        for (size_t i = 0; i < MaxEntries; ++i) {
++            if (!entries_[i].used) {
++                NativeAdrenoDeferredEntry e{};
++                e.core = core;
++                e.slot = slot;
++                e.va_start = va_start;
++                e.va_bytes = va_bytes;
++                e.kernel = kernel;
++                e.used = true;
++                e.peak_mib = peak_mib;
++                if (name) {
++                    size_t n = 0;
++                    while (n + 1 < sizeof(e.name) && name[n]) { e.name[n] = name[n]; ++n; }
++                    e.name[n] = '\0';
++                }
++                entries_[i] = e;
++                ++count_;
++                return true;
++            }
++        }
++        return false;
++    }
++
++    template <typename TryReleaseFn, typename OnReclaimedFn>
++    uint32_t reap(bool gpu_reset, TryReleaseFn &&try_release, OnReclaimedFn &&on_reclaimed) {
++        if (reaping_) return 0;
++        reaping_ = true;
++        uint32_t reclaimed = 0;
++        for (size_t i = 0; i < MaxEntries; ++i) {
++            if (!entries_[i].used) continue;
++            if (try_release(entries_[i].core, gpu_reset)) {
++                NativeAdrenoDeferredEntry done = entries_[i];
++                entries_[i] = NativeAdrenoDeferredEntry{};
++                if (count_) --count_;
++                on_reclaimed(done);
++                ++reclaimed;
++            }
++        }
++        reaping_ = false;
++        return reclaimed;
++    }
++
++    size_t pending() const { return count_; }
++
++private:
++    NativeAdrenoDeferredEntry entries_[MaxEntries]{};
++    size_t count_ = 0;
++    bool reaping_ = false;
++};
++#endif
 diff --git a/NativeAdrenoGpuContext.cpp b/NativeAdrenoGpuContext.cpp
 index 54f2746..d119c84 100644
 --- a/NativeAdrenoGpuContext.cpp
@@ -374,6 +763,49 @@ index 9bc2889..3d725a2 100644
      NativeAdrenoGpuContext()=default;
      NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
      NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;
+diff --git a/NativeAdrenoMailboxBackoff.h b/NativeAdrenoMailboxBackoff.h
+new file mode 100644
+index 0000000..09db251
+--- /dev/null
++++ b/NativeAdrenoMailboxBackoff.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_MAILBOX_BACKOFF_H
++#define NATIVE_ADRENO_MAILBOX_BACKOFF_H
++#include <stdint.h>
++
++/* Event-driven sleep + exponential idle backoff policy for the GPU mailbox poller.
++ * - When no mailbox owner is connected or userspace has never mapped the mailbox
++ *   page, shouldBlock() returns true -> poller sleeps on thread_wakeup() (0 Hz).
++ * - When mapped and active, polls at 1 ms for low latency, then exponentially
++ *   backs off up to 200 ms (5 Hz) while idle instead of waking 1,000 times/sec.
++ *
++ * Pure C++ (no IOKit headers) so the backoff curve is host-testable. */
++struct NativeAdrenoMailboxBackoff {
++    enum : uint32_t { MinMs = 1u, MaxMs = 200u, StepPolls = 4u };
++
++    uint32_t sleep_ms = MinMs;
++    uint32_t idle_polls = 0u;
++
++    static bool shouldBlock(bool has_owner, bool mapped) {
++        return !has_owner || !mapped;
++    }
++
++    void onActivity() {
++        sleep_ms = MinMs;
++        idle_polls = 0u;
++    }
++
++    void onIdle() {
++        ++idle_polls;
++        if (idle_polls >= StepPolls) {
++            idle_polls = 0u;
++            uint32_t next = sleep_ms * 2u;
++            sleep_ms = (next > MaxMs) ? MaxMs : next;
++        }
++    }
++};
++#endif
 diff --git a/NativeAdrenoMemory.cpp b/NativeAdrenoMemory.cpp
 index 1ec3d82..f574a19 100644
 --- a/NativeAdrenoMemory.cpp
@@ -543,7 +975,7 @@ index 1ec3d82..f574a19 100644
 +    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);
  }
 diff --git a/NativeAdrenoMemory.h b/NativeAdrenoMemory.h
-index 0b1791c..724d3c6 100644
+index 0b1791c..c6c0a86 100644
 --- a/NativeAdrenoMemory.h
 +++ b/NativeAdrenoMemory.h
 @@ -4,6 +4,7 @@
@@ -571,7 +1003,15 @@ index 0b1791c..724d3c6 100644
      IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
  public:
      NativeAdrenoMemory()=default;
-@@ -108,5 +112,9 @@ public:
+@@ -101,6 +105,7 @@ public:
+     IOReturn acquireDeviceWrites(size_t offset,size_t bytes);
+     bool quarantined() const {return quarantined_;}
+     uint32_t deviceReferences() const {return device_references_;}
++    void clearDeviceReferencesAfterReset() {if(!quarantined_)device_references_=0;}
+     size_t bytes() const {return bytes_;}
+     size_t spanCount() const {return span_count_;}
+     const NativeAdrenoPhysicalSpan *spans() const {return spans_;}
+@@ -108,5 +113,9 @@ public:
      /* Borrowed descriptor, never release independently or expose table pools
       * through clientMemoryForType. Sharing requires a separate owner/task ABI. */
      IOBufferMemoryDescriptor *descriptor() const {return descriptor_;}
@@ -582,7 +1022,7 @@ index 0b1791c..724d3c6 100644
  };
  #endif
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index fe15901..2669029 100644
+index fe15901..8a2d323 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -19,6 +19,10 @@
@@ -715,7 +1155,7 @@ index fe15901..2669029 100644
          last=request;
          const uint32_t method=gMailboxWords[3],in_size=gMailboxWords[5],out_size=gMailboxWords[6];
          IOReturn status=kIOReturnBadArgument;
-@@ -211,6 +274,25 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
+@@ -211,6 +274,31 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
      }
  }
  
@@ -735,15 +1175,23 @@ index fe15901..2669029 100644
 +            if(done.kernel)g.kernel_client=false;
 +            else if(done.slot<NativeAdrenoMaxClients)g.alloc.release(done.slot,done.va_start,done.va_bytes);
 +            ++g.closed;native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
++            if(done.name[0]) {
++                if(NativeAdrenoClientRecord *record=clientRecord(done.name)) {
++                    record->closes=record->closes+1;record->slot=0xff;
++                    if(done.peak_mib>record->peak_mib)record->peak_mib=done.peak_mib;
++                }
++            }
 +            delete static_cast<NativeAdrenoUserClient *>(done.core);
 +        });
 +}
  /* The client log row of name (created for the first eight names); null when the table is full. Under g.lock. */
  static NativeAdrenoClientRecord *clientRecord(const char *name)
  {
-@@ -226,33 +308,44 @@ bool AGXDeviceUserClient::mount(bool kernel)
+@@ -225,34 +313,46 @@ bool AGXDeviceUserClient::mount(bool kernel)
+     proc_selfname(name_,sizeof name_);
      NativeAdrenoUserClient *core=new NativeAdrenoUserClient;
      if(!core)return false;
++    AGXDeviceUserClient *oldMailbox=nullptr;
      IOLockLock(g.lock);
 +    (void)reapDeferredLocked(false);
      bool ok=false;
@@ -794,17 +1242,22 @@ index fe15901..2669029 100644
          if(!gMailbox) {
              gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
              if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,4096);}
-@@ -266,7 +359,8 @@ bool AGXDeviceUserClient::mount(bool kernel)
+@@ -265,10 +365,12 @@ bool AGXDeviceUserClient::mount(bool kernel)
+                 if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
              }
          }
-         if(gMailboxOwner)gMailboxOwner->release();
+-        if(gMailboxOwner)gMailboxOwner->release();
 -        retain();gMailboxOwner=this;
++        oldMailbox=gMailboxOwner;
 +        __atomic_store_n(&gMailboxMapped,0u,__ATOMIC_RELEASE);
 +        retain();__atomic_store_n(&gMailboxOwner,this,__ATOMIC_RELEASE);
      }
      IOLockUnlock(g.lock);
++    if(oldMailbox)oldMailbox->release();
      if(core)delete core;
-@@ -294,22 +388,51 @@ IOReturn AGXDeviceUserClient::clientClose()
+     return ok;
+ }
+@@ -294,22 +396,57 @@ IOReturn AGXDeviceUserClient::clientClose()
      IOLockLock(g.lock);
      IOReturn status=kIOReturnSuccess;
      AGXDeviceUserClient *mailbox=nullptr;
@@ -852,16 +1305,22 @@ index fe15901..2669029 100644
 +                    record->closes=record->closes+1;record->slot=0xff;
 +                    if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
 +                }
-             }
-         }
++            }
++        }
 +        if(live_ && status) {
 +            /* Failed releaseAll or unreleasable BO: quarantine core in deferred queue so the
 +             * user-client object does not leak and the slot can be reclaimed after completion
 +             * or GPU reset, without ever freeing memory the GPU may still access. */
-+            if(g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_)) {
-+                core_=nullptr;live_=false;closing_=false;va_start_=va_bytes_=0;
++            const uint32_t peak_mib=uint32_t(core_->windowPeak()>>20);
++            bool pushed=g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_,name_,peak_mib);
++            if(!pushed) {
++                (void)reapDeferredLocked(false);
++                pushed=g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_,name_,peak_mib);
 +            }
-+        }
++            if(pushed) {
++                core_=nullptr;live_=false;closing_=false;va_start_=va_bytes_=0;
+             }
+         }
 +        (void)reapDeferredLocked(false);
 +        IOLockUnlock(g.lock);
      }
@@ -869,7 +1328,7 @@ index fe15901..2669029 100644
      if(mailbox)mailbox->release();
      if(!status)terminate();
      return status;
-@@ -327,6 +450,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -327,6 +464,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
      if(memory)*memory=nullptr;
      if(!memory || !options)return kIOReturnBadArgument;
      IOReturn status=kIOReturnNotFound;
@@ -883,7 +1342,7 @@ index fe15901..2669029 100644
      if(type==NativeAdrenoScanoutType) {
          if(!live_ && !handoffOnly_)return kIOReturnNotReady;
          IOMemoryDescriptor *scanout=native_gop_handoff_memory();
-@@ -336,11 +466,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -336,11 +480,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
          return kIOReturnSuccess;
      }
      if(type==NativeAdrenoMailboxType) {
@@ -899,7 +1358,7 @@ index fe15901..2669029 100644
              return kIOReturnSuccess;
          }
          return kIOReturnNotReady;
-@@ -358,7 +491,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -358,7 +505,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
          IOLockUnlock(g.lock);
          return kIOReturnSuccess;
      }
@@ -908,7 +1367,7 @@ index fe15901..2669029 100644
      if(backing) {
          /* The BO's pages are cached in the kernel and the GPU's PTEs are non-cacheable, so the client needs an uncached
           * view. A mapping of the buffer descriptor with a different cache mode is not reliable, so describe the same raw
-@@ -375,8 +508,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -375,8 +522,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
              if(!ranges)status=kIOReturnNoMemory;
              else {
                  for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
@@ -920,7 +1379,7 @@ index fe15901..2669029 100644
                  IODeleteData(ranges,IOAddressRange,count);
                  if(!descriptor)status=kIOReturnNoMemory;
                  else {
-@@ -421,30 +555,53 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -421,30 +569,53 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
      IOReturn status;
      if(method==NativeAdrenoMethodWaitFence && connection->live_ && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
@@ -989,7 +1448,7 @@ index fe15901..2669029 100644
          if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
              if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                  if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
-@@ -454,6 +611,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -454,6 +625,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
      native_adreno_metal_diag.last_selector=method;
      native_adreno_metal_diag.last_status=uint32_t(status);
@@ -1004,7 +1463,7 @@ index fe15901..2669029 100644
      return status;
  }
  IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
-@@ -462,11 +627,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -462,11 +641,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
      if(method==NativeAdrenoExportMethod) {
          struct Piece {uint32_t generation,total,offset,bytes;};
@@ -1018,7 +1477,7 @@ index fe15901..2669029 100644
          const int stored=valid && boot_log_export_put?boot_log_export_put(piece.generation,piece.total,piece.offset,
              static_cast<const uint8_t *>(input)+sizeof(piece),piece.bytes):-1;
          if(stored) {native_adreno_export_stats[1]=native_adreno_export_stats[1]+1;return kIOReturnBadArgument;}
-@@ -495,7 +660,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -495,7 +674,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          NativeAdrenoAbiBoAllocReply reply{};
          native_adreno_metal_diag.inflight=method+1;
          IOLockLock(g.lock);
@@ -1027,7 +1486,7 @@ index fe15901..2669029 100644
          IOLockUnlock(g.lock);
          native_adreno_metal_diag.inflight=0;
          native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
-@@ -522,7 +687,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -522,7 +701,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
          {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
@@ -1036,7 +1495,7 @@ index fe15901..2669029 100644
          {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
          {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},
-@@ -533,13 +698,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -533,13 +712,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
          {&action,0,sizeof(NativeAdrenoAbiBoCpuMap),0,sizeof(NativeAdrenoAbiBoCpuMapReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
@@ -1067,7 +1526,7 @@ index fe15901..2669029 100644
      if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
          static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
          const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-@@ -684,17 +865,31 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -684,17 +879,31 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
          native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
      }
@@ -1102,7 +1561,7 @@ index fe15901..2669029 100644
          connection->release();
          native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
          IOLockLock(g.lock);
-@@ -703,7 +898,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -703,7 +912,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          return refusal;
      }
      IOLockLock(g.lock);
@@ -1114,7 +1573,7 @@ index fe15901..2669029 100644
      IOLockUnlock(g.lock);
      native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
      *handler=connection;
-@@ -745,6 +943,15 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -745,6 +957,15 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
          return kIOReturnNoMemory;
      }
      g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
@@ -1130,7 +1589,7 @@ index fe15901..2669029 100644
      g.service=service;g.published=true;
      service->setName("NativeAdrenoGpu");
      service->registerService();
-@@ -759,3 +966,43 @@ extern "C" IOService *native_adreno_published_service()
+@@ -759,3 +980,60 @@ extern "C" IOService *native_adreno_published_service()
  {
      return g.service;
  }
@@ -1143,6 +1602,23 @@ index fe15901..2669029 100644
 +    const uint32_t reclaimed=reapDeferredLocked(true);
 +    IOLockUnlock(g.lock);
 +    return reclaimed;
++}
++
++/* Snapshot current submitted and hardware-observed fence values for ring diagnostics
++ * (parity with Adreno740 b3244e0 native_adreno_both_rings_fences). */
++extern "C" void native_adreno_both_rings_fences(uint32_t *submitted,uint32_t *completed)
++{
++    if(submitted)*submitted=0;
++    if(completed)*completed=0;
++    if(!g.published || !g.lock || !g.ring)return;
++    IOLockLock(g.lock);
++    if(submitted)*submitted=g.ring->lastSubmitted();
++    if(completed) {
++        uint32_t hw=g.ring->completedFence();
++        (void)g.ring->fenceValue(&hw);
++        *completed=hw;
++    }
++    IOLockUnlock(g.lock);
 +}
 +
 +/* Shared ring-0 submission and fence wait under g.lock so external kernel callers
@@ -1175,10 +1651,56 @@ index fe15901..2669029 100644
 +        []() -> bool {return !g.clock.idle || g.clock.idle(g.clock.cookie)!=0;}));
 +}
 diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
-index b3c77be..3187dba 100644
+index b3c77be..36abbd9 100644
 --- a/NativeAdrenoRing.cpp
 +++ b/NativeAdrenoRing.cpp
-@@ -274,7 +274,15 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
+@@ -66,7 +66,8 @@ enum : uint32_t {
+     RingA6xxCcuInvalidateDepth = 0x18,
+     RingA6xxCcuInvalidateColor = 0x19,
+     RingA6xxCacheInvalidate = 0x31,
+-    RingA6xxPrologueWords = 6,
++    RingA6xxPrologueWords = 8,
++    RingA6xxFramedFenceWords = RingFenceWords + 2,
+     RingNoUpdate = 1u << 27
+ };
+ static uint32_t ilog2(size_t value)
+@@ -177,10 +178,10 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t *end)
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+     uint32_t words[RingPrologueWords+RingResetWords]={0};
+     if(generation_==6) {
+-        /* A6XX: one CP thread and one page table, so the context entry is only the UCHE invalidate a6xx_set_pagetable() ends
+-         * with, then the CCU invalidates a6xx_submit() puts before the IBs. */
+-        const uint32_t uche=RingA6xxCacheInvalidate,depth=RingA6xxCcuInvalidateDepth,color=RingA6xxCcuInvalidateColor;
+-        size_t n=packet(words,0,RingFenceOpcode,&uche,1);
++        /* A6XX: disable IFPC before cache invalidates (parity with Adreno740 7bc4d61), then UCHE + CCU invalidates. */
++        const uint32_t marker=0x101,uche=RingA6xxCacheInvalidate,depth=RingA6xxCcuInvalidateDepth,color=RingA6xxCcuInvalidateColor;
++        size_t n=packet(words,0,RingSetMarker,&marker,1);
++        if(n)n=packet(words,n,RingFenceOpcode,&uche,1);
+         if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
+         if(n)n=packet(words,n,RingFenceOpcode,&color,1);
+         if(n!=RingA6xxPrologueWords)return poison();
+@@ -234,7 +235,19 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
+  * submission while BV still works on it), then the ring timestamp with an interrupt, both threads and IFPC back on. */
+ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
+ {
+-    if(generation_==6)return emitFence(at,seqno,end);   /* a6xx_submit: CP_SCRATCH(2), then CACHE_FLUSH_TS with IRQ */
++    if(generation_==6) {
++        /* a6xx_submit: CP_SCRATCH(2), CACHE_FLUSH_TS with IRQ, then re-enable IFPC (CP_SET_MARKER 0x100). */
++        uint32_t after=0;
++        const IOReturn st=emitFence(at,seqno,&after);
++        if(st)return st;
++        const uint32_t mask=(uint32_t)(ring_bytes_/4-1),marker=0x100;
++        uint32_t tail[2]={0};
++        if(packet(tail,0,RingSetMarker,&marker,1)!=2)return poison();
++        ring_[after&mask]=tail[0];
++        ring_[(after+1)&mask]=tail[1];
++        *end=(after+2)&mask;
++        return kIOReturnSuccess;
++    }
+     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
+     uint32_t words[RingFramedFenceWords]={0};
+     if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+@@ -274,7 +287,15 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
      ring_bytes_=ring_bytes;ring_iova_=ring_iova;
      fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
      for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
@@ -1195,7 +1717,7 @@ index b3c77be..3187dba 100644
      const uint32_t base_lo=(uint32_t)ring_iova_,base_hi=(uint32_t)(ring_iova_>>32);
      const uint32_t rptr_lo=(uint32_t)fence_iova_,rptr_hi=(uint32_t)(fence_iova_>>32);
      const uint32_t writes[]={RingBase,base_lo,RingBase+1,base_hi,RingControl,control,
-@@ -283,8 +291,75 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
+@@ -283,8 +304,75 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
          if(io_.write32(io_.cookie,writes[i],writes[i+1]))return poison();
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
@@ -1273,7 +1795,16 @@ index b3c77be..3187dba 100644
  }
  IOReturn NativeAdrenoRing::detach()
  {
-@@ -343,6 +418,29 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -310,7 +398,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
+     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
+     const bool reset=framed && reset_pending_;
+-    const uint32_t extra=framed?prologueWords(reset)+(generation_==6?RingFenceWords:RingFramedFenceWords):RingFenceWords;
++    const uint32_t extra=framed?prologueWords(reset)+(generation_==6?RingA6xxFramedFenceWords:RingFramedFenceWords):RingFenceWords;
+     if(word_count>size_words-extra-8)return kIOReturnNoResources;
+     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
+     if(status)return status;
+@@ -343,6 +431,29 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
      if(reset)reset_pending_=false;
      return kIOReturnSuccess;
  }
@@ -1303,7 +1834,7 @@ index b3c77be..3187dba 100644
  NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
      const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t *observed)
  {
-@@ -357,8 +455,14 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
+@@ -357,8 +468,14 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
          if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}
          if(value>=fence)return NativeAdrenoRingFenceComplete;
          if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
@@ -1320,7 +1851,7 @@ index b3c77be..3187dba 100644
      }
  }
  NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
-@@ -375,7 +479,13 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
+@@ -375,7 +492,13 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
          if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
              return NativeAdrenoRingFenceComplete;}
          if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
@@ -1817,7 +2348,7 @@ index de4f3a0..5049fc8 100644
       * leaves every job and reference exactly as they were. */
      IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
 diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
-index b27b05a..747f8e9 100644
+index b27b05a..1a457cc 100644
 --- a/NativeAdrenoUserClient.cpp
 +++ b/NativeAdrenoUserClient.cpp
 @@ -18,8 +18,8 @@ static void noteImportState(uint64_t handle,uint64_t state)
@@ -1860,7 +2391,7 @@ index b27b05a..747f8e9 100644
  IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
  {
      if(!open_)return kIOReturnNotReady;
-@@ -135,6 +150,32 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
+@@ -135,6 +150,33 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
      for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)queues_[i]=Queue{};
      return close();
  }
@@ -1878,6 +2409,7 @@ index b27b05a..747f8e9 100644
 +            if(vm_->unmap(entry.mapped)!=kIOReturnSuccess) {any_left=true;continue;}
 +            entry.mapped_state=false;entry.mapped=0;entry.iova=0;
 +        }
++        if(!entry.memory.quarantined())entry.memory.clearDeviceReferencesAfterReset();
 +        if(entry.memory.release()!=kIOReturnSuccess) {any_left=true;continue;}
 +        if(entry.imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry.handle,2);}
 +        clear(entry);
@@ -1893,7 +2425,7 @@ index b27b05a..747f8e9 100644
  NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
  {
      if(!open_ || !token || token>entry_count_)return nullptr;
-@@ -154,7 +195,10 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
+@@ -154,7 +196,10 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
      if(!open_)return kIOReturnNotReady;
      params->abi_version=NativeAdrenoAbiVersion;
      params->input_bits=input_bits_;params->output_bits=output_bits_;
@@ -1905,7 +2437,7 @@ index b27b05a..747f8e9 100644
      return kIOReturnSuccess;
  }
  /* Per client slot (4, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,
-@@ -191,17 +235,11 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
+@@ -191,17 +236,11 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
          return kIOReturnBadArgument;
      Entry *entry=free();
      if(!entry)return kIOReturnNoResources;
@@ -1928,7 +2460,7 @@ index b27b05a..747f8e9 100644
      /* User BOs are write-combined for the CPU, as the GPU maps them non-cacheable: no per-submission cache maintenance.
       * int-147 kept them cacheable under IO coherence and mapped the GPU side write-back: the first Turnip IB executed zeros and the GPU hung
       * (the kernel's cacheable alias read zeros past the first line too). Turnip maps every BO asking kIOMapWriteCombineCache, the user's
-@@ -316,6 +354,11 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
+@@ -316,6 +355,11 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
          if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
          entry->mapped_state=false;entry->mapped=0;entry->iova=0;
      }
@@ -1940,7 +2472,7 @@ index b27b05a..747f8e9 100644
      const IOReturn release=entry->memory.release();
      if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
      if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
-@@ -324,11 +367,30 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
+@@ -324,11 +368,30 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
  }
  IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
      NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
@@ -1973,7 +2505,7 @@ index b27b05a..747f8e9 100644
      if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
          return kIOReturnBadArgument;
      if(request->wait_fence) {
-@@ -340,22 +402,57 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
+@@ -340,22 +403,57 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
          if(waited)return waited;
      }
      NativeAdrenoSubmitBuffer *buffers=submit_buffers_;
@@ -2033,7 +2565,7 @@ index b27b05a..747f8e9 100644
  IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
  {
      if(!open_)return kIOReturnNotReady;
-@@ -421,6 +518,11 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
+@@ -421,6 +519,11 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
      case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMap);
      case NativeAdrenoMethodBoCpuUnmap:return sizeof(NativeAdrenoAbiBoCpuUnmap);
      case NativeAdrenoMethodWaitFence:return sizeof(NativeAdrenoAbiWaitFence);
@@ -2045,7 +2577,7 @@ index b27b05a..747f8e9 100644
      default:return SIZE_MAX;
      }
  }
-@@ -431,7 +533,10 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
+@@ -431,7 +534,10 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
      case NativeAdrenoMethodBoAlloc:return sizeof(NativeAdrenoAbiBoAllocReply);
      case NativeAdrenoMethodBoMap:return sizeof(NativeAdrenoAbiBoMapReply);
      case NativeAdrenoMethodBoFree:return 0;
@@ -2057,7 +2589,7 @@ index b27b05a..747f8e9 100644
      case NativeAdrenoMethodWaitFence:return 0;
      case NativeAdrenoMethodGetTimestamp:return sizeof(NativeAdrenoAbiTimestamp);
      case NativeAdrenoMethodGetStatus:return sizeof(NativeAdrenoAbiStatus);
-@@ -443,6 +548,8 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
+@@ -443,6 +549,8 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
      case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMapReply);
      case NativeAdrenoMethodBoCpuUnmap:return 0;
      case NativeAdrenoMethodBoImport:return sizeof(NativeAdrenoAbiBoAllocReply);
@@ -2066,7 +2598,7 @@ index b27b05a..747f8e9 100644
      default:return SIZE_MAX;
      }
  }
-@@ -453,7 +560,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+@@ -453,7 +561,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
          uint32_t method;uint64_t began;IOReturn *result;const NativeAdrenoRingClock *clock;
          Tally(uint32_t m,IOReturn *r,const NativeAdrenoRingClock *c):method(m),began(c && c->now_us?c->now_us(c->cookie):0),result(r),clock(c) {}
          ~Tally() {
@@ -2075,7 +2607,7 @@ index b27b05a..747f8e9 100644
              const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
              native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
              if(*result)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
-@@ -468,9 +575,14 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+@@ -468,9 +576,14 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
      IOReturn tally_result=kIOReturnSuccess;
      Tally tally(method,&tally_result,clock);
      const size_t expected_in=inputSize(method),expected_out=outputSize(method);
@@ -2093,7 +2625,7 @@ index b27b05a..747f8e9 100644
      IOReturn status=kIOReturnSuccess;
      switch(method) {
      case NativeAdrenoMethodQuery: {
-@@ -513,10 +625,41 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
+@@ -513,10 +626,41 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
          break;
      }
      case NativeAdrenoMethodSubmit: {
@@ -2138,7 +2670,7 @@ index b27b05a..747f8e9 100644
          if(!status)memcpy(output,&reply,sizeof(reply));
          break;
      }
-@@ -648,6 +791,30 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
+@@ -648,6 +792,30 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
      if(!entry || entry->unreleasable)return kIOReturnBadArgument;
      if(request->bytes)memcpy(entry->metadata,request->text,request->bytes);
      entry->metadata_bytes=request->bytes;
@@ -2217,6 +2749,56 @@ index 3fefe51..ef14fd3 100644
      IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
      IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
      IOReturn createQueue(NativeAdrenoAbiQueueReply *);
+diff --git a/NativeAdrenoViewLifetime.h b/NativeAdrenoViewLifetime.h
+new file mode 100644
+index 0000000..4791302
+--- /dev/null
++++ b/NativeAdrenoViewLifetime.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_VIEW_LIFETIME_H
++#define NATIVE_ADRENO_VIEW_LIFETIME_H
++#include <stddef.h>
++#include <stdint.h>
++
++/* Reference-counted backing lease that keeps a BO's physical pages alive until
++ * both NativeAdrenoMemory::release() AND the last user-space CPU view mapping
++ * (IOGeneralMemoryDescriptor subclass) have been destroyed.
++ *
++ * IOKit creates the user IOMemoryMap *after* clientMemoryForType() returns and
++ * the driver lock is dropped; holding a lease reference on the returned
++ * descriptor guarantees the pages cannot be returned to the VM or BO pool
++ * while a racing mapping is being created or remains live.
++ *
++ * Pure C++ (no IOKit headers) so the state machine is host-testable. */
++struct NativeAdrenoPageLease {
++    using ReleaseFn = void (*)(void *cookie);
++
++    uint32_t refs = 1u; /* 1 reference owned by NativeAdrenoMemory while live */
++    bool detached = false;
++    void *cookie = nullptr;
++    ReleaseFn on_last_ref = nullptr;
++
++    void retain() {
++        __atomic_fetch_add(&refs, 1u, __ATOMIC_RELAXED);
++    }
++
++    /* Returns true if this call dropped the final reference and ran on_last_ref. */
++    bool release() {
++        if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0u) {
++            if (on_last_ref) {
++                on_last_ref(cookie);
++            }
++            return true;
++        }
++        return false;
++    }
++
++    uint32_t refCount() const {
++        return __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
++    }
++};
++#endif
 diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
 index 2041489..ca22d3d 100644
 --- a/NativeAdrenoVm.cpp
@@ -2570,6 +3152,209 @@ index 16121b9..881a669 100644
      /* The same after cleaning and invalidating the CPU cache lines over the words: a BO zeroed through the kernel's cacheable mapping keeps
       * clean lines of those zeros there, which a plain read returns instead of what the client wrote through its own mapping since. */
      IOReturn peekWordsUncached(uint64_t iova,uint32_t *out,size_t count) const;
+diff --git a/tests/test_asid_allocator_host.cpp b/tests/test_asid_allocator_host.cpp
+new file mode 100644
+index 0000000..e5e7ae2
+--- /dev/null
++++ b/tests/test_asid_allocator_host.cpp
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: MIT */
++/* Host unit test for NativeAdrenoAsidAllocator (Item 9: per-process GPU ASID pool). */
++#include <assert.h>
++#include <stdio.h>
++#include "../NativeAdrenoAsidAllocator.h"
++
++int main() {
++    NativeAdrenoAsidAllocator alloc;
++
++    /* 1. Reserved ASIDs (0, 1=GMU, 2=shared CB0) are never allocated or released. */
++    assert(!alloc.isAllocated(0));
++    assert(!alloc.isAllocated(1));
++    assert(!alloc.isAllocated(2));
++    assert(!alloc.release(0));
++    assert(!alloc.release(1));
++    assert(!alloc.release(2));
++
++    /* 2. Allocate all 253 dynamic ASIDs (3..255) uniquely. */
++    uint16_t asids[253];
++    uint32_t prev_gen = 0;
++    for (int i = 0; i < 253; ++i) {
++        uint32_t gen = 0;
++        assert(alloc.allocate(&asids[i], &gen));
++        assert(asids[i] >= 3 && asids[i] <= 255);
++        assert(gen > prev_gen);
++        prev_gen = gen;
++    }
++    assert(alloc.activeCount() == 253);
++
++    /* 3. Pool exhausted -> returns false cleanly. */
++    uint16_t overflow = 0;
++    assert(!alloc.allocate(&overflow));
++
++    /* 4. Release one ASID -> next allocation reuses it with a newer generation. */
++    uint32_t rel_gen = 0;
++    assert(alloc.release(asids[10], &rel_gen));
++    assert(!alloc.isAllocated(asids[10]));
++    assert(!alloc.release(asids[10])); /* double release refused */
++    uint16_t reused = 0;
++    uint32_t reuse_gen = 0;
++    assert(alloc.allocate(&reused, &reuse_gen));
++    assert(reused == asids[10]);
++    assert(reuse_gen > rel_gen);
++
++    printf("PASS: test_asid_allocator_host (4/4 invariants, 253 dynamic ASIDs)\n");
++    return 0;
++}
+diff --git a/tests/test_client_allocator_host.cpp b/tests/test_client_allocator_host.cpp
+new file mode 100644
+index 0000000..55159ad
+--- /dev/null
++++ b/tests/test_client_allocator_host.cpp
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: MIT */
++/* Host unit test for NativeAdrenoClientAllocator (Item E: dynamic slots & coalescing VA windows). */
++#include <assert.h>
++#include <stdio.h>
++#include <vector>
++#include "../NativeAdrenoClientAllocator.h"
++
++struct Lease { uint32_t slot; uint64_t start, bytes; };
++
++static void assertNoOverlap(const std::vector<Lease> &leases, uint64_t ap_start, uint64_t ap_bytes) {
++    for (size_t i = 0; i < leases.size(); ++i) {
++        assert(leases[i].start >= ap_start);
++        assert(leases[i].start + leases[i].bytes <= ap_start + ap_bytes);
++        assert((leases[i].start & 4095ull) == 0);
++        assert((leases[i].bytes & 4095ull) == 0);
++        for (size_t j = i + 1; j < leases.size(); ++j) {
++            assert(leases[i].slot != leases[j].slot);
++            const bool disj = (leases[i].start + leases[i].bytes <= leases[j].start) ||
++                              (leases[j].start + leases[j].bytes <= leases[i].start);
++            assert(disj);
++        }
++    }
++}
++
++int main() {
++    constexpr uint64_t kStart = 0x20000000ull;
++    constexpr uint64_t kBytes = 0x60000000ull; /* 1.5 GiB */
++    NativeAdrenoClientAllocator alloc;
++    alloc.init(kStart, kBytes);
++
++    /* 1. Render server gets slot 0 + 1 GiB at bottom of aperture. */
++    std::vector<Lease> active;
++    Lease rs{};
++    assert(alloc.allocate(true, &rs.slot, &rs.start, &rs.bytes));
++    assert(rs.slot == 0);
++    assert(rs.start == kStart);
++    assert(rs.bytes == (1024ull << 20));
++    active.push_back(rs);
++
++    /* 2. Four 128 MiB Metal clients fit dynamically (total 5 concurrent clients > old 4 limit). */
++    for (int i = 0; i < 4; ++i) {
++        Lease c{};
++        assert(alloc.allocate(false, &c.slot, &c.start, &c.bytes));
++        assert(c.slot == (uint32_t)(i + 1));
++        assert(c.bytes == (128ull << 20));
++        active.push_back(c);
++    }
++    assert(alloc.totalFreeBytes() == 0);
++    assertNoOverlap(active, kStart, kBytes);
++
++    /* 3. Release two middle clients -> adjacent 128 MiB intervals coalesce into 256 MiB. */
++    Lease mid1 = active[2], mid2 = active[3];
++    alloc.release(mid1.slot, mid1.start, mid1.bytes);
++    alloc.release(mid2.slot, mid2.start, mid2.bytes);
++    active.erase(active.begin() + 2, active.begin() + 4);
++    assert(alloc.totalFreeBytes() == (256ull << 20));
++    assert(alloc.freeIntervalCount() == 1); /* coalesced! */
++
++    /* 4. Release all -> back to 1 contiguous 1.5 GiB interval and 0 active clients. */
++    for (const auto &l : active) alloc.release(l.slot, l.start, l.bytes);
++    active.clear();
++    assert(alloc.activeClients() == 0);
++    assert(alloc.freeIntervalCount() == 1);
++    assert(alloc.totalFreeBytes() == kBytes);
++
++    /* 5. Stress: 12 concurrent non-render-server clients (all 128 MiB -> 1.5 GiB total). */
++    for (int i = 0; i < 12; ++i) {
++        Lease c{};
++        assert(alloc.allocate(false, &c.slot, &c.start, &c.bytes));
++        assert(c.bytes == (128ull << 20));
++        active.push_back(c);
++    }
++    assertNoOverlap(active, kStart, kBytes);
++    assert(alloc.activeClients() == 12);
++
++    printf("PASS: test_client_allocator_host (5/5 scenarios, up to 12 concurrent clients)\n");
++    return 0;
++}
+diff --git a/tests/test_close_wait_host.cpp b/tests/test_close_wait_host.cpp
+new file mode 100644
+index 0000000..7cddb2f
+--- /dev/null
++++ b/tests/test_close_wait_host.cpp
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: MIT */
++/* Host unit test for nativeAdrenoWaitOutsideLock (Item B: clientClose lock-free wait). */
++#include <assert.h>
++#include <stdio.h>
++#include "../NativeAdrenoCloseWait.h"
++
++int main() {
++    constexpr int32_t kTimeout = -536870186; /* kIOReturnTimeout */
++
++    /* Case 1: Completes after 3 idle pauses; lock MUST be held during poll and unlocked during idle. */
++    {
++        bool locked = false;
++        int polls = 0, idles = 0;
++        uint64_t now = 1000;
++        const int32_t rc = nativeAdrenoWaitOutsideLock(
++            kTimeout, 2000000ull,
++            [&]() { assert(!locked); locked = true; },
++            [&]() { assert(locked); locked = false; },
++            [&]() -> int32_t {
++                assert(locked);
++                return (++polls >= 4) ? 0 : kTimeout;
++            },
++            [&]() -> uint64_t { return now; },
++            [&]() -> bool {
++                assert(!locked);
++                ++idles;
++                now += 100;
++                return false;
++            });
++        assert(rc == 0);
++        assert(!locked);
++        assert(polls == 4);
++        assert(idles == 3);
++    }
++
++    /* Case 2: Times out after 2,000,000 us without ever holding lock during idle. */
++    {
++        bool locked = false;
++        int idles = 0;
++        uint64_t now = 0;
++        const int32_t rc = nativeAdrenoWaitOutsideLock(
++            kTimeout, 2000000ull,
++            [&]() { assert(!locked); locked = true; },
++            [&]() { assert(locked); locked = false; },
++            [&]() -> int32_t { assert(locked); return kTimeout; },
++            [&]() -> uint64_t { return now; },
++            [&]() -> bool {
++                assert(!locked);
++                ++idles;
++                now += 500000;
++                return false;
++            });
++        assert(rc == kTimeout);
++        assert(!locked);
++        assert(idles == 4);
++    }
++
++    printf("PASS: test_close_wait_host (2/2 cases)\n");
++    return 0;
++}
 diff --git a/tests/test_cpinit.cpp b/tests/test_cpinit.cpp
 index 70efd85..47be57c 100644
 --- a/tests/test_cpinit.cpp
@@ -2606,6 +3391,187 @@ index 70efd85..47be57c 100644
 +    }
 +    std::printf("PASS: 1 exact CP_ME_INIT sequence with SQE base, 8 pre-MMIO refusals, 1 SQE write failure, 1 ring commit failure and 1 unfenced init after restart over a software CP register peer\n");
  }
+diff --git a/tests/test_deferred_reclaim_host.cpp b/tests/test_deferred_reclaim_host.cpp
+new file mode 100644
+index 0000000..ac7db97
+--- /dev/null
++++ b/tests/test_deferred_reclaim_host.cpp
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: MIT */
++/* Host unit test for NativeAdrenoDeferredReclaim (Item C: deferred cleanup after GPU reset). */
++#include <assert.h>
++#include <stdio.h>
++#include "../NativeAdrenoDeferredReclaim.h"
++
++struct MockClientCore {
++    bool gpu_busy = true;
++    bool quarantined_bo = false;
++    bool freed = false;
++};
++
++int main() {
++    NativeAdrenoDeferredReclaim q;
++    MockClientCore c1{true, false, false};  /* finishes late without reset */
++    MockClientCore c2{true, false, false};  /* hung until GPU reset */
++    MockClientCore c3{true, true,  false};  /* quarantined BO: must NEVER be freed even after reset */
++
++    assert(q.push(&c1, 1, 0x60000000ull, 0x08000000ull, false));
++    assert(q.push(&c2, 2, 0x68000000ull, 0x08000000ull, false));
++    assert(q.push(&c3, 3, 0x70000000ull, 0x08000000ull, false));
++    assert(q.pending() == 3);
++
++    uint32_t slots_reclaimed = 0;
++    auto try_release = [](void *raw, bool gpu_reset) -> bool {
++        auto *c = static_cast<MockClientCore *>(raw);
++        if (c->quarantined_bo) return false;
++        if (!gpu_reset && c->gpu_busy) return false;
++        return true;
++    };
++    auto on_reclaimed = [&](const NativeAdrenoDeferredEntry &e) {
++        auto *c = static_cast<MockClientCore *>(e.core);
++        c->freed = true;
++        slots_reclaimed |= (1u << e.slot);
++    };
++
++    /* 1. While GPU is busy, nothing is freed. */
++    assert(q.reap(false, try_release, on_reclaimed) == 0);
++    assert(q.pending() == 3);
++    assert(!c1.freed && !c2.freed && !c3.freed);
++
++    /* 2. c1 finishes its GPU job -> opportunistic reap frees c1 and reclaims slot 1. */
++    c1.gpu_busy = false;
++    assert(q.reap(false, try_release, on_reclaimed) == 1);
++    assert(q.pending() == 2);
++    assert(c1.freed && !c2.freed && !c3.freed);
++    assert(slots_reclaimed == (1u << 1));
++
++    /* 3. Verified GPU reset -> reclaims c2 (slot 2), keeps c3 quarantined (never freed). */
++    assert(q.reap(true, try_release, on_reclaimed) == 1);
++    assert(q.pending() == 1);
++    assert(c2.freed && !c3.freed);
++    assert(slots_reclaimed == ((1u << 1) | (1u << 2)));
++
++    /* 4. Re-entrancy guard: calling reap() recursively inside on_reclaimed returns 0 cleanly. */
++    MockClientCore c4{false, false, false};
++    int reentrant_rc = -1;
++    assert(q.push(&c4, 4, 0x78000000ull, 0x08000000ull, false));
++    assert(q.reap(false, try_release, [&](const NativeAdrenoDeferredEntry &e) {
++        reentrant_rc = static_cast<int>(q.reap(true, try_release, on_reclaimed));
++        on_reclaimed(e);
++    }) == 1);
++    assert(reentrant_rc == 0);
++    assert(c4.freed && !c3.freed);
++
++    printf("PASS: test_deferred_reclaim_host (4/4 invariants incl. re-entrancy guard)\n");
++    return 0;
++}
+diff --git a/tests/test_mailbox_backoff_host.cpp b/tests/test_mailbox_backoff_host.cpp
+new file mode 100644
+index 0000000..4811c42
+--- /dev/null
++++ b/tests/test_mailbox_backoff_host.cpp
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: MIT */
++/* Host unit test for NativeAdrenoMailboxBackoff (Item F: event-driven + exponential idle backoff). */
++#include <assert.h>
++#include <stdio.h>
++#include "../NativeAdrenoMailboxBackoff.h"
++
++int main() {
++    /* 1. Event-driven block when no owner or never mapped -> 0 wakeups/sec. */
++    assert(NativeAdrenoMailboxBackoff::shouldBlock(false, false));
++    assert(NativeAdrenoMailboxBackoff::shouldBlock(true, false));
++    assert(NativeAdrenoMailboxBackoff::shouldBlock(false, true));
++    assert(!NativeAdrenoMailboxBackoff::shouldBlock(true, true));
++
++    /* 2. Exponential backoff curve: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 200 (capped). */
++    NativeAdrenoMailboxBackoff b{};
++    assert(b.sleep_ms == 1u);
++    const uint32_t expected[] = {2u, 4u, 8u, 16u, 32u, 64u, 128u, 200u, 200u};
++    for (uint32_t want : expected) {
++        for (uint32_t i = 0; i < NativeAdrenoMailboxBackoff::StepPolls; ++i) b.onIdle();
++        assert(b.sleep_ms == want);
++    }
++
++    /* 3. Activity immediately resets to 1 ms for low latency. */
++    b.onActivity();
++    assert(b.sleep_ms == 1u);
++    assert(b.idle_polls == 0u);
++
++    printf("PASS: test_mailbox_backoff_host (3/3 cases)\n");
++    return 0;
++}
+diff --git a/tests/test_ring_lock_host.cpp b/tests/test_ring_lock_host.cpp
+new file mode 100644
+index 0000000..ee5edc5
+--- /dev/null
++++ b/tests/test_ring_lock_host.cpp
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: MIT */
++/* Host concurrency test for Item D: single lock + single monotonic fence sequence across two ring submitters. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++struct MockRing {
++    std::mutex lock;
++    uint32_t seqno = 0;
++    uint32_t wptr = 0;
++    uint32_t last_context = 0;
++    uint32_t context_switches = 0;
++    std::vector<uint32_t> log;
++
++    uint32_t submit(uint32_t context, uint32_t tag) {
++        std::lock_guard<std::mutex> guard(lock);
++        if (context != last_context) {
++            last_context = context;
++            ++context_switches;
++        }
++        const uint32_t fence = ++seqno;
++        /* Emit 2-word packet; if unlocked, concurrent writers would tear/interleave words. */
++        log.push_back(tag);
++        log.push_back(fence);
++        wptr += 2;
++        return fence;
++    }
++};
++
++int main() {
++    MockRing ring;
++    constexpr int kIters = 2000;
++    std::vector<uint32_t> f_native(kIters), f_raw(kIters);
++
++    std::thread t1([&]() {
++        for (int i = 0; i < kIters; ++i) f_native[i] = ring.submit(1u, 0xAAAA0000u | (uint32_t)i);
++    });
++    std::thread t2([&]() {
++        for (int i = 0; i < kIters; ++i) f_raw[i] = ring.submit(0u, 0xBBBB0000u | (uint32_t)i);
++    });
++    t1.join();
++    t2.join();
++
++    /* Verify single monotonic fence sequence 1..2*kIters and zero torn packets. */
++    assert(ring.seqno == (uint32_t)(2 * kIters));
++    assert(ring.wptr == (uint32_t)(4 * kIters));
++    assert(ring.log.size() == (size_t)(4 * kIters));
++    for (int i = 0; i < 2 * kIters; ++i) {
++        const uint32_t tag = ring.log[(size_t)i * 2];
++        const uint32_t fence = ring.log[(size_t)i * 2 + 1];
++        assert((tag & 0xFFFF0000u) == 0xAAAA0000u || (tag & 0xFFFF0000u) == 0xBBBB0000u);
++        assert(fence == (uint32_t)(i + 1));
++    }
++    for (int i = 1; i < kIters; ++i) {
++        assert(f_native[i] > f_native[i - 1]);
++        assert(f_raw[i] > f_raw[i - 1]);
++    }
++    assert(ring.context_switches > 0);
++    printf("PASS: test_ring_lock_host (%u monotonic fences, %u context switches)\n",
++           ring.seqno, ring.context_switches);
++    return 0;
++}
 diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
 index 1701e30..9ffd372 100644
 --- a/tests/test_submit.cpp
@@ -2927,856 +3893,6 @@ index aa7c78a..5698083 100644
  }
  /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
  /* Host double: the page attribute change of user BOs has no host equivalent (no host page is touched). */
-diff --git a/NativeAdrenoAsidAllocator.h b/NativeAdrenoAsidAllocator.h
-new file mode 100644
-index 0000000..9d5a843
---- /dev/null
-+++ b/NativeAdrenoAsidAllocator.h
-@@ -0,0 +1,70 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_ASID_ALLOCATOR_H
-+#define NATIVE_ADRENO_ASID_ALLOCATOR_H
-+#include <stdint.h>
-+
-+/* 8-bit SMMU CB0 ASID allocator for future per-process GPU page tables.
-+ * Reserved hardware/boot ASIDs:
-+ *   0 = invalid / unallocated
-+ *   1 = GMU context bank (CB1)
-+ *   2 = shared legacy GPU context bank (CB0)
-+ * Dynamic per-client ASIDs: 3..255 with monotonic generation for deferred TLBIASID. */
-+class NativeAdrenoAsidAllocator final {
-+public:
-+    enum : uint16_t {
-+        FirstDynamic = 3u,
-+        MaxAsids = 256u
-+    };
-+
-+    bool allocate(uint16_t *asid_out, uint32_t *gen_out = nullptr) {
-+        if (!asid_out) return false;
-+        for (uint16_t offset = 0u; offset < (MaxAsids - FirstDynamic); ++offset) {
-+            const uint16_t cand = static_cast<uint16_t>(
-+                FirstDynamic + ((cursor_ + offset) % (MaxAsids - FirstDynamic)));
-+            if (!inUse(cand)) {
-+                setInUse(cand, true);
-+                cursor_ = static_cast<uint16_t>((cand - FirstDynamic + 1u) % (MaxAsids - FirstDynamic));
-+                ++generation_;
-+                *asid_out = cand;
-+                if (gen_out) *gen_out = generation_;
-+                return true;
-+            }
-+        }
-+        return false;
-+    }
-+
-+    bool release(uint16_t asid, uint32_t *tlbi_gen_out = nullptr) {
-+        if (asid < FirstDynamic || asid >= MaxAsids || !inUse(asid)) return false;
-+        setInUse(asid, false);
-+        ++generation_;
-+        if (tlbi_gen_out) *tlbi_gen_out = generation_;
-+        return true;
-+    }
-+
-+    bool isAllocated(uint16_t asid) const {
-+        return asid >= FirstDynamic && asid < MaxAsids && inUse(asid);
-+    }
-+
-+    uint32_t activeCount() const {
-+        uint32_t n = 0u;
-+        for (uint16_t a = FirstDynamic; a < MaxAsids; ++a) {
-+            if (inUse(a)) ++n;
-+        }
-+        return n;
-+    }
-+
-+private:
-+    bool inUse(uint16_t asid) const {
-+        return (bitmap_[asid >> 6] & (1ull << (asid & 63u))) != 0ull;
-+    }
-+    void setInUse(uint16_t asid, bool used) {
-+        const uint64_t mask = 1ull << (asid & 63u);
-+        if (used) bitmap_[asid >> 6] |= mask;
-+        else bitmap_[asid >> 6] &= ~mask;
-+    }
-+
-+    uint64_t bitmap_[4]{};
-+    uint16_t cursor_ = 0u;
-+    uint32_t generation_ = 0u;
-+};
-+#endif
-diff --git a/NativeAdrenoClientAllocator.h b/NativeAdrenoClientAllocator.h
-new file mode 100644
-index 0000000..4512c5b
---- /dev/null
-+++ b/NativeAdrenoClientAllocator.h
-@@ -0,0 +1,173 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_CLIENT_ALLOCATOR_H
-+#define NATIVE_ADRENO_CLIENT_ALLOCATOR_H
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+/* Dynamic GPU client slot and coalescing VA window allocator.
-+ * Replaces the fixed 4-slot / static kClientWindows[] table so many Metal
-+ * processes can coexist dynamically inside the shared GPU VA aperture.
-+ *
-+ * Pure C++ (no IOKit headers) so allocation, non-overlap, fallback sizing,
-+ * and interval coalescing are host-testable. */
-+class NativeAdrenoClientAllocator final {
-+public:
-+    enum : uint32_t { MaxClients = 32u };
-+    enum : size_t { MaxFreeIntervals = 64u };
-+    enum : uint64_t {
-+        PageBytes = 4096ull,
-+        RenderServerSizes = 4u,
-+        ClientSizes = 3u
-+    };
-+
-+    struct Interval {
-+        uint64_t start = 0;
-+        uint64_t bytes = 0;
-+    };
-+
-+    void init(uint64_t aperture_start, uint64_t aperture_bytes) {
-+        aperture_start_ = aperture_start & ~(PageBytes - 1ull);
-+        aperture_bytes_ = aperture_bytes & ~(PageBytes - 1ull);
-+        slots_mask_ = 0u;
-+        free_count_ = 0u;
-+        if (aperture_bytes_ >= PageBytes) {
-+            free_[0] = {aperture_start_, aperture_bytes_};
-+            free_count_ = 1u;
-+        }
-+    }
-+
-+    bool allocate(bool is_render_server, uint32_t *slot_out,
-+                  uint64_t *va_start_out, uint64_t *va_bytes_out) {
-+        if (!slot_out || !va_start_out || !va_bytes_out) return false;
-+        *slot_out = MaxClients;
-+        *va_start_out = 0;
-+        *va_bytes_out = 0;
-+
-+        uint32_t slot = MaxClients;
-+        if (is_render_server && !(slots_mask_ & 1u)) {
-+            slot = 0u;
-+        } else {
-+            for (uint32_t i = 1u; i < MaxClients; ++i) {
-+                if (!(slots_mask_ & (1u << i))) {
-+                    slot = i;
-+                    break;
-+                }
-+            }
-+        }
-+        if (slot >= MaxClients) return false;
-+
-+        static const uint64_t kRenderPrefs[RenderServerSizes] = {
-+            1024ull << 20, 768ull << 20, 512ull << 20, 256ull << 20
-+        };
-+        static const uint64_t kClientPrefs[ClientSizes] = {
-+            128ull << 20, 64ull << 20, 32ull << 20
-+        };
-+        const uint64_t *prefs = is_render_server ? kRenderPrefs : kClientPrefs;
-+        const size_t pref_count = is_render_server ? RenderServerSizes : ClientSizes;
-+
-+        uint64_t chosen_start = 0, chosen_bytes = 0;
-+        for (size_t p = 0; p < pref_count; ++p) {
-+            if (takeVa(prefs[p], is_render_server, &chosen_start)) {
-+                chosen_bytes = prefs[p];
-+                break;
-+            }
-+        }
-+        if (!chosen_bytes) return false;
-+
-+        slots_mask_ |= (1u << slot);
-+        *slot_out = slot;
-+        *va_start_out = chosen_start;
-+        *va_bytes_out = chosen_bytes;
-+        return true;
-+    }
-+
-+    void release(uint32_t slot, uint64_t va_start, uint64_t va_bytes) {
-+        if (slot < MaxClients) {
-+            slots_mask_ &= ~(1u << slot);
-+        }
-+        if (va_bytes >= PageBytes) {
-+            giveVa(va_start, va_bytes);
-+        }
-+    }
-+
-+    uint32_t activeClients() const {
-+        uint32_t n = 0;
-+        for (uint32_t i = 0; i < MaxClients; ++i) {
-+            if (slots_mask_ & (1u << i)) ++n;
-+        }
-+        return n;
-+    }
-+
-+    size_t freeIntervalCount() const { return free_count_; }
-+
-+    uint64_t totalFreeBytes() const {
-+        uint64_t total = 0;
-+        for (size_t i = 0; i < free_count_; ++i) total += free_[i].bytes;
-+        return total;
-+    }
-+
-+private:
-+    bool takeVa(uint64_t bytes, bool from_low, uint64_t *start_out) {
-+        int best = -1;
-+        for (size_t i = 0; i < free_count_; ++i) {
-+            if (free_[i].bytes < bytes) continue;
-+            if (from_low) {
-+                /* Render server takes the lowest fitting interval (0x20000000..). */
-+                best = static_cast<int>(i);
-+                break;
-+            }
-+            /* Non-render-server clients use best-fit (preferring higher intervals to keep low space contiguous). */
-+            if (best < 0 || free_[i].bytes < free_[best].bytes ||
-+                (free_[i].bytes == free_[best].bytes && free_[i].start > free_[best].start)) {
-+                best = static_cast<int>(i);
-+            }
-+        }
-+        if (best < 0) return false;
-+
-+        Interval &iv = free_[best];
-+        if (from_low) {
-+            *start_out = iv.start;
-+            iv.start += bytes;
-+            iv.bytes -= bytes;
-+        } else {
-+            /* Carve from the top of the interval so low space stays contiguous for render server. */
-+            *start_out = iv.start + iv.bytes - bytes;
-+            iv.bytes -= bytes;
-+        }
-+        if (iv.bytes == 0) {
-+            for (size_t i = static_cast<size_t>(best); i + 1 < free_count_; ++i) {
-+                free_[i] = free_[i + 1];
-+            }
-+            --free_count_;
-+        }
-+        return true;
-+    }
-+
-+    void giveVa(uint64_t start, uint64_t bytes) {
-+        size_t at = 0;
-+        while (at < free_count_ && free_[at].start < start) ++at;
-+        if (free_count_ >= MaxFreeIntervals) return;
-+        for (size_t i = free_count_; i > at; --i) free_[i] = free_[i - 1];
-+        free_[at] = {start, bytes};
-+        ++free_count_;
-+        /* Coalesce with next interval */
-+        if (at + 1 < free_count_ && free_[at].start + free_[at].bytes == free_[at + 1].start) {
-+            free_[at].bytes += free_[at + 1].bytes;
-+            for (size_t i = at + 1; i + 1 < free_count_; ++i) free_[i] = free_[i + 1];
-+            --free_count_;
-+        }
-+        /* Coalesce with previous interval */
-+        if (at > 0 && free_[at - 1].start + free_[at - 1].bytes == free_[at].start) {
-+            free_[at - 1].bytes += free_[at].bytes;
-+            for (size_t i = at; i + 1 < free_count_; ++i) free_[i] = free_[i + 1];
-+            --free_count_;
-+        }
-+    }
-+
-+    uint64_t aperture_start_ = 0;
-+    uint64_t aperture_bytes_ = 0;
-+    uint32_t slots_mask_ = 0;
-+    Interval free_[MaxFreeIntervals]{};
-+    size_t free_count_ = 0;
-+};
-+#endif
-diff --git a/NativeAdrenoCloseWait.h b/NativeAdrenoCloseWait.h
-new file mode 100644
-index 0000000..8acc9cf
---- /dev/null
-+++ b/NativeAdrenoCloseWait.h
-@@ -0,0 +1,37 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_CLOSE_WAIT_H
-+#define NATIVE_ADRENO_CLOSE_WAIT_H
-+#include <stdint.h>
-+
-+/* Polls a client's in-flight jobs under the driver lock and pauses *outside*
-+ * the lock between polls, so clientClose() never stalls other GPU clients for
-+ * up to 2 s while draining its own queue range.
-+ *
-+ * Pure C++ (no IOKit headers) so the lock-release invariant is host-testable. */
-+template <typename LockFn, typename UnlockFn, typename PollFn, typename NowUsFn, typename IdleFn>
-+inline int32_t nativeAdrenoWaitOutsideLock(int32_t timeout_status,
-+                                           uint64_t timeout_us,
-+                                           LockFn &&lock,
-+                                           UnlockFn &&unlock,
-+                                           PollFn &&poll_once_locked,
-+                                           NowUsFn &&now_us,
-+                                           IdleFn &&idle_unlocked)
-+{
-+    const uint64_t began = now_us();
-+    for (;;) {
-+        lock();
-+        const int32_t status = poll_once_locked();
-+        unlock();
-+        if (status != timeout_status) {
-+            return status;
-+        }
-+        const uint64_t elapsed = now_us() - began;
-+        if (elapsed >= timeout_us) {
-+            return timeout_status;
-+        }
-+        if (idle_unlocked()) {
-+            return timeout_status;
-+        }
-+    }
-+}
-+#endif
-diff --git a/NativeAdrenoDeferredReclaim.h b/NativeAdrenoDeferredReclaim.h
-new file mode 100644
-index 0000000..65e0227
---- /dev/null
-+++ b/NativeAdrenoDeferredReclaim.h
-@@ -0,0 +1,69 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_DEFERRED_RECLAIM_H
-+#define NATIVE_ADRENO_DEFERRED_RECLAIM_H
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+/* Deferred cleanup queue for client cores whose teardown (releaseAll) failed
-+ * due to a stalled GPU job or an unreleasable BO.
-+ *
-+ * Invariant: memory the GPU may still access is NEVER freed. Entries keep
-+ * their slot/VA reservation until either:
-+ *   1. A later non-blocking poll succeeds because the GPU finished the job, or
-+ *   2. The board notifies a verified GPU reset (gpu_reset == true), after
-+ *      which no GPU DMA is in flight and non-quarantined BOs can be unmapped
-+ *      and freed safely.
-+ *
-+ * Pure C++ (no IOKit headers) so the state machine is host-testable. */
-+struct NativeAdrenoDeferredEntry {
-+    void *core = nullptr;
-+    uint32_t slot = 0;
-+    uint64_t va_start = 0;
-+    uint64_t va_bytes = 0;
-+    bool kernel = false;
-+    bool used = false;
-+};
-+
-+class NativeAdrenoDeferredReclaim final {
-+public:
-+    enum : size_t { MaxEntries = 32 };
-+
-+    bool push(void *core, uint32_t slot, uint64_t va_start, uint64_t va_bytes, bool kernel) {
-+        if (!core) return false;
-+        for (size_t i = 0; i < MaxEntries; ++i) {
-+            if (!entries_[i].used) {
-+                entries_[i] = {core, slot, va_start, va_bytes, kernel, true};
-+                ++count_;
-+                return true;
-+            }
-+        }
-+        return false;
-+    }
-+
-+    template <typename TryReleaseFn, typename OnReclaimedFn>
-+    uint32_t reap(bool gpu_reset, TryReleaseFn &&try_release, OnReclaimedFn &&on_reclaimed) {
-+        if (reaping_) return 0;
-+        reaping_ = true;
-+        uint32_t reclaimed = 0;
-+        for (size_t i = 0; i < MaxEntries; ++i) {
-+            if (!entries_[i].used) continue;
-+            if (try_release(entries_[i].core, gpu_reset)) {
-+                NativeAdrenoDeferredEntry done = entries_[i];
-+                entries_[i] = NativeAdrenoDeferredEntry{};
-+                if (count_) --count_;
-+                on_reclaimed(done);
-+                ++reclaimed;
-+            }
-+        }
-+        reaping_ = false;
-+        return reclaimed;
-+    }
-+
-+    size_t pending() const { return count_; }
-+
-+private:
-+    NativeAdrenoDeferredEntry entries_[MaxEntries]{};
-+    size_t count_ = 0;
-+    bool reaping_ = false;
-+};
-+#endif
-diff --git a/NativeAdrenoMailboxBackoff.h b/NativeAdrenoMailboxBackoff.h
-new file mode 100644
-index 0000000..09db251
---- /dev/null
-+++ b/NativeAdrenoMailboxBackoff.h
-@@ -0,0 +1,37 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_MAILBOX_BACKOFF_H
-+#define NATIVE_ADRENO_MAILBOX_BACKOFF_H
-+#include <stdint.h>
-+
-+/* Event-driven sleep + exponential idle backoff policy for the GPU mailbox poller.
-+ * - When no mailbox owner is connected or userspace has never mapped the mailbox
-+ *   page, shouldBlock() returns true -> poller sleeps on thread_wakeup() (0 Hz).
-+ * - When mapped and active, polls at 1 ms for low latency, then exponentially
-+ *   backs off up to 200 ms (5 Hz) while idle instead of waking 1,000 times/sec.
-+ *
-+ * Pure C++ (no IOKit headers) so the backoff curve is host-testable. */
-+struct NativeAdrenoMailboxBackoff {
-+    enum : uint32_t { MinMs = 1u, MaxMs = 200u, StepPolls = 4u };
-+
-+    uint32_t sleep_ms = MinMs;
-+    uint32_t idle_polls = 0u;
-+
-+    static bool shouldBlock(bool has_owner, bool mapped) {
-+        return !has_owner || !mapped;
-+    }
-+
-+    void onActivity() {
-+        sleep_ms = MinMs;
-+        idle_polls = 0u;
-+    }
-+
-+    void onIdle() {
-+        ++idle_polls;
-+        if (idle_polls >= StepPolls) {
-+            idle_polls = 0u;
-+            uint32_t next = sleep_ms * 2u;
-+            sleep_ms = (next > MaxMs) ? MaxMs : next;
-+        }
-+    }
-+};
-+#endif
-diff --git a/NativeAdrenoViewLifetime.h b/NativeAdrenoViewLifetime.h
-new file mode 100644
-index 0000000..4791302
---- /dev/null
-+++ b/NativeAdrenoViewLifetime.h
-@@ -0,0 +1,44 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef NATIVE_ADRENO_VIEW_LIFETIME_H
-+#define NATIVE_ADRENO_VIEW_LIFETIME_H
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+/* Reference-counted backing lease that keeps a BO's physical pages alive until
-+ * both NativeAdrenoMemory::release() AND the last user-space CPU view mapping
-+ * (IOGeneralMemoryDescriptor subclass) have been destroyed.
-+ *
-+ * IOKit creates the user IOMemoryMap *after* clientMemoryForType() returns and
-+ * the driver lock is dropped; holding a lease reference on the returned
-+ * descriptor guarantees the pages cannot be returned to the VM or BO pool
-+ * while a racing mapping is being created or remains live.
-+ *
-+ * Pure C++ (no IOKit headers) so the state machine is host-testable. */
-+struct NativeAdrenoPageLease {
-+    using ReleaseFn = void (*)(void *cookie);
-+
-+    uint32_t refs = 1u; /* 1 reference owned by NativeAdrenoMemory while live */
-+    bool detached = false;
-+    void *cookie = nullptr;
-+    ReleaseFn on_last_ref = nullptr;
-+
-+    void retain() {
-+        __atomic_fetch_add(&refs, 1u, __ATOMIC_RELAXED);
-+    }
-+
-+    /* Returns true if this call dropped the final reference and ran on_last_ref. */
-+    bool release() {
-+        if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0u) {
-+            if (on_last_ref) {
-+                on_last_ref(cookie);
-+            }
-+            return true;
-+        }
-+        return false;
-+    }
-+
-+    uint32_t refCount() const {
-+        return __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
-+    }
-+};
-+#endif
-diff --git a/tests/test_asid_allocator_host.cpp b/tests/test_asid_allocator_host.cpp
-new file mode 100644
-index 0000000..e5e7ae2
---- /dev/null
-+++ b/tests/test_asid_allocator_host.cpp
-@@ -0,0 +1,47 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host unit test for NativeAdrenoAsidAllocator (Item 9: per-process GPU ASID pool). */
-+#include <assert.h>
-+#include <stdio.h>
-+#include "../NativeAdrenoAsidAllocator.h"
-+
-+int main() {
-+    NativeAdrenoAsidAllocator alloc;
-+
-+    /* 1. Reserved ASIDs (0, 1=GMU, 2=shared CB0) are never allocated or released. */
-+    assert(!alloc.isAllocated(0));
-+    assert(!alloc.isAllocated(1));
-+    assert(!alloc.isAllocated(2));
-+    assert(!alloc.release(0));
-+    assert(!alloc.release(1));
-+    assert(!alloc.release(2));
-+
-+    /* 2. Allocate all 253 dynamic ASIDs (3..255) uniquely. */
-+    uint16_t asids[253];
-+    uint32_t prev_gen = 0;
-+    for (int i = 0; i < 253; ++i) {
-+        uint32_t gen = 0;
-+        assert(alloc.allocate(&asids[i], &gen));
-+        assert(asids[i] >= 3 && asids[i] <= 255);
-+        assert(gen > prev_gen);
-+        prev_gen = gen;
-+    }
-+    assert(alloc.activeCount() == 253);
-+
-+    /* 3. Pool exhausted -> returns false cleanly. */
-+    uint16_t overflow = 0;
-+    assert(!alloc.allocate(&overflow));
-+
-+    /* 4. Release one ASID -> next allocation reuses it with a newer generation. */
-+    uint32_t rel_gen = 0;
-+    assert(alloc.release(asids[10], &rel_gen));
-+    assert(!alloc.isAllocated(asids[10]));
-+    assert(!alloc.release(asids[10])); /* double release refused */
-+    uint16_t reused = 0;
-+    uint32_t reuse_gen = 0;
-+    assert(alloc.allocate(&reused, &reuse_gen));
-+    assert(reused == asids[10]);
-+    assert(reuse_gen > rel_gen);
-+
-+    printf("PASS: test_asid_allocator_host (4/4 invariants, 253 dynamic ASIDs)\n");
-+    return 0;
-+}
-diff --git a/tests/test_client_allocator_host.cpp b/tests/test_client_allocator_host.cpp
-new file mode 100644
-index 0000000..55159ad
---- /dev/null
-+++ b/tests/test_client_allocator_host.cpp
-@@ -0,0 +1,78 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host unit test for NativeAdrenoClientAllocator (Item E: dynamic slots & coalescing VA windows). */
-+#include <assert.h>
-+#include <stdio.h>
-+#include <vector>
-+#include "../NativeAdrenoClientAllocator.h"
-+
-+struct Lease { uint32_t slot; uint64_t start, bytes; };
-+
-+static void assertNoOverlap(const std::vector<Lease> &leases, uint64_t ap_start, uint64_t ap_bytes) {
-+    for (size_t i = 0; i < leases.size(); ++i) {
-+        assert(leases[i].start >= ap_start);
-+        assert(leases[i].start + leases[i].bytes <= ap_start + ap_bytes);
-+        assert((leases[i].start & 4095ull) == 0);
-+        assert((leases[i].bytes & 4095ull) == 0);
-+        for (size_t j = i + 1; j < leases.size(); ++j) {
-+            assert(leases[i].slot != leases[j].slot);
-+            const bool disj = (leases[i].start + leases[i].bytes <= leases[j].start) ||
-+                              (leases[j].start + leases[j].bytes <= leases[i].start);
-+            assert(disj);
-+        }
-+    }
-+}
-+
-+int main() {
-+    constexpr uint64_t kStart = 0x20000000ull;
-+    constexpr uint64_t kBytes = 0x60000000ull; /* 1.5 GiB */
-+    NativeAdrenoClientAllocator alloc;
-+    alloc.init(kStart, kBytes);
-+
-+    /* 1. Render server gets slot 0 + 1 GiB at bottom of aperture. */
-+    std::vector<Lease> active;
-+    Lease rs{};
-+    assert(alloc.allocate(true, &rs.slot, &rs.start, &rs.bytes));
-+    assert(rs.slot == 0);
-+    assert(rs.start == kStart);
-+    assert(rs.bytes == (1024ull << 20));
-+    active.push_back(rs);
-+
-+    /* 2. Four 128 MiB Metal clients fit dynamically (total 5 concurrent clients > old 4 limit). */
-+    for (int i = 0; i < 4; ++i) {
-+        Lease c{};
-+        assert(alloc.allocate(false, &c.slot, &c.start, &c.bytes));
-+        assert(c.slot == (uint32_t)(i + 1));
-+        assert(c.bytes == (128ull << 20));
-+        active.push_back(c);
-+    }
-+    assert(alloc.totalFreeBytes() == 0);
-+    assertNoOverlap(active, kStart, kBytes);
-+
-+    /* 3. Release two middle clients -> adjacent 128 MiB intervals coalesce into 256 MiB. */
-+    Lease mid1 = active[2], mid2 = active[3];
-+    alloc.release(mid1.slot, mid1.start, mid1.bytes);
-+    alloc.release(mid2.slot, mid2.start, mid2.bytes);
-+    active.erase(active.begin() + 2, active.begin() + 4);
-+    assert(alloc.totalFreeBytes() == (256ull << 20));
-+    assert(alloc.freeIntervalCount() == 1); /* coalesced! */
-+
-+    /* 4. Release all -> back to 1 contiguous 1.5 GiB interval and 0 active clients. */
-+    for (const auto &l : active) alloc.release(l.slot, l.start, l.bytes);
-+    active.clear();
-+    assert(alloc.activeClients() == 0);
-+    assert(alloc.freeIntervalCount() == 1);
-+    assert(alloc.totalFreeBytes() == kBytes);
-+
-+    /* 5. Stress: 12 concurrent non-render-server clients (all 128 MiB -> 1.5 GiB total). */
-+    for (int i = 0; i < 12; ++i) {
-+        Lease c{};
-+        assert(alloc.allocate(false, &c.slot, &c.start, &c.bytes));
-+        assert(c.bytes == (128ull << 20));
-+        active.push_back(c);
-+    }
-+    assertNoOverlap(active, kStart, kBytes);
-+    assert(alloc.activeClients() == 12);
-+
-+    printf("PASS: test_client_allocator_host (5/5 scenarios, up to 12 concurrent clients)\n");
-+    return 0;
-+}
-diff --git a/tests/test_close_wait_host.cpp b/tests/test_close_wait_host.cpp
-new file mode 100644
-index 0000000..7cddb2f
---- /dev/null
-+++ b/tests/test_close_wait_host.cpp
-@@ -0,0 +1,60 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host unit test for nativeAdrenoWaitOutsideLock (Item B: clientClose lock-free wait). */
-+#include <assert.h>
-+#include <stdio.h>
-+#include "../NativeAdrenoCloseWait.h"
-+
-+int main() {
-+    constexpr int32_t kTimeout = -536870186; /* kIOReturnTimeout */
-+
-+    /* Case 1: Completes after 3 idle pauses; lock MUST be held during poll and unlocked during idle. */
-+    {
-+        bool locked = false;
-+        int polls = 0, idles = 0;
-+        uint64_t now = 1000;
-+        const int32_t rc = nativeAdrenoWaitOutsideLock(
-+            kTimeout, 2000000ull,
-+            [&]() { assert(!locked); locked = true; },
-+            [&]() { assert(locked); locked = false; },
-+            [&]() -> int32_t {
-+                assert(locked);
-+                return (++polls >= 4) ? 0 : kTimeout;
-+            },
-+            [&]() -> uint64_t { return now; },
-+            [&]() -> bool {
-+                assert(!locked);
-+                ++idles;
-+                now += 100;
-+                return false;
-+            });
-+        assert(rc == 0);
-+        assert(!locked);
-+        assert(polls == 4);
-+        assert(idles == 3);
-+    }
-+
-+    /* Case 2: Times out after 2,000,000 us without ever holding lock during idle. */
-+    {
-+        bool locked = false;
-+        int idles = 0;
-+        uint64_t now = 0;
-+        const int32_t rc = nativeAdrenoWaitOutsideLock(
-+            kTimeout, 2000000ull,
-+            [&]() { assert(!locked); locked = true; },
-+            [&]() { assert(locked); locked = false; },
-+            [&]() -> int32_t { assert(locked); return kTimeout; },
-+            [&]() -> uint64_t { return now; },
-+            [&]() -> bool {
-+                assert(!locked);
-+                ++idles;
-+                now += 500000;
-+                return false;
-+            });
-+        assert(rc == kTimeout);
-+        assert(!locked);
-+        assert(idles == 4);
-+    }
-+
-+    printf("PASS: test_close_wait_host (2/2 cases)\n");
-+    return 0;
-+}
-diff --git a/tests/test_deferred_reclaim_host.cpp b/tests/test_deferred_reclaim_host.cpp
-new file mode 100644
-index 0000000..ac7db97
---- /dev/null
-+++ b/tests/test_deferred_reclaim_host.cpp
-@@ -0,0 +1,68 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host unit test for NativeAdrenoDeferredReclaim (Item C: deferred cleanup after GPU reset). */
-+#include <assert.h>
-+#include <stdio.h>
-+#include "../NativeAdrenoDeferredReclaim.h"
-+
-+struct MockClientCore {
-+    bool gpu_busy = true;
-+    bool quarantined_bo = false;
-+    bool freed = false;
-+};
-+
-+int main() {
-+    NativeAdrenoDeferredReclaim q;
-+    MockClientCore c1{true, false, false};  /* finishes late without reset */
-+    MockClientCore c2{true, false, false};  /* hung until GPU reset */
-+    MockClientCore c3{true, true,  false};  /* quarantined BO: must NEVER be freed even after reset */
-+
-+    assert(q.push(&c1, 1, 0x60000000ull, 0x08000000ull, false));
-+    assert(q.push(&c2, 2, 0x68000000ull, 0x08000000ull, false));
-+    assert(q.push(&c3, 3, 0x70000000ull, 0x08000000ull, false));
-+    assert(q.pending() == 3);
-+
-+    uint32_t slots_reclaimed = 0;
-+    auto try_release = [](void *raw, bool gpu_reset) -> bool {
-+        auto *c = static_cast<MockClientCore *>(raw);
-+        if (c->quarantined_bo) return false;
-+        if (!gpu_reset && c->gpu_busy) return false;
-+        return true;
-+    };
-+    auto on_reclaimed = [&](const NativeAdrenoDeferredEntry &e) {
-+        auto *c = static_cast<MockClientCore *>(e.core);
-+        c->freed = true;
-+        slots_reclaimed |= (1u << e.slot);
-+    };
-+
-+    /* 1. While GPU is busy, nothing is freed. */
-+    assert(q.reap(false, try_release, on_reclaimed) == 0);
-+    assert(q.pending() == 3);
-+    assert(!c1.freed && !c2.freed && !c3.freed);
-+
-+    /* 2. c1 finishes its GPU job -> opportunistic reap frees c1 and reclaims slot 1. */
-+    c1.gpu_busy = false;
-+    assert(q.reap(false, try_release, on_reclaimed) == 1);
-+    assert(q.pending() == 2);
-+    assert(c1.freed && !c2.freed && !c3.freed);
-+    assert(slots_reclaimed == (1u << 1));
-+
-+    /* 3. Verified GPU reset -> reclaims c2 (slot 2), keeps c3 quarantined (never freed). */
-+    assert(q.reap(true, try_release, on_reclaimed) == 1);
-+    assert(q.pending() == 1);
-+    assert(c2.freed && !c3.freed);
-+    assert(slots_reclaimed == ((1u << 1) | (1u << 2)));
-+
-+    /* 4. Re-entrancy guard: calling reap() recursively inside on_reclaimed returns 0 cleanly. */
-+    MockClientCore c4{false, false, false};
-+    int reentrant_rc = -1;
-+    assert(q.push(&c4, 4, 0x78000000ull, 0x08000000ull, false));
-+    assert(q.reap(false, try_release, [&](const NativeAdrenoDeferredEntry &e) {
-+        reentrant_rc = static_cast<int>(q.reap(true, try_release, on_reclaimed));
-+        on_reclaimed(e);
-+    }) == 1);
-+    assert(reentrant_rc == 0);
-+    assert(c4.freed && !c3.freed);
-+
-+    printf("PASS: test_deferred_reclaim_host (4/4 invariants incl. re-entrancy guard)\n");
-+    return 0;
-+}
-diff --git a/tests/test_mailbox_backoff_host.cpp b/tests/test_mailbox_backoff_host.cpp
-new file mode 100644
-index 0000000..4811c42
---- /dev/null
-+++ b/tests/test_mailbox_backoff_host.cpp
-@@ -0,0 +1,30 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host unit test for NativeAdrenoMailboxBackoff (Item F: event-driven + exponential idle backoff). */
-+#include <assert.h>
-+#include <stdio.h>
-+#include "../NativeAdrenoMailboxBackoff.h"
-+
-+int main() {
-+    /* 1. Event-driven block when no owner or never mapped -> 0 wakeups/sec. */
-+    assert(NativeAdrenoMailboxBackoff::shouldBlock(false, false));
-+    assert(NativeAdrenoMailboxBackoff::shouldBlock(true, false));
-+    assert(NativeAdrenoMailboxBackoff::shouldBlock(false, true));
-+    assert(!NativeAdrenoMailboxBackoff::shouldBlock(true, true));
-+
-+    /* 2. Exponential backoff curve: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128 -> 200 (capped). */
-+    NativeAdrenoMailboxBackoff b{};
-+    assert(b.sleep_ms == 1u);
-+    const uint32_t expected[] = {2u, 4u, 8u, 16u, 32u, 64u, 128u, 200u, 200u};
-+    for (uint32_t want : expected) {
-+        for (uint32_t i = 0; i < NativeAdrenoMailboxBackoff::StepPolls; ++i) b.onIdle();
-+        assert(b.sleep_ms == want);
-+    }
-+
-+    /* 3. Activity immediately resets to 1 ms for low latency. */
-+    b.onActivity();
-+    assert(b.sleep_ms == 1u);
-+    assert(b.idle_polls == 0u);
-+
-+    printf("PASS: test_mailbox_backoff_host (3/3 cases)\n");
-+    return 0;
-+}
-diff --git a/tests/test_ring_lock_host.cpp b/tests/test_ring_lock_host.cpp
-new file mode 100644
-index 0000000..ee5edc5
---- /dev/null
-+++ b/tests/test_ring_lock_host.cpp
-@@ -0,0 +1,65 @@
-+/* SPDX-License-Identifier: MIT */
-+/* Host concurrency test for Item D: single lock + single monotonic fence sequence across two ring submitters. */
-+#include <assert.h>
-+#include <stdint.h>
-+#include <stdio.h>
-+#include <mutex>
-+#include <thread>
-+#include <vector>
-+
-+struct MockRing {
-+    std::mutex lock;
-+    uint32_t seqno = 0;
-+    uint32_t wptr = 0;
-+    uint32_t last_context = 0;
-+    uint32_t context_switches = 0;
-+    std::vector<uint32_t> log;
-+
-+    uint32_t submit(uint32_t context, uint32_t tag) {
-+        std::lock_guard<std::mutex> guard(lock);
-+        if (context != last_context) {
-+            last_context = context;
-+            ++context_switches;
-+        }
-+        const uint32_t fence = ++seqno;
-+        /* Emit 2-word packet; if unlocked, concurrent writers would tear/interleave words. */
-+        log.push_back(tag);
-+        log.push_back(fence);
-+        wptr += 2;
-+        return fence;
-+    }
-+};
-+
-+int main() {
-+    MockRing ring;
-+    constexpr int kIters = 2000;
-+    std::vector<uint32_t> f_native(kIters), f_raw(kIters);
-+
-+    std::thread t1([&]() {
-+        for (int i = 0; i < kIters; ++i) f_native[i] = ring.submit(1u, 0xAAAA0000u | (uint32_t)i);
-+    });
-+    std::thread t2([&]() {
-+        for (int i = 0; i < kIters; ++i) f_raw[i] = ring.submit(0u, 0xBBBB0000u | (uint32_t)i);
-+    });
-+    t1.join();
-+    t2.join();
-+
-+    /* Verify single monotonic fence sequence 1..2*kIters and zero torn packets. */
-+    assert(ring.seqno == (uint32_t)(2 * kIters));
-+    assert(ring.wptr == (uint32_t)(4 * kIters));
-+    assert(ring.log.size() == (size_t)(4 * kIters));
-+    for (int i = 0; i < 2 * kIters; ++i) {
-+        const uint32_t tag = ring.log[(size_t)i * 2];
-+        const uint32_t fence = ring.log[(size_t)i * 2 + 1];
-+        assert((tag & 0xFFFF0000u) == 0xAAAA0000u || (tag & 0xFFFF0000u) == 0xBBBB0000u);
-+        assert(fence == (uint32_t)(i + 1));
-+    }
-+    for (int i = 1; i < kIters; ++i) {
-+        assert(f_native[i] > f_native[i - 1]);
-+        assert(f_raw[i] > f_raw[i - 1]);
-+    }
-+    assert(ring.context_switches > 0);
-+    printf("PASS: test_ring_lock_host (%u monotonic fences, %u context switches)\n",
-+           ring.seqno, ring.context_switches);
-+    return 0;
-+}
 diff --git a/tests/test_view_lifetime_host.cpp b/tests/test_view_lifetime_host.cpp
 new file mode 100644
 index 0000000..42f7353
