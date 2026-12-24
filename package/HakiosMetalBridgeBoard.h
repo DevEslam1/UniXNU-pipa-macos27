@@ -61,8 +61,8 @@ static inline enum hmb_metal_backend hmb_resolve_backend(const char *boot_arg_va
 #define HMB_A650_HIGHEST_BANK_BIT       16u          // freedreno_devices.py:534 & GpuProbe.cpp:1038
 #define HMB_A650_UBWC_SWIZZLE           6u           // GpuProbe.cpp:1038 (L2+L3)
 #define HMB_A650_MACROTILE_MODE         1u           // GpuProbe.cpp:1038 (8-channel)
-#define HMB_A650_VA_START               0x20000000ULL
-#define HMB_A650_VA_SIZE                0x60000000ULL
+#define HMB_A650_VA_START               HAKIOS_GPU_VA_BASE
+#define HMB_A650_VA_SIZE                HAKIOS_GPU_VA_SIZE
 
 #define HMB_PAGE_SIZE                   4096ULL
 #define HMB_MAX_BO_BYTES                (256ULL << 20)  // 256 MiB per BO
