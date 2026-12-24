@@ -582,7 +582,7 @@ index 0b1791c..724d3c6 100644
  };
  #endif
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index fe15901..07ccddc 100644
+index fe15901..e5ad844 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -19,6 +19,10 @@
@@ -596,16 +596,17 @@ index fe15901..07ccddc 100644
  
  extern "C" void proc_selfname(char *, int);
  /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
-@@ -70,6 +74,8 @@ namespace {
+@@ -70,6 +74,9 @@ namespace {
  IOBufferMemoryDescriptor *gMailbox=nullptr;
  volatile uint32_t *gMailboxWords=nullptr;
  volatile bool gPollerStarted=false;
 +volatile uint32_t gMailboxMapped=0;
 +uint32_t gMailboxWake=0;
++task_t gCompositorTask=nullptr;
  }
  class AGXDeviceUserClient;
  /* The render server's connection serves the mailbox; it is retained while set (under g.lock), so the poller never runs on a freed object. */
-@@ -109,9 +115,8 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
+@@ -109,9 +116,8 @@ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
   * wallpaper, iconservicesagent for the icons, WidgetRenderer_Default for the widgets: int-196's screen pictures showed a black wallpaper and white widget
   * boxes, none of which had a native device), 170 MiB each (page aligned). int-198: iconservicesagent reached 128 MiB into its window and then lost its
   * Metal device; whether the window is the cause is what the [gpu windows] log row decides before these sizes change. */
@@ -617,7 +618,7 @@ index fe15901..07ccddc 100644
  
  namespace {
  void shiftName(char names[3][17]) {
-@@ -129,12 +134,46 @@ struct Published {
+@@ -129,12 +135,46 @@ struct Published {
      const NativeAdrenoAbiDeviceInfo *info=nullptr;
      IOLock *lock=nullptr;
      IOService *service=nullptr;
@@ -665,7 +666,7 @@ index fe15901..07ccddc 100644
  
  class NativeAdrenoGpuPublished : public IOService {
      OSDeclareDefaultStructors(NativeAdrenoGpuPublished)
-@@ -147,10 +186,12 @@ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
+@@ -147,10 +187,12 @@ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
  class AGXDeviceUserClient : public IOUserClient {
      OSDeclareDefaultStructors(AGXDeviceUserClient)
      bool live_=false;
@@ -678,7 +679,7 @@ index fe15901..07ccddc 100644
      char name_[20]{};
      /* One user-view descriptor per BO token, reused by every clientMemoryForType call. IOConnectUnmapMemory64 asks clientMemoryForType for
       * the descriptor again and unmaps only a mapping that belongs to THAT descriptor (kIOMapReference); a fresh descriptor per call made the
-@@ -184,11 +225,27 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
+@@ -184,11 +226,27 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
  {
      thread_set_thread_name(current_thread(),"sheng-gpu-mailbox");
      uint32_t last=0;
@@ -709,7 +710,7 @@ index fe15901..07ccddc 100644
          last=request;
          const uint32_t method=gMailboxWords[3],in_size=gMailboxWords[5],out_size=gMailboxWords[6];
          IOReturn status=kIOReturnBadArgument;
-@@ -211,6 +268,25 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
+@@ -211,6 +269,25 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
      }
  }
  
@@ -735,7 +736,7 @@ index fe15901..07ccddc 100644
  /* The client log row of name (created for the first eight names); null when the table is full. Under g.lock. */
  static NativeAdrenoClientRecord *clientRecord(const char *name)
  {
-@@ -226,27 +302,37 @@ bool AGXDeviceUserClient::mount(bool kernel)
+@@ -226,33 +303,44 @@ bool AGXDeviceUserClient::mount(bool kernel)
      NativeAdrenoUserClient *core=new NativeAdrenoUserClient;
      if(!core)return false;
      IOLockLock(g.lock);
@@ -781,7 +782,14 @@ index fe15901..07ccddc 100644
              native_adreno_mount_fail[0]=3;native_adreno_mount_fail[1]=uint32_t(scoped);native_adreno_mount_fail[2]=slot;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
              core->releaseAll(&g.clock,0);
          }
-@@ -266,7 +352,8 @@ bool AGXDeviceUserClient::mount(bool kernel)
+     }
+     /* The mailbox page and its poller serve the render server's connection only. */
+     if(ok && !kernel && slot==0 && !strncmp(name_,"backboardd",sizeof name_)) {
++        __atomic_store_n(&gCompositorTask,current_task(),__ATOMIC_RELEASE);
+         if(!gMailbox) {
+             gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+             if(gMailbox) {gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());memset(const_cast<uint32_t *>(gMailboxWords),0,4096);}
+@@ -266,7 +354,8 @@ bool AGXDeviceUserClient::mount(bool kernel)
              }
          }
          if(gMailboxOwner)gMailboxOwner->release();
@@ -791,7 +799,7 @@ index fe15901..07ccddc 100644
      }
      IOLockUnlock(g.lock);
      if(core)delete core;
-@@ -294,22 +381,46 @@ IOReturn AGXDeviceUserClient::clientClose()
+@@ -294,22 +383,51 @@ IOReturn AGXDeviceUserClient::clientClose()
      IOLockLock(g.lock);
      IOReturn status=kIOReturnSuccess;
      AGXDeviceUserClient *mailbox=nullptr;
@@ -807,7 +815,12 @@ index fe15901..07ccddc 100644
 -            if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
 -                record->closes=record->closes+1;record->slot=0xff;
 -                if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
-+    if(gMailboxOwner==this) {mailbox=gMailboxOwner;__atomic_store_n(&gMailboxOwner,static_cast<AGXDeviceUserClient *>(nullptr),__ATOMIC_RELEASE);__atomic_store_n(&gMailboxMapped,0u,__ATOMIC_RELEASE);}
++    if(gMailboxOwner==this) {
++        mailbox=gMailboxOwner;
++        __atomic_store_n(&gMailboxOwner,static_cast<AGXDeviceUserClient *>(nullptr),__ATOMIC_RELEASE);
++        __atomic_store_n(&gMailboxMapped,0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&gCompositorTask,static_cast<task_t>(nullptr),__ATOMIC_RELEASE);
++    }
 +    const bool need_close=live_;
 +    if(need_close)closing_=true;
 +    IOLockUnlock(g.lock);
@@ -834,16 +847,16 @@ index fe15901..07ccddc 100644
 +                    record->closes=record->closes+1;record->slot=0xff;
 +                    if(peak>>20>record->peak_mib)record->peak_mib=uint32_t(peak>>20);
 +                }
-+            }
-+        }
+             }
+         }
 +        if(live_ && status) {
 +            /* Failed releaseAll or unreleasable BO: quarantine core in deferred queue so the
 +             * user-client object does not leak and the slot can be reclaimed after completion
 +             * or GPU reset, without ever freeing memory the GPU may still access. */
 +            if(g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_)) {
 +                core_=nullptr;live_=false;closing_=false;va_start_=va_bytes_=0;
-             }
-         }
++            }
++        }
 +        (void)reapDeferredLocked(false);
 +        IOLockUnlock(g.lock);
      }
@@ -851,7 +864,7 @@ index fe15901..07ccddc 100644
      if(mailbox)mailbox->release();
      if(!status)terminate();
      return status;
-@@ -327,6 +438,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -327,6 +445,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
      if(memory)*memory=nullptr;
      if(!memory || !options)return kIOReturnBadArgument;
      IOReturn status=kIOReturnNotFound;
@@ -865,7 +878,14 @@ index fe15901..07ccddc 100644
      if(type==NativeAdrenoScanoutType) {
          if(!live_ && !handoffOnly_)return kIOReturnNotReady;
          IOMemoryDescriptor *scanout=native_gop_handoff_memory();
-@@ -341,6 +459,8 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -336,11 +461,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+         return kIOReturnSuccess;
+     }
+     if(type==NativeAdrenoMailboxType) {
+-        if(live_ && gMailbox && gMailboxOwner==this) {
++        const task_t comp=__atomic_load_n(&gCompositorTask,__ATOMIC_ACQUIRE);
++        if(live_ && gMailbox && gMailboxOwner==this && comp && current_task()==comp) {
+             gMailbox->retain();
              *memory=gMailbox;
              *options=kIOMapAnywhere;   /* ordinary cached memory: both sides are CPUs, so it is coherent */
              native_adreno_metal_diag.mb_maps=native_adreno_metal_diag.mb_maps+1;
@@ -874,7 +894,7 @@ index fe15901..07ccddc 100644
              return kIOReturnSuccess;
          }
          return kIOReturnNotReady;
-@@ -358,7 +478,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -358,7 +486,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
          IOLockUnlock(g.lock);
          return kIOReturnSuccess;
      }
@@ -883,7 +903,7 @@ index fe15901..07ccddc 100644
      if(backing) {
          /* The BO's pages are cached in the kernel and the GPU's PTEs are non-cacheable, so the client needs an uncached
           * view. A mapping of the buffer descriptor with a different cache mode is not reliable, so describe the same raw
-@@ -375,8 +495,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
+@@ -375,8 +503,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
              if(!ranges)status=kIOReturnNoMemory;
              else {
                  for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
@@ -895,7 +915,7 @@ index fe15901..07ccddc 100644
                  IODeleteData(ranges,IOAddressRange,count);
                  if(!descriptor)status=kIOReturnNoMemory;
                  else {
-@@ -421,30 +542,53 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -421,30 +550,53 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
      IOReturn status;
      if(method==NativeAdrenoMethodWaitFence && connection->live_ && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
@@ -964,7 +984,7 @@ index fe15901..07ccddc 100644
          if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
              if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                  if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
-@@ -454,6 +598,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -454,6 +606,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
      native_adreno_metal_diag.last_selector=method;
      native_adreno_metal_diag.last_status=uint32_t(status);
@@ -979,7 +999,21 @@ index fe15901..07ccddc 100644
      return status;
  }
  IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
-@@ -495,7 +647,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -462,11 +622,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+         return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
+     if(method==NativeAdrenoExportMethod) {
+         struct Piece {uint32_t generation,total,offset,bytes;};
+-        char caller[20]={};proc_selfname(caller,sizeof caller);
++        const task_t comp=__atomic_load_n(&gCompositorTask,__ATOMIC_ACQUIRE);
+         Piece piece{};
+         if(input && input_size>=sizeof(piece))memcpy(&piece,input,sizeof(piece));
+         const bool valid=!output_size && input && input_size>=sizeof(piece) && piece.bytes && piece.bytes<=NativeAdrenoExportMaxPiece &&
+-            input_size==sizeof(piece)+piece.bytes && !strncmp(caller,"backboardd",sizeof caller);
++            input_size==sizeof(piece)+piece.bytes && comp && current_task()==comp;
+         const int stored=valid && boot_log_export_put?boot_log_export_put(piece.generation,piece.total,piece.offset,
+             static_cast<const uint8_t *>(input)+sizeof(piece),piece.bytes):-1;
+         if(stored) {native_adreno_export_stats[1]=native_adreno_export_stats[1]+1;return kIOReturnBadArgument;}
+@@ -495,7 +655,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          NativeAdrenoAbiBoAllocReply reply{};
          native_adreno_metal_diag.inflight=method+1;
          IOLockLock(g.lock);
@@ -988,7 +1022,7 @@ index fe15901..07ccddc 100644
          IOLockUnlock(g.lock);
          native_adreno_metal_diag.inflight=0;
          native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
-@@ -522,7 +674,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -522,7 +682,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
          {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoMap),0,sizeof(NativeAdrenoAbiBoMapReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoFree),0,0},
@@ -997,7 +1031,7 @@ index fe15901..07ccddc 100644
          {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
          {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},
-@@ -533,13 +685,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -533,13 +693,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
          {&action,0,sizeof(NativeAdrenoAbiBoCpuMap),0,sizeof(NativeAdrenoAbiBoCpuMapReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
@@ -1028,7 +1062,7 @@ index fe15901..07ccddc 100644
      if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
          static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
          const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-@@ -684,17 +852,31 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -684,17 +860,31 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          connection->setProperty("NativeSandboxGrant",kOSBooleanTrue);
          native_adreno_metal_diag.grants=native_adreno_metal_diag.grants+1;
      }
@@ -1063,7 +1097,7 @@ index fe15901..07ccddc 100644
          connection->release();
          native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
          IOLockLock(g.lock);
-@@ -703,7 +885,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -703,7 +893,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          return refusal;
      }
      IOLockLock(g.lock);
@@ -1075,7 +1109,7 @@ index fe15901..07ccddc 100644
      IOLockUnlock(g.lock);
      native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
      *handler=connection;
-@@ -745,6 +930,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -745,6 +938,13 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
          return kIOReturnNoMemory;
      }
      g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
@@ -1089,7 +1123,7 @@ index fe15901..07ccddc 100644
      g.service=service;g.published=true;
      service->setName("NativeAdrenoGpu");
      service->registerService();
-@@ -759,3 +951,43 @@ extern "C" IOService *native_adreno_published_service()
+@@ -759,3 +959,43 @@ extern "C" IOService *native_adreno_published_service()
  {
      return g.service;
  }
