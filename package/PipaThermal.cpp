@@ -345,17 +345,31 @@ __attribute__((minsize)) void checkTsensIrqReadiness() {
           THM_TSENS1_IRQ_UPLOW_INTID, THM_TSENS1_IRQ_CRIT_INTID, r1);
 }
 
-void applyEpssTargets(const struct thm_governor_state &gov) {
+void writeEpssDomainOpp(void *vctx, unsigned row) {
+    volatile uint32_t *epss = static_cast<volatile uint32_t *>(vctx);
+    if (epss[THM_EPSS_REG_PERF_STATE / 4u] != row) {
+        epss[THM_EPSS_REG_PERF_STATE / 4u] = row;
+        dsbBarrier();
+    }
+}
+
+void applyEpssTargets(struct thm_governor_state &gov) {
     if (gMode < 2u) return;
+    const volatile uint32_t *activeMaskPtr =
+        (&pipa_cpu_active_mask != nullptr) ? &pipa_cpu_active_mask : nullptr;
     for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
         if (!gEpss[d] || gLuts[d].count == 0u) continue;
-        unsigned row = gov.target_row[d];
-        if (row >= gLuts[d].count) row = gLuts[d].count - 1u;
-        uint32_t cur = gEpss[d][THM_EPSS_REG_PERF_STATE / 4u];
-        if (cur != row) {
-            gEpss[d][THM_EPSS_REG_PERF_STATE / 4u] = row;
-            dsbBarrier();
-        }
+        unsigned resumeRow = __atomic_load_n(&gUtilResumeRow[d], __ATOMIC_ACQUIRE);
+        thm_util_commit_domain_opp(
+            d,
+            gUtilDvfsEnabled ? &gUtilGov : nullptr,
+            &gov,
+            &gLuts[d],
+            resumeRow,
+            &pipa_thermal_idle_dropped_mask,
+            activeMaskPtr,
+            writeEpssDomainOpp,
+            const_cast<uint32_t *>(gEpss[d]));
     }
     // Demand-proportional L3 EPSS (0x18590000) scaling with step hysteresis (pipa-l3-epss=<0|1>, default 1).
     if (gEpssL3 && gL3Valid && gL3WriteEnabled && gL3Lut.count > 0u) {
@@ -419,8 +433,6 @@ void thermalThread(void *, wait_result_t) {
                 ? __atomic_load_n(&pipa_cpu_active_mask, __ATOMIC_RELAXED)
                 : 0xFFu;
             thm_util_governor_step(&gUtilGov, &gGov, gLuts, lastActiveMask);
-            __atomic_store_n(&pipa_thermal_idle_dropped_mask,
-                             thm_util_idle_dropped_mask(&gUtilGov), __ATOMIC_RELEASE);
         } else {
             __atomic_store_n(&pipa_thermal_idle_dropped_mask, 0u, __ATOMIC_RELEASE);
         }

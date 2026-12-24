@@ -49,9 +49,9 @@ index 30cf966..9618850 100644
  	processor->current_is_bound = thread->bound_processor != PROCESSOR_NULL;
  	processor->current_is_eagerpreempt = thread_is_eager_preempt(thread);
 +	if ((unsigned)processor->cpu_id < 8u) {
-+		os_atomic_or(&pipa_cpu_active_mask, (1u << processor->cpu_id), relaxed);
++		os_atomic_or(&pipa_cpu_active_mask, (1u << processor->cpu_id), seq_cst);
 +		if (&pipa_thermal_idle_dropped_mask != NULL &&
-+		    os_atomic_load(&pipa_thermal_idle_dropped_mask, relaxed) != 0u &&
++		    os_atomic_load(&pipa_thermal_idle_dropped_mask, seq_cst) != 0u &&
 +		    &pipa_thermal_wake_cpu != NULL) {
 +			pipa_thermal_wake_cpu((uint32_t)processor->cpu_id);
 +		}

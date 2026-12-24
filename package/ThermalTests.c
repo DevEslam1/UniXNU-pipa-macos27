@@ -51,6 +51,36 @@ static void build_sm8250_luts(struct thm_epss_lut luts[THM_EPSS_DOMAINS]) {
     thm_epss_parse_lut(dom2_f, dom2_v, 6u, &luts[2]);
 }
 
+struct mock_epss_race_ctx {
+    unsigned writes[8];
+    unsigned write_count;
+    unsigned last_row;
+    unsigned mask_at_first_write;
+    int inject_wake_on_first_write;
+    volatile uint32_t *idle_dropped_mask;
+    volatile uint32_t *active_cpu_mask;
+    uint32_t wake_cpu_bit;
+    uint32_t wake_dom_bit;
+    unsigned wake_resume_row;
+};
+
+static void mock_epss_write(void *vctx, unsigned row) {
+    struct mock_epss_race_ctx *c = (struct mock_epss_race_ctx *)vctx;
+    if (c->write_count == 0u) {
+        c->mask_at_first_write = *c->idle_dropped_mask;
+    }
+    if (c->write_count < 8u) c->writes[c->write_count] = row;
+    c->write_count++;
+    c->last_row = row;
+    if (c->inject_wake_on_first_write && c->write_count == 1u) {
+        // Simulate scheduler waking CPU 7 concurrently during EPSS write:
+        // sets active bit, clears any prior idle-dropped bit, and writes resume_row
+        // right before/as thermalThread writes floor_row.
+        __atomic_fetch_or(c->active_cpu_mask, c->wake_cpu_bit, __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(c->idle_dropped_mask, ~c->wake_dom_bit, __ATOMIC_ACQ_REL);
+    }
+}
+
 int main(void) {
     // 1. Verify SM8250 TSENS & EPSS physical addresses and IRQs against sm8250.dtsi / pipa.dts:
     CHECK(THM_TSENS0_TM_BASE == 0x0c263000ULL);
@@ -694,6 +724,86 @@ int main(void) {
             CHECK(thm_util_domain_needs_wake(dm, 5u) == 1); // Gold dropped -> wake!
             CHECK(thm_util_domain_needs_wake(dm, 7u) == 1); // Prime dropped -> wake!
             CHECK(thm_util_domain_needs_wake(dm, 9u) == 0); // Out-of-range CPU
+        }
+
+        // Dekker + publish-after-write race tests (thermalThread vs pipa_thermal_wake_cpu):
+        {
+            struct thm_epss_lut prime_lut;
+            memset(&prime_lut, 0, sizeof(prime_lut));
+            prime_lut.count = 4u;
+            prime_lut.freq_khz[0] = 844800u;
+            prime_lut.freq_khz[1] = 1555200u;
+            prime_lut.freq_khz[2] = 2419200u;
+            prime_lut.freq_khz[3] = 3187200u;
+            prime_lut.min_khz = 844800u;
+            prime_lut.max_khz = 3187200u;
+
+            // (a) Normal idle-drop: bit 2 MUST NOT be published before write_opp(floor_row),
+            //     and MUST be published after write_opp(floor_row) when CPU 7 stays idle.
+            struct thm_util_gov_state ust;
+            struct thm_governor_state gov;
+            memset(&ust, 0, sizeof(ust));
+            memset(&gov, 0, sizeof(gov));
+            ust.idle_dropped[2] = 1u;
+            ust.idle_streak[2] = THM_UTIL_IDLE_DROP_SAMPLES;
+            gov.target_row[2] = 0u;
+            gov.target_khz[2] = prime_lut.freq_khz[0];
+            volatile uint32_t dropped_mask = 0u;
+            volatile uint32_t active_mask = 0x0Fu; // Prime (bit 7) idle
+            struct mock_epss_race_ctx rctx;
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.idle_dropped_mask = &dropped_mask;
+            rctx.active_cpu_mask = &active_mask;
+            int rolled = thm_util_commit_domain_opp(2u, &ust, &gov, &prime_lut, 3u,
+                                                    &dropped_mask, &active_mask,
+                                                    mock_epss_write, &rctx);
+            CHECK(rolled == 0);
+            CHECK(rctx.write_count == 1u && rctx.writes[0] == 0u);
+            CHECK((rctx.mask_at_first_write & (1u << 2)) == 0u); // publish-after-write!
+            CHECK((dropped_mask & (1u << 2)) != 0u);
+            CHECK(ust.idle_dropped[2] == 1u);
+
+            // (b) Pre-write wake race: CPU 7 wakes between thm_util_governor_step and
+            //     applyEpssTargets -> floor_row is NEVER written; resume_row (3) is written.
+            active_mask = 0x8Fu; // CPU 7 active
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.idle_dropped_mask = &dropped_mask;
+            rctx.active_cpu_mask = &active_mask;
+            rolled = thm_util_commit_domain_opp(2u, &ust, &gov, &prime_lut, 3u,
+                                                &dropped_mask, &active_mask,
+                                                mock_epss_write, &rctx);
+            CHECK(rolled == 1);
+            CHECK(rctx.write_count == 1u && rctx.writes[0] == 3u && rctx.last_row == 3u);
+            CHECK((dropped_mask & (1u << 2)) == 0u);
+            CHECK(ust.idle_dropped[2] == 0u && ust.idle_streak[2] == 0u);
+            CHECK(gov.target_row[2] == 3u && gov.target_khz[2] == 3187200u);
+
+            // (c) Mid-write wake race: CPU 7 wakes DURING write_opp(floor_row) (the exact
+            //     interleaving where pipa_thermal_wake_cpu restored OPP and thermalThread
+            //     wrote the stale idle-floor row) -> Dekker re-check detects active CPU 7
+            //     and restores resume_row (3) as the final write.
+            ust.idle_dropped[2] = 1u;
+            ust.idle_streak[2] = THM_UTIL_IDLE_DROP_SAMPLES;
+            gov.target_row[2] = 0u;
+            gov.target_khz[2] = prime_lut.freq_khz[0];
+            dropped_mask = (1u << 2); // stale bit from previous poll
+            active_mask = 0x0Fu;      // idle at pre-check
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.idle_dropped_mask = &dropped_mask;
+            rctx.active_cpu_mask = &active_mask;
+            rctx.inject_wake_on_first_write = 1;
+            rctx.wake_cpu_bit = (1u << 7);
+            rctx.wake_dom_bit = (1u << 2);
+            rctx.wake_resume_row = 3u;
+            rolled = thm_util_commit_domain_opp(2u, &ust, &gov, &prime_lut, 3u,
+                                                &dropped_mask, &active_mask,
+                                                mock_epss_write, &rctx);
+            CHECK(rolled == 1);
+            CHECK(rctx.write_count == 2u && rctx.writes[0] == 0u && rctx.writes[1] == 3u);
+            CHECK(rctx.last_row == 3u);
+            CHECK((dropped_mask & (1u << 2)) == 0u);
+            CHECK(ust.idle_dropped[2] == 0u && ust.idle_streak[2] == 0u);
+            CHECK(gov.target_row[2] == 3u && gov.target_khz[2] == 3187200u);
         }
 
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, IRQ 538-541, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + aux + kIOPMOverTemp)");
