@@ -1730,12 +1730,16 @@ void dpu6BackendReserveScanout(void *, const native_dpu::SurfaceKey *keys, uint3
 
 bool dpu6BackendScanoutBusy(void *, uint64_t surfaceKey) {
     if (surfaceKey == 0ULL) return false;
-    dpu6_ml_surface_key_t mlKey = {};
-    mlKey.handle = surfaceKey;
-    mlKey.anchor_pa = surfaceKey;
-    if (surfaceKey <= 0xffffffffULL) mlKey.iova = static_cast<uint32_t>(surfaceKey);
+    dpu6_ml_surface_key_t byHandle = {};
+    byHandle.handle = surfaceKey;
+    dpu6_ml_surface_key_t byPa = {};
+    byPa.anchor_pa = surfaceKey;
+    dpu6_ml_surface_key_t byIova = {};
+    if (surfaceKey <= 0xffffffffULL) byIova.iova = static_cast<uint32_t>(surfaceKey);
     if (gDisp.lock) IOLockLock(gDisp.lock);
-    const bool busy = dpu6_ml_busy_contains(&gDpu6Ml.busy, &mlKey) != 0;
+    const bool busy = (dpu6_ml_busy_contains(&gDpu6Ml.busy, &byHandle) != 0) ||
+                      (dpu6_ml_busy_contains(&gDpu6Ml.busy, &byPa) != 0) ||
+                      (byIova.iova != 0u && dpu6_ml_busy_contains(&gDpu6Ml.busy, &byIova) != 0);
     if (gDisp.lock) IOLockUnlock(gDisp.lock);
     return busy;
 }

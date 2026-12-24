@@ -960,7 +960,7 @@ static inline int dpu6_ml_key_valid(const dpu6_ml_surface_key_t *k) {
 
 static inline int dpu6_ml_key_eq(const dpu6_ml_surface_key_t *a, const dpu6_ml_surface_key_t *b) {
     if (!a || !b) return 0;
-    if (a->handle != 0ULL && b->handle != 0ULL && a->handle == b->handle) return 1;
+    if (a->handle != 0ULL && b->handle != 0ULL) return (a->handle == b->handle) ? 1 : 0;
     if (a->anchor_pa != 0ULL && b->anchor_pa != 0ULL && a->anchor_pa == b->anchor_pa) return 1;
     if (a->iova != 0u && b->iova != 0u && a->iova == b->iova) return 1;
     return 0;

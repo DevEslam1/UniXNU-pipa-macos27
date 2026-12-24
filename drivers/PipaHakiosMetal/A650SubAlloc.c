@@ -114,7 +114,7 @@ int a650_suballoc_alloc(a650_suballoc_t *sa, size_t size, size_t align,
 void a650_suballoc_mark_fence(a650_suballoc_t *sa, uint32_t fence) {
     if (!sa || sa->slab_count == 0u || fence == 0u) return;
     a650_suballoc_slab_t *cur = &sa->slabs[sa->cur_slab];
-    if (fence > cur->last_fence) cur->last_fence = fence;
+    if (cur->last_fence == 0u || (int32_t)(fence - cur->last_fence) > 0) cur->last_fence = fence;
 }
 
 uint32_t a650_suballoc_retire_fence(a650_suballoc_t *sa, uint32_t completed_fence) {

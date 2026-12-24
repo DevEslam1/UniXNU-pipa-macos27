@@ -51,6 +51,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) a650_scache_t *shaderCache;
 @property (nonatomic, readonly) a650_suballoc_t *subAlloc;
 @property (nonatomic, readonly) a650_hazard_tracker_t *hazardTracker;
+@property (nonatomic, readonly) NSObject *scacheLock;
+@property (nonatomic, readonly) NSObject *subAllocLock;
+@property (nonatomic, readonly) NSObject *hazardLock;
 @property (nonatomic, readonly) BOOL xr10Enabled;
 
 // Standard Metal.framework plugin entrypoint invoked by Metal when loading MetalPluginClassName:

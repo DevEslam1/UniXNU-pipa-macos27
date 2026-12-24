@@ -218,6 +218,7 @@ enum a650_pm4_opcode {
 
 enum a650_event_type {
     A650_EVT_CACHE_FLUSH_TS         = 4u,
+    A650_EVT_CACHE_FLUSH            = 6u,
     A650_EVT_RB_DONE_TS             = 22u,
     A650_EVT_PC_CCU_INV_DEPTH       = 24u,
     A650_EVT_PC_CCU_INV_COLOR       = 25u,

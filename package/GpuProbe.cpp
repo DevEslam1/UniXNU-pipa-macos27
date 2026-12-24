@@ -1496,13 +1496,16 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     uint32_t fence = 0;
     status = init.run(&gRio, ring, &config, &fence, false);
     if (status) return fail(3, status);
-    status = ring->idle(&gClock, 250000);
+    // gpuRestart() runs under g.lock; use a spin-only clock so idle() never calls thread_block() holding g.lock.
+    NativeAdrenoRingClock spinClock = gClock;
+    spinClock.idle = nullptr;
+    status = ring->idle(&spinClock, 250000);
     if (status) return fail(4, status);
     if (native_gpu_zap[0] == 7) {
         uint32_t words[2] = {};
         if (AdrenoPM4Type7(0x66, 1, &words[0]) != AdrenoPM4Success) return fail(5, kIOReturnInternalError);
         status = ring->submitUnfenced(words, 2);
-        if (!status) status = ring->idle(&gClock, 250000);
+        if (!status) status = ring->idle(&spinClock, 250000);
         if (status) return fail(5, status);
     }
     (void)gpuBankFaultEnd(0u);

@@ -162,9 +162,18 @@ static int lower_air_function_to_nir(llvm::Function &fn,
         return nullptr;
     };
 
-    // Map stage entry arguments to NIR inputs / system values.
+    // Map stage entry arguments to NIR inputs / system values, and record pointer bindings.
+    std::unordered_map<const llvm::Value *, uint32_t> ssbo_bindings;
+    std::unordered_map<const llvm::Value *, uint32_t> ubo_bindings;
+    uint32_t next_ssbo_binding = 0u;
+    uint32_t next_ubo_binding = 0u;
     unsigned in_loc = 0;
     for (llvm::Argument &arg : fn.args()) {
+        if (arg.getType()->isPointerTy()) {
+            unsigned pas = arg.getType()->getPointerAddressSpace();
+            if (pas == 1u) ssbo_bindings[&arg] = next_ssbo_binding++;
+            else if (pas == 2u) ubo_bindings[&arg] = next_ubo_binding++;
+        }
         if (stage == MESA_SHADER_VERTEX) {
             nir_variable *var = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "vs_in");
             var->data.location = VERT_ATTRIB_GENERIC0 + in_loc++;
@@ -324,29 +333,52 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 vmap[&inst] = nir_f2f32(&b, src);
             } else if (const auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
                 unsigned as = ld->getPointerAddressSpace();
+                const llvm::Value *base = ld->getPointerOperand()->stripPointerCasts();
                 nir_def *off = nir_imm_int(&b, 0);
                 if (as == 3u) {
-                    // Metal threadgroup shared memory (addrspace 3)
+                    // Only lower proven zero-offset shared pointers; reject non-zero GEPs.
+                    if (!llvm::isa<llvm::GlobalVariable>(base) && !llvm::isa<llvm::Argument>(base)) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
                     vmap[&inst] = nir_load_shared(&b, 1, 32, off);
                 } else if (as == 2u) {
-                    // Metal constant/UBO buffer (addrspace 2)
-                    vmap[&inst] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                    auto bit = ubo_bindings.find(base);
+                    if (bit == ubo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    vmap[&inst] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, (int32_t)bit->second), off, .align_mul = 16);
                 } else if (as == 1u) {
-                    // Metal device/SSBO buffer (addrspace 1)
-                    vmap[&inst] = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                    auto bit = ssbo_bindings.find(base);
+                    if (bit == ssbo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    vmap[&inst] = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, (int32_t)bit->second), off, .align_mul = 16);
                 } else {
                     ralloc_free(b.shader);
                     return -ENOSYS;
                 }
             } else if (const auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
                 unsigned as = st->getPointerAddressSpace();
+                const llvm::Value *base = st->getPointerOperand()->stripPointerCasts();
                 nir_def *val = get_val(st->getValueOperand());
                 if (!val) { ralloc_free(b.shader); return -ENOSYS; }
                 nir_def *off = nir_imm_int(&b, 0);
                 if (as == 3u) {
+                    if (!llvm::isa<llvm::GlobalVariable>(base) && !llvm::isa<llvm::Argument>(base)) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
                     nir_store_shared(&b, val, off, .write_mask = 0x1u);
                 } else if (as == 1u) {
-                    nir_store_ssbo(&b, val, nir_imm_int(&b, 0), off, .write_mask = 0xFu);
+                    auto bit = ssbo_bindings.find(base);
+                    if (bit == ssbo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    nir_store_ssbo(&b, val, nir_imm_int(&b, (int32_t)bit->second), off, .write_mask = 0xFu);
                 } else {
                     ralloc_free(b.shader);
                     return -ENOSYS;

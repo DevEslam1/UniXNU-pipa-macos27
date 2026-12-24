@@ -765,7 +765,7 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
         a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
         a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
     } else {
-        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
     }
     a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_END);
 
@@ -783,7 +783,7 @@ int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32
     if (ts_iova != 0ULL) {
         a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
     } else {
-        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
     }
     return cb->pm4.overflow ? -12 : 0;
 }
@@ -1110,7 +1110,7 @@ int pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_
     if (ts_iova != 0ULL) {
         a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
     } else {
-        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
     }
     return cb->pm4.overflow ? -12 : 0;
 }

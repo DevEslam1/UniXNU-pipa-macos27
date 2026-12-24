@@ -20,16 +20,21 @@ driver = next((p for p in (DEVICE / 'drivers/Adreno650', ROOT / 'drivers/Adreno6
 # On a fresh recursive clone (drivers/Adreno650 pinned to upstream 01db67e), stage a patched copy
 # inside build/adreno650/src without mutating the submodule working tree.
 local_patch = next((p for p in (DEVICE / 'patches/adreno650-pipa-local.patch', ROOT / 'patches/adreno650-pipa-local.patch') if p.is_file()), None)
-if local_patch is not None and not (driver / 'NativeAdrenoViewLifetime.h').is_file():
+if local_patch is not None:
     staged_driver = out / 'src'
     if staged_driver.exists():
         shutil.rmtree(staged_driver)
     shutil.copytree(driver, staged_driver, ignore=shutil.ignore_patterns('.git'))
-    res = subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(local_patch)],
-                         cwd=staged_driver, capture_output=True, text=True)
-    if res.returncode:
-        sys.exit(f'Failed to apply {local_patch} to staged Adreno650 copy:\n{res.stdout}\n{res.stderr}')
-    print(f'Applied {local_patch.name} to staged {staged_driver}')
+    already = subprocess.run(['patch', '-p1', '--batch', '-R', '--dry-run', '-i', str(local_patch)],
+                             cwd=staged_driver, capture_output=True, text=True)
+    if already.returncode == 0:
+        print(f'{local_patch.name} already applied identically in {driver}')
+    else:
+        res = subprocess.run(['patch', '-p1', '--batch', '--forward', '-i', str(local_patch)],
+                             cwd=staged_driver, capture_output=True, text=True)
+        if res.returncode:
+            sys.exit(f'Failed to apply {local_patch} to staged Adreno650 copy (reset {driver} to clean upstream):\n{res.stdout}\n{res.stderr}')
+        print(f'Applied {local_patch.name} to staged {staged_driver}')
     driver = staged_driver
 smmu_dir = next((p for p in (ROOT / 'kits/ArmSmmu4K', DEVICE / 'kits/ArmSmmu4K') if list(p.glob('ArmSmmu4K*.c'))), ROOT / 'kits/ArmSmmu4K')
 sources = sorted(smmu_dir.glob('ArmSmmu4K*.c')) + [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']

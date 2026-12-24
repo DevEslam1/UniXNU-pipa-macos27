@@ -179,8 +179,14 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
     a650_scache_v3_hdr_t hdr;
     size_t cached_bytes = 0;
     BOOL loaded_from_cache = NO;
+    int cacheHit = -1;
+    if (blob) {
+        @synchronized (dev.scacheLock) {
+            cacheHit = a650_scache_get_hdr(dev.shaderCache, key, &hdr, blob, max_blob, &cached_bytes);
+        }
+    }
     if (blob &&
-        a650_scache_get_hdr(dev.shaderCache, key, &hdr, blob, max_blob, &cached_bytes) == 0 &&
+        cacheHit == 0 &&
         pipa_hm_validate_shader_cache_v3_full(dev.hmDevice, &hdr, blob, cached_bytes) == 0 &&
         a650_ir3_deserialize(blob, cached_bytes, prog_out) == 0 &&
         a650_ir3_validate_for_hw(prog_out) == 0) {
@@ -209,7 +215,9 @@ static BOOL compile_and_upload_ir3(PipaMTLDevice *dev, PipaMTLFunction *fn,
         }
         size_t compact_len = 0;
         if (blob && a650_ir3_serialize(prog_out, blob, max_blob, &compact_len) == 0) {
-            (void)a650_scache_put(dev.shaderCache, key, 0u, blob, compact_len);
+            @synchronized (dev.scacheLock) {
+                (void)a650_scache_put(dev.shaderCache, key, 0u, blob, compact_len);
+            }
         }
     }
     free(blob);
@@ -306,7 +314,13 @@ PIPA_LABEL_AND_FORWARD()
 
 - (BOOL)uploadDescriptorToGPU:(PipaMTLDevice *)device {
     a650_suballoc_slice_t sl;
-    if (device.subAlloc && a650_suballoc_alloc(device.subAlloc, sizeof(_texDesc), 64u, &sl) == 0) {
+    int saRc = -1;
+    if (device.subAlloc) {
+        @synchronized (device.subAllocLock) {
+            saRc = a650_suballoc_alloc(device.subAlloc, sizeof(_texDesc), 64u, &sl);
+        }
+    }
+    if (saRc == 0) {
         memcpy(sl.cpu_ptr, &_texDesc, sizeof(_texDesc));
         _descBo = sl.bo;
         _descGpuAddress = sl.gpu_iova;
@@ -521,16 +535,27 @@ PIPA_LABEL_AND_FORWARD()
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
     (void)bytesPerImage; (void)level; (void)slice;
-    if (!pixelBytes || !_cpuBacking) return;
+    if (!pixelBytes || (!_iosurface && !_cpuBacking)) return;
     uint32_t cpp = mtl_pixel_format_cpp(_pixelFormat);
-    const uint8_t *src = (const uint8_t *)_cpuBacking;
-    uint8_t *dst = (uint8_t *)pixelBytes;
-    NSUInteger rowBytesCopy = region.size.width * cpp;
-    for (NSUInteger y = 0; y < region.size.height && (region.origin.y + y) < _height; ++y) {
-        const uint8_t *srow = src + (region.origin.y + y) * _bo.row_bytes + region.origin.x * cpp;
-        uint8_t *drow = dst + y * bytesPerRow;
-        memcpy(drow, srow, rowBytesCopy);
+    const uint8_t *src = NULL;
+    NSUInteger srcPitch = _bo.row_bytes;
+    if (_iosurface) {
+        IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL);
+        src = (const uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
+        srcPitch = IOSurfaceGetBytesPerRow(_iosurface);
+    } else {
+        src = (const uint8_t *)_cpuBacking;
     }
+    if (src) {
+        uint8_t *dst = (uint8_t *)pixelBytes;
+        NSUInteger rowBytesCopy = region.size.width * cpp;
+        for (NSUInteger y = 0; y < region.size.height && (region.origin.y + y) < _height; ++y) {
+            const uint8_t *srow = src + (region.origin.y + y) * srcPitch + region.origin.x * cpp;
+            uint8_t *drow = dst + y * bytesPerRow;
+            memcpy(drow, srow, rowBytesCopy);
+        }
+    }
+    if (_iosurface) IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 }
 @end
 
@@ -554,7 +579,13 @@ PIPA_LABEL_AND_FORWARD()
         int clamp = (!desc || desc.sAddressMode == MTLSamplerAddressModeClampToEdge) ? 1 : 0;
         a650_encode_tex_samp(&_sampDesc, lin, clamp);
         a650_suballoc_slice_t sl;
-        if (device.subAlloc && a650_suballoc_alloc(device.subAlloc, sizeof(_sampDesc), 16u, &sl) == 0) {
+        int saRc = -1;
+        if (device.subAlloc) {
+            @synchronized (device.subAllocLock) {
+                saRc = a650_suballoc_alloc(device.subAlloc, sizeof(_sampDesc), 16u, &sl);
+            }
+        }
+        if (saRc == 0) {
             memcpy(sl.cpu_ptr, &_sampDesc, sizeof(_sampDesc));
             _bo = sl.bo;
             _gpuAddress = sl.gpu_iova;
@@ -921,7 +952,11 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
         if ([self emitTileDraws:&tmpIb2] == 0 && tmpIb2.pm4.count > 0u) {
             a650_suballoc_slice_t ib2Slice;
             size_t ib2Bytes = (size_t)tmpIb2.pm4.count * 4u;
-            if (a650_suballoc_alloc(_cmdBuf.pipaDevice.subAlloc, ib2Bytes, 16u, &ib2Slice) == 0) {
+            int ib2Rc = -1;
+            @synchronized (_cmdBuf.pipaDevice.subAllocLock) {
+                ib2Rc = a650_suballoc_alloc(_cmdBuf.pipaDevice.subAlloc, ib2Bytes, 16u, &ib2Slice);
+            }
+            if (ib2Rc == 0) {
                 memcpy(ib2Slice.cpu_ptr, tmpIb2.words, ib2Bytes);
                 (void)pipa_hm_cmd_use_bo(_cmdBuf.hmCmdBuf, &ib2Slice.bo, 0);
                 pdesc.ib2_iova   = ib2Slice.gpu_iova;
@@ -1044,7 +1079,9 @@ static int replay_recorded_draws(pipa_hm_cmdbuf_t *cb, uint32_t tx, uint32_t ty,
         uint32_t access = ((usage & MTLResourceUsageWrite) ? A650_HAZARD_WRITE : 0u) |
                           ((usage & (MTLResourceUsageRead | MTLResourceUsageSample)) ? A650_HAZARD_READ : 0u);
         uint32_t wf = 0u;
-        (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+        @synchronized (_cmdBuf.pipaDevice.hazardLock) {
+            (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+        }
     }
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
@@ -1231,9 +1268,11 @@ PIPA_LABEL_AND_FORWARD()
     (void)offset; (void)index;
     if ([buffer isKindOfClass:[PipaMTLBuffer class]] && _cmdBuf.pipaDevice.hazardTracker) {
         uint32_t wf = 0u;
-        (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
-                                   ((PipaMTLBuffer *)buffer).bo.handle,
-                                   A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+        @synchronized (_cmdBuf.pipaDevice.hazardLock) {
+            (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
+                                       ((PipaMTLBuffer *)buffer).bo.handle,
+                                       A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+        }
     }
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { (void)offset; (void)index; }
@@ -1255,9 +1294,11 @@ PIPA_LABEL_AND_FORWARD()
     (void)index;
     if ([texture isKindOfClass:[PipaMTLTexture class]] && _cmdBuf.pipaDevice.hazardTracker) {
         uint32_t wf = 0u;
-        (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
-                                   ((PipaMTLTexture *)texture).bo.handle,
-                                   A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+        @synchronized (_cmdBuf.pipaDevice.hazardLock) {
+            (void)a650_hazard_track_bo(_cmdBuf.pipaDevice.hazardTracker,
+                                       ((PipaMTLTexture *)texture).bo.handle,
+                                       A650_HAZARD_READ | A650_HAZARD_WRITE, 0u, &wf);
+        }
     }
 }
 - (void)setTextures:(const id<MTLTexture> _Nullable * _Nonnull)textures withRange:(NSRange)range {
@@ -1288,7 +1329,9 @@ PIPA_LABEL_AND_FORWARD()
         uint32_t access = ((usage & MTLResourceUsageWrite) ? A650_HAZARD_WRITE : 0u) |
                           ((usage & (MTLResourceUsageRead | MTLResourceUsageSample)) ? A650_HAZARD_READ : 0u);
         uint32_t wf = 0u;
-        (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+        @synchronized (_cmdBuf.pipaDevice.hazardLock) {
+            (void)a650_hazard_track_bo(ht, h, access ? access : A650_HAZARD_READ, 0u, &wf);
+        }
     }
 }
 - (void)useResources:(const id<MTLResource> _Nonnull * _Nonnull)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
@@ -1415,8 +1458,10 @@ PIPA_LABEL_AND_FORWARD()
 
     if (presentTex && _device.hazardTracker) {
         uint32_t wf = 0u;
-        (void)a650_hazard_track_bo(_device.hazardTracker, presentTex.bo.handle,
-                                   A650_HAZARD_SCANOUT, 0u, &wf);
+        @synchronized (_device.hazardLock) {
+            (void)a650_hazard_track_bo(_device.hazardTracker, presentTex.bo.handle,
+                                       A650_HAZARD_SCANOUT, 0u, &wf);
+        }
     }
 
     if (_cb.pm4.count > 0u) {
@@ -1426,8 +1471,10 @@ PIPA_LABEL_AND_FORWARD()
     }
 
     if (_fence && _device.hazardTracker) {
-        a650_hazard_submit_fence(_device.hazardTracker, _fence, _cb.bo_count,
-                                 (uint64_t)(_kernelStartTime * 1e9), presentTex ? 1u : 0u);
+        @synchronized (_device.hazardLock) {
+            a650_hazard_submit_fence(_device.hazardTracker, _fence, _cb.bo_count,
+                                     (uint64_t)(_kernelStartTime * 1e9), presentTex ? 1u : 0u);
+        }
     }
 
     _kernelEndTime = CFAbsoluteTimeGetCurrent();
@@ -1443,12 +1490,20 @@ PIPA_LABEL_AND_FORWARD()
             self->_gpuStartTime = CFAbsoluteTimeGetCurrent();
             if (waitFence) {
                 int wrc = pipa_hm_wait_fence(dev.hmDevice, waitFence, 2000000000ULL);
-                if (wrc != 0 && dev.hazardTracker) {
-                    (void)a650_hazard_note_timeout(dev.hazardTracker, waitFence);
-                } else if (dev.hazardTracker) {
-                    (void)a650_hazard_retire_fence(dev.hazardTracker, waitFence);
+                if (dev.hazardTracker) {
+                    @synchronized (dev.hazardLock) {
+                        if (wrc != 0) {
+                            (void)a650_hazard_note_timeout(dev.hazardTracker, waitFence);
+                        } else {
+                            (void)a650_hazard_retire_fence(dev.hazardTracker, waitFence);
+                        }
+                    }
                 }
-                if (dev.subAlloc) (void)a650_suballoc_retire_fence(dev.subAlloc, waitFence);
+                if (dev.subAlloc) {
+                    @synchronized (dev.subAllocLock) {
+                        (void)a650_suballoc_retire_fence(dev.subAlloc, waitFence);
+                    }
+                }
             }
             if (presentTex) {
                 pipa_hm_bo_t pbo = presentTex.bo;
@@ -1474,7 +1529,11 @@ PIPA_LABEL_AND_FORWARD()
     if (!_fence) _fence = [_device flushPendingBatch];
     if (_fence) {
         (void)pipa_hm_wait_fence(_device.hmDevice, _fence, 2000000000ULL);
-        if (_device.subAlloc) (void)a650_suballoc_retire_fence(_device.subAlloc, _fence);
+        if (_device.subAlloc) {
+            @synchronized (_device.subAllocLock) {
+                (void)a650_suballoc_retire_fence(_device.subAlloc, _fence);
+            }
+        }
     }
 }
 - (id<MTLDevice>)device { return _device; }
@@ -1934,6 +1993,9 @@ typedef struct {
     a650_scache_t _scache;
     a650_suballoc_t _subAlloc;
     a650_hazard_tracker_t _hazardTracker;
+    NSObject *_scacheLock;
+    NSObject *_subAllocLock;
+    NSObject *_hazardLock;
     BOOL _xr10Enabled;
     pipa_ib_ring_slot_t _ibRing[PIPA_IB_RING_SLOTS];
     uint32_t _ibRingCursor;
@@ -1953,15 +2015,16 @@ typedef struct {
 - (a650_scache_t *)shaderCache { return &_scache; }
 - (a650_suballoc_t *)subAlloc { return &_subAlloc; }
 - (a650_hazard_tracker_t *)hazardTracker { return &_hazardTracker; }
+- (NSObject *)scacheLock { return _scacheLock; }
+- (NSObject *)subAllocLock { return _subAllocLock; }
+- (NSObject *)hazardLock { return _hazardLock; }
 - (BOOL)xr10Enabled { return _xr10Enabled; }
 
 - (nullable instancetype)initWithAcceleratorPort:(io_service_t)acceleratorPort {
     if ((self = [super init])) {
-        // Keep self retained so -[IOGPUMetalDevice dealloc] never tears down uninitialized superclass state.
-        static NSMutableArray *sKept;
-        static dispatch_once_t sOnce;
-        dispatch_once(&sOnce, ^{ sKept = [NSMutableArray array]; });
-        @synchronized (sKept) { [sKept addObject:self]; }
+        _scacheLock = [NSObject new];
+        _subAllocLock = [NSObject new];
+        _hazardLock = [NSObject new];
         if (acceleratorPort) IOObjectRetain(acceleratorPort);
         _acceleratorPort = acceleratorPort;
         fprintf(stderr, "PipaMTLDevice: initWithAcceleratorPort(%u) enter\n", (unsigned)acceleratorPort);
@@ -2008,6 +2071,11 @@ typedef struct {
         dispatch_queue_attr_t psoAttr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
         _psoCompileQueue = dispatch_queue_create("com.pipa.hakios.metal.pso", psoAttr);
+        // Retain only after open & scope checks succeed so failed init does not leak self.
+        static NSMutableArray *sKept;
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{ sKept = [NSMutableArray array]; });
+        @synchronized (sKept) { [sKept addObject:self]; }
         fprintf(stderr, "PipaMTLDevice: init done sc=%d sa=%d self=%p\n", scRc, saRc, (__bridge void *)self);
         fflush(stderr);
     }
@@ -2034,7 +2102,9 @@ typedef struct {
     _ibRingCursor++;
     if (slot->lastFence != 0u) {
         (void)pipa_hm_wait_fence(&_hmDev, slot->lastFence, 2000000000ULL);
-        (void)a650_suballoc_retire_fence(&_subAlloc, slot->lastFence);
+        @synchronized (_subAllocLock) {
+            (void)a650_suballoc_retire_fence(&_subAlloc, slot->lastFence);
+        }
         slot->lastFence = 0u;
     }
     if (slot->capBytes < need) {
@@ -2052,7 +2122,9 @@ typedef struct {
     uint32_t fence = 0u;
     if (pipa_hm_cmd_commit(cb, &slot->bo, &fence) != 0) return NO;
     slot->lastFence = fence;
-    a650_suballoc_mark_fence(&_subAlloc, fence);
+    @synchronized (_subAllocLock) {
+        a650_suballoc_mark_fence(&_subAlloc, fence);
+    }
     if (fenceOut) *fenceOut = fence;
     return YES;
 }

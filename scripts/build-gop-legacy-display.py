@@ -489,17 +489,14 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
         _gmu_p=next((p for p in (
             Path(os.environ['PIPA_GMU_FIRMWARE']) if os.environ.get('PIPA_GMU_FIRMWARE') else None,
             ROOT/'.cache/firmware/gpu/a650_gmu.bin',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_gmu.bin'),
         ) if p and p.is_file()),None)
         _sqe_p=next((p for p in (
             Path(os.environ['PIPA_SQE_FIRMWARE']) if os.environ.get('PIPA_SQE_FIRMWARE') else None,
             ROOT/'.cache/firmware/linux-firmware/a650_sqe.fw',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_sqe.fw'),
         ) if p and p.is_file()),None)
         _zap_p=next((p for p in (
             Path(os.environ['PIPA_ZAP_FIRMWARE']) if os.environ.get('PIPA_ZAP_FIRMWARE') else None,
             ROOT/'.cache/firmware/gpu/a650_zap.elf',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_zap.elf'),
         ) if p and p.is_file()),None)
         _use_macos27_gpu=bool(_gmu_p and _sqe_p and _zap_p and (ROOT/'kits/pipa/GpuProbe.cpp').is_file())
         _use_macos27_accel=False
@@ -1744,8 +1741,12 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             blob=fw_path.read_bytes()
             if check_elf:
                 require(len(blob)>=52 and blob[:5]==b'\x7fELF\x01',f'{fw_path} is not a 32-bit ELF')
-            else:
+            elif stem=='SqeFirmware':
                 require(len(blob)>=8 and len(blob)%4==0,f'{fw_path} is not an SQE image')
+                _sqe_ver=int.from_bytes(blob[4:8],'little')&0xfff
+                require(_sqe_ver>=0x095,f'{fw_path} SQE version 0x{_sqe_ver:03x} < 0x095 (use linux-firmware qcom/a650_sqe.fw)')
+            else:
+                require(len(blob)>=16 and len(blob)%4==0,f'{fw_path} is not a GMU block image')
             fw_c=fp_dir/f'{stem}.c';fw_o=fp_dir/f'{stem}.o'
             fw_c.write_text(
                 f'// {fw_path.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
@@ -2251,6 +2252,8 @@ sqe_firmware=Path(os.environ.get('PIPA_SQE_FIRMWARE') or ROOT/'.cache/firmware/l
 require(sqe_firmware.is_file(),f'Missing the SQE firmware {sqe_firmware} (linux-firmware\'s qcom/a650_sqe.fw from git.kernel.org)')
 sqe_blob=sqe_firmware.read_bytes()
 require(len(sqe_blob)>=8 and len(sqe_blob)%4==0,f'{sqe_firmware} is not an SQE image')
+_sqe_ver=int.from_bytes(sqe_blob[4:8],'little')&0xfff
+require(_sqe_ver>=0x095,f'{sqe_firmware} SQE version 0x{_sqe_ver:03x} < 0x095 (use linux-firmware qcom/a650_sqe.fw)')
 sqe_c=touch_dir/'SqeFirmware.c'
 sqe_c.write_text(f'// {sqe_firmware.name}, sha256 {hashlib.sha256(sqe_blob).hexdigest()}\n#include <stdint.h>\n'
                  'const uint8_t native_gpu_sqe_firmware[] __attribute__((aligned(16))) = {'+','.join(map(str,sqe_blob))+'};\n'
