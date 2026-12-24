@@ -139,7 +139,7 @@ static void test_xr10_and_intf_format(void) {
     CHECK(dpu6_is_xr10_format(DPU6_FMT_XR10) == 1);
     CHECK(dpu6_is_xr10_format(DPU6_FMT_BGRA8) == 0);
     CHECK(dpu6_select_intf_panel_format(0) == 0x0000213fu);
-    CHECK(dpu6_select_intf_panel_format(1) == 0x00002115u);
+    CHECK(dpu6_select_intf_panel_format(1) == 0x0000213fu);
 
     uint64_t bytes = 7424ULL * 2880ULL;
     CHECK(dpu6_validate_xr10_surface(DPU6_FMT_XR10, 1u, 1800u, 2880u, 7424u, bytes) == 1);
@@ -383,6 +383,10 @@ int main(void) {
     CHECK(dpu6_is_xr10_format(DPU6_FMT_XR10_W30R) == 1);
     CHECK(dpu6_is_xr10_format(DPU6_FMT_L10R) == 1);
     CHECK(dpu6_is_xr10_format(0x42475241u) == 0);
+    CHECK(DPU6_MDSS_UBWC4_CTRL_2_SM8250 == 2u);
+    CHECK(DPU6_MDSS_UBWC4_PRED_SM8250 == 1u);
+    CHECK(dpu6_select_sspp_format(0) == 0x000237ffu);
+    CHECK(dpu6_select_sspp_format(1) == 0x000277ffu);
     CHECK(dpu6_select_sspp_format(0) == DPU6_SSPP_FMT_BGRA8888);
     CHECK(dpu6_select_sspp_format(1) == DPU6_SSPP_FMT_ARGB2101010);
     CHECK(dpu6_select_sspp_unpack(0) == DPU6_SSPP_UNPACK_BGRA);

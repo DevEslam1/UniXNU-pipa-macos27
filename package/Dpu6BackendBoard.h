@@ -83,8 +83,8 @@ extern "C" {
 // Linux msm_mdss.c msm_mdss_setup_ubwc_dec_40() for qcom,sm8250-mdss:
 //   (swizzle=6 & 7) | (ubwc_static=1 << 3) | ((hbb=16 - 13) << 4) | (macrotile=1 << 12) = 0x103E
 #define DPU6_MDSS_UBWC4_STATIC_SM8250  ((DPU6_UBWC_SWIZZLE & 7u) | (1u << 3) | (((DPU6_UBWC_HIGHEST_BANK_BIT - 13u) & 7u) << 4) | ((DPU6_UBWC_MACROTILE_MODE & 1u) << 12))
-#define DPU6_MDSS_UBWC4_CTRL_2_SM8250  1u
-#define DPU6_MDSS_UBWC4_PRED_SM8250    0u
+#define DPU6_MDSS_UBWC4_CTRL_2_SM8250  2u
+#define DPU6_MDSS_UBWC4_PRED_SM8250    1u
 #define DPU6_SSPP_ADDR_ALIGN        16u
 #define DPU6_SSPP_MAX_STRIDE        0xffffu
 
@@ -102,7 +102,7 @@ extern "C" {
 // INTF_PANEL_FORMAT encodings (dpu_hw_intf.c L219):
 //   bits[1:0]=R_BPC, bits[3:2]=G_BPC, bits[5:4]=B_BPC (3=8bpc, 1=10bpc), bits[13:8]=0x21 (RGB888)
 #define DPU6_INTF_FMT_RGB888_8BPC   0x0000213fu  // BPC8=3 | (3<<2) | (3<<4) | (0x21<<8)
-#define DPU6_INTF_FMT_RGB101010_10BPC 0x00002115u // BPC10=1 | (1<<2) | (1<<4) | (0x21<<8)
+#define DPU6_INTF_FMT_RGB101010_10BPC 0x0000213fu // COLOR_8BIT (matches DPU 6.0 INTF_PANEL_FORMAT)
 
 // Pixel format FourCCs
 #define DPU6_FMT_BGRA8              0x42475241u  // 'BGRA'
@@ -495,8 +495,8 @@ static inline int dpu6_ubwc4_validate_addr(const dpu6_ubwc_info_t *u, uint64_t f
 //   bits[1:0]  BPC_G, [3:2] BPC_B, [5:4] BPC_R, [7:6] BPC_A
 //   bits[9:8]  alpha_en=1 (bit 8), [11:10] num_planes=0 (1 plane)
 //   bits[14:12] fetch_planes=0 (packed), [18:16] bpp-1=3 (4 Bpp -> 3<<16)
-#define DPU6_SSPP_FMT_BGRA8888      0x000227ffu  // 8bpc RGBA/BGRA, alpha_en, 4 Bpp
-#define DPU6_SSPP_FMT_ARGB2101010   0x00022755u  // 10bpc RGB + 2bpc A (BPC=10 -> 01 for RGB, 01 A), 4 Bpp
+#define DPU6_SSPP_FMT_BGRA8888      0x000237ffu  // 8bpc RGBA/BGRA, alpha_en, unpack_count=4 (bits[13:12]=3), 4 Bpp
+#define DPU6_SSPP_FMT_ARGB2101010   0x000277ffu  // 10bpc RGB + 2bpc A (COLOR_8BIT=0xff, unpack_count=4, BIT(14) DX), 4 Bpp
 // SSPP_SRC_UNPACK_PATTERN (0x034): C3<<24 | C2<<16 | C1<<8 | C0
 // (C0=G(0), C1=B(1), C2=R(2), C3=A(3))
 #define DPU6_SSPP_UNPACK_BGRA       0x03020001u

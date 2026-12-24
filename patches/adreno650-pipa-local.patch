@@ -808,10 +808,19 @@ index 0000000..058f5e6
 +};
 +#endif
 diff --git a/NativeAdrenoGpu.cpp b/NativeAdrenoGpu.cpp
-index ba225cf..4f19da1 100644
+index ba225cf..4b1344c 100644
 --- a/NativeAdrenoGpu.cpp
 +++ b/NativeAdrenoGpu.cpp
-@@ -28,6 +28,7 @@ IOReturn NativeAdrenoGpu::start(const NativeAdrenoGpuBoard *board,
+@@ -17,7 +17,7 @@ IOReturn NativeAdrenoGpu::start(const NativeAdrenoGpuBoard *board,
+         !board->programSmmu || !board->quiesce)return kIOReturnBadArgument;
+     if(!config->mmio.write32 || !config->mmio.read32 || !config->mmio.barrier ||
+         !config->cache.publish || !config->cache.acquire || !config->ring ||
+-        !config->fence || !config->sqe_iova || !config->pwrup_reglist_iova ||
++        !config->fence || !config->sqe_iova || (config->generation!=6 && !config->pwrup_reglist_iova) ||
+         !config->clock.now_us || !config->start_timeout_us)
+         return kIOReturnBadArgument;
+     started_=true;board_=*board;
+@@ -28,10 +28,11 @@ IOReturn NativeAdrenoGpu::start(const NativeAdrenoGpuBoard *board,
      steps_=2;
      if((status=board_.programSmmu(board_.cookie)))return fail(status);
      steps_=3;
@@ -819,6 +828,19 @@ index ba225cf..4f19da1 100644
      if((status=ring_.attach(&config->mmio,&config->cache,config->ring,config->ring_bytes,
          config->ring_iova,config->fence,config->fence_bytes,config->fence_iova)))return fail(status);
      steps_=4;
+-    NativeAdrenoCpInitConfig cp{config->sqe_iova,config->pwrup_reglist_iova,0};
++    NativeAdrenoCpInitConfig cp{config->sqe_iova,config->pwrup_reglist_iova,0,config->generation};
+     if((status=cp_.run(&config->mmio,&ring_,&cp,&fence_)))return fail(status);
+     /* A started CP is not ready until its init fence is actually observed. */
+     const NativeAdrenoRingFence started=ring_.wait(fence_,&config->clock,
+@@ -40,6 +41,7 @@ IOReturn NativeAdrenoGpu::start(const NativeAdrenoGpuBoard *board,
+         return fail(started==NativeAdrenoRingFenceTimeout?kIOReturnTimeout:kIOReturnIOError);
+     steps_=5;
+     if((status=irq_.attach(&config->mmio)))return fail(status);
++    if((status=irq_.setGeneration(config->generation)))return fail(status);
+     if((status=irq_.programMask(nullptr)))return fail(status);
+     steps_=6;
+     if(config->time.read32) {
 diff --git a/NativeAdrenoGpu.h b/NativeAdrenoGpu.h
 index 62abf77..50f129b 100644
 --- a/NativeAdrenoGpu.h
@@ -866,6 +888,27 @@ index 9bc2889..3d725a2 100644
      NativeAdrenoGpuContext()=default;
      NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
      NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;
+diff --git a/NativeAdrenoIrq.cpp b/NativeAdrenoIrq.cpp
+index 7d053b2..66ac820 100644
+--- a/NativeAdrenoIrq.cpp
++++ b/NativeAdrenoIrq.cpp
+@@ -55,6 +55,7 @@ static constexpr uint32_t kEnableA6xx = IrqBitAhb | IrqBitAtbAsync | IrqBitCpHw
+     IrqBitCpPm4 | IrqBitCpFence | IrqBitAtbBus | IrqBitHang | IrqBitUcheOob | IrqBitUcheTrap;
+ /* CP_INTERRUPT_STATUS error bits, including the A7XX LPAC/BV replicas. */
+ static constexpr uint32_t kCpErrors = 0x3fff7u;
++static constexpr uint32_t kCpErrorsA6xx = 0xf7u;
+ IOReturn NativeAdrenoIrq::poison()
+ {
+     poisoned_=true;return kIOReturnIOError;
+@@ -122,7 +123,7 @@ IOReturn NativeAdrenoIrq::handle(NativeAdrenoIrqResult *result)
+     if(status&(IrqBitTsbWrite|IrqBitFuse))flags|=NativeAdrenoIrqSecurity;
+     if(status&IrqBitCpHw) {
+         if(io_.read32(io_.cookie,IrqCpStatus,&cp_status))return poison();
+-        if(cp_status&kCpErrors) {
++        if(cp_status&(generation_==6?kCpErrorsA6xx:kCpErrors)) {
+             if(io_.read32(io_.cookie,IrqCpProtect,&protect))return poison();
+             flags|=NativeAdrenoIrqCpError;
+         }
 diff --git a/NativeAdrenoMailboxBackoff.h b/NativeAdrenoMailboxBackoff.h
 new file mode 100644
 index 0000000..09db251
@@ -2236,7 +2279,7 @@ index fe15901..35749c2 100644
 +        []() -> bool {return !g.clock.idle || g.clock.idle(g.clock.cookie)!=0;}));
 +}
 diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
-index b3c77be..c5fddcb 100644
+index b3c77be..4318f26 100644
 --- a/NativeAdrenoRing.cpp
 +++ b/NativeAdrenoRing.cpp
 @@ -66,7 +66,8 @@ enum : uint32_t {
@@ -2249,6 +2292,15 @@ index b3c77be..c5fddcb 100644
      RingNoUpdate = 1u << 27
  };
  static uint32_t ilog2(size_t value)
+@@ -88,7 +89,7 @@ IOReturn NativeAdrenoRing::setGeneration(unsigned generation)
+ }
+ uint32_t NativeAdrenoRing::prologueWords(bool reset) const
+ {
+-    return generation_==6?RingA6xxPrologueWords:RingPrologueWords+(reset?RingResetWords:0);
++    return generation_==6?RingA6xxPrologueWords:RingPrologueWords+(reset?uint32_t(RingResetWords):0u);
+ }
+ /* WPTR as a fenced register write: the GMU drops a write to CP_RB_WPTR that arrives while the GPU domain is not ready and flags it in
+  * its AHB fence status; the write is then given again, at most 200 times. i491: a fence stalled on almost every submission until the
 @@ -140,8 +141,11 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
          0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
          0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
@@ -2277,6 +2329,15 @@ index b3c77be..c5fddcb 100644
          if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
          if(n)n=packet(words,n,RingFenceOpcode,&color,1);
          if(n!=RingA6xxPrologueWords)return poison();
+@@ -188,7 +192,7 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t *end)
+         *end=(at+RingA6xxPrologueWords)&mask;return kIOReturnSuccess;
+     }
+     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
+-    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0);
++    const uint32_t count=RingPrologueWords+(reset?uint32_t(RingResetWords):0u);
+     size_t n=packet(words,0,RingThreadControl,&br,1);
+     if(reset) {
+         const uint64_t at4=fence_iova_+4;
 @@ -234,7 +238,19 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
   * submission while BV still works on it), then the ring timestamp with an interrupt, both threads and IFPC back on. */
  IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
@@ -2311,7 +2372,7 @@ index b3c77be..c5fddcb 100644
 +/* CP_RB_BASE, CP_RB_CNTL, CP_RB_RPTR_ADDR, WPTR 0 and CP_SCRATCH(2), then the read pointer the CP reports. */
 +IOReturn NativeAdrenoRing::program()
 +{
-+    const uint32_t control=(uint32_t)(ilog2(ring_bytes_/8)&0x3f)|(ilog2(RingBlockBytes/8)<<8)|(generation_==6?RingNoUpdate:0);
++    const uint32_t control=(uint32_t)(ilog2(ring_bytes_/8)&0x3f)|(ilog2(RingBlockBytes/8)<<8)|(generation_==6?uint32_t(RingNoUpdate):0u);
      const uint32_t base_lo=(uint32_t)ring_iova_,base_hi=(uint32_t)(ring_iova_>>32);
      const uint32_t rptr_lo=(uint32_t)fence_iova_,rptr_hi=(uint32_t)(fence_iova_>>32);
      const uint32_t writes[]={RingBase,base_lo,RingBase+1,base_hi,RingControl,control,
@@ -2326,7 +2387,7 @@ index b3c77be..c5fddcb 100644
 +IOReturn NativeAdrenoRing::restart(uint32_t completed)
 +{
 +    if(!attached_)return kIOReturnNotReady;
-+    if(completed>seqno_)return kIOReturnBadArgument;
++    if(static_cast<int32_t>(completed-seqno_)>0)return kIOReturnBadArgument;
 +    poisoned_=false;
 +    /* msm_rbmemptrs: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence. */
 +    for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
@@ -2385,15 +2446,22 @@ index b3c77be..c5fddcb 100644
 +    }
 +    if(io_.write32(io_.cookie,GbifHalt,ClientHalt))return kIOReturnIOError;
 +    for(i=0;i<spins;++i) {if(io_.read32(io_.cookie,GbifHaltAck,&ack))return kIOReturnIOError;if((ack&ClientHalt)==ClientHalt)break;}
-+    if(i==spins)return kIOReturnTimeout;
++    if(i==spins) {(void)io_.write32(io_.cookie,GbifHalt,0);return kIOReturnTimeout;}
 +    if(io_.write32(io_.cookie,GbifHalt,ClientHalt|ArbHalt))return kIOReturnIOError;
 +    for(i=0;i<spins;++i) {if(io_.read32(io_.cookie,GbifHaltAck,&ack))return kIOReturnIOError;if((ack&ArbHalt)==ArbHalt)break;}
-+    if(i==spins)return kIOReturnTimeout;
++    if(i==spins) {(void)io_.write32(io_.cookie,GbifHalt,0);return kIOReturnTimeout;}
 +    return io_.write32(io_.cookie,GbifHalt,0)?kIOReturnIOError:kIOReturnSuccess;
  }
  IOReturn NativeAdrenoRing::detach()
  {
-@@ -310,7 +401,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -305,12 +396,13 @@ IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,
+ }
+ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,bool framed)
+ {
+-    if(!fence)return kIOReturnBadArgument;*fence=0;
++    if(!fence)return kIOReturnBadArgument;
++    *fence=0;
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
      if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
      const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
      const bool reset=framed && reset_pending_;
@@ -2402,7 +2470,7 @@ index b3c77be..c5fddcb 100644
      if(word_count>size_words-extra-8)return kIOReturnNoResources;
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
-@@ -324,7 +415,9 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -324,7 +416,9 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
      for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
      at=(at+(uint32_t)word_count)&mask;
      uint32_t end=0;
@@ -2413,7 +2481,7 @@ index b3c77be..c5fddcb 100644
      if(status)return status;
      /* Whole-ring publication is deliberate: a submission may wrap, and one
       * clean of the owned pool is cheaper than a split range proof. */
-@@ -332,33 +425,66 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -332,33 +426,69 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
          const uint32_t slot=native_adreno_ring_log_count&3;
          const uint32_t total=(end-next_)&mask;
          volatile uint32_t *record=native_adreno_ring_log[slot];
@@ -2443,7 +2511,8 @@ index b3c77be..c5fddcb 100644
 +}
 +IOReturn NativeAdrenoRing::fenceValue(uint32_t *value)
 +{
-+    if(!value)return kIOReturnBadArgument;*value=0;
++    if(!value)return kIOReturnBadArgument;
++    *value=0;
 +    if(!attached_)return kIOReturnNotReady;
 +    if(cache_.acquire(cache_.cookie,fence_,fence_bytes_))return kIOReturnIOError;
 +    *value=fence_[1];
@@ -2463,7 +2532,8 @@ index b3c77be..c5fddcb 100644
      if(observed)*observed=0;
      if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
 -    if(!fence || fence>seqno_)return NativeAdrenoRingFenceArgument;
-+    if(!fence || static_cast<int32_t>(fence-seqno_)>0)return NativeAdrenoRingFenceArgument;
++    const uint32_t seqno=__atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);
++    if(!fence || static_cast<int32_t>(fence-seqno)>0)return NativeAdrenoRingFenceArgument;
      uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
      for(;;) {
          if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
@@ -2471,7 +2541,8 @@ index b3c77be..c5fddcb 100644
          if(observed)*observed=value;
 -        if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}
 -        if(value>=fence)return NativeAdrenoRingFenceComplete;
-+        if(static_cast<int32_t>(value-seqno_)>0) {poison();return NativeAdrenoRingFencePoisoned;}
++        const uint32_t cur_seqno=__atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);
++        if(static_cast<int32_t>(value-cur_seqno)>0) {poison();return NativeAdrenoRingFencePoisoned;}
 +        if(static_cast<int32_t>(value-fence)>=0)return NativeAdrenoRingFenceComplete;
          if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
 -        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
@@ -2487,19 +2558,20 @@ index b3c77be..c5fddcb 100644
      }
  }
  NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
-@@ -366,16 +492,22 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
+@@ -366,16 +496,23 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
  {
      if(observed)*observed=0;
      if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
 -    if(!fence || fence>seqno_)return NativeAdrenoRingFenceArgument;
-+    if(!fence || static_cast<int32_t>(fence-seqno_)>0)return NativeAdrenoRingFenceArgument;
++    const uint32_t seqno=__atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);
++    if(!fence || static_cast<int32_t>(fence-seqno)>0)return NativeAdrenoRingFenceArgument;
      uint64_t start=clock && clock->now_us?clock->now_us(clock->cookie):0;
      for(;;) {
          if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
          const uint32_t value=fence_[1];
          if(observed)*observed=value;
 -        if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
-+        if(static_cast<int32_t>(value-fence)>=0) {if(static_cast<int32_t>(value-seqno_)>0) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
++        if(static_cast<int32_t>(value-fence)>=0) {const uint32_t cur_seqno=__atomic_load_n(&seqno_,__ATOMIC_ACQUIRE);if(static_cast<int32_t>(value-cur_seqno)>0) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
              return NativeAdrenoRingFenceComplete;}
          if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
 -        if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
@@ -2582,10 +2654,10 @@ index 093c46b..2d2745d 100644
  };
  #endif
 diff --git a/NativeAdrenoService.cpp b/NativeAdrenoService.cpp
-index 645a93b..dbc50b4 100644
+index 645a93b..f234250 100644
 --- a/NativeAdrenoService.cpp
 +++ b/NativeAdrenoService.cpp
-@@ -473,10 +473,11 @@ bool NativeAdrenoGpuService::start(IOService *provider)
+@@ -473,14 +473,15 @@ bool NativeAdrenoGpuService::start(IOService *provider)
                                                  if(!ring_status)ring_status=vm_.map(&pwrup_mem_,1,
                                                      pwrup_iova,3,0,2,&pwrup_map_);
                                                  size_t list_bytes=0;
@@ -2601,6 +2673,19 @@ index 645a93b..dbc50b4 100644
                                                  if(!ring_status)ring_status=pwrup_mem_.publishForDevice(0,0x1000,false);
                                                  if(!ring_status) {
                                                      NativeAdrenoCpInit cp;
+-                                                    NativeAdrenoCpInitConfig cfg{sqe_iova,pwrup_iova,0};
++                                                    NativeAdrenoCpInitConfig cfg{sqe_iova,pwrup_iova,0,ring_.generation()};
+                                                     uint32_t start_fence=0;
+                                                     ring_status=cp.run(&cp_io,&ring_,&cfg,&start_fence);
+                                                     if(!ring_status) {
+@@ -491,6 +492,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
+                                                     }
+                                                     if(!ring_status) {
+                                                         ring_status=irq_.attach(&cp_io);
++                                                        if(!ring_status)ring_status=irq_.setGeneration(ring_.generation());
+                                                         if(!ring_status)ring_status=irq_.programMask(nullptr);
+                                                     }
+                                                     if(ring_status)
 diff --git a/NativeAdrenoSmmuContext.h b/NativeAdrenoSmmuContext.h
 index 4ed1bcc..9449707 100644
 --- a/NativeAdrenoSmmuContext.h
@@ -2617,7 +2702,7 @@ index 4ed1bcc..9449707 100644
      /* output_bits: the context's output size, at most the SMMU's ID2.OAS (Linux uses OAS for stage 1). */
      IOReturn prepare(NativeAdrenoMemory *tables,unsigned upper,uint64_t iova,size_t bytes,
 diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
-index 827150e..f24c4ac 100644
+index 827150e..ddf8241 100644
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
 @@ -2,6 +2,10 @@
@@ -2763,13 +2848,14 @@ index 827150e..f24c4ac 100644
  static bool snapshot_due(uint32_t *taken,uint64_t pending)
  {
      const uint32_t want=pending>=1000000?2:pending>=50000?1:0;
-@@ -286,44 +306,68 @@ static bool snapshot_due(uint32_t *taken,uint64_t pending)
+@@ -286,44 +306,69 @@ static bool snapshot_due(uint32_t *taken,uint64_t pending)
  void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock *clock)
  {
      const uint32_t next=observed+1;   /* the fence the CP is working on */
 +    /* Pattern B guard: if the CP already retired `next` between timeout expiry and entering noteStall, do not record or unstick a finished fence. */
 +    uint32_t live=0;
-+    if(ring_->fenceValue(&live)==kIOReturnSuccess && live>=next && live<=ring_->lastSubmitted())return;
++    const uint32_t last=ring_->lastSubmitted();
++    if(ring_->fenceValue(&live)==kIOReturnSuccess && static_cast<int32_t>(live-next)>=0 && static_cast<int32_t>(live-last)<=0)return;
      const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
 -    if(next!=stall_fence) {
 -        if(stall_timeouts && now) {
@@ -2857,7 +2943,7 @@ index 827150e..f24c4ac 100644
      uint32_t words[NativeAdrenoRingStallWords]={},fault[4]={};
      if(ring_->stallState(words))return;
      (void)vm_->faultState(fault);
-@@ -331,23 +375,86 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -331,23 +376,86 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
      uint64_t ib=0;uint32_t size=0;
      if(!ring_->ibBefore(words[8],&ib,&size))peekIb(vm_,ib,size,words[12],&native_adreno_stall_mem[4]);
      else peekFetch(vm_,(uint64_t)words[11]<<32|words[10],&native_adreno_stall_mem[4]);
@@ -2908,10 +2994,10 @@ index 827150e..f24c4ac 100644
 +    if(!last) {out->status=kIOReturnSuccess;return kIOReturnSuccess;}
 +    uint32_t fence=0;
 +    const IOReturn fr=ring_->fenceValue(&fence);
-+    if(fr || fence>last) {out->status=uint32_t(fr?fr:kIOReturnIOError);return poison();}
-+    out->fence=fence<last?fence+1:fence;
++    if(fr || static_cast<int32_t>(fence-last)>0) {out->status=uint32_t(fr?fr:kIOReturnIOError);return poison();}
++    out->fence=static_cast<int32_t>(fence-last)<0?fence+1:fence;
 +    out->completed=last;
-+    if(fence>=last) {   /* the CP already passed every submission: retire what it finished, no reset needed */
++    if(static_cast<int32_t>(fence-last)>=0) {   /* the CP already passed every submission: retire what it finished, no reset needed */
 +        for(auto &job:jobs_)if(job.active) {
 +            const IOReturn status=release(job);
 +            if(status) {out->status=uint32_t(status);return status;}
@@ -2952,14 +3038,15 @@ index 827150e..f24c4ac 100644
  IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
      uint32_t timeout_us)
  {
-@@ -356,15 +463,21 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
+@@ -356,15 +464,22 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
      uint32_t observed=0;
      native_adreno_fence_wait[0]=native_adreno_fence_wait[0]+1;native_adreno_unstick[13]=timeout_us;
      if(!job) {
 +        /* Fast path: a fence whose job was already retired by another waiter or submit()'s retireCompleted() sweep
 +         * is already past the CP timestamp. Return immediately without counting a spurious no-job wait. */
-+        if(fence && fence<=ring_->lastSubmitted() && ring_->fenceValue(&observed)==kIOReturnSuccess &&
-+            observed>=fence && observed<=ring_->lastSubmitted())return kIOReturnSuccess;
++        const uint32_t last=ring_->lastSubmitted();
++        if(fence && static_cast<int32_t>(fence-last)<=0 && ring_->fenceValue(&observed)==kIOReturnSuccess &&
++            static_cast<int32_t>(observed-fence)>=0 && static_cast<int32_t>(observed-last)<=0)return kIOReturnSuccess;
          native_adreno_fence_wait[6]=native_adreno_fence_wait[6]+1;
          const NativeAdrenoRingFence passed=ring_->observeFence(fence,clock,timeout_us,&observed);
          if(passed==NativeAdrenoRingFencePoisoned)return poison();
@@ -2978,7 +3065,7 @@ index 827150e..f24c4ac 100644
              return kIOReturnTimeout;
          }
          return kIOReturnSuccess;
-@@ -373,10 +486,12 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
+@@ -373,10 +488,12 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
      if(result==NativeAdrenoRingFencePoisoned)return poison();
      if(result==NativeAdrenoRingFenceArgument) {native_adreno_fence_wait[7]=fence;return kIOReturnBadArgument;}
      if(result==NativeAdrenoRingFenceTimeout) {

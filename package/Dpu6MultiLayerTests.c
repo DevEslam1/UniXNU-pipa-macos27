@@ -55,6 +55,8 @@ static uint32_t ml_rd32(void *ctx, uint32_t off) {
 
 static void init_mock_uefi_handoff(mock_dpu6_ml_t *m, int src_split) {
     memset(m, 0, sizeof(*m));
+    CHECK(DPU6_SSPP_FMT_BGRA8888 == 0x000237ffu);
+    CHECK(DPU6_SSPP_FMT_ARGB2101010 == 0x000277ffu);
     m->regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_FORMAT) / 4u] = DPU6_SSPP_FMT_BGRA8888;
     m->regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_UNPACK_PATTERN) / 4u] = DPU6_SSPP_UNPACK_BGRA;
     m->regs[(DPU6_VIG0_OFF + DPU6_SSPP_SRC_OP_MODE) / 4u] = 0x00000010u;

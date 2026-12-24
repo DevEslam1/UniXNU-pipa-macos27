@@ -105,13 +105,37 @@ if not _have_full_inputs:
         objs.append(_pen_o)
         src_hashes[str(_pen_src.relative_to(ROOT))]=sha(_pen_src)
     _disp_is_macos27='XNU_TARGET_OS_OSX' in ' '.join(r['arguments'])
-    _disp_gop_candidates=[ROOT/'drivers/GopFramebuffer']
+    _gop_candidates=[ROOT/'drivers/GopFramebuffer']
     if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
-        _disp_gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
+        _gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
     if os.environ.get('UNIXNU_CORE'):
-        _disp_gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
-    _disp_gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
-    _disp_gop_dir=next((p for p in _disp_gop_candidates if (p/'NativeDpuBackend.h').is_file()),None)
+        _gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
+    _gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
+    _gop_dir=next((p for p in _gop_candidates
+                   if (p/'NativeLegacyDisplay.cpp').is_file()
+                   and 'NATIVE_LEGACY_MACOS' in (p/'NativeLegacyDisplay.cpp').read_text(errors='ignore')),None)
+    if _gop_dir:
+        _gop_patch_dirs=[ROOT/'patches/gopframebuffer']
+        if os.environ.get('UNIXNU_DEVICE'):
+            _gop_patch_dirs.insert(0,Path(os.environ['UNIXNU_DEVICE']).expanduser()/'patches/gopframebuffer')
+        _gop_patch_dir=next((p for p in _gop_patch_dirs if p.is_dir() and list(p.glob('*.patch'))),None)
+        if _gop_patch_dir:
+            _staged_gop=ROOT/'build/gopframebuffer/src'
+            if _staged_gop.exists():
+                shutil.rmtree(_staged_gop)
+            shutil.copytree(_gop_dir,_staged_gop,ignore=shutil.ignore_patterns('.git'))
+            for _pf in sorted(_gop_patch_dir.glob('*.patch')):
+                _rev=subprocess.run(['patch','-p1','--dry-run','-R','--batch','-i',str(_pf)],
+                                    cwd=_staged_gop,capture_output=True,text=True)
+                if _rev.returncode==0:
+                    continue
+                _res=subprocess.run(['patch','-p1','--batch','--forward','-i',str(_pf)],
+                                    cwd=_staged_gop,capture_output=True,text=True)
+                if _res.returncode:
+                    sys.exit(f'Failed to apply {_pf} to staged GopFramebuffer copy:\n{_res.stdout}\n{_res.stderr}')
+                print(f'Applied {_pf.name} to staged {_staged_gop}')
+            _gop_dir=_staged_gop
+    _disp_gop_dir=_gop_dir if (_gop_dir and (_gop_dir/'NativeDpuBackend.h').is_file()) else next((p for p in _gop_candidates if (p/'NativeDpuBackend.h').is_file()),None)
     for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort','PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
@@ -144,36 +168,6 @@ if not _have_full_inputs:
     if len(ROOT.parents)>=4:
         _kc_candidates.append(ROOT.parents[3]/'ipsw/26C5035r/kernelcache.decompressed')
     _kc_path=next((p for p in _kc_candidates if p.is_file()),None)
-    _gop_candidates=[ROOT/'drivers/GopFramebuffer']
-    if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
-        _gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
-    if os.environ.get('UNIXNU_CORE'):
-        _gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
-    _gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
-    _gop_dir=next((p for p in _gop_candidates
-                   if (p/'NativeLegacyDisplay.cpp').is_file()
-                   and 'NATIVE_LEGACY_MACOS' in (p/'NativeLegacyDisplay.cpp').read_text(errors='ignore')),None)
-    if _gop_dir:
-        _gop_patch_dirs=[ROOT/'patches/gopframebuffer']
-        if os.environ.get('UNIXNU_DEVICE'):
-            _gop_patch_dirs.insert(0,Path(os.environ['UNIXNU_DEVICE']).expanduser()/'patches/gopframebuffer')
-        _gop_patch_dir=next((p for p in _gop_patch_dirs if p.is_dir() and list(p.glob('*.patch'))),None)
-        if _gop_patch_dir:
-            _staged_gop=ROOT/'build/gopframebuffer/src'
-            if _staged_gop.exists():
-                shutil.rmtree(_staged_gop)
-            shutil.copytree(_gop_dir,_staged_gop,ignore=shutil.ignore_patterns('.git'))
-            for _pf in sorted(_gop_patch_dir.glob('*.patch')):
-                _rev=subprocess.run(['patch','-p1','--dry-run','-R','--batch','-i',str(_pf)],
-                                    cwd=_staged_gop,capture_output=True,text=True)
-                if _rev.returncode==0:
-                    continue
-                _res=subprocess.run(['patch','-p1','--batch','--forward','-i',str(_pf)],
-                                    cwd=_staged_gop,capture_output=True,text=True)
-                if _res.returncode:
-                    sys.exit(f'Failed to apply {_pf} to staged GopFramebuffer copy:\n{_res.stdout}\n{_res.stderr}')
-                print(f'Applied {_pf.name} to staged {_staged_gop}')
-            _gop_dir=_staged_gop
     _use_macos27_display=bool(_is_macos27 and _kc_path and _gop_dir)
     if _use_macos27_display:
         kc_data=_kc_path.read_bytes()

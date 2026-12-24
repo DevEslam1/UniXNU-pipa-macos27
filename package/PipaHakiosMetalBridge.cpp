@@ -475,7 +475,9 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
             if (sz >= sizeof(hmb_shader_cache_v3_hdr_t)) {
                 const auto *hdr = reinterpret_cast<const hmb_shader_cache_v3_hdr_t *>(buf);
                 const size_t avail = sz - sizeof(hmb_shader_cache_v3_hdr_t);
-                if (hdr->payload_bytes <= avail) {
+                if (hdr->payload_bytes > 0 && hdr->payload_bytes > avail) {
+                    rc = -22;
+                } else if (hdr->payload_bytes <= avail) {
                     rc = hmb_shader_cache_v3_validate_full(
                         hdr, buf + sizeof(hmb_shader_cache_v3_hdr_t), avail);
                 } else {

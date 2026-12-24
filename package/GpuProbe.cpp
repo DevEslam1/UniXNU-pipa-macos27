@@ -395,7 +395,7 @@ void rpmhVoteDdr() {
     const uint32_t mc0 = gDbFound[5].address, sh0 = gDbFound[4].address, acv = gDbFound[6].address;
     if (!mc0 || !sh0 || !acv) {IOLog("PipaGpu: DDRV no BCM addresses %x %x %x\n", mc0, sh0, acv); return;}
     IODeviceMemory *mem = IODeviceMemory::withRange(0x18220000, 0x10000);
-    IOMemoryMap *map = mem ? mem->map(kIOMapInhibitCache) : nullptr;
+    IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (!map) {
         if (mem) mem->release();
         IOLog("PipaGpu: DDRV no mapping\n");

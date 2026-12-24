@@ -395,9 +395,9 @@ static inline int hmb_a650_plan_gmem_tiles(uint32_t fb_w, uint32_t fb_h, uint32_
 // Multi-Client Priority VA Quota Manager (disjoint 128 MiB carveout inside CB0 2 GiB aperture):
 #define HMB_VA_APERTURE_BASE        HAKIOS_GPU_VA_BASE
 #define HMB_VA_APERTURE_SIZE        HAKIOS_GPU_VA_SIZE
-#define HMB_VA_QUOTA_WINDOWSERVER   (768ULL * 1024ULL * 1024ULL)
-#define HMB_VA_QUOTA_FOREGROUND     (80ULL * 1024ULL * 1024ULL)
-#define HMB_VA_QUOTA_BACKGROUND     (16ULL * 1024ULL * 1024ULL)
+#define HMB_VA_QUOTA_WINDOWSERVER   (64ULL * 1024ULL * 1024ULL)
+#define HMB_VA_QUOTA_FOREGROUND     (32ULL * 1024ULL * 1024ULL)
+#define HMB_VA_QUOTA_BACKGROUND     (8ULL * 1024ULL * 1024ULL)
 #define HMB_MAX_CONCURRENT_CLIENTS  32u
 
 typedef enum {

@@ -293,7 +293,7 @@ index ad890fe..bf63432 100644
                  nir_shader *fb_w128 = eligible_occ_clone ? nir_shader_clone(nullptr, fb_nir) : nullptr;
                  struct ir3_shader *s_fb = ir3_shader_from_nir(compiler, fb_nir, &sh_opts);
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index ad89251..fb8ffc3 100644
+index ad89251..eba2480 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -332,11 +332,429 @@ public:
@@ -726,7 +726,7 @@ index ad89251..fb8ffc3 100644
          break_sds_coalesce();
          const NmEmitStatus st = claim_ib1_words(1u + count);
          if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
-@@ -352,35 +770,202 @@ public:
+@@ -352,35 +770,213 @@ public:
          if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
@@ -871,7 +871,18 @@ index ad89251..fb8ffc3 100644
 +                    (ev == 0x20u || ev == 0x21u || ev == 0x31u || ev == 0x32u || ev == 0x35u ||
 +                     ev == 0x04u || ev == 0x14u || ev == 0x16u || ev == 0x1Au || ev == 0x1Cu || ev == 0x1Du)) {
 +                    if (limits_.vsc_bo_va == 0ULL) {
-+                        // Safe guard: never emit GPU writes to an unmapped hardcoded fallback VA.
++                        // Safe non-TS fallback: emit CP_WAIT_FOR_IDLE + 1-dword
++                        // CP_EVENT_WRITE(CACHE_FLUSH=0x06) so cache flushes are never
++                        // silently lost on OOM or unconfigured emitters.
++                        break_sds_coalesce();
++                        const NmEmitStatus st = claim_ib1_words(3u);
++                        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
++                        const size_t need = batch_.words.size() + 3u;
++                        if (__builtin_expect(need > batch_.words.capacity(), 0)) grow_words_slow(need);
++                        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_WAIT_FOR_IDLE), 0u));
++                        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE), 1u));
++                        batch_.words.push_back(0x06u | (payload[0] & 0x80000000u));
++                        last_pkt_was_wfi_ = false;
 +                        return NM_EMIT_OK;
 +                    }
 +                    const uint64_t ts_base =
@@ -936,7 +947,7 @@ index ad89251..fb8ffc3 100644
          if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
-@@ -546,14 +1131,16 @@ public:
+@@ -546,14 +1142,16 @@ public:
                      break;
              }
          }
@@ -960,7 +971,7 @@ index ad89251..fb8ffc3 100644
          last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);
          return NM_EMIT_OK;
      }
-@@ -684,6 +1271,7 @@ public:
+@@ -684,6 +1282,7 @@ public:
      void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
      [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
      [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -1521,7 +1532,7 @@ index b62dcef..ee47bad 100644
  
  NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_height,
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 846f918..a4a63e2 100644
+index 846f918..f7e1af1 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -1402,7 +1402,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
@@ -1632,7 +1643,7 @@ index 846f918..a4a63e2 100644
      const auto ev0 = CP_EVENT_WRITE7_0(
          .event = ZPASS_DONE,
          .write_sample_count = true,
-@@ -5216,6 +5271,39 @@ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+@@ -5216,6 +5271,37 @@ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
      if (slot_va == 0ULL || (slot_va & 31ULL) != 0ULL) {
          return NM_EMIT_ERR_INVALID_ALIGNMENT;
      }
@@ -1648,8 +1659,6 @@ index 846f918..a4a63e2 100644
 +            static_cast<uint32_t>((end_va >> 32u) & 0xFFFFFFFFu),
 +        };
 +        NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE, ev_pkt, 3);
-+        if (st != NM_EMIT_OK) return st;
-+        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
 +        if (st != NM_EMIT_OK) return st;
 +        const auto m2m0 = CP_MEM_TO_MEM_0(
 +            .neg_c = true,
@@ -1673,7 +1682,7 @@ index 846f918..a4a63e2 100644
          .event = ZPASS_DONE,
          .write_sample_count = true,
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 9177001..4c042c9 100644
+index 9177001..f69ef74 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -1286,7 +1286,63 @@ static inline BOOL nm_v2_cpu_accessible_storage(MTLStorageMode mode) {
@@ -1692,7 +1701,7 @@ index 9177001..4c042c9 100644
 +    out[1] = static_cast<uint32_t>(words);
 +    out[2] = (4u << 29) | (1u << 4) | (static_cast<uint32_t>((address - base) / 4ULL) << 16);
 +    out[4] = static_cast<uint32_t>(base & 0xFFFFFFFFULL);
-+    out[5] = static_cast<uint32_t>(base >> 32);
++    out[5] = static_cast<uint32_t>((base >> 32) & 0x1FFFFULL);
 +    return NM_EMIT_OK;
 +}
 +
