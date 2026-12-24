@@ -4,8 +4,8 @@
 	branch = pipa
 [submodule "drivers/NativeMobileDisplay"]
 	path = drivers/GopFramebuffer
-	url = https://github.com/xVanTuring/GopFramebuffer.git
-	branch = pipa
+	url = https://github.com/UniXNU/GopFramebuffer.git
+	branch = main
 [submodule "drivers/NativeNovatekTouch"]
 	path = drivers/PipaNovatekTouch
 	url = https://github.com/xVanTuring/PipaNovatekTouch.git
