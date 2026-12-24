@@ -337,7 +337,7 @@ static inline int touch_select_panel_firmware(uint32_t gpio30_io_reg,
 
 // Default display & touch mounting rotation on macOS (270 deg CW / 90 deg CCW = Xiaomi Pad 6
 // standard landscape: front camera on top bezel, POGO keyboard on bottom, USB-C on right).
-#define TB_DEFAULT_ROTATION_MACOS 270u
+#define TB_DEFAULT_ROTATION_MACOS 0u
 
 static inline uint32_t tb_sanitize_rotation(uint32_t deg) {
     return (deg == 0u || deg == 90u || deg == 180u || deg == 270u) ? deg : 0u;

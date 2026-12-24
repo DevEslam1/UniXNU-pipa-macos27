@@ -538,7 +538,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     // panel timing, an Apple device identity or a synthesized mode list.
     uint32_t desiredRotation=video.v_rotate;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
-    desiredRotation=270u;
+    desiredRotation=0u;
 #endif
     {
         unsigned rotArg=0;
@@ -752,7 +752,7 @@ void native_legacy_display_late_probe(void) {
             {
                 const uint32_t dotsPerInch=309;
                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
-                uint32_t nubRot=270u;
+                uint32_t nubRot=0u;
                 unsigned rotArg=0;
                 if(PE_parse_boot_argn("pipa-rot",&rotArg,sizeof(rotArg))) {
                     nubRot=(rotArg==0u||rotArg==90u||rotArg==180u||rotArg==270u)?rotArg:0u;

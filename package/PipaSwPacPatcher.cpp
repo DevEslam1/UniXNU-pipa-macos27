@@ -197,7 +197,7 @@ static inline bool commEq(const char *a, const char *b) {
 // [0x100000000, 0x180000000) Mach-O pages are safe to trap-once rewrite in RAM without
 // ever touching launchd, xpcproxy, amfid, trustd, or respawned system daemons.
 static bool isSafeStandaloneUiProcess(void) {
-    char comm[20] = {0};
+    char comm[16] = {0};
     proc_selfname(comm, static_cast<int>(sizeof(comm)));
     switch (comm[0]) {
     case 'W':
@@ -225,12 +225,17 @@ static bool isSafeStandaloneUiProcess(void) {
     case 'A':
         return commEq(comm, "Activity Monito") || commEq(comm, "AppStore");
     case 'M':
-        return commEq(comm, "MTLCompilerServ") || commEq(comm, "Music") ||
-               commEq(comm, "Mail") || commEq(comm, "Messages") || commEq(comm, "Maps");
+        return commEq(comm, "MTLCompilerServ") || commEq(comm, "MenuBarAgent") ||
+               commEq(comm, "Music") || commEq(comm, "Mail") || commEq(comm, "Messages") ||
+               commEq(comm, "Maps");
     case 'P':
         return commEq(comm, "Photos") || commEq(comm, "Preview");
     case 'Q':
         return commEq(comm, "QuickLookUIServ");
+    case 'V':
+        return commEq(comm, "VTDecoderXPCSer");
+    case 'u':
+        return commEq(comm, "unixnu-wpa_supp");
     default:
         return false;
     }

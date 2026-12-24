@@ -108,3 +108,15 @@ All changes in Patches 49–51 were strictly inside `patches/nativemetal/0001-a6
 2. Confirm **lockscreen Liquid Glass clock** on Patch 51 after clearing `/private/var/tmp/NativeAdrenoMetal.cache` and booting with the rebuilt `air-cache.nmpack` (`283` `.nmir3` shaders, `NM_AIR_HAS_MESA=1`, `NATIVE_METAL_TIER2_ARGBUF=0`).
 3. Revert `A6XX_TPL1_DBG_ECO_CNTL1` back to `0x00000724u` to restore `t0 u0` instead of `t56 u7`.
 4. `PipaRtcPower`: PM8150 SDAM2 RTC offset reports `epoch-uninitialized` (`1970-01-08 UTC` in Linux).
+
+## Latest Updates (2026-12-24)
+
+- **Display & Touch Rotation (`0°` matching upstream `UniXNU`):**
+  - Upstream `UniXNU` (`docs/devices/odin3.md`, `pipa-bxiidn.md`, `pipa-esaijj.md`) documents that `GopFramebuffer` / XNU never read `display-rotation` (`display-rotation=90` rejects swaps with `reason 3`; landscape requires `sheng-fb-rotate=1` CPU rotate-copy, disabling zero-copy).
+  - Restored `desiredRotation = 0u` / `nubRot = 0u` in `package/LegacyDisplayProbe.cpp` and `TB_DEFAULT_ROTATION_MACOS 0u` in `package/TouchBoard.h` to keep **`120 Hz UBWC4 zero-copy scanout`** and 1:1 portrait touch alignment (`1800x2880`).
+- **SW-PAC Tier-2 Allowlist & Truncation Fix (`package/PipaSwPacPatcher.cpp`):**
+  - Added `MenuBarAgent`, `VTDecoderXPCSer`, and `unixnu-wpa_supp` to `isSafeStandaloneUiProcess()`.
+  - Fixed `char comm[20]` → `char comm[16]` to match `noteBlockedVaLo()` (`proc_selfname` truncates at 15 chars, so truncated allowlist entries previously failed `commEq()`).
+  - Verified on-device (`boot_id=9c4bd2c3`): `el0` traps dropped from **`1.95B` → `469M`** (prior to the `comm[16]` fix), `t0` sustained at `1804/2419/2841 MHz` (`lmh=0`), temps dropped from `79.9–81.8°C` → **`45.1–65.2°C` CPU / `40.9–46.7°C` GPU**, `0` crashes, `0` `CS_KILL`.
+- **Upstream `UniXNU` synced to `6a8a363`** (`ArmDTPlatform` `8491e98`, `XnuPrelink` `0ac4483`), local 4 KiB patches re-applied cleanly via `--3way`, `GopFramebuffer` left untouched.
+- **Latest `boot.img` flashed on `boot_b`:** `197,851,136 B` (headroom `3,475,456 B`, `sha256=02309570bd2e748952f0483770edb93b4a1c7ae423031440c8cba21494586e08`).
