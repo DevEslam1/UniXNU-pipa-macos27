@@ -674,6 +674,28 @@ int main(void) {
         }
     }
 
+        // Item K: util-DVFS scheduler idle-exit wake helpers (domain mapping + dropped mask):
+        {
+            CHECK(thm_util_cpu_to_domain(0u) == 0);
+            CHECK(thm_util_cpu_to_domain(3u) == 0);
+            CHECK(thm_util_cpu_to_domain(4u) == 1);
+            CHECK(thm_util_cpu_to_domain(6u) == 1);
+            CHECK(thm_util_cpu_to_domain(7u) == 2);
+            CHECK(thm_util_cpu_to_domain(8u) == -1);
+            struct thm_util_gov_state ust;
+            memset(&ust, 0, sizeof(ust));
+            CHECK(thm_util_idle_dropped_mask(&ust) == 0u);
+            CHECK(thm_util_domain_needs_wake(0u, 7u) == 0);
+            ust.idle_dropped[1] = 1u;  // Gold idle-dropped
+            ust.idle_dropped[2] = 1u;  // Prime idle-dropped
+            uint32_t dm = thm_util_idle_dropped_mask(&ust);
+            CHECK(dm == ((1u << 1) | (1u << 2)));
+            CHECK(thm_util_domain_needs_wake(dm, 0u) == 0); // Silver not dropped
+            CHECK(thm_util_domain_needs_wake(dm, 5u) == 1); // Gold dropped -> wake!
+            CHECK(thm_util_domain_needs_wake(dm, 7u) == 1); // Prime dropped -> wake!
+            CHECK(thm_util_domain_needs_wake(dm, 9u) == 0); // Out-of-range CPU
+        }
+
     puts("PASS: pipa thermal (SM8250 TSENS v2 25 sensors, IRQ 538-541, EPSS LUT/LMh, L3 hyst, util-DVFS, balanced + turbo E-first shed + aux + kIOPMOverTemp)");
     return 0;
 }

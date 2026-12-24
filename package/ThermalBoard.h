@@ -874,6 +874,28 @@ static inline void thm_util_governor_step(struct thm_util_gov_state *ust,
     }
 }
 
+static inline int thm_util_cpu_to_domain(uint32_t cpu_id) {
+    if (cpu_id < 4u) return 0;   // Silver (CPU 0..3)
+    if (cpu_id < 7u) return 1;   // Gold (CPU 4..6)
+    if (cpu_id == 7u) return 2;  // Prime (CPU 7)
+    return -1;
+}
+
+static inline uint32_t thm_util_idle_dropped_mask(const struct thm_util_gov_state *ust) {
+    if (!ust) return 0u;
+    uint32_t mask = 0u;
+    for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+        if (ust->idle_dropped[d] != 0u) mask |= (1u << d);
+    }
+    return mask;
+}
+
+static inline int thm_util_domain_needs_wake(uint32_t idle_dropped_mask, uint32_t cpu_id) {
+    int dom = thm_util_cpu_to_domain(cpu_id);
+    if (dom < 0) return 0;
+    return (idle_dropped_mask & (1u << (unsigned)dom)) != 0u ? 1 : 0;
+}
+
 // SM8250 RPMh Bus Clock Manager (BCM) TCS vote encoder for LPDDR5 (MC0) & System Hub (SHUB).
 // Encoding matches mainline Linux drivers/interconnect/qcom/bcm-voter.c:
 //   bits [13:0]  = x (average bandwidth floor, saturated to 0x3fff)

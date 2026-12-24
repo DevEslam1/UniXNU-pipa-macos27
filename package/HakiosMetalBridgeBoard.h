@@ -667,11 +667,15 @@ static inline uint32_t hmb_reap_retired_bos(hmb_client_t *c, const hmb_ops_t *op
 
 static inline void hmb_client_close(hmb_client_t *c, const hmb_ops_t *ops) {
     if (!c || !c->open) return;
+    int gpu_idle = 1;
     if (c->last_fence != 0u && ops && ops->wait_fence) {
-        (void)ops->wait_fence(ops->ctx, c->last_fence, 2000000000ULL);
-        hmb_client_mark_fence_complete(c, c->last_fence);
+        if (ops->wait_fence(ops->ctx, c->last_fence, 2000000000ULL) == 0) {
+            hmb_client_mark_fence_complete(c, c->last_fence);
+        } else {
+            gpu_idle = 0;  // GPU may still use the memory: leak it rather than free it
+        }
     }
-    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+    for (uint32_t i = 0u; gpu_idle && i < HMB_MAX_BOS; ++i) {
         if (c->bos[i].in_use) {
             hmb_finalize_bo_slot(c, ops, &c->bos[i]);
         }
@@ -850,7 +854,9 @@ static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *o
         return -38;
     }
 
-    uint64_t pa = req->fb_pa;
+    // Never scan out a caller-supplied physical address: only a BO this client owns.
+    if (req->handle == 0u) return -22;
+    uint64_t pa = 0ULL;
     uint32_t w  = req->width;
     uint32_t h  = req->height;
     uint32_t st = req->stride;
@@ -870,10 +876,12 @@ static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *o
             ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
             c->cache_flushes++;
         }
-        if (pa == 0ULL) pa = bo->phys_addr + bo->offset;
+        pa = bo->phys_addr + bo->offset;
         if (w == 0u)    w  = bo->width;
         if (h == 0u)    h  = bo->height;
         if (st == 0u)   st = bo->row_bytes;
+        if (bo->offset > bo->size || (uint64_t)st * (uint64_t)h > bo->size - bo->offset ||
+            (uint64_t)w * 4ULL > (uint64_t)st) return -22;
     }
 
     if (pa == 0ULL || (pa & 15ULL) != 0ULL || w == 0u || h == 0u || st < w * 4u) return -22;

@@ -91,6 +91,8 @@ IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdr
                                const NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, uint32_t, uint32_t);
 uint32_t native_adreno_publish_stats(uint32_t *);
 IOService *native_adreno_published_service();
+IOReturn native_adreno_submit_ring_words(const uint32_t *words, size_t word_count, uint32_t *fence_out);
+IOReturn native_adreno_wait_ring_fence(uint32_t fence, uint64_t timeout_us);
 extern volatile uint32_t native_adreno_pool_stats[8];
 }
 
@@ -1544,7 +1546,6 @@ int dramRead32(uint64_t physical, uint32_t *value) {
 
 volatile uint32_t gDcvsWake = 0;
 volatile uint32_t gDcvsBoostReqTicks = 0;
-IOLock *gRingSubmitLock = nullptr;
 
 uint64_t readBusyCounter() {
     uint32_t lo = 0, hi = 0, hi2 = 0;
@@ -1620,7 +1621,6 @@ void dcvsTick(uint64_t &lastBusy, uint64_t &lastNs, uint32_t &lastSub, uint32_t 
     A650GmuDcvsSetCalmThreshold(&gDcvs, 25u);          // ~400 ms calm hysteresis @ 16 ms tick
     A650GmuDcvsSetSpan(&gDcvs, spanArg);               // 3-window moving average (3x16 ms = 48 ms)
     A650GmuDcvsSetThermalEnabled(&gDcvs, thermalArg != 0u);
-    if (!gRingSubmitLock) gRingSubmitLock = IOLockAlloc();
     if (dcvsArg) {
         gGmuHfiLock = IOLockAlloc();
         gDcvsEnabled = gGmuHfiLock != nullptr;
@@ -1856,18 +1856,17 @@ extern "C" int pipa_gpu_submit_ibs(const uint64_t *ib_addrs, const uint32_t *ib_
         n += 4u;
     }
     pipa_gpu_request_boost(250u);
-    if (gRingSubmitLock) IOLockLock(gRingSubmitLock);
-    const int rc = gRing->submit(words, n, fence_out);
-    if (gRingSubmitLock) IOLockUnlock(gRingSubmitLock);
+    const IOReturn rc = native_adreno_submit_ring_words(words, n, fence_out);
+    if (rc == kIOReturnNotReady) return -19;
     return rc ? -5 : 0;
 }
 
 // Direct Adreno 650 ring-0 fence wait for PipaHakiosMetalBridge (weak-imported).
 extern "C" int pipa_gpu_wait_fence(uint32_t fence, uint64_t timeout_us) {
     if (!gRing) return -19;
-    uint32_t seen = 0u;
-    const uint64_t budget = timeout_us ? timeout_us : 2000000ULL;
-    const int rc = gRing->wait(fence, &gClock, budget, &seen);
+    const uint64_t budget = timeout_us > 2000000ULL ? 2000000ULL : timeout_us;  // 0 = poll
+    const IOReturn rc = native_adreno_wait_ring_fence(fence, budget);
+    if (rc == kIOReturnNotReady) return -19;
     return rc ? -110 : 0;
 }
 

@@ -310,7 +310,7 @@ static void test_iosurface_userptr_submit_and_scanout(void) {
     // Reject explicit PA >= 4 GiB (-75 EOVERFLOW) and missing display hook (-38 ENOSYS):
     memset(&pr, 0, sizeof(pr));
     pr.fb_pa = 0x100080000ULL; pr.width = 1800u; pr.height = 2880u; pr.stride = 7424u;
-    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -75);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -22);  // raw PA refused
 
     ops.present_phys = NULL;
     memset(&pr, 0, sizeof(pr));

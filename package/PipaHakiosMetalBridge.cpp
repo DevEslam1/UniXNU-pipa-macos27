@@ -143,6 +143,11 @@ int kernAllocBo(void *, uint64_t size, uint32_t, uint64_t *phys_out, void **back
     }
     IOByteCount segLen = 0;
     *phys_out = static_cast<uint64_t>(md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+    if (static_cast<uint64_t>(segLen) < size) {  // callers treat phys as one contiguous run
+        md->complete();
+        md->release();
+        return -12;
+    }
     *backing_out = md;
     return 0;
 }
@@ -162,6 +167,11 @@ int kernPinUserptr(void *vctx, uint64_t user_addr, uint64_t size, uint32_t flags
     }
     IOByteCount segLen = 0;
     *phys_out = static_cast<uint64_t>(md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone));
+    if (static_cast<uint64_t>(segLen) < size) {  // callers treat phys as one contiguous run
+        md->complete();
+        md->release();
+        return -22;
+    }
     *backing_out = md;
     return 0;
 }
@@ -254,9 +264,10 @@ int kernSubmitIbs(void *vctx, const uint64_t *ib_addrs, const uint32_t *ib_dword
     return 0;
 }
 
-int kernWaitFence(void *, uint32_t fence, uint64_t timeout_us) {
+int kernWaitFence(void *, uint32_t fence, uint64_t timeout_us /* nanoseconds */) {
     if (&pipa_gpu_wait_fence != nullptr) {
-        const int rc = pipa_gpu_wait_fence(fence, timeout_us);
+        // The bridge passes nanoseconds; the ring takes microseconds.
+        const int rc = pipa_gpu_wait_fence(fence, (timeout_us + 999ULL) / 1000ULL);
         if (rc != -19) return rc;
     }
     return 0;

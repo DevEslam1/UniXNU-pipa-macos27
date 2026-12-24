@@ -22,11 +22,13 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 30cf966..9618850 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -636,6 +636,10 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
+@@ -636,6 +636,12 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
  
  #endif /* CONFIG_SCHED_EDGE */
  
 +volatile uint32_t pipa_cpu_active_mask = 0xFFu;
++extern volatile uint32_t pipa_thermal_idle_dropped_mask __attribute__((weak_import));
++extern void pipa_thermal_wake_cpu(uint32_t cpu_id) __attribute__((weak_import));
 +extern void sheng_sched_clear_prime_cpu_role(processor_t processor);
 +extern void sheng_sched_update_prime_cpu_role(processor_t processor, thread_t thread);
 +
@@ -42,11 +44,18 @@ index 30cf966..9618850 100644
  	SCHED(update_pset_load_average)(processor->processor_set, 0);
  }
  
-@@ -693,6 +699,8 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
+@@ -693,6 +701,15 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
  #endif /* CONFIG_SCHED_SMT */
  	processor->current_is_bound = thread->bound_processor != PROCESSOR_NULL;
  	processor->current_is_eagerpreempt = thread_is_eager_preempt(thread);
-+	if ((unsigned)processor->cpu_id < 8u) os_atomic_or(&pipa_cpu_active_mask, (1u << processor->cpu_id), relaxed);
++	if ((unsigned)processor->cpu_id < 8u) {
++		os_atomic_or(&pipa_cpu_active_mask, (1u << processor->cpu_id), relaxed);
++		if (&pipa_thermal_idle_dropped_mask != NULL &&
++		    os_atomic_load(&pipa_thermal_idle_dropped_mask, relaxed) != 0u &&
++		    &pipa_thermal_wake_cpu != NULL) {
++			pipa_thermal_wake_cpu((uint32_t)processor->cpu_id);
++		}
++	}
 +	sheng_sched_update_prime_cpu_role(processor, thread);
  	if (pset_lock_held) {
  		/* Only update the pset load average when the pset lock is held */
