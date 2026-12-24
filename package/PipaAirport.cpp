@@ -132,6 +132,8 @@ bool gKeyed;            // the last join used a passphrase
 int gAssocResult = kAssocPending;
 bool gAssocModern;
 bool gJoinPending;
+uint64_t gJoinStartedMs;
+constexpr uint64_t kJoinTimeoutMs = 30000;
 unsigned gScanCursor, gScanning;
 uint64_t gScanStartedMs = 0;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
@@ -522,6 +524,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
+      __atomic_store_n(&gJoinStartedMs, continuous_ms(), __ATOMIC_RELAXED);
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
       log(6, "PipaAirport: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
@@ -812,6 +815,14 @@ extern "C" void pipa_airport_link_lost(int reason) { on_link_lost(reason); }
 extern "C" void pipa_airport_link_update(const struct nw_wifi_status *status) { on_link_update(status); }
 extern "C" void pipa_airport_tick(void) {
   const uint64_t now = continuous_ms();
+  // A join must always end: without a completion (or with one that came before the link was up) finish it here.
+  if (__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) && now > __atomic_load_n(&gJoinStartedMs, __ATOMIC_RELAXED) + kJoinTimeoutMs) {
+    nw_wifi_status st; nw_wifi_status_get(&st);
+    const bool up = st.state == NW_STA_UP;
+    log(4, "PipaAirport: join watchdog after %llu ms, state %u", static_cast<unsigned long long>(kJoinTimeoutMs), st.state);
+    if (!up) nw_wifi_disconnect();
+    on_connect_done(up ? NW_RES_OK : NW_RES_TIMEOUT);
+  }
   if (now >= gNextStatusMs) {
     gNextStatusMs = now + 120000u;
     pipa_airport_history();
