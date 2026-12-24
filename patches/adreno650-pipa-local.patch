@@ -375,7 +375,7 @@ index 9bc2889..3d725a2 100644
      NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
      NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;
 diff --git a/NativeAdrenoMemory.cpp b/NativeAdrenoMemory.cpp
-index 1ec3d82..0e0ca63 100644
+index 1ec3d82..f574a19 100644
 --- a/NativeAdrenoMemory.cpp
 +++ b/NativeAdrenoMemory.cpp
 @@ -4,6 +4,7 @@
@@ -386,7 +386,56 @@ index 1ec3d82..0e0ca63 100644
  #include <kern/task.h>
  
  static bool outputWidth(unsigned bits)
-@@ -237,10 +238,95 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
+@@ -18,25 +19,29 @@ extern "C" {volatile uint32_t native_adreno_pool_wc;}   /* [0] pool MiB, [1] BOs
+ namespace {
+ struct PoolExtent {size_t offset,bytes;};
+ struct Pool {
++    IOLock *lock=nullptr;
+     IOBufferMemoryDescriptor *descriptor=nullptr;
+     unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
+     PoolExtent free[512];unsigned count=0;
+     bool write_combined=false;
+ } pool;
+ bool poolTake(size_t bytes,size_t *offset) {
++    if(pool.lock)IOLockLock(pool.lock);
+     int best=-1;
+     for(unsigned i=0;i<pool.count;++i)if(pool.free[i].bytes>=bytes && (best<0 || pool.free[i].bytes<pool.free[best].bytes))best=(int)i;
+-    if(best<0)return false;
++    if(best<0) {if(pool.lock)IOLockUnlock(pool.lock);return false;}
+     *offset=pool.free[best].offset;
+     pool.free[best].offset+=bytes;pool.free[best].bytes-=bytes;
+     if(!pool.free[best].bytes) {for(unsigned i=(unsigned)best;i+1<pool.count;++i)pool.free[i]=pool.free[i+1];--pool.count;}
+     pool.used+=bytes;if(pool.used>pool.peak)pool.peak=pool.used;
+     native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);native_adreno_pool_stats[4]=(uint32_t)(pool.peak>>20);
++    if(pool.lock)IOLockUnlock(pool.lock);
+     return true;
+ }
+ void poolGive(size_t offset,size_t bytes) {
++    if(pool.lock)IOLockLock(pool.lock);
+     unsigned at=0;while(at<pool.count && pool.free[at].offset<offset)++at;
+-    if(pool.count>=512) {pool.used-=bytes;return;}   /* cannot happen with bounded fragmentation; the extent is lost, not reused */
++    if(pool.count>=512) {pool.used-=bytes;if(pool.lock)IOLockUnlock(pool.lock);return;}   /* cannot happen with bounded fragmentation; the extent is lost, not reused */
+     for(unsigned i=pool.count;i>at;--i)pool.free[i]=pool.free[i-1];
+     pool.free[at]={offset,bytes};++pool.count;
+     if(at+1<pool.count && pool.free[at].offset+pool.free[at].bytes==pool.free[at+1].offset) {
+@@ -50,6 +55,7 @@ void poolGive(size_t offset,size_t bytes) {
+         --pool.count;
+     }
+     pool.used-=bytes;native_adreno_pool_stats[3]=(uint32_t)(pool.used>>20);
++    if(pool.lock)IOLockUnlock(pool.lock);
+ }
+ }
+ size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
+@@ -90,6 +96,8 @@ IOReturn NativeAdrenoMemory::reservePool(unsigned bits,size_t bytes)
+         descriptor->getLength()!=bytes) {
+         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+     }
++    if(!pool.lock)pool.lock=IOLockAlloc();
++    if(!pool.lock) {(void)descriptor->complete();descriptor->release();return kIOReturnNoMemory;}
+     pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
+     pool.free[0]={0,bytes};pool.count=1;
+     native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
+@@ -237,10 +245,91 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
      if(status)return status;
      write_combined_=true;return kIOReturnSuccess;
  }
@@ -399,7 +448,6 @@ index 1ec3d82..0e0ca63 100644
 +    size_t span_count = 0, span_capacity = 0;
 +    size_t pool_offset = 0, bytes = 0;
 +    bool prepared = false, write_combined = false, pooled = false;
-+    IOLock *pool_lock = nullptr;
 +};
 +
 +void releaseDetachedBacking(void *cookie)
@@ -422,9 +470,7 @@ index 1ec3d82..0e0ca63 100644
 +        b->descriptor = nullptr;
 +    }
 +    if (b->pooled) {
-+        if (b->pool_lock) IOLockLock(b->pool_lock);
 +        poolGive(b->pool_offset, b->bytes);
-+        if (b->pool_lock) IOLockUnlock(b->pool_lock);
 +        b->pooled = false;
 +    }
 +    if (b->spans) {
@@ -435,7 +481,7 @@ index 1ec3d82..0e0ca63 100644
 +}
 +}
 +
-+NativeAdrenoPageLease *NativeAdrenoMemory::acquirePageLease(void *pool_lock)
++NativeAdrenoPageLease *NativeAdrenoMemory::acquirePageLease(void *)
 +{
 +    if (!backed() || !prepared_ || quarantined_) return nullptr;
 +    if (!view_lease_) {
@@ -445,7 +491,6 @@ index 1ec3d82..0e0ca63 100644
 +        b->lease.detached = false;
 +        b->lease.cookie = b;
 +        b->lease.on_last_ref = &releaseDetachedBacking;
-+        b->pool_lock = static_cast<IOLock *>(pool_lock);
 +        view_lease_ = &b->lease;
 +    }
 +    view_lease_->retain();
@@ -482,7 +527,7 @@ index 1ec3d82..0e0ca63 100644
      if(write_combined_ && pooled_ && pool.write_combined)write_combined_=false;   /* the pool's pages keep the attribute */
      if(write_combined_) {
          /* The pages go back to the VM cacheable, as they came. */
-@@ -308,13 +394,5 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes)
+@@ -308,13 +397,5 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes)
   * [offset, offset+bytes) by physical address. */
  IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
  {
