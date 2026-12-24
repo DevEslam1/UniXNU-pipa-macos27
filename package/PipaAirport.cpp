@@ -502,7 +502,11 @@ int apple80211(bool set, apple80211req &rq) {
       }
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
                             (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63) ||
-                            validHexPsk)) return EINVAL;
+                            validHexPsk)) {
+        log(4, "PipaAirport: join rejected (unsupported cipher/key): layout=%u kv=%u cipher=%u klen=%u kflags=0x%x kidx=%u",
+            rq.req_len, a.key_version, a.key_cipher, a.key_length, a.key_flags, a.key_index);
+        return EINVAL;
+      }
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
