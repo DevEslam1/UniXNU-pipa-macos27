@@ -290,6 +290,18 @@ static void test_iosurface_userptr_submit_and_scanout(void) {
     CHECK(sub.fence == 1u && m.submits == 1u && m.last_ib_words == 64u);
     CHECK(m.flushes == 2u && c.cache_flushes == 2u);  // uptr + iosurface both flushed!
 
+    // Writing to a HMB_BO_GPU_READONLY BO MUST be rejected with -13 (-EACCES):
+    hmb_submit_bo_t sbos_ro_write[2] = {
+        { HMB_SUBMIT_BO_READ,  ib_bo.handle, 0ULL },
+        { HMB_SUBMIT_BO_WRITE, uptr_handle,  0ULL },
+    };
+    hmb_gem_submit_req_t sub_ro;
+    memset(&sub_ro, 0, sizeof(sub_ro));
+    sub_ro.nr_bos = 2u; sub_ro.nr_cmds = 1u;
+    sub_ro.bos  = (uint64_t)(uintptr_t)sbos_ro_write;
+    sub_ro.cmds = (uint64_t)(uintptr_t)&scmd;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_SUBMIT, &sub_ro, sizeof(sub_ro)) == -13);
+
     // Future unissued fence MUST be refused:
     hmb_wait_fence_req_t wf = { 99u, 0u, { 1, 0 }, 0u, 0u };
     CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_WAIT_FENCE, &wf, sizeof(wf)) == -22);

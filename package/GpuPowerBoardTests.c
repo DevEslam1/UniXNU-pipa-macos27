@@ -146,38 +146,50 @@ int main(void) {
     gpb_spare_pool_release(&sp, s0);
     CHECK(gpb_spare_pool_acquire(&sp) == 0);
 
-    // GMU DCVS (7 OPPs 305..670 MHz), DDR BW voting, and thermal clamping:
+    // GMU DCVS (7 OPPs 305..670 MHz, 1-based perf_index 1..7), DDR BW voting (0..1), and 88/92/96 C thermal clamping:
     struct gpb_dcvs_state dcvs;
     struct gpb_hfi_perf_vote vote;
     gpb_dcvs_init(&dcvs);
-    CHECK(dcvs.cur_opp == 0u && dcvs.opp_hz[0] == 305000000u && dcvs.opp_hz[6] == 670000000u);
+    CHECK(dcvs.cur_opp == 0u && dcvs.cur_bw_index == 0u);
+    CHECK(dcvs.opp_hz[0] == 305000000u && dcvs.opp_hz[2] == 441600000u && dcvs.opp_hz[6] == 670000000u);
     gpb_dcvs_update(&dcvs, 75u, 52000, 0, &vote);
-    CHECK(vote.perf_index == 1u && vote.target_hz == 400000000u && vote.bw_index == 2u);
+    CHECK(vote.perf_index == 2u && vote.target_hz == 400000000u && vote.bw_index == 1u);
     gpb_dcvs_update(&dcvs, 92u, 60000, 0, &vote);
-    CHECK(vote.perf_index == 6u && vote.target_hz == 670000000u && vote.bw_index == 7u && !dcvs.thermal_clamped);
-    // Thermal warn (>=80C) caps to OPP 5 (587 MHz); crit (>=85C) caps to OPP 3 (490 MHz):
-    gpb_dcvs_update(&dcvs, 95u, 81000, 1, &vote);
-    CHECK(vote.perf_index == 5u && vote.target_hz == 587000000u && dcvs.thermal_clamped == 1u);
-    gpb_dcvs_update(&dcvs, 95u, 86000, 1, &vote);
-    CHECK(vote.perf_index == 3u && vote.target_hz == 490000000u && dcvs.thermal_clamped == 1u);
-    // Low load steps down cleanly:
+    CHECK(vote.perf_index == 7u && vote.target_hz == 670000000u && vote.bw_index == 1u && !dcvs.thermal_clamped);
+    // Thermal warn (>=88C) caps to level 5 (525 MHz); high (>=92C) caps to level 3 (441.6 MHz); crit (>=96C) caps to level 1 (305 MHz):
+    gpb_dcvs_update(&dcvs, 95u, 89000, 1, &vote);
+    CHECK(vote.perf_index == 5u && vote.target_hz == 525000000u && dcvs.thermal_clamped == 1u);
+    gpb_dcvs_update(&dcvs, 95u, 93000, 1, &vote);
+    CHECK(vote.perf_index == 3u && vote.target_hz == 441600000u && dcvs.thermal_clamped == 1u);
+    gpb_dcvs_update(&dcvs, 95u, 97000, 1, &vote);
+    CHECK(vote.perf_index == 1u && vote.target_hz == 305000000u && dcvs.thermal_clamped == 1u);
+    // Recover from thermal clamp to OPP 3 (level 4, 490 MHz) via step-up, then low load steps down to level 3 (441.6 MHz):
+    gpb_dcvs_update(&dcvs, 70u, 50000, 0, &vote);
+    CHECK(vote.perf_index == 2u && vote.target_hz == 400000000u && !dcvs.thermal_clamped);
     gpb_dcvs_update(&dcvs, 10u, 50000, 0, &vote);
-    CHECK(vote.perf_index == 2u && vote.target_hz == 441000000u && !dcvs.thermal_clamped);
+    CHECK(vote.perf_index == 1u && vote.target_hz == 305000000u && vote.bw_index == 0u && !dcvs.thermal_clamped);
 
-    // SM8250 LLCC (LLCC_GPU=11, LLCC_GPUHTW=12) GBIF programming (refused when GX off, programmed when GX on):
+    // SM8250 LLCC (LLCC_GPU=12, LLCC_GPUHTW=11) GBIF programming:
+    //   - RMW GBIF_SCACHE_CNTL1 [24:0] = 0x00c6318c, preserving XBL-owned [29:25]
+    //   - zero writes to GBIF_SCACHE_CNTL0 (0x3c01, A660/SM8350-only)
     struct gpb_llcc_config llcc;
     gpb_llcc_a650_default(&llcc);
-    CHECK(llcc.gpu_scid == 11u && llcc.gpuhtw_scid == 12u);
-    CHECK(llcc.scache_cntl0 == ((11u << 10) | (1u << 8)));
-    CHECK((llcc.scache_cntl1 & 0x1Fu) == 11u && ((llcc.scache_cntl1 >> 20) & 0x1Fu) == 11u);
-    CHECK(((llcc.scache_cntl1 >> 25) & 0x1Fu) == 12u && llcc.scache_cntl1 == 0x18B5AD6Bu);
+    CHECK(llcc.gpu_scid == 12u && llcc.gpuhtw_scid == 11u);
+    CHECK(llcc.scache_cntl0 == 0u);
+    CHECK((llcc.scache_cntl1 & 0x1Fu) == 12u && ((llcc.scache_cntl1 >> 20) & 0x1Fu) == 12u);
+    CHECK((llcc.scache_cntl1 & ~0x01ffffffu) == 0u && llcc.scache_cntl1 == 0x00c6318cu);
     reset_model();
+    const uint32_t xbl_bits = (11u << 25);
+    win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL1 / 4] = xbl_bits | 0x00123456u;
+    win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL0 / 4] = 0xdeadbeefu;
     gpb_run(&io, 3, all, &r);
     CHECK(gpb_llcc_program_gbif(&io, &r, &llcc) == 1);  // GX is off -> safe skip
     r.gx_gdscr |= GPB_GDSC_PWR_ON;
+    unsigned writes_before_llcc = writes;
     CHECK(gpb_llcc_program_gbif(&io, &r, &llcc) == 0);
-    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL1 / 4] == llcc.scache_cntl1);
-    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL0 / 4] == llcc.scache_cntl0);
-    puts("PASS: pipa GPU DCVS (305..670 MHz + thermal clamp) & SM8250 LLCC (SCID 11/12)");
+    CHECK(writes == writes_before_llcc + 1u);  // exactly one write (CNTL1 only, no CNTL0 write)
+    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL1 / 4] == (xbl_bits | 0x00c6318cu));
+    CHECK(win[GPB_WIN_GPU][GPB_A6XX_GBIF_SCACHE_CNTL0 / 4] == 0xdeadbeefu);
+    puts("PASS: pipa GPU DCVS (305..670 MHz + 88/92/96C clamp) & SM8250 LLCC (SCID 12/11, RMW CNTL1)");
     return 0;
 }

@@ -23,9 +23,10 @@
 extern "C" {
 #endif
 
-// Dedicated GPU VA carveout disjoint from NativeAdreno's [0x04000000, 0xF8000000) aperture.
-#define HAKIOS_GPU_VA_BASE  0xF8000000ULL
-#define HAKIOS_GPU_VA_SIZE  0x08000000ULL  // 128 MiB
+// Dedicated GPU VA carveout disjoint from NativeAdreno's [0x04000000, 0x78000000) aperture,
+// inside the 31-bit (2 GiB) GPU SMMU CB0 aperture [0x00000000, 0x80000000).
+#define HAKIOS_GPU_VA_BASE  0x78000000ULL
+#define HAKIOS_GPU_VA_SIZE  0x08000000ULL  // 128 MiB ([0x78000000, 0x80000000))
 
 // ============================================================================
 // 1. Backend Selection (`pipa-metal=turnip` default; `pipa-metal=hakios` opt-in)
@@ -391,9 +392,9 @@ static inline int hmb_a650_plan_gmem_tiles(uint32_t fb_w, uint32_t fb_h, uint32_
     return 0;
 }
 
-// Multi-Client Priority VA Quota Manager (1.5 GiB A650 Aperture):
-#define HMB_VA_APERTURE_BASE        0x20000000ULL
-#define HMB_VA_APERTURE_SIZE        0x60000000ULL  // 1.5 GiB usable within 2 GiB bank 0
+// Multi-Client Priority VA Quota Manager (disjoint 128 MiB carveout inside CB0 2 GiB aperture):
+#define HMB_VA_APERTURE_BASE        HAKIOS_GPU_VA_BASE
+#define HMB_VA_APERTURE_SIZE        HAKIOS_GPU_VA_SIZE
 #define HMB_VA_QUOTA_WINDOWSERVER   (768ULL * 1024ULL * 1024ULL)
 #define HMB_VA_QUOTA_FOREGROUND     (80ULL * 1024ULL * 1024ULL)
 #define HMB_VA_QUOTA_BACKGROUND     (16ULL * 1024ULL * 1024ULL)
@@ -1024,6 +1025,7 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
         for (uint32_t i = 0u; i < r->nr_bos; ++i) {
             hmb_bo_entry_t *bo = hmb_find_bo(c, bos[i].handle);
             if (!bo || bo->retire_requested) return -2;
+            if ((bos[i].flags & HMB_SUBMIT_BO_WRITE) && (bo->flags & HMB_BO_GPU_READONLY)) return -13;
             resolved[i] = bo;
             if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
                 ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
@@ -1146,9 +1148,10 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
     case HMB_SEL_SHADER_CACHE_V3: {
         if (io_size < sizeof(hmb_shader_cache_v3_hdr_t)) return -22;
         const hmb_shader_cache_v3_hdr_t *hdr = (const hmb_shader_cache_v3_hdr_t *)io_buf;
-        if (io_size >= sizeof(hmb_shader_cache_v3_hdr_t) + hdr->payload_bytes) {
+        const size_t avail = io_size - sizeof(hmb_shader_cache_v3_hdr_t);
+        if (hdr->payload_bytes <= avail) {
             const uint8_t *payload = ((const uint8_t *)io_buf) + sizeof(hmb_shader_cache_v3_hdr_t);
-            return hmb_shader_cache_v3_validate_full(hdr, payload, io_size - sizeof(hmb_shader_cache_v3_hdr_t));
+            return hmb_shader_cache_v3_validate_full(hdr, payload, avail);
         }
         return hmb_shader_cache_v3_validate(hdr);
     }
