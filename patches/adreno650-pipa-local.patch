@@ -3254,7 +3254,7 @@ index 0000000..4791302
 +};
 +#endif
 diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
-index 2041489..ca22d3d 100644
+index 2041489..0d6dbe2 100644
 --- a/NativeAdrenoVm.cpp
 +++ b/NativeAdrenoVm.cpp
 @@ -3,7 +3,7 @@
@@ -3266,7 +3266,72 @@ index 2041489..ca22d3d 100644
  #include <string.h>
  #include <IOKit/IOLib.h>
  #ifdef KERNEL
-@@ -97,17 +97,54 @@ ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
+@@ -76,14 +76,55 @@ struct PhaseClock {
+     }
+ };
+ }
++/* Transient SMMU observe diagnostics for concurrent CB/SMR read races (ported from Adreno740 6093143):
++ * [0]=recoveries [1]=total_attempts [2]=max_attempts [3]=last_scr0 [4]=last_tcr
++ * [5]=last_tcr2 [6]=last_sctlr [7]=last_cbar [8]=last_cba2r [9]=last_mair0
++ * [10]=last_streams_verified [11]=last_phase_flags */
++extern "C" {volatile uint32_t native_adreno_smmu_observe_diag[12];}
++static ArmSmmu4KStatus observeStreamsChecked(const ArmSmmu4KIo *io,const ArmSmmu4KStreamState *s,
++    const ArmSmmu4KContextConfig *c,ArmSmmu4KStreamResult *routes,bool all_streams)
++{
++    auto run=[&]() -> ArmSmmu4KStatus {
++        return all_streams?ArmSmmu4KObserveStreams(io,s,c,routes):ArmSmmu4KObserveOwnedStreams(io,s,c,routes);
++    };
++    ArmSmmu4KStatus status=run();
++    if(status!=ArmSmmu4KStateMismatch)return status;
++    const ArmSmmu4KStreamResult first=*routes;
++    unsigned attempts=0;
++    for(attempts=1;attempts<=64;++attempts) {
++#ifdef KERNEL
++        IODelay(3);
++#endif
++        status=run();
++        if(status!=ArmSmmu4KStateMismatch)break;
++    }
++    native_adreno_smmu_observe_diag[3]=first.scr0;
++    native_adreno_smmu_observe_diag[4]=first.context.readback.tcr;
++    native_adreno_smmu_observe_diag[5]=first.context.readback.tcr2;
++    native_adreno_smmu_observe_diag[6]=first.context.readback.sctlr;
++    native_adreno_smmu_observe_diag[7]=first.context.readback.cbar;
++    native_adreno_smmu_observe_diag[8]=first.context.readback.cba2r;
++    native_adreno_smmu_observe_diag[9]=first.context.readback.mair0;
++    native_adreno_smmu_observe_diag[10]=first.streams_verified;
++    native_adreno_smmu_observe_diag[11]=(first.context.phase&0xffu)|(all_streams?0x100u:0u)|
++        (status==ArmSmmu4KSuccess?0x1000u:0u);
++    if(status==ArmSmmu4KSuccess) {
++        __atomic_add_fetch(&native_adreno_smmu_observe_diag[0],1u,__ATOMIC_RELAXED);
++        __atomic_add_fetch(&native_adreno_smmu_observe_diag[1],attempts,__ATOMIC_RELAXED);
++        uint32_t prev_max=__atomic_load_n(&native_adreno_smmu_observe_diag[2],__ATOMIC_RELAXED);
++        while(attempts>prev_max && !__atomic_compare_exchange_n(&native_adreno_smmu_observe_diag[2],
++            &prev_max,attempts,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
++    }
++    return status;
++}
+ ArmSmmu4KStatus NativeAdrenoVm::observe() const
+ {
+     ArmSmmu4KStreamResult routes;
+-    ArmSmmu4KStatus status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);if(status)return status;
++    ArmSmmu4KStatus status=observeStreamsChecked(&io_,streams_,context_,&routes,true);if(status)return status;
+     ArmSmmu4KLiveRegion lower=region(0),upper=region(1);ArmSmmu4KLiveResult audit;
+     status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
+     if(status)return status;
+-    return ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
++    return observeStreamsChecked(&io_,streams_,context_,&routes,true);
+ }
+ /* Global policy, the context image and the owned routes only. The scan of every other slot for a conflicting route read each
+  * SMR/S2CR of the SMMU twice per map and unmap (int-152: 0.75 ms a pass, 1.3 s of the 3.2 s of 807 maps); observe(), which
+@@ -91,23 +132,60 @@ ArmSmmu4KStatus NativeAdrenoVm::observe() const
+ ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
+ {
+     ArmSmmu4KStreamResult routes;
+-    return ArmSmmu4KObserveOwnedStreams(&io_,streams_,context_,&routes);
++    return observeStreamsChecked(&io_,streams_,context_,&routes,false);
+ }
+ /* Every 64th table operation scans the SMMU's routes for a conflict with the owned ones; the ones between read no SMMU register
   * before the table transaction (int-159: a map read the owned routes before and after its transaction, 0.4 ms of its 1.7 ms). The
   * tables are not walked here: attach proved them whole and each transaction proves what it changes (i557u: a whole walk of both
   * regions every 64th operation stalled a map 37 ms). */
@@ -3306,9 +3371,9 @@ index 2041489..ca22d3d 100644
          since_audit_=0;
          ArmSmmu4KStreamResult routes;
 -        return ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
-+        ArmSmmu4KStatus status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
++        ArmSmmu4KStatus status=observeStreamsChecked(&io_,streams_,context_,&routes,true);
 +        if(status==ArmSmmu4KFault && clearTransientFault())
-+            status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
++            status=observeStreamsChecked(&io_,streams_,context_,&routes,true);
 +        return status;
      }
      return ArmSmmu4KSuccess;
@@ -3322,7 +3387,7 @@ index 2041489..ca22d3d 100644
      poisoned_=true;result_.operation=status;result_.complete=false;
      for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
      for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
-@@ -128,7 +165,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
+@@ -128,7 +206,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
      if(!mappings_) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);return kIOReturnNoMemory;}
      memset(mappings_,0,sizeof(Mapping)*NativeAdrenoVmMaxObjects);
      if(!index_.allocate()) {IODeleteData(ranges_,ArmSmmu4KRange,capacity);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);return kIOReturnNoMemory;}
@@ -3331,7 +3396,7 @@ index 2041489..ca22d3d 100644
      capacity_=capacity;io_=*io;context_=context;streams_=streams;budget_=budget;
      if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
      for(unsigned i=0;i<2;++i)if(regions_[i].arena) {
-@@ -146,7 +183,9 @@ IOReturn NativeAdrenoVm::detach()
+@@ -146,7 +224,9 @@ IOReturn NativeAdrenoVm::detach()
      if(poisoned_ || objects_ || spanCount())return kIOReturnBusy;
      if(!attached_)return kIOReturnNotReady;
      IODeleteData(ranges_,ArmSmmu4KRange,capacity_);IODeleteData(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
@@ -3341,7 +3406,7 @@ index 2041489..ca22d3d 100644
      return kIOReturnSuccess;
  }
  IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *out) const
-@@ -336,15 +375,28 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+@@ -336,15 +416,28 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
          changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
      }
      ArmSmmu4KLiveRegion lower=region(0),high=region(1);ArmSmmu4KLiveResult update;
@@ -3376,7 +3441,7 @@ index 2041489..ca22d3d 100644
      clock.lap(0,4);clock.done(0,memory->bytes());
      {
          const unsigned kind=!memory->imported()?0:exclusive?1:2;
-@@ -388,6 +440,9 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+@@ -388,6 +481,9 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
      native_adreno_trace_stage=12;
      status=ArmSmmu4KLiveUpdateContextBatch(&io_,streams_->bank,context_,lower.arena?&lower:nullptr,
          high.arena?&high:nullptr,upper,&visibility_[upper],ranges_+at,spans,0,budget_,&update);
@@ -3386,7 +3451,7 @@ index 2041489..ca22d3d 100644
      native_adreno_trace_stage=13;
      if(status)return fail(status);
      clock.lap(1,3);
-@@ -396,7 +451,16 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+@@ -396,7 +492,16 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
      clock.lap(1,4);
      if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
      clock.lap(1,5);clock.done(1,record->memory->bytes());
@@ -3404,7 +3469,7 @@ index 2041489..ca22d3d 100644
      {
          const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
          native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
-@@ -427,47 +491,109 @@ IOReturn NativeAdrenoVm::invalidateTlb()
+@@ -427,47 +532,109 @@ IOReturn NativeAdrenoVm::invalidateTlb()
      ArmSmmu4KProgramResult r;
      uint64_t offset=0;
      for(const auto &region:regions_)if(region.state && region.state->context_offset)offset=region.state->context_offset;
@@ -3443,24 +3508,24 @@ index 2041489..ca22d3d 100644
 -        if(now-readonly_cleaned_>=period){readonlyDue=true;readonly_cleaned_=now;}
 +            uint64_t period=0;nanoseconds_to_absolutetime(50ull*1000*1000,&period);
 +            const uint64_t now=mach_absolute_time();
- #else
--        readonlyDue=true;   /* the host model keeps every submission's cleaning */
++#else
 +            const uint64_t period=50000ull;
 +            const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
- #endif
++#endif
 +            if(now-readonly_cleaned_>=period) {
 +                readonly_sweep_active_=true;
 +                readonly_cursor_=0;
 +                readonly_cleaned_=now;
 +            }
 +        }
-+#else
+ #else
+-        readonlyDue=true;   /* the host model keeps every submission's cleaning */
 +        readonlyFull=true;   /* the host model keeps every submission's cleaning */
-+#endif
+ #endif
 +    } else {
 +        readonly_sweep_active_=false;
 +        readonly_cursor_=0;
-     }
++    }
 +    const bool readonlyDue=readonlyFull || (readonlyBudgeted && readonly_sweep_active_);
 +    if(!native_adreno_io_coherent && !unowned_mapped_count_ && !(distrust_write_combined_ && wc_count_) &&
 +       !(unowned_writable_imports_ && !native_adreno_written_imports_owned) &&
@@ -3468,7 +3533,7 @@ index 2041489..ca22d3d 100644
 +        const size_t skipped=unowned_writable_imports_+readonly_import_count_;
 +        if(skipped)native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(uint32_t)skipped;
 +        return kIOReturnSuccess;
-+    }
+     }
 +    size_t readonlyBytesCleaned=0;
 +    size_t readonlyCountCleaned=0;
 +    bool moreReadonly=false;
@@ -3527,7 +3592,7 @@ index 2041489..ca22d3d 100644
      return kIOReturnSuccess;
  }
  IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const
-@@ -499,6 +625,7 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
+@@ -499,6 +666,7 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
  {
      if(!reset)return kIOReturnBadArgument;
      if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -3535,7 +3600,7 @@ index 2041489..ca22d3d 100644
      for(size_t i=0;i<high_;++i) {
          const Mapping &m=mappings_[i];
          if(!m.memory)continue;
-@@ -551,6 +678,18 @@ IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) con
+@@ -551,6 +719,18 @@ IOReturn NativeAdrenoVm::peekWords(uint64_t iova,uint32_t *out,size_t count) con
      }
      return kIOReturnBadArgument;
  }
