@@ -23,6 +23,10 @@
 extern "C" {
 #endif
 
+// Dedicated GPU VA carveout disjoint from NativeAdreno's [0x04000000, 0xF8000000) aperture.
+#define HAKIOS_GPU_VA_BASE  0xF8000000ULL
+#define HAKIOS_GPU_VA_SIZE  0x08000000ULL  // 128 MiB
+
 // ============================================================================
 // 1. Backend Selection (`pipa-metal=turnip` default; `pipa-metal=hakios` opt-in)
 // ============================================================================
