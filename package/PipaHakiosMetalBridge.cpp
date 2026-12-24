@@ -475,13 +475,13 @@ IOReturn PipaHakiosMetalUserClient::externalMethod(uint32_t selector,
             if (sz >= sizeof(hmb_shader_cache_v3_hdr_t)) {
                 const auto *hdr = reinterpret_cast<const hmb_shader_cache_v3_hdr_t *>(buf);
                 const size_t avail = sz - sizeof(hmb_shader_cache_v3_hdr_t);
-                if (hdr->payload_bytes > 0 && hdr->payload_bytes > avail) {
+                if (avail == 0u) {
+                    rc = hmb_shader_cache_v3_validate(hdr);
+                } else if (hdr->payload_bytes > avail) {
                     rc = -22;
-                } else if (hdr->payload_bytes <= avail) {
+                } else {
                     rc = hmb_shader_cache_v3_validate_full(
                         hdr, buf + sizeof(hmb_shader_cache_v3_hdr_t), avail);
-                } else {
-                    rc = hmb_shader_cache_v3_validate(hdr);
                 }
                 native_hakios_metal_stats[rc == 0 ? 8u : 9u]++;
             } else {

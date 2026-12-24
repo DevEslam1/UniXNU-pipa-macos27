@@ -354,9 +354,12 @@ A650GmuStatus A650GmuPowerGx(A650GmuDevice *d, unsigned perf_index, A650GmuGxRes
     if (core_write(d, GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQUEST, &io) || d->io.barrier(d->io.cookie)) return A650GmuIoError;
     A650GmuStatus status = A650GmuTimeout;
     /* Bounded fault-safe OOB wait (200 ms ceiling; linux-pipa-patches 0219 max is 2000 ms): abort immediately on CM3_FATAL. */
-    for (r->oob_polls = 1; r->oob_polls <= 2000; ++r->oob_polls) {
+    for (unsigned poll = 1u; poll <= 2000u; ++poll) {
+        r->oob_polls = poll;
         if (core_read(d, GMU_GMU2HOST_INTR_INFO, &r->oob_info, &io)) return A650GmuIoError;
         if (r->oob_info & CM3_FATAL) {
+            d->poisoned = 1;
+            d->hfi.poisoned = 1;
             (void)core_write(d, GMU_GMU2HOST_INTR_CLR, CM3_FATAL, &io);
             return A650GmuFault;
         }
@@ -378,7 +381,13 @@ A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *d, unsigned perf_index, uint32_
     if (d->poisoned || d->hfi.poisoned) return A650GmuPoisoned;
     if (!d->startup.completed) return A650GmuStateMismatch;
     uint32_t cm3_fault = 0u;
-    if (A650GmuClearCm3FaultOnly(d, &cm3_fault) == A650GmuFault) {
+    A650GmuStatus clr_st = A650GmuClearCm3FaultOnly(d, &cm3_fault);
+    if (clr_st == A650GmuIoError) {
+        return A650GmuIoError;
+    }
+    if (clr_st == A650GmuFault) {
+        d->poisoned = 1;
+        d->hfi.poisoned = 1;
         if (vote_error) *vote_error = cm3_fault;
         return A650GmuFault;
     }
@@ -391,6 +400,8 @@ A650GmuStatus A650GmuSetPerfLevel(A650GmuDevice *d, unsigned perf_index, uint32_
     if (st != AdrenoHfiSuccess) {
         (void)A650GmuClearCm3FaultOnly(d, &cm3_fault);
         if (cm3_fault) {
+            d->poisoned = 1;
+            d->hfi.poisoned = 1;
             if (vote_error) *vote_error = cm3_fault;
             return A650GmuFault;
         }

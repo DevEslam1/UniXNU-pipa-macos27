@@ -79,6 +79,7 @@ typedef struct pipa_hm_cmdbuf {
     uint32_t fence;
     int      gmem_mode;
     int      batch_started;
+    int      blend_enable;
 } pipa_hm_cmdbuf_t;
 
 // Strict A650 PM4 stream validator (checks odd parity, packet boundaries, A650 gen3 constraints:

@@ -53,7 +53,7 @@ index 360e292..ae7b29a 100644
                                                          : ((all_loads_u8_scalar && !disable_as1_u8_texbuf()) ? 2u : 1u);
                              } else {
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 716e402..f762890 100644
+index 716e402..604802c 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -265,7 +265,8 @@ extern "C" {
@@ -119,7 +119,7 @@ index 716e402..f762890 100644
      lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
      lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
      lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
-+    lopts.gen6_conservative_argbuf = (req->chip_id == NM_AIR_CHIP_ADRENO_650);
++    lopts.gen6_conservative_argbuf = (compiler->chip_id == NM_AIR_CHIP_ADRENO_650);
      lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
      lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
      lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;

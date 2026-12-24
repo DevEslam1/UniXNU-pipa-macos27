@@ -502,6 +502,8 @@ static inline int dpu6_ml_plan(const dpu6_ml_state_t *st,
         }
     }
 
+    dpu6_ml_enforce_src_split_priority(out);
+
     // SmartDMA v2 TIME_MX opportunistic consolidation: if two non-base linear requests on the
     // same LM (stages >= 1) are vertically separated by >= 2 lines and neither is paired with
     // another rect on the same pipe, fold the later one into REC1 of the earlier pipe to save
@@ -536,8 +538,6 @@ static inline int dpu6_ml_plan(const dpu6_ml_state_t *st,
             break;
         }
     }
-
-    dpu6_ml_enforce_src_split_priority(out);
 
     out->active_pipe_mask = 0u;
     out->ubwc_pipe_mask = 0u;
@@ -791,7 +791,12 @@ static inline int dpu6_ml_present(dpu6_ml_state_t *st,
         }
 
         uint32_t wh = dpu6_pack_wh(r->sw, r->sh);
-        uint32_t img_wh = dpu6_pack_wh(r->sx + r->sw, r->sy + r->sh);
+        uint32_t img_w = r->sx + r->sw;
+        if (!r->ubwc.active) {
+            uint32_t stride_w = r->stride / 4u;
+            if (stride_w > img_w) img_w = stride_w;
+        }
+        uint32_t img_wh = dpu6_pack_wh(img_w, r->sy + r->sh);
         uint32_t sxy = dpu6_pack_xy(r->sx, r->sy);
         uint32_t owh = dpu6_pack_wh(r->dw, r->dh);
         uint32_t oxy = dpu6_pack_xy(r->dx, r->dy);
@@ -955,9 +960,9 @@ static inline int dpu6_ml_key_valid(const dpu6_ml_surface_key_t *k) {
 
 static inline int dpu6_ml_key_eq(const dpu6_ml_surface_key_t *a, const dpu6_ml_surface_key_t *b) {
     if (!a || !b) return 0;
-    if (a->handle != 0ULL && b->handle != 0ULL) return (a->handle == b->handle) ? 1 : 0;
-    if (a->anchor_pa != 0ULL && b->anchor_pa != 0ULL) return (a->anchor_pa == b->anchor_pa) ? 1 : 0;
-    if (a->iova != 0u && b->iova != 0u) return (a->iova == b->iova) ? 1 : 0;
+    if (a->handle != 0ULL && b->handle != 0ULL && a->handle == b->handle) return 1;
+    if (a->anchor_pa != 0ULL && b->anchor_pa != 0ULL && a->anchor_pa == b->anchor_pa) return 1;
+    if (a->iova != 0u && b->iova != 0u && a->iova == b->iova) return 1;
     return 0;
 }
 

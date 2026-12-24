@@ -1468,12 +1468,9 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
         dpu6_guard_state_t guard = { 1u, 1u, 0u, 0u };
         dpu6_mmio_ops_t mmio = { dpu6_mmio_wr32, &gDisp.dpu, dpu6_mmio_rd32 };
 
-        __atomic_store_n(&gLastFlipFrameCount, fc_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastFlipVsyncIrq, vsync_irq_before, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
-
         if (gDisp.lock) IOLockLock(gDisp.lock);
+        const uint32_t ml_fc_before = *reinterpret_cast<volatile uint32_t *>(gDisp.dpu.va + DISP_DPU_INTF1_OFF + DISP_INTF_FRAME_COUNT);
+        const uint32_t ml_vsync_before = __atomic_load_n(&gVsyncIrqCount, __ATOMIC_ACQUIRE);
         const int rc = dpu6_ml_present(&gDpu6Ml, &guard, &mmio, mlLayers, layerCount,
                                        backgroundArgb, allowUbwc, allowXr10, fastFlip ? 1 : 0);
         if (rc == 0) {
@@ -1481,11 +1478,14 @@ bool dpu6BackendPresentWithBackground(void *, const native_dpu::LayerDesc *layer
             gDisp.last_was_ubwc = (gDpu6Ml.ubwc_pipe_mask != 0u);
             __atomic_store_n(&gLastFlipFlushMask, gDpu6Ml.last_flush_mask, __ATOMIC_RELEASE);
             dpu6_ml_busy_arm(&gDpu6Ml.busy, keys, layerCount);
+            __atomic_store_n(&gLastFlipFrameCount, ml_fc_before, __ATOMIC_RELEASE);
+            __atomic_store_n(&gLastFlipVsyncIrq, ml_vsync_before, __ATOMIC_RELEASE);
+            __atomic_store_n(&gLastLatchConfirmAbs, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&gFlipPendingLatch, 1u, __ATOMIC_RELEASE);
         }
         if (gDisp.lock) IOLockUnlock(gDisp.lock);
 
         if (rc != 0) {
-            __atomic_store_n(&gFlipPendingLatch, 0u, __ATOMIC_RELEASE);
             return false;
         }
         if (outLatchHint) *outLatchHint = mach_absolute_time();

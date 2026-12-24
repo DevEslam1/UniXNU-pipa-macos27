@@ -573,6 +573,9 @@ int pipa_hm_cmd_set_blend_state(pipa_hm_cmdbuf_t *cb, uint32_t mrt_index, int en
     uint32_t rb_blend = (enable_premul_alpha ? (1u << mrt_index) : 0u)
                       | (1u << 8)
                       | (0xFFFFu << 16);
+    if (mrt_index == 0u) {
+        cb->blend_enable = enable_premul_alpha ? 1 : 0;
+    }
     a650_pm4_emit_reg(&cb->pm4, A6XX_RB_BLEND_CNTL, rb_blend);
     return cb->pm4.overflow ? -12 : 0;
 }
@@ -675,7 +678,7 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
     uint32_t gmem_pitch = grid.tile_w * desc->cpp;
     uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
 
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7) | (cb->blend_enable ? 0x3u : 0x0u));
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), gmem_pitch >> 6);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), (grid.tile_h * gmem_pitch) >> 6);
@@ -758,8 +761,12 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
         }
     }
 
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
+    if (desc->ts_iova != 0ULL) {
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
+    } else {
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+    }
     a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_END);
 
     if (grid_out) *grid_out = grid;
@@ -773,7 +780,11 @@ int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_INVALIDATE);
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_DEPTH);
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_COLOR);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
+    if (ts_iova != 0ULL) {
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
+    } else {
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+    }
     return cb->pm4.overflow ? -12 : 0;
 }
 
@@ -945,7 +956,7 @@ int pipa_hm_cmd_render_pass_sysmem(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_de
     uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
 
     a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RENDER_CNTL, desc->ubwc ? (1u << 16) : 0u);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7) | (cb->blend_enable ? 0x3u : 0x0u));
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), lay.pitch >> 6);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), sys_array_pitch >> 6);
@@ -1096,6 +1107,10 @@ int pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_
     if (!cb) return -22;
     // WFI-free fine-grained color CCU flush (avoids full pipeline stall between independent passes).
     if (cb->pm4.count + 5u > cb->pm4.cap) return -12;
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
+    if (ts_iova != 0ULL) {
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
+    } else {
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH_TS);
+    }
     return cb->pm4.overflow ? -12 : 0;
 }

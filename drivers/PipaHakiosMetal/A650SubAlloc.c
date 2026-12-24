@@ -58,7 +58,7 @@ int a650_suballoc_alloc(a650_suballoc_t *sa, size_t size, size_t align,
                         a650_suballoc_slice_t *out) {
     if (!sa || !out || size == 0u || size > sa->slab_size) return -22;
     if (align < 16u) align = 16u;
-    if (!is_pow2(align)) return -22;
+    if (align > 4096u || !is_pow2(align)) return -22;
 
     // 1. Try current slab first (O(1) fast path, zero syscalls).
     if (sa->slab_count > 0u) {
@@ -123,13 +123,10 @@ uint32_t a650_suballoc_retire_fence(a650_suballoc_t *sa, uint32_t completed_fenc
     for (uint32_t i = 0u; i < sa->slab_count; ++i) {
         a650_suballoc_slab_t *s = &sa->slabs[i];
         if (!s->active || s->offset == 0u) continue;
-        // Never reset the active slab unless all slabs are retired and it was tagged <= completed_fence.
-        if (s->last_fence != 0u && s->last_fence <= completed_fence) {
-            if (i != sa->cur_slab || sa->slab_count == 1u) {
-                s->offset = 0u;
-                s->last_fence = 0u;
-                retired++;
-            }
+        if (s->last_fence != 0u && (int32_t)(completed_fence - s->last_fence) >= 0) {
+            s->offset = 0u;
+            s->last_fence = 0u;
+            retired++;
         }
     }
     return retired;

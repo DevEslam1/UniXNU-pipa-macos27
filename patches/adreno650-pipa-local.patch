@@ -1202,7 +1202,7 @@ index 0b1791c..c6c0a86 100644
  };
  #endif
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index fe15901..35749c2 100644
+index fe15901..a52ef42 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -19,6 +19,11 @@
@@ -1509,8 +1509,8 @@ index fe15901..35749c2 100644
 +        __atomic_store_n(&gMailboxMapped,0u,__ATOMIC_RELEASE);
 +        __atomic_store_n(&gCompositorTask,static_cast<task_t>(nullptr),__ATOMIC_RELEASE);
 +    }
-+    const bool need_close=live_;
-+    if(need_close)closing_=true;
++    const bool need_close=__atomic_load_n(&live_,__ATOMIC_ACQUIRE);
++    if(need_close)__atomic_store_n(&closing_,true,__ATOMIC_RELEASE);
 +    IOLockUnlock(g.lock);
 +    if(need_close) {
 +        /* Drain this client's in-flight jobs without holding g.lock across idle waits (up to 2 s). */
@@ -1519,7 +1519,7 @@ index fe15901..35749c2 100644
 +                static_cast<int32_t>(kIOReturnTimeout),2000000ull,
 +                []() {IOLockLock(g.lock);},
 +                []() {IOLockUnlock(g.lock);},
-+                [this]() -> int32_t {return live_?static_cast<int32_t>(core_->waitOwnJobs(&g.clock,0)):static_cast<int32_t>(kIOReturnSuccess);},
++                [this]() -> int32_t {return __atomic_load_n(&live_,__ATOMIC_ACQUIRE)?static_cast<int32_t>(core_->waitOwnJobs(&g.clock,0)):static_cast<int32_t>(kIOReturnSuccess);},
 +                []() -> uint64_t {return g.clock.now_us(g.clock.cookie);},
 +                []() -> bool {return !g.clock.idle || g.clock.idle(g.clock.cookie)!=0;}));
 +        }
@@ -1528,7 +1528,7 @@ index fe15901..35749c2 100644
 +            const uint64_t peak=core_->windowPeak();
 +            status=core_->releaseAll(&g.clock,0);
 +            if(!status) {
-+                live_=false;closing_=false;
++                __atomic_store_n(&live_,false,__ATOMIC_RELEASE);__atomic_store_n(&closing_,false,__ATOMIC_RELEASE);
 +                if(kernel_)g.kernel_client=false;else if(slot_<NativeAdrenoMaxClients)g.alloc.release(slot_,va_start_,va_bytes_);va_start_=va_bytes_=0;
 +                ++g.closed;native_adreno_metal_diag.closes=native_adreno_metal_diag.closes+1;
 +                if(NativeAdrenoClientRecord *record=clientRecord(name_)) {
@@ -1548,7 +1548,7 @@ index fe15901..35749c2 100644
 +                pushed=g.deferred.push(core_,slot_,va_start_,va_bytes_,kernel_,name_,peak_mib);
 +            }
 +            if(pushed) {
-+                core_=nullptr;live_=false;closing_=false;va_start_=va_bytes_=0;
++                core_=nullptr;__atomic_store_n(&live_,false,__ATOMIC_RELEASE);__atomic_store_n(&closing_,false,__ATOMIC_RELEASE);va_start_=va_bytes_=0;
 +            }
 +        }
 +        (void)reapDeferredLocked(false);
@@ -1618,14 +1618,30 @@ index fe15901..35749c2 100644
                  IODeleteData(ranges,IOAddressRange,count);
                  if(!descriptor)status=kIOReturnNoMemory;
                  else {
-@@ -421,30 +605,56 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -409,42 +593,70 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+         const NativeAdrenoAbiMetadata *meta=static_cast<const NativeAdrenoAbiMetadata *>(input);
+         /* The raw test's line and the Turnip phase's line ("T ..." result or "W ..." watchdog sample) are kept apart, so neither hides the other. */
+         const bool turnip=meta->bytes>=2 && (meta->text[0]=='T' || meta->text[0]=='W') && meta->text[1]==' ';
+-        char *line=turnip?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
+         uint32_t n=meta->bytes<sizeof(native_adreno_metal_diag.report)-1?meta->bytes:uint32_t(sizeof(native_adreno_metal_diag.report)-1);
++        IOLockLock(g.lock);
++        char *line=turnip?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
+         memset(line,0,sizeof(native_adreno_metal_diag.report));
+         memcpy(line,meta->text,n);
+         native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;
++        IOLockUnlock(g.lock);
+     }
+     /* A call that is still running when the boot page is photographed shows as inflight = its method number + 1 (0 = none), so a hang in the
+      * kernel is attributable to one ABI method. */
+     native_adreno_metal_diag.inflight=method+1;
      native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
      IOReturn status;
-     if(method==NativeAdrenoMethodWaitFence && connection->live_ && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
+-    if(method==NativeAdrenoMethodWaitFence && connection->live_ && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
 -        /* int-147: a fence wait polls under the lock but pauses outside it. int-146 slept inside the lock (up to the caller's 1 ms slice per
 -         * call), so every other thread's submit, map or allocation waited for the GPU to finish unrelated work: a frame could not be queued
 -         * while the previous one ran. Each poll is the core's own zero-timeout wait (same checks, retirement and statistics); the pause is the
 -         * board's (until the next GPU interrupt, at most 100 us). */
++    if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
 +        /* Fence wait sleeps outside g.lock using fence-aware sleep (re-checking fence_[1] after arming the wait queue)
 +         * in <=10ms slices. dispatch() under g.lock only runs on completion, real caller timeout, or >=50ms stall. */
          NativeAdrenoAbiWaitFence poll{};
@@ -1656,7 +1672,7 @@ index fe15901..35749c2 100644
 +        if(valid_fence && timeout_us && !already_passed) {
 +            for(;;) {
 +                waited=g.clock.now_us(g.clock.cookie)-began;
-+                if(!connection->live_ || connection->closing_ || g.ring->fencePassed(fence) || waited>=timeout_us)break;
++                if(!__atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) || __atomic_load_n(&connection->closing_,__ATOMIC_ACQUIRE) || g.ring->fencePassed(fence) || waited>=timeout_us)break;
 +                if(waited>=next_stall_us) {
 +                    NativeAdrenoAbiWaitFence stall_req=poll;
 +                    stall_req.timeout_ns=1000;   /* non-zero: record real >=50ms stall and run noteStall() */
@@ -1690,7 +1706,7 @@ index fe15901..35749c2 100644
          if(method==NativeAdrenoMethodBoMap && !status && connection->live_ && !connection->kernel_)
              if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                  if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
-@@ -454,6 +664,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
+@@ -454,6 +666,14 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
      native_adreno_metal_diag.last_selector=method;
      native_adreno_metal_diag.last_status=uint32_t(status);
@@ -1705,7 +1721,7 @@ index fe15901..35749c2 100644
      return status;
  }
  IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size)
-@@ -462,11 +680,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -462,11 +682,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),input,input_size,output,output_size);
      if(method==NativeAdrenoExportMethod) {
          struct Piece {uint32_t generation,total,offset,bytes;};
@@ -1719,7 +1735,7 @@ index fe15901..35749c2 100644
          const int stored=valid && boot_log_export_put?boot_log_export_put(piece.generation,piece.total,piece.offset,
              static_cast<const uint8_t *>(input)+sizeof(piece),piece.bytes):-1;
          if(stored) {native_adreno_export_stats[1]=native_adreno_export_stats[1]+1;return kIOReturnBadArgument;}
-@@ -475,16 +693,23 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -475,16 +695,23 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          return kIOReturnSuccess;
      }
      if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap)) {
@@ -1749,7 +1765,7 @@ index fe15901..35749c2 100644
      }
      if(method==NativeAdrenoMethodBoImport) {
          /* The pages belong to the task making this call (an external method runs in the caller's context). */
-@@ -495,7 +720,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+@@ -495,7 +722,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
          NativeAdrenoAbiBoAllocReply reply{};
          native_adreno_metal_diag.inflight=method+1;
          IOLockLock(g.lock);
@@ -1758,7 +1774,7 @@ index fe15901..35749c2 100644
          IOLockUnlock(g.lock);
          native_adreno_metal_diag.inflight=0;
          native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
-@@ -516,13 +741,14 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
+@@ -516,13 +743,14 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
  IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
      IOExternalMethodDispatch *,OSObject *target,void *reference)
  {
@@ -1774,7 +1790,7 @@ index fe15901..35749c2 100644
          {&action,0,sizeof(NativeAdrenoAbiWaitFence),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiTimestamp)},
          {&action,0,0,0,sizeof(NativeAdrenoAbiStatus)},
-@@ -533,13 +759,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -533,13 +761,29 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
          {&action,0,sizeof(NativeAdrenoAbiBoCpuMap),0,sizeof(NativeAdrenoAbiBoCpuMapReply)},
          {&action,0,sizeof(NativeAdrenoAbiBoCpuUnmap),0,0},
          {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
@@ -1805,7 +1821,7 @@ index fe15901..35749c2 100644
      if(arguments && arguments->structureInput && arguments->structureInputSize>=8 &&
          static_cast<const uint32_t *>(arguments->structureInput)[0]==NativeAdrenoTunnelMagic) {
          const uint32_t *header=static_cast<const uint32_t *>(arguments->structureInput);
-@@ -565,6 +807,252 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+@@ -565,6 +809,252 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
      native_adreno_metal_diag.ext_status=uint32_t(result);
      return result;
  }
@@ -2058,7 +2074,7 @@ index fe15901..35749c2 100644
  /* limit > 0 caps the connections ever granted: a plugin that crashes its host process on every launch (the process respawns and
   * loads it again) must not be able to keep a system process in a crash loop, so after the cap further opens are refused. */
  extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t owningTask,void *securityID,UInt32 type,
-@@ -579,6 +1067,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -579,6 +1069,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          /* Text stream into report2, one character per marker: 0x7fff starts a line, 0x70cc appends character cc. It needs no connection,
           * so the plugin's Turnip watchdog can report while Turnip itself holds its connection slot. Not counted as markers. */
          if(value>=0x8000) {
@@ -2066,7 +2082,7 @@ index fe15901..35749c2 100644
              static unsigned row=48,length;
              if(value>=0xC000) {
                  row=value&0x3f;length=0;
-@@ -588,10 +1077,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -588,10 +1079,12 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
                  const char pair[2]={char((value>>7)&0x7f),char(value&0x7f)};
                  for(unsigned i=0;i<2;++i)if(pair[i] && length<sizeof(native_adreno_metal_rows[row])-1)native_adreno_metal_rows[row][length++]=pair[i];
              }
@@ -2079,7 +2095,7 @@ index fe15901..35749c2 100644
              static uint32_t length;
              static char *line=native_adreno_metal_diag.report2;
              static_assert(sizeof(native_adreno_metal_diag.report)==sizeof(native_adreno_metal_diag.report2),"stream lines");
-@@ -610,6 +1101,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -610,6 +1103,7 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
                  memset(line,0,sizeof(native_adreno_metal_diag.report2));length=0;
              }
              else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {line[length++]=char(value&0xff);line[length]=0;}
@@ -2087,7 +2103,7 @@ index fe15901..35749c2 100644
              return kIOReturnUnsupported;
          }
          native_adreno_metal_diag.marks[slot]=value;
-@@ -642,13 +1134,18 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -642,13 +1136,18 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          }
      }
      native_adreno_metal_diag.attach_status=attach_state;
@@ -2113,7 +2129,7 @@ index fe15901..35749c2 100644
      }
      native_adreno_metal_diag.chk_type=type;
      native_adreno_metal_diag.chk_macf=macf;
-@@ -664,6 +1161,15 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -664,6 +1163,15 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          *handler=connection;
          return kIOReturnSuccess;
      }
@@ -2129,7 +2145,7 @@ index fe15901..35749c2 100644
      /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
       * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
      if(type!=NativeAdrenoPluginOpenType) {
-@@ -680,21 +1186,35 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -680,21 +1188,35 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
      const bool kernel=owningTask==kernel_task;
      char opener[20]={};
      proc_selfname(opener,sizeof opener);
@@ -2169,7 +2185,7 @@ index fe15901..35749c2 100644
          connection->release();
          native_adreno_metal_diag.busy=native_adreno_metal_diag.busy+1;
          IOLockLock(g.lock);
-@@ -703,7 +1223,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
+@@ -703,7 +1225,10 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
          return refusal;
      }
      IOLockLock(g.lock);
@@ -2181,7 +2197,7 @@ index fe15901..35749c2 100644
      IOLockUnlock(g.lock);
      native_adreno_metal_diag.opens=native_adreno_metal_diag.opens+1;
      *handler=connection;
-@@ -739,12 +1262,24 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -739,12 +1264,24 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
  {
      if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
      g.lock=IOLockAlloc();
@@ -2207,7 +2223,7 @@ index fe15901..35749c2 100644
      g.service=service;g.published=true;
      service->setName("NativeAdrenoGpu");
      service->registerService();
-@@ -759,3 +1294,70 @@ extern "C" IOService *native_adreno_published_service()
+@@ -759,3 +1296,70 @@ extern "C" IOService *native_adreno_published_service()
  {
      return g.service;
  }
@@ -2279,7 +2295,7 @@ index fe15901..35749c2 100644
 +        []() -> bool {return !g.clock.idle || g.clock.idle(g.clock.cookie)!=0;}));
 +}
 diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
-index b3c77be..4318f26 100644
+index b3c77be..8ac7a6d 100644
 --- a/NativeAdrenoRing.cpp
 +++ b/NativeAdrenoRing.cpp
 @@ -66,7 +66,8 @@ enum : uint32_t {
@@ -2376,7 +2392,7 @@ index b3c77be..4318f26 100644
      const uint32_t base_lo=(uint32_t)ring_iova_,base_hi=(uint32_t)(ring_iova_>>32);
      const uint32_t rptr_lo=(uint32_t)fence_iova_,rptr_hi=(uint32_t)(fence_iova_>>32);
      const uint32_t writes[]={RingBase,base_lo,RingBase+1,base_hi,RingControl,control,
-@@ -283,8 +307,75 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
+@@ -283,8 +307,79 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,const NativeAdren
          if(io_.write32(io_.cookie,writes[i],writes[i+1]))return poison();
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
@@ -2396,7 +2412,7 @@ index b3c77be..4318f26 100644
 +    if(cache_.publish(cache_.cookie,fence_,fence_bytes_) || cache_.publish(cache_.cookie,ring_,ring_bytes_))return poison();
 +    IOReturn status=program();
 +    if(status)return status;
-+    seqno_=completed;completed_=completed;
++    __atomic_store_n(&seqno_,completed,__ATOMIC_RELEASE);completed_=completed;
 +    context_=0;reset_pending_=true;
 +    return kIOReturnSuccess;
 +}
@@ -2431,7 +2447,11 @@ index b3c77be..4318f26 100644
 +            if(!(status&GpuBusyIgnAhb))return kIOReturnSuccess;
 +        }
 +        if(clock->now_us(clock->cookie)-start>=timeout_us)return kIOReturnTimeout;
-+        IODelay(10);
++        if(clock->idle) {
++            if(clock->idle(clock->cookie))return kIOReturnTimeout;
++        } else {
++            IODelay(10);
++        }
 +    }
 +}
 +IOReturn NativeAdrenoRing::busHalt(bool gx_off,unsigned spins)
@@ -2454,7 +2474,7 @@ index b3c77be..4318f26 100644
  }
  IOReturn NativeAdrenoRing::detach()
  {
-@@ -305,12 +396,13 @@ IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,
+@@ -305,12 +400,13 @@ IOReturn NativeAdrenoRing::submitFramed(const uint32_t *words,size_t word_count,
  }
  IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,bool framed)
  {
@@ -2470,7 +2490,7 @@ index b3c77be..4318f26 100644
      if(word_count>size_words-extra-8)return kIOReturnNoResources;
      uint32_t rptr=0;IOReturn status=readRptr(&rptr);
      if(status)return status;
-@@ -324,7 +416,9 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -324,7 +420,9 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
      for(size_t i=0;i<word_count;++i)ring_[(at+i)&mask]=words[i];
      at=(at+(uint32_t)word_count)&mask;
      uint32_t end=0;
@@ -2481,7 +2501,7 @@ index b3c77be..4318f26 100644
      if(status)return status;
      /* Whole-ring publication is deliberate: a submission may wrap, and one
       * clean of the owned pool is cheaper than a split range proof. */
-@@ -332,33 +426,69 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
+@@ -332,33 +430,69 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
          const uint32_t slot=native_adreno_ring_log_count&3;
          const uint32_t total=(end-next_)&mask;
          volatile uint32_t *record=native_adreno_ring_log[slot];
@@ -2558,7 +2578,7 @@ index b3c77be..4318f26 100644
      }
  }
  NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRingClock *clock,
-@@ -366,16 +496,23 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
+@@ -366,16 +500,23 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
  {
      if(observed)*observed=0;
      if(!attached_ || poisoned_)return NativeAdrenoRingFencePoisoned;
